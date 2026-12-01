@@ -39,6 +39,31 @@ With `(_:MAX_T)`, the actual extent comes from the tensor descriptor. Separate a
 
 Zero-length axes and empty jagged rows are valid wherever the operation permits them. For example, a cache can have zero tokens before the first inference call.
 
+### Check named and anonymous dimensions
+
+```text
+module bounded_inputs<D, MAX_T>(
+    in extent tokens[],
+    in a[(tokens:MAX_T), D],
+    in b[(_:MAX_T), D],
+    out a_view,
+    out b_view
+)
+{
+    a_view = a;
+    b_view = b;
+}
+```
+
+With `D=4` and `MAX_T=8`, `a` must have `tokens` rows. The actual shape of `b` supplies its row count. Both axes use the same capacity and can have different sizes.
+
+| `tokens` | Shape of `a` | Shape of `b` | Result |
+| --- | --- | --- | --- |
+| 0 | `[0, 4]` | `[3, 4]` | Accepted. Each output keeps its input shape. |
+| 8 | `[8, 4]` | `[0, 4]` | Accepted. A named dimension can reach its capacity. |
+| 9 | `[9, 4]` | `[3, 4]` | Rejected because the named dimension of `a` exceeds capacity. |
+| 8 | `[8, 4]` | `[9, 4]` | Rejected because the descriptor-provided dimension of `b` exceeds capacity. |
+
 ### Computed extent values
 
 Mark a named instance with `extent` to make its outputs available to shape expressions. Every input to that instance must already have extent provenance.
@@ -80,3 +105,7 @@ Length expressions can combine scalars and vectors pointwise, as in `jagged(past
 If the batch extent is provably one, `[1, jagged(lengths), ...]` is represented with a dense extent equal to the first row length. It retains its dependency on the vector and all capacity checks. A descriptor whose formula depends only on scalar extents is uniform and becomes a dense symbolic dimension. Sampled equality between row lengths leaves a vector-dependent descriptor jagged.
 
 Jagged broadcasting requires aligned jagged axes and a common leading batch extent. Broadcasting and other axis transformations preserve the batch domain. A jagged cache may resize each row within its declared capacity as part of a [state transition](../state-and-bindings/#bounded-cache-updates).
+
+### Check a batch with an empty row
+
+In `jagged_sequence`, set `B=2`, `D=4`, and `MAX_T=8`. With `lengths=[0, 3]`, the rows have shapes `[0, 4]` and `[3, 4]`. The output keeps both row lengths. With `lengths=[0, 9]`, the second row exceeds capacity even though the first row is empty.

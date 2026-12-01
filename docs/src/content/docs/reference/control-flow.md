@@ -39,6 +39,27 @@ An elaboration-time condition resolves only the selected value. A runtime condit
 
 Lowercase `if` checks both branches and executes the active branch at invocation time. Each ordinary result must have exactly one producer on every active path. Branch-local modules keep distinct hierarchy paths, and reads must come from an active branch. A joined result can vary in extent while keeping its rank. State without an active update holds its entry value.
 
+### Join branches with different lengths
+
+```text
+module choose_vector(
+    in extent choose_short[],
+    in short[2],
+    in long[3],
+    out y
+)
+{
+    if (choose_short > 0) {
+        y = short;
+    }
+    else {
+        y = long;
+    }
+}
+```
+
+With `choose_short=1`, `y` has shape `[2]`. With `choose_short=0`, it has shape `[3]`. The rank is one on both paths. Remove the `else` block and the checker rejects the program because `y` has no producer on the false path.
+
 ## Runtime loops
 
 A runtime `for` has a named family, a half-open range of nonnegative scalar extents, and explicit carries. The body is checked once. The loop index is a scalar extent.
@@ -59,3 +80,12 @@ module repeat_add(in extent count[], in increment[], in seed[], out result[])
 Each carry has one `next()` definition on every path, with matching rank, shape, and datatype. An extent-qualified seed needs extent-qualified updates. With zero iterations, the final carry is its seed. Carries belong to the invocation, and a body value leaves the loop through an explicit carry. Declare persistent state outside the loop and update it from the final carry.
 
 Use an address such as `steps[*].step` for a uniform connection, replacement, or binding selection. The wildcard addresses the checked body across all iterations. Numbered paths such as `steps[0].step` are reserved for statically generated families. Select uniform replacements outside runtime regions. A child module can declare its own fixed replacements, which apply on each iteration.
+
+### Follow a loop carry
+
+In `repeat_add`, bind `add` to scalar addition and supply `seed=2` and `increment=2`. The loop's final carry drives `result`.
+
+| `count` | Values carried through `total` | `result` |
+| --- | --- | --- |
+| 0 | Seed `2` | `2` |
+| 3 | Seed `2`, then `4`, `6`, and `8` | `8` |

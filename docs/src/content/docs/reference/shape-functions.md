@@ -28,9 +28,22 @@ Parameter functions take positional arguments and can be imported or aliased. Th
 | `minimum(a, b)` | Gives the smaller value. |
 | `floor_div(a, b)`, `remainder(a, b)` | Give the floor quotient or remainder with a positive divisor. |
 
-Functions can use integer arithmetic, unary signs, and other parameter functions. Unresolved integrality, broadcast compatibility, and divisor constraints become runtime checks. A check survives simplification of the surrounding expression. For example, `exact_div(n, 2) * 2` still requires an even `n`.
+Functions can use integer arithmetic, unary signs, and other parameter functions. Unresolved integrality, broadcast compatibility, and divisor constraints become runtime checks. A check survives simplification of the surrounding expression.
 
 A function can accept eligible runtime scalars, dense rank-one length vectors, or jagged descriptors. Scalar operands broadcast across rows. Vector operands share a batch domain and retain their dependencies even if the function returns a constant. A scalar extent predicate can select a runtime result. Structural consumers still require a static result.
+
+### Check exact division at runtime
+
+```text
+paramfn even_length(N) = exact_div(N, 2) * 2;
+
+module even_sequence<D>(in extent n[], in x[even_length(n), D], out y)
+{
+    y = x;
+}
+```
+
+With `D=4` and `n=6`, the division yields three pairs and `y` has shape `[6, 4]`. With `n=5`, the division fails its integrality check. Multiplying the quotient by two still requires that the quotient be integral.
 
 ## Generic primitive contracts
 
@@ -83,3 +96,29 @@ An operation library can declare and import dimension functions for contracts li
 | Unflattening | Replace an extent `N` with `[FACTOR, exact_div(N, FACTOR)]` for a positive factor. A zero input extent is valid. |
 
 Axis transformations preserve untouched dimensions, bounds, and jagged domains. Runtime padding widths and unflattening factors carry the corresponding nonnegativity, positivity, and integrality obligations.
+
+### Broadcast a row bias
+
+The dimension function checks the ranks of a matrix and a bias vector. It keeps the matrix's row count and applies `bcd` to the column and bias extents.
+
+```text
+dimfn matrix_with_bias(MATRIX, BIAS) {
+    require(len(MATRIX) == 2);
+    require(len(BIAS) == 1);
+    return (MATRIX[0], bcd(MATRIX[1], BIAS[0]));
+}
+
+generic primitive module add_bias(
+    in x&, in bias&, out y&matrix_with_bias(x.dim, bias.dim));
+
+module bias_example<BIAS_WIDTH>(in x[2, 3], in bias[BIAS_WIDTH], out y)
+{
+    add = add_bias(x=x, bias=bias, y=y);
+}
+```
+
+| Bias shape | Result with matrix shape `[2, 3]` |
+| --- | --- |
+| `[3]` | `[2, 3]`. Each row uses the three bias values. |
+| `[1]` | `[2, 3]`. The singleton broadcasts across the columns. |
+| `[2]` | Rejected during elaboration. The extents 3 and 2 differ, and both exceed one. |

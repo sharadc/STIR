@@ -9,6 +9,23 @@ A `const` declares an immutable resource owned by a module instance. The declara
 
 A static integer literal, parameter expression, or parameter-function call used as a tensor input becomes a read-only rank-zero constant. For example, `scaled = mul(a=x, b=FACTOR);` passes the static integer `FACTOR` as a scalar tensor. It retains its expression and lexical parameter provenance, and is eligible as an extent. Use connected operations to compute tensor values from runtime data.
 
+### Bind a weight and a scalar factor
+
+```text
+primitive module project<M, K, N>(in x[M, K], in weight[K, N], out y[M, N]);
+primitive module scale_matrix<M, N>(in x[M, N], in factor[], out y[M, N]);
+
+module scaled_projection<B, D, H, FACTOR>(in x[B, D], out y)
+{
+    const weight[D, H];
+
+    product = project(x=x, weight=weight);
+    scaled = scale_matrix(x=product.y, factor=FACTOR, y=y);
+}
+```
+
+With `B=2`, `D=4`, `H=3`, and `FACTOR=2`, the backend binds a `[4, 3]` tensor to `weight`. Elaboration provides the integer value `2` as a scalar tensor at `factor`. Both operations produce shape `[2, 3]`. Their implementations and tensor datatypes come from the backend.
+
 ## Entry values and updates
 
 A `state` declares a persistent resource. The name of the state always reads its value at invocation entry. `next(state)` reads or defines its next value. The spelling is the same whether it appears as an assignment destination, a source, or a module output argument.
@@ -31,6 +48,8 @@ module accumulator(in enabled[], in increment[], out previous[], out current[])
 `previous` reads the entry value, and `current` reads the value defined for the next invocation. When the condition is false, `next(total)` holds the entry value. Textual order leaves the meaning of both reads the same.
 
 There can be at most one active next-state update per invocation. A recurrence such as `next(s) = f(s)` depends on the prior invocation's state. A self-dependency such as `next(s) = f(next(s))` is a cycle within the same invocation and is rejected.
+
+Group related state tensors and update them by field name. [Bundle state updates](../bundles/#group-constants-and-update-state)
 
 ## State storage and lifetimes
 
@@ -62,3 +81,13 @@ module cache_append<B, Q, D, MAX_T>(
 ```
 
 The next cache view has shape `[B, jagged(past + Q), D]`. Each row must satisfy `past[b] + Q <= MAX_T`. At the next invocation, the supplied lengths must agree with the committed state descriptor unless the resource is reset or rebound. Paged storage, packing, and scheduling are backend choices governed by the same logical shape contract.
+
+### Follow consecutive cache updates
+
+Set `B=2`, `Q=2`, `D=4`, and `MAX_T=8`. Each call appends two entries per row. Commit each accepted next state and use its lengths as `past` for the following call.
+
+| Call | Entry lengths | Lengths after append | Capacity check |
+| --- | --- | --- | --- |
+| 1 | `[0, 3]` | `[2, 5]` | Both rows fit. |
+| 2 | `[2, 5]` | `[4, 7]` | Both rows fit. |
+| 3 | `[4, 7]` | Would be `[6, 9]` | Rejected because the second row would grow to 9, above its capacity of 8. |
