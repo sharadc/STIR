@@ -1,0 +1,67 @@
+// Scout's text composition replaces the baseline decoder at its public interface.
+
+from llama_decoder import llama_decoder;
+from llama4_decoder import llama4_decoder;
+
+module llama4_scout<B, Q>
+(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, 202048]
+)
+{
+    decoder = llama_decoder<
+        D=5120, FFN_DIM=8192, QUERY_HEADS=40, LAYERS=48, VOCAB=202048, MAX_T=10485760>(
+        past=past, token_ids=token_ids, logits=logits);
+    static REPLACEMENT_PLAN = [
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1}
+    ];
+    replace decoder with llama4_decoder<
+        D=5120, FFN_DIM=8192, QUERY_HEADS=40, VOCAB=202048, MAX_T=10485760, KV_HEADS=8, EXPERTS=16,
+        TOP_K=1, CHUNK_SIZE=8192, PLAN=REPLACEMENT_PLAN>;
+}

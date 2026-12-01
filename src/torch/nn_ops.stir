@@ -1,0 +1,63 @@
+// Embedding appends a feature dimension to scalar through rank-three indices.
+primitive module embedding<B0, B1>(in indices[], in weight[B0, B1], out y[B1]);
+primitive module embedding<A0, B0, B1>(in indices[A0], in weight[B0, B1], out y[A0, B1]);
+primitive module embedding<A0, A1, B0, B1>(in indices[A0, A1], in weight[B0, B1],
+    out y[A0, A1, B1]);
+primitive module embedding<A0, A1, A2, B0, B1>(in indices[A0, A1, A2], in weight[B0, B1],
+    out y[A0, A1, A2, B1]);
+
+// Linear projection replaces the final input dimension, with optional vector bias.
+primitive module linear<A0, B0>(in x[A0], in weight[B0, A0], out y[B0]);
+primitive module linear<A0, A1, B0>(in x[A0, A1], in weight[B0, A1], out y[A0, B0]);
+primitive module linear<A0, A1, A2, B0>(in x[A0, A1, A2], in weight[B0, A2], out y[A0, A1, B0]);
+primitive module linear<A0, A1, A2, A3, B0>(in x[A0, A1, A2, A3], in weight[B0, A3],
+    out y[A0, A1, A2, B0]);
+primitive module linear<A0, B0>(in x[A0], in weight[B0, A0], in bias[B0], out y[B0]);
+primitive module linear<A0, A1, B0>(in x[A0, A1], in weight[B0, A1], in bias[B0], out y[A0, B0]);
+primitive module linear<A0, A1, A2, B0>(in x[A0, A1, A2], in weight[B0, A2], in bias[B0],
+    out y[A0, A1, B0]);
+primitive module linear<A0, A1, A2, A3, B0>(in x[A0, A1, A2, A3], in weight[B0, A3], in bias[B0],
+    out y[A0, A1, A2, B0]);
+
+// RMS normalization over the final dimension, with or without learned weights.
+primitive module rms_norm<A0>(in x[A0], in weight[A0], in epsilon[], out y[A0]);
+primitive module rms_norm<A0, A1>(in x[A0, A1], in weight[A1], in epsilon[], out y[A0, A1]);
+primitive module rms_norm<A0, A1, A2>(in x[A0, A1, A2], in weight[A2], in epsilon[],
+    out y[A0, A1, A2]);
+primitive module rms_norm<A0, A1, A2, A3>(in x[A0, A1, A2, A3], in weight[A3], in epsilon[],
+    out y[A0, A1, A2, A3]);
+
+primitive module rms_norm<A0>(in x[A0], in epsilon[], out y[A0]);
+primitive module rms_norm<A0, A1>(in x[A0, A1], in epsilon[], out y[A0, A1]);
+primitive module rms_norm<A0, A1, A2>(in x[A0, A1, A2], in epsilon[], out y[A0, A1, A2]);
+primitive module rms_norm<A0, A1, A2, A3>(in x[A0, A1, A2, A3], in epsilon[],
+    out y[A0, A1, A2, A3]);
+
+// Softmax uses the sole vector axis, or a static axis for higher-rank tensors.
+primitive module softmax<A0>(in x[A0], out y[A0]);
+primitive module softmax<static AXIS, A0, A1>(in x[A0, A1], out y[A0, A1]);
+primitive module softmax<static AXIS, A0, A1, A2>(in x[A0, A1, A2], out y[A0, A1, A2]);
+primitive module softmax<static AXIS, A0, A1, A2, A3>(in x[A0, A1, A2, A3],
+    out y[A0, A1, A2, A3]);
+
+generic primitive module safe_softmax<static AXIS>(in x&, out y&x.dim);
+
+primitive module conv1d<static STRIDE, static PADDING, static DILATION, static GROUPS,
+    B, CI, CO, T, K>(in x[B, CI, T], in weight[CO, exact_div(CI, GROUPS), K],
+    out y[B, CO, floor_div(T + 2 * PADDING - DILATION * (K - 1) - 1, STRIDE) + 1]);
+primitive module conv1d<static STRIDE, static PADDING, static DILATION, static GROUPS,
+    B, CI, CO, T, K>(in x[B, CI, T], in weight[CO, exact_div(CI, GROUPS), K], in bias[CO],
+    out y[B, CO, floor_div(T + 2 * PADDING - DILATION * (K - 1) - 1, STRIDE) + 1]);
+
+primitive module layer_norm<A0>(in x[A0], in weight[A0], in bias[A0], in epsilon[], out y[A0]);
+primitive module layer_norm<A0>(in x[A0], in epsilon[], out y[A0]);
+primitive module layer_norm<A0, A1>(in x[A0, A1], in weight[A1], in bias[A1], in epsilon[],
+    out y[A0, A1]);
+primitive module layer_norm<A0, A1>(in x[A0, A1], in epsilon[], out y[A0, A1]);
+primitive module layer_norm<A0, A1, A2>(in x[A0, A1, A2], in weight[A2], in bias[A2], in epsilon[],
+    out y[A0, A1, A2]);
+primitive module layer_norm<A0, A1, A2>(in x[A0, A1, A2], in epsilon[], out y[A0, A1, A2]);
+primitive module layer_norm<A0, A1, A2, A3>(in x[A0, A1, A2, A3], in weight[A3], in bias[A3],
+    in epsilon[], out y[A0, A1, A2, A3]);
+primitive module layer_norm<A0, A1, A2, A3>(in x[A0, A1, A2, A3], in epsilon[], out y[A0, A1, A2,
+    A3]);

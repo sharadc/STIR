@@ -1,0 +1,26 @@
+---
+title: Runtime regions
+description: Follow a loop carry, a runtime branch, and a structural replacement.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import runtimeRegions from '../../../../../example/runtime_regions.stir?raw';
+
+`alternating_sum` visits `count` values in order and alternates their signs. The checked loop carries a scalar `accumulator` from one iteration to the next. The caller supplies its initial value.
+
+<Code code={runtimeRegions} lang="text" title="runtime_regions.stir" />
+
+[Runtime regions source on GitHub](https://github.com/sharadc/STIR/blob/main/example/runtime_regions.stir)
+
+## Follow an invocation
+
+Supply `count=3`, `values=[4, 2, 7]`, and `initial=1`. The runtime branch passes an item through at even indices and negates it at odd indices. The three signed values are `4`, `-2`, and `7`.
+
+| `REVERSE` | Update | Accumulator values | `total` |
+| --- | --- | --- | --- |
+| 0 | Add the signed item | 1 → 5 → 3 → 10 | 10 |
+| 1 | Subtract the signed item | 1 → -3 → -1 → -8 | -8 |
+
+The uppercase `IF` selects the update provider during elaboration. When `REVERSE` is positive, `replace steps[*].update with subtract` applies the same replacement throughout the loop family. At invocation, each `next(accumulator)` feeds the following iteration. With `count=0`, `total` is `initial`.
+
+Read the rules for loop bounds, carries, and wildcard addresses. [Runtime loops](../../reference/control-flow/#runtime-loops)

@@ -1,0 +1,38 @@
+from torch.dimensions import pad_dim, flatten_dim, unflatten_dim, swap_dim, permute_dim;
+from torch.dimensions import insert_dim, squeeze_dim, expand_dim, cat_dim, chunk_dim, split_dim;
+from torch.dimensions import repeat_dim, repeat_axis_dim, slice_dim, select_dim;
+from torch.dimensions import slice_scatter_dim, select_scatter_dim, real_dim, complex_dim,
+    block_dim;
+
+generic primitive module cat<A0, N>(in a[A0], in b[N], out y&cat_dim(a.dim, b.dim, 0));
+generic primitive module cat<static AXIS>(in a&, in b&, out y&cat_dim(a.dim, b.dim, AXIS));
+generic primitive module chunk<static AXIS>(
+    in x&, out left&chunk_dim(x.dim, AXIS), out right&chunk_dim(x.dim, AXIS));
+generic primitive module split<static AXIS, static FIRST>(
+    in x&, out first&split_dim(x.dim, AXIS, FIRST, 0), out second&split_dim(x.dim, AXIS, FIRST, 1));
+generic primitive module repeat<REPEATS>(in x&, out y&repeat_dim(x.dim, REPEATS));
+generic primitive module repeat_interleave<A0, REPEATS>(
+    in x[A0], out y&repeat_axis_dim(x.dim, 0, REPEATS));
+generic primitive module repeat_interleave<static AXIS, REPEATS>(
+    in x&, out y&repeat_axis_dim(x.dim, AXIS, REPEATS));
+generic primitive module reshape<static BLOCK>(in x&, out y&block_dim(x.dim, BLOCK));
+generic primitive module swap_axis<static AXIS0, static AXIS1>(
+    in x&, out y&swap_dim(x.dim, AXIS0, AXIS1));
+generic primitive module permute<static ORDER>(in x&, out y&permute_dim(x.dim, ORDER));
+generic primitive module unsqueeze<static AXIS>(in x&, out y&insert_dim(x.dim, AXIS, 1));
+generic primitive module squeeze<static AXIS>(in x&, out y&squeeze_dim(x.dim, AXIS));
+generic primitive module expand<static AXIS, SIZE>(in x&, out y&expand_dim(x.dim, AXIS, SIZE));
+generic primitive module view_as_complex(in x&, out y&complex_dim(x.dim));
+generic primitive module view_as_real(in x&, out y&real_dim(x.dim));
+generic primitive module pad<static AXIS, LEFT, RIGHT>(
+    in x&, in value[], out y&pad_dim(x.dim, AXIS, LEFT, RIGHT));
+generic primitive module flatten<static AXIS>(in x&, out y&flatten_dim(x.dim, AXIS));
+generic primitive module unflatten<static AXIS, FACTOR>(in x&, out y&unflatten_dim(x.dim, AXIS,
+    FACTOR));
+generic primitive module slice<static AXIS, START, STOP, static STEP>(
+    in x&, out y&slice_dim(x.dim, AXIS, START, STOP, STEP));
+generic primitive module select<static AXIS, INDEX>(in x&, out y&select_dim(x.dim, AXIS, INDEX));
+generic primitive module slice_scatter<static AXIS, START, STOP, static STEP>(
+    in x&, in src&, out y&slice_scatter_dim(x.dim, src.dim, AXIS, START, STOP, STEP));
+generic primitive module select_scatter<static AXIS, INDEX>(
+    in x&, in src&, out y&select_scatter_dim(x.dim, src.dim, AXIS, INDEX));

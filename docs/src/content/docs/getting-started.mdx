@@ -3,19 +3,14 @@ title: A first module
 description: Read a complete projection example and follow its shape inference.
 ---
 
+import { Code } from '@astrojs/starlight/components';
+import projection from '../../../../example/projection.stir?raw';
+
 This program describes a projection from width `D` to width `H` for a batch of `B` inputs. The primitive declares the matrix multiplication contract, and the concrete module connects it to a weight and the public input and output.
 
-```text
-primitive module matmul<M, K, N>(in a[M, K], in b[K, N], out c[M, N]);
+<Code code={projection} lang="text" title="projection.stir" />
 
-module projection<B, D, H>(in x[B, D], out y)
-{
-    const weight[D, H];
-
-    y = product.c;
-    product = matmul(a=x, b=weight);
-}
-```
+[Projection source on GitHub](https://github.com/sharadc/STIR/blob/main/example/projection.stir)
 
 ## Follow the tensor shapes
 

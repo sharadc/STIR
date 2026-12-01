@@ -25,6 +25,13 @@ export default defineConfig({
             { slug: 'reference/state-and-bindings' },
           ],
         },
+        {
+          label: 'Examples',
+          items: [
+            { slug: 'examples/runtime-regions' },
+            { slug: 'examples/llama' },
+          ],
+        },
       ],
     }),
   ],

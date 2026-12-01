@@ -1,0 +1,50 @@
+from torch.dimensions import bcast;
+
+
+primitive module scatter<A0,B0,C0>(in x[A0],in indices[B0],in values[C0],out y[A0]);
+primitive module scatter<static AXIS,A0,A1,B0,B1,C0,C1>(in x[A0,A1],in indices[B0,B1],in values[C0,
+    C1],out y[A0,A1]);
+primitive module scatter<static AXIS,A0,A1,A2,B0,B1,B2,C0,C1,C2>(in x[A0,A1,A2],in indices[B0,B1,
+    B2],in values[C0,C1,C2],out y[A0,A1,A2]);
+primitive module scatter<static AXIS,A0,A1,A2,A3,B0,B1,B2,B3,C0,C1,C2,C3>(in x[A0,A1,A2,A3],
+    in indices[B0,B1,B2,B3],in values[C0,C1,C2,C3],out y[A0,A1,A2,A3]);
+
+primitive module topk<K,static SORTED,A0>(in x[A0],out values[K],out indices[K]);
+primitive module topk<K,static SORTED,static AXIS,A0,A1>(in x[A0,A1],out values[AXIS==0?K:A0,
+    AXIS==1?K:A1],
+    out indices[AXIS==0?K:A0,AXIS==1?K:A1]);
+primitive module topk<K,static SORTED,static AXIS,A0,A1,A2>(in x[A0,A1,A2],
+    out values[AXIS==0?K:A0,
+    AXIS==1?K:A1,AXIS==2?K:A2],out indices[AXIS==0?K:A0,AXIS==1?K:A1,AXIS==2?K:A2]);
+primitive module topk<K,static SORTED,static AXIS,A0,A1,A2,A3>(in x[A0,A1,A2,A3],
+    out values[AXIS==0?K:A0,
+    AXIS==1?K:A1,AXIS==2?K:A2,AXIS==3?K:A3],out indices[AXIS==0?K:A0,AXIS==1?K:A1,AXIS==2?K:A2,
+    AXIS==3?K:A3]);
+
+generic primitive module where(
+    in condition&, in a&, in b&, out y&bcast(condition.dim, a.dim, b.dim));
+
+primitive module index_select<static AXIS,N,A0,A1>(in x[A0,A1],in indices[N],out y[AXIS==0?N:A0,
+    AXIS==1?N:A1]);
+primitive module index_select<static AXIS,N,A0,A1,A2>(in x[A0,A1,A2],in indices[N],
+    out y[AXIS==0?N:A0,AXIS==1?N:A1,AXIS==2?N:A2]);
+
+primitive module gather<static AXIS,A0,A1,I0,I1>(in x[A0,A1],in indices[I0,I1],out y[I0,I1]);
+
+primitive module scatter_add<A0,B0,C0>(in x[A0],in indices[B0],in values[C0],out y[A0]);
+primitive module scatter_add<static AXIS,A0,A1,B0,B1,C0,C1>(in x[A0,A1],in indices[B0,B1],
+    in values[C0,C1],out y[A0,A1]);
+primitive module scatter_add<static AXIS,A0,A1,A2,B0,B1,B2,C0,C1,C2>(in x[A0,A1,A2],in indices[B0,
+    B1,B2],in values[C0,C1,C2],out y[A0,A1,A2]);
+primitive module scatter_add<static AXIS,A0,A1,A2,A3,B0,B1,B2,B3,C0,C1,C2,C3>(in x[A0,A1,A2,A3],
+    in indices[B0,B1,B2,B3],in values[C0,C1,C2,C3],out y[A0,A1,A2,A3]);
+
+primitive module index<B,T,D,N,K>(in x[B,T,D],in batch[B,1,1],in indices[B,N,K],out y[B,N,K,D]);
+primitive module index<B,T,N,K>(in x[B,T],in batch[B,1,1],in indices[B,N,K],out y[B,N,K]);
+primitive module index<static AXIS,N,A0,A1>(in x[A0,A1],in mask[AXIS==0?A0:A1],
+    out y[AXIS==0?N:A0,AXIS==1?N:A1]);
+primitive module index<static AXIS,N,A0,A1,A2>(in x[A0,A1,A2],
+    in mask[AXIS==0?A0:AXIS==1?A1:A2],out y[AXIS==0?N:A0,AXIS==1?N:A1,AXIS==2?N:A2]);
+
+primitive module gather<static AXIS,A0,A1,A2,I0,I1,I2>(in x[A0,A1,A2],in indices[I0,I1,I2],out y[I0,
+    I1,I2]);

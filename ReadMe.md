@@ -15,6 +15,12 @@ weight values, numerical datatypes, and primitive implementations.
 
 ## Documentation
 
-- Follow a projection from its input and weight shapes to an inferred output. [A first module](docs/src/content/docs/getting-started.md)
-- Read the rules for modules, shapes, control flow, and state. [Language reference](docs/src/content/docs/index.md)
+- Follow a projection from its input and weight shapes to an inferred output. [A first module](https://sharadc.github.io/STIR/getting-started/)
+- Read the rules for modules, shapes, control flow, and state. [Language reference](https://sharadc.github.io/STIR/)
 - Build the documentation site locally or publish it to GitHub Pages. [Documentation site](docs/README.md)
+
+## STIR sources
+
+- Read the projection, runtime conditional, optional exact division, and loop examples. [Teaching programs](example/)
+- Browse the Llama 2, 3, and 4 entry points and shared decoders. [Llama programs](src/llama/)
+- Inspect the imported primitive and dimension contracts. [Torch contracts](src/torch/)

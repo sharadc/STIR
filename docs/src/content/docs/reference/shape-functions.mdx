@@ -3,6 +3,9 @@ title: Shape functions
 description: Compute integer dimensions with paramfn and whole output shapes with dimfn.
 ---
 
+import { Code } from '@astrojs/starlight/components';
+import optionalHalf from '../../../../../example/optional_half.stir?raw';
+
 ## Parameter functions
 
 A `paramfn` computes an integer expression from its arguments in the scope where it is defined. Use it to name a dimension calculation.
@@ -47,14 +50,9 @@ With `D=4` and `n=6`, the division yields three pairs and `y` has shape `[6, 4]`
 
 ### Check only the selected extent
 
-```text
-paramfn maybe_half(P, N) = (P > 0) ?? exact_div(N, 2) : N;
+<Code code={optionalHalf} lang="text" title="optional_half.stir" />
 
-module optional_half(in extent halve[], in extent n[], in x[maybe_half(halve, n)], out y)
-{
-    y = x;
-}
-```
+[Optional exact division source on GitHub](https://github.com/sharadc/STIR/blob/main/example/optional_half.stir)
 
 The shape of `x` must match the selected extent. The checker validates both arms. Runtime integrality, divisor, and broadcast checks from an arm apply only when that arm is selected, including when later arithmetic simplifies away its result.
 

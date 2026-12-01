@@ -1,0 +1,29 @@
+from torch.binary_ops import add, sub;
+from torch.unary_ops import neg;
+from torch.shape_ops import select;
+
+module accumulate(in current[], in value[], out y[]) {
+    sum = add(a=current, b=value, y=y);
+}
+
+module subtract(in current[], in value[], out y[]) {
+    difference = sub(a=current, b=value, y=y);
+}
+
+module alternating_sum<REVERSE>(in extent count[], in values[count], in initial[], out total[]) {
+    for steps[i in 0:count; carry accumulator=initial] {
+        item = select<AXIS=0, INDEX=i>(x=values);
+        if (i % 2 == 0) {
+            chosen = item.y;
+        }
+        else {
+            negative = neg(x=item.y, y=chosen);
+        }
+        update = accumulate(current=accumulator, value=chosen);
+        next(accumulator) = update.y;
+    }
+    IF (REVERSE > 0) {
+        replace steps[*].update with subtract;
+    }
+    total = accumulator;
+}

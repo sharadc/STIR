@@ -1,0 +1,348 @@
+from torch.binary_ops import add, sub, div, mul, pow, lt, le, gt, polar;
+from torch.binary_ops import floor_divide, eq, bitwise_and;
+from torch.unary_ops import cos, sin, neg, bitwise_not, floor, log1p, ones_like, sigmoid;
+from torch.unary_ops import silu as torch_silu;
+from torch.nn_ops import embedding as torch_embedding, linear, rms_norm as torch_rms_norm;
+from torch.shape_ops import unsqueeze, chunk, cat;
+from torch.shape_ops import unflatten, flatten, view_as_complex, view_as_real, swap_axis;
+from torch.creation_ops import arange, full_like;
+from torch.selection_ops import where, topk, scatter;
+from torch.linalg_ops import matmul, bmm;
+
+bundle rope_tensors<B, Q, D> {
+    cosine[B, Q, D];
+    sine[B, Q, D];
+}
+
+bundle rope_tensors_2<B, size, D> {
+    cosine[B, size, D];
+    sine[B, size, D];
+}
+
+
+module embedding<N, ROWS, D>
+(
+    in indices[N],
+    out y[N, D]
+)
+{
+    const weight[ROWS, D];
+    lookup = torch_embedding(indices=indices, weight=weight, y=y);
+}
+
+module fc<N, INPUT_DIM, OUTPUT_DIM>
+(
+    in x[N, INPUT_DIM],
+    out y[N, OUTPUT_DIM]
+)
+{
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module rms_norm<N, D>
+(
+    in x[N, D],
+    out y[N, D]
+)
+{
+    const weight[D];
+    const epsilon[];
+    normalized = torch_rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module default_rope_frequencies<D>(out inv_freq[exact_div(D, 2)])
+{
+    const theta[];
+    const two[];
+    const one[];
+    indices = arange<exact_div(D, 2)>();
+    even_indices = mul(a=indices.y, b=two);
+    exponents = div(a=even_indices.y, b=D);
+    powers = pow(a=theta, b=exponents.y);
+    frequencies = div(a=one, b=powers.y, y=inv_freq);
+}
+
+module llama3_rope_frequencies<D>
+(
+    out inv_freq[exact_div(D, 2)]
+)
+{
+    const theta[];
+    const factor[];
+    const low_freq_factor[];
+    const high_freq_factor[];
+    const original_context[];
+    const two[];
+    const two_pi[];
+    const one[];
+
+    indices = arange<exact_div(D, 2)>();
+    even_indices = mul(a=indices.y, b=two);
+    exponents = div(a=even_indices.y, b=D);
+    powers = pow(a=theta, b=exponents.y);
+    base = div(a=one, b=powers.y);
+    wavelength = div(a=two_pi, b=base.y);
+    high_wavelength = div(a=original_context, b=high_freq_factor);
+    low_wavelength = div(a=original_context, b=low_freq_factor);
+    scaled = div(a=base.y, b=factor);
+    low = gt(a=wavelength.y, b=low_wavelength.y);
+    selected = where(condition=low.y, a=scaled.y, b=base.y);
+
+    ratio = div(a=original_context, b=wavelength.y);
+    offset = sub(a=ratio.y, b=low_freq_factor);
+    span = sub(a=high_freq_factor, b=low_freq_factor);
+    smooth = div(a=offset.y, b=span.y);
+    remaining = sub(a=one, b=smooth.y);
+    remaining_base = mul(a=remaining.y, b=selected.y);
+    scaled_part = div(a=remaining_base.y, b=factor);
+    base_part = mul(a=smooth.y, b=selected.y);
+    blend = add(a=scaled_part.y, b=base_part.y);
+
+    high = lt(a=wavelength.y, b=high_wavelength.y);
+    not_high = bitwise_not(x=high.y);
+    not_low = bitwise_not(x=low.y);
+    medium = mul(a=not_high.y, b=not_low.y);
+    interpolated = where(condition=medium.y, a=blend.y, b=selected.y, y=inv_freq);
+}
+
+module rope_tables<B, Q, D>
+(in extent past[B], in inv_freq[exact_div(D, 2)], out rope: rope_tensors<B, Q, D>)
+{
+    const attention_factor[];
+    indices = arange<N=Q>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=past_column.y, b=token_row.y);
+    positions_column = unsqueeze<AXIS=2>(x=positions.y);
+    angles = mul(a=positions_column.y, b=inv_freq);
+    repeated_angles = cat<AXIS=2>(a=angles.y, b=angles.y);
+    cosines = cos(x=repeated_angles.y);
+    sines = sin(x=repeated_angles.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor, y=rope.cosine);
+    scaled_sine = mul(a=sines.y, b=attention_factor, y=rope.sine);
+}
+
+module apply_rope<B, Q, HEADS, D>
+(in x[B, HEADS, Q, D], in rope: rope_tensors<B, Q, D>, out y[B, HEADS, Q, D])
+{
+    cos_table = unsqueeze<AXIS=1>(x=rope.cosine);
+    sin_table = unsqueeze<AXIS=1>(x=rope.sine);
+    halves = chunk<AXIS=3>(x=x);
+
+    negative_right = neg(x=halves.right);
+    rotated_half = cat<AXIS=3>(a=negative_right.y, b=halves.left);
+    original_cosine = mul(a=x, b=cos_table.y);
+    rotated_sine = mul(a=rotated_half.y, b=sin_table.y);
+    rotated = add(a=original_cosine.y, b=rotated_sine.y, y=y);
+}
+
+module qk_scores<B, Q, HEADS, D>
+(
+    in extent total[B],
+    in q[B, HEADS, Q, D],
+    in k[B, HEADS, jagged(total), D],
+    out scores[B, HEADS, Q, jagged(total)]
+)
+{
+    const scale[];
+    transposed_keys = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=q, b=transposed_keys.y);
+    scaled = mul(a=product.y, b=scale, y=scores);
+}
+
+module causal_mask<B, Q, HEADS>
+(
+    in extent past[B],
+    in extent total[B],
+    in scores[B, HEADS, Q, jagged(total)],
+    out y[B, HEADS, Q, jagged(total)]
+)
+{
+    const zero[];
+    const minimum[];
+    query_indices = arange<N=Q>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=query_indices.y);
+    query_positions = add(a=past_column.y, b=token_row.y);
+    key_positions = arange(lengths=total);
+    queries = unsqueeze<AXIS=2>(x=query_positions.y);
+    keys = unsqueeze<AXIS=1>(x=key_positions.y);
+    allowed = le(a=keys.y, b=queries.y);
+    bias = where(condition=allowed.y, a=zero, b=minimum);
+    head_bias = unsqueeze<AXIS=1>(x=bias.y);
+    masked = add(a=scores, b=head_bias.y, y=y);
+}
+
+module llama4_rope_tables<B, Q, D>
+(
+    in extent past[B], in inv_freq[exact_div(D, 2)], out frequencies[B, Q, exact_div(D, 2)]
+)
+{
+    const attention_factor[];
+    indices = arange<N=Q>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=past_column.y, b=token_row.y);
+    positions_column = unsqueeze<AXIS=2>(x=positions.y);
+    angles = mul(a=positions_column.y, b=inv_freq);
+    radii = ones_like(x=angles.y);
+    complex_angles = polar(a=radii.y, b=angles.y);
+    scaled = mul(a=complex_angles.y, b=attention_factor, y=frequencies);
+}
+
+module apply_rope4<B, Q, HEADS, D>
+(
+    in x[B, Q, HEADS, D], in frequencies[B, Q, exact_div(D, 2)], out y[B, Q, HEADS, D]
+)
+{
+    paired = unflatten<AXIS=3, FACTOR=exact_div(D, 2)>(x=x);
+    coordinates = view_as_complex(x=paired.y);
+    table = unsqueeze<AXIS=2>(x=frequencies);
+    rotated = mul(a=coordinates.y, b=table.y);
+    real_coordinates = view_as_real(x=rotated.y);
+    merged = flatten<AXIS=3>(x=real_coordinates.y, y=y);
+}
+
+module qk_norm<B, Q, HEADS, D>(in x[B, Q, HEADS, D], out y[B, Q, HEADS, D])
+{
+    const epsilon[];
+    normalized = torch_rms_norm(x=x, epsilon=epsilon, y=y);
+}
+
+module expert_fc<EXPERTS, N, INPUT_DIM, OUTPUT_DIM>
+(
+    in x[EXPERTS, N, INPUT_DIM], out y[EXPERTS, N, OUTPUT_DIM]
+)
+{
+    const weight[EXPERTS, INPUT_DIM, OUTPUT_DIM];
+    projection = bmm(a=x, b=weight, y=y);
+}
+
+module llama4_experts<N, D, FFN_DIM, EXPERTS>
+(
+    in x[EXPERTS * N, D], out y[EXPERTS * N, D]
+)
+{
+    batched = unflatten<AXIS=0, FACTOR=EXPERTS>(x=x);
+    gate_up_projection = expert_fc<OUTPUT_DIM=2 * FFN_DIM>(x=batched.y);
+    halves = chunk<AXIS=2>(x=gate_up_projection.y);
+    activated = torch_silu(x=halves.left);
+    gated = mul(a=halves.right, b=activated.y);
+    down_projection = expert_fc<OUTPUT_DIM=D>(x=gated.y);
+    merged = flatten<AXIS=0>(x=down_projection.y, y=y);
+}
+
+module llama4_router<N, D, EXPERTS, TOP_K>
+(
+    in x[N, D], out scores[N, EXPERTS], out logits[N, EXPERTS]
+)
+{
+    const minimum[];
+    projection = fc<OUTPUT_DIM=EXPERTS>(x=x, y=logits);
+    chosen = topk<K=TOP_K, SORTED=1, AXIS=1>(x=projection.y);
+    empty = full_like(x=projection.y, value=minimum);
+    selected = scatter<AXIS=1>(x=empty.y, indices=chosen.indices, values=chosen.values);
+    probabilities = sigmoid(x=selected.y, y=scores);
+}
+
+module chunked_causal_mask<B, Q, HEADS, CHUNK_SIZE>
+(
+    in extent past[B],
+    in extent total[B],
+    in scores[B, HEADS, Q, jagged(total)],
+    out y[B, HEADS, Q, jagged(total)]
+)
+{
+    const zero[];
+    const minimum[];
+    query_indices = arange<N=Q>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=query_indices.y);
+    query_positions = add(a=past_column.y, b=token_row.y);
+    key_positions = arange(lengths=total);
+    queries = unsqueeze<AXIS=2>(x=query_positions.y);
+    keys = unsqueeze<AXIS=1>(x=key_positions.y);
+    causal = le(a=keys.y, b=queries.y);
+    query_chunks = floor_divide(a=query_positions.y, b=CHUNK_SIZE);
+    key_chunks = floor_divide(a=key_positions.y, b=CHUNK_SIZE);
+    query_chunk_column = unsqueeze<AXIS=2>(x=query_chunks.y);
+    key_chunk_row = unsqueeze<AXIS=1>(x=key_chunks.y);
+    same_chunk = eq(a=key_chunk_row.y, b=query_chunk_column.y);
+    allowed = bitwise_and(a=causal.y, b=same_chunk.y);
+    bias = where(condition=allowed.y, a=zero, b=minimum);
+    head_bias = unsqueeze<AXIS=1>(x=bias.y);
+    masked = add(a=scores, b=head_bias.y, y=y);
+}
+
+module temperature_scale<B, Q, HEADS, D>
+(
+    in extent past[B], in x[B, Q, HEADS, D], out y[B, Q, HEADS, D]
+)
+{
+    const one[];
+    const floor_scale[];
+    const attention_scale[];
+    indices = arange<N=Q>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=past_column.y, b=token_row.y);
+    shifted = add(a=positions.y, b=one);
+    ratio = div(a=shifted.y, b=floor_scale);
+    floored = floor(x=ratio.y);
+    logarithm = log1p(x=floored.y);
+    weighted = mul(a=logarithm.y, b=attention_scale);
+    scales = add(a=weighted.y, b=one);
+    column = unsqueeze<AXIS=2>(x=scales.y);
+    expanded = unsqueeze<AXIS=3>(x=column.y);
+    scaled = mul(a=x, b=expanded.y, y=y);
+}
+
+module embedding<ROWS, D>(in extent size[], in indices[size], out y[size, D]) {
+    const weight[ROWS, D];
+    lookup = torch_embedding(indices=indices, weight=weight, y=y);
+}
+
+module rope_tables<B, D>(
+    in extent size[],
+    in extent past[B],
+    in inv_freq[exact_div(D, 2)],
+    out rope: rope_tensors_2<B, size, D>
+) {
+    const attention_factor[];
+    indices = arange<N=size>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=past_column.y, b=token_row.y);
+    positions_column = unsqueeze<AXIS=2>(x=positions.y);
+    angles = mul(a=positions_column.y, b=inv_freq);
+    repeated_angles = cat<AXIS=2>(a=angles.y, b=angles.y);
+    cosines = cos(x=repeated_angles.y);
+    sines = sin(x=repeated_angles.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor, y=rope.cosine);
+    scaled_sine = mul(a=sines.y, b=attention_factor, y=rope.sine);
+}
+
+module apply_rope<B, HEADS, D>(
+    in extent size[],
+    in x[B, HEADS, size, D],
+    in rope: rope_tensors_2<B, size, D>,
+    out y[B, HEADS, size, D]
+) {
+    cos_table = unsqueeze<AXIS=1>(x=rope.cosine);
+    sin_table = unsqueeze<AXIS=1>(x=rope.sine);
+    halves = chunk<AXIS=3>(x=x);
+    negative_right = neg(x=halves.right);
+    rotated_half = cat<AXIS=3>(a=negative_right.y, b=halves.left);
+    original_cosine = mul(a=x, b=cos_table.y);
+    rotated_sine = mul(a=rotated_half.y, b=sin_table.y);
+    rotated = add(a=original_cosine.y, b=rotated_sine.y, y=y);
+}
+
+module qk_scores<B, HEADS, D>(in extent size[], in extent total[B], in q[B, HEADS, size, D],
+    in k[B, HEADS, jagged(total), D], out scores[B, HEADS, size, jagged(total)]) {
+    const scale[];
+    transposed_keys = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=q, b=transposed_keys.y);
+    scaled = mul(a=product.y, b=scale, y=scores);
+}

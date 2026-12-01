@@ -1,7 +1,12 @@
 # Documentation site
 
-The STIR website uses Astro and Starlight. Edit the Markdown pages in
+The STIR website uses Astro and Starlight. Edit the Markdown and MDX pages in
 `src/content/docs/`. Starlight uses those pages to build the site and its search index.
+
+MDX guides display complete programs by importing their plain `.stir` files with
+`?raw` and rendering them with Starlight's `Code` component. Edit the corresponding
+`.stir` file to update both the standalone program and the rendered example.
+[Teaching programs](../example/) · [Model and primitive sources](../src/)
 
 ## Preview locally
 

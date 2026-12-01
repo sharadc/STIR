@@ -3,6 +3,9 @@ title: Control flow
 description: Generate static module hierarchy and express runtime branches and loops.
 ---
 
+import { Code } from '@astrojs/starlight/components';
+import chooseVector from '../../../../../example/choose_vector_value.stir?raw';
+
 | Syntax | When it takes effect |
 | --- | --- |
 | `IF`, `FOR`, and `condition ? yes : no` | During elaboration, using compile-time conditions and bounds. |
@@ -41,17 +44,9 @@ Use `?` in compile-time settings such as static arguments and capacity bounds, o
 
 `condition ?? yes : no` selects a value at invocation. The checker validates both arms even when the predicate is a literal. Only the selected arm runs and incurs its deferred checks. For tensors, both arms must have the same rank. Use extent-qualified values in a predicate that selects between different shapes.
 
-```text
-module choose_vector_value(
-    in extent choose_short[],
-    in short[2],
-    in long[3],
-    out y
-)
-{
-    y = (choose_short > 0) ?? short : long;
-}
-```
+<Code code={chooseVector} lang="text" title="choose_vector_value.stir" />
+
+[Runtime conditional source on GitHub](https://github.com/sharadc/STIR/blob/main/example/choose_vector_value.stir)
 
 The output has shape `[2]` when `choose_short` is positive and `[3]` otherwise. Use a runtime `if` statement to choose which destination to drive. Use `??` in shape expressions and runtime primitive arguments when their inputs have extent provenance. [Runtime checks in parameter functions](../shape-functions/#check-only-the-selected-extent)
 
@@ -111,3 +106,5 @@ In `repeat_add`, bind `add` to scalar addition and supply `seed=2` and `incremen
 | --- | --- | --- |
 | 0 | Seed `2` | `2` |
 | 3 | Seed `2`, then `4`, `6`, and `8` | `8` |
+
+Follow a loop that combines a runtime branch with a structural replacement. [Runtime regions walkthrough](../../examples/runtime-regions/)

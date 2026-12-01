@@ -19,3 +19,8 @@ Use the language reference when writing a contract or composing a model.
 - Calculate dimensions from scalar values and whole shapes. [Shape functions](./reference/shape-functions/)
 - Generate repeated blocks and express runtime branches and loops. [Control flow](./reference/control-flow/)
 - Declare weights and persistent caches. [Constants and state](./reference/state-and-bindings/)
+
+## Examples
+
+- Follow a loop carry through a runtime branch and a structural replacement. [Runtime regions](./examples/runtime-regions/)
+- Read a decoder entry point and trace its shapes and cache declarations. [Llama decoder family](./examples/llama/)

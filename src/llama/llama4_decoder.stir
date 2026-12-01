@@ -1,0 +1,142 @@
+// Llama 4 Scout text decoder: complex RoPE, hybrid attention, and MoE.
+
+from llama_decoder import llama_ffn;
+from ops import embedding, fc, rms_norm, llama3_rope_frequencies, llama4_rope_tables;
+from ops import apply_rope4, qk_norm, temperature_scale, chunked_causal_mask;
+from ops import qk_scores, causal_mask, llama4_router, llama4_experts;
+from torch.binary_ops import add, mul;
+from torch.shape_ops import cat, repeat_interleave, flatten, swap_axis;
+from torch.shape_ops import repeat, unflatten, unsqueeze;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+from torch.reduction_ops import sum;
+
+bundle cache_tensors<B, T, MAX_T, KV_HEADS, HEAD_DIM> {
+    keys[B, (T:MAX_T), KV_HEADS, HEAD_DIM];
+    values[B, (T:MAX_T), KV_HEADS, HEAD_DIM];
+}
+
+
+module llama4_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, VOCAB, MAX_T, EXPERTS, TOP_K,
+    CHUNK_SIZE, static PLAN>
+(
+    in extent past[B], in token_ids[B * Q], out logits
+)
+{
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    frequencies = llama3_rope_frequencies<exact_div(D, QUERY_HEADS)>();
+    tables = llama4_rope_tables<Q=Q, D=exact_div(D, QUERY_HEADS)>(
+        past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = llama4_block<
+            FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, MAX_T=MAX_T,
+            CHUNK_SIZE=CHUNK_SIZE>(
+            past=past, frequencies=tables.frequencies);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+        replace block.ffn with llama4_moe<FFN_DIM=FFN_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+        IF (CFG.no_rope) {
+            replace block.attention with llama4_attention<
+                QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, MAX_T=MAX_T, ROPE=0,
+                CHUNK_SIZE=CHUNK_SIZE>;
+        }
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module llama4_block<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, MAX_T, CHUNK_SIZE>
+(
+    in extent past[B],
+    in frequencies[B, Q, exact_div(exact_div(D, QUERY_HEADS), 2)],
+    in x[B * Q, D], out y[B * Q, D]
+)
+{
+    attention_norm = rms_norm(x=x);
+    attention = llama4_attention<
+        QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, MAX_T=MAX_T, ROPE=1, CHUNK_SIZE=CHUNK_SIZE>(
+        past=past, frequencies=frequencies, x=attention_norm.y);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = rms_norm(x=attention_residual.y);
+    ffn = llama_ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    ffn_residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module llama4_attention<B, Q, D, QUERY_HEADS, KV_HEADS, MAX_T, ROPE, CHUNK_SIZE>
+(
+    in extent past[B],
+    in frequencies[B, Q, exact_div(exact_div(D, QUERY_HEADS), 2)],
+    in x[B * Q, D],
+    out y[B * Q, D]
+)
+{
+    extent total = add(a=past, b=Q);
+
+    // Each layer keeps rotated keys and unrotated values.
+    state cache: cache_tensors<B, jagged(past), MAX_T, KV_HEADS, exact_div(D, QUERY_HEADS)>;
+
+
+    q_projection = fc<OUTPUT_DIM=D>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV_HEADS * exact_div(D, QUERY_HEADS)>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV_HEADS * exact_div(D, QUERY_HEADS)>(x=x);
+
+    // Flattened token n belongs to row b and query q where n = b * Q + q.
+    q_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=q_projection.y);
+    q_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=q_heads_tokens.y);
+    k_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=k_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=k_heads_tokens.y);
+    v_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=v_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=v_heads_tokens.y);
+
+    IF (ROPE) {
+        q_rotary = apply_rope4(x=q_heads.y, frequencies=frequencies);
+        k_rotary = apply_rope4(x=k_heads.y, frequencies=frequencies);
+        q_norm = qk_norm(x=q_rotary.y);
+        k_norm = qk_norm(x=k_rotary.y);
+        q_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+        cache_keys = k_norm.y;
+    }
+    else {
+        temperature = temperature_scale(past=past, x=q_heads.y);
+        q_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=temperature.y);
+        cache_keys = k_heads.y;
+    }
+
+    append_keys = cat<AXIS=1>(a=cache.keys, b=cache_keys, y=next(cache.keys));
+    append_values = cat<AXIS=1>(a=cache.values, b=v_heads.y, y=next(cache.values));
+
+    // Include the current chunk and expand KV heads into query-head groups.
+    keys = repeat_interleave<AXIS=2, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=2, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(
+        x=next(cache.values));
+    head_first_keys = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    head_first_values = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+
+    scores = qk_scores(total=total.y, q=q_head_first.y, k=head_first_keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    IF (ROPE) { replace masked with chunked_causal_mask<CHUNK_SIZE=CHUNK_SIZE>; }
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=head_first_values.y);
+
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged_heads = flatten<AXIS=2>(x=token_context.y);
+    merged = flatten<AXIS=0>(x=merged_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+// HF eager evaluates fixed expert batches, so every tensor rank stays static.
+module llama4_moe<N, D, FFN_DIM, EXPERTS, TOP_K>(in x[N, D], out y)
+{
+    router = llama4_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=x);
+    repeated = repeat<REPEATS=(EXPERTS, 1)>(x=x);
+    expert_scores = swap_axis<AXIS0=0, AXIS1=1>(x=router.scores);
+    flat_scores = flatten<AXIS=0>(x=expert_scores.y);
+    score_column = unsqueeze<AXIS=1>(x=flat_scores.y);
+    routed_input = mul(a=repeated.y, b=score_column.y);
+    experts = llama4_experts<EXPERTS=EXPERTS, FFN_DIM=FFN_DIM>(x=routed_input.y);
+    batched_output = unflatten<AXIS=0, FACTOR=EXPERTS>(x=experts.y);
+    routed_output = sum<AXIS=0, KEEPDIM=0>(x=batched_output.y);
+    shared_expert = llama_ffn<FFN_DIM=FFN_DIM>(x=x);
+    combined = add(a=shared_expert.y, b=routed_output.y, y=y);
+}

@@ -1,0 +1,220 @@
+// Shared Llama decoder: prefill and cached generation.
+
+from ops import embedding, fc, rms_norm, default_rope_frequencies, llama3_rope_frequencies;
+from ops import rope_tables, apply_rope;
+from ops import qk_scores, causal_mask;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import silu;
+from torch.shape_ops import cat, repeat_interleave, flatten, swap_axis, unflatten;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, HEAD_DIM> {
+    cosine[B, Q, HEAD_DIM];
+    sine[B, Q, HEAD_DIM];
+}
+
+bundle cache_tensors<B, T, MAX_T, QUERY_HEADS, HEAD_DIM> {
+    keys[B, (T:MAX_T), QUERY_HEADS, HEAD_DIM];
+    values[B, (T:MAX_T), QUERY_HEADS, HEAD_DIM];
+}
+
+bundle cache_tensors_2<B, T, MAX_T, KV_HEADS, HEAD_DIM> {
+    keys[B, (T:MAX_T), KV_HEADS, HEAD_DIM];
+    values[B, (T:MAX_T), KV_HEADS, HEAD_DIM];
+}
+
+
+// Consume a chunk, extend the caches, and produce logits.
+module llama_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, LAYERS, VOCAB, MAX_T>
+(
+    in extent past[B],
+    in token_ids[B * Q],
+    out logits
+)
+{
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+
+    frequencies = default_rope_frequencies<exact_div(D, QUERY_HEADS)>();
+    tables = rope_tables<Q=Q, D=exact_div(D, QUERY_HEADS)>(
+        past=past, inv_freq=frequencies.inv_freq);
+
+    // Feed embeddings into the first block, then chain the remaining blocks.
+    FOR layers[i in 0:LAYERS] {
+        block = llama_block<FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, MAX_T=MAX_T>(
+            past=past, rope=tables.rope);
+
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+    }
+
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module llama_block<B, Q, D, FFN_DIM, QUERY_HEADS, MAX_T>
+(
+    in extent past[B],
+    in rope: rope_tensors<B, Q, exact_div(D, QUERY_HEADS)>,
+    in x[(B * Q), D],
+    out y[(B * Q), D]
+)
+{
+    attention_norm = rms_norm(x=x);
+    attention = llama_mha_attention<QUERY_HEADS=QUERY_HEADS, MAX_T=MAX_T>(
+        past=past, rope=rope, x=attention_norm.y);
+    attention_residual = add(a=x, b=attention.y);
+
+    ffn_norm = rms_norm(x=attention_residual.y);
+    ffn = llama_ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    ffn_residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+// Llama 1 multi-head attention: one independent K/V head per query head.
+module llama_mha_attention<B, Q, D, QUERY_HEADS, MAX_T>
+(
+    in extent past[B],
+    in rope: rope_tensors<B, Q, exact_div(D, QUERY_HEADS)>,
+    in x[(B * Q), D],
+    out y[(B * Q), D]
+)
+{
+    extent total = add(a=past, b=Q);
+
+    // Each layer keeps rotated keys and unrotated values.
+    state cache: cache_tensors<B, jagged(past), MAX_T, QUERY_HEADS, exact_div(D, QUERY_HEADS)>;
+
+
+    q_projection = fc<OUTPUT_DIM=D>(x=x);
+    k_projection = fc<OUTPUT_DIM=D>(x=x);
+    v_projection = fc<OUTPUT_DIM=D>(x=x);
+
+    // Flattened token n belongs to row b and query q where n = b * Q + q.
+    q_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=q_projection.y);
+    q_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=q_heads_tokens.y);
+    k_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=k_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=k_heads_tokens.y);
+    v_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=v_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=v_heads_tokens.y);
+
+    q_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    q_rotary = apply_rope(x=q_head_first.y, rope=rope);
+    k_rotary = apply_rope(x=k_head_first.y, rope=rope);
+    cache_keys = swap_axis<AXIS0=1, AXIS1=2>(x=k_rotary.y);
+
+    append_keys = cat<AXIS=1>(a=cache.keys, b=cache_keys.y, y=next(cache.keys));
+    append_values = cat<AXIS=1>(a=cache.values, b=v_heads.y, y=next(cache.values));
+
+    head_first_keys = swap_axis<AXIS0=1, AXIS1=2>(x=next(cache.keys));
+    head_first_values = swap_axis<AXIS0=1, AXIS1=2>(x=next(cache.values));
+
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=head_first_keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=head_first_values.y);
+
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged_heads = flatten<AXIS=2>(x=token_context.y);
+    merged = flatten<AXIS=0>(x=merged_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+// Causal grouped-query attention.
+module llama_gqa_attention<B, Q, D, QUERY_HEADS, KV_HEADS, MAX_T>
+(
+    in extent past[B],
+    in rope: rope_tensors<B, Q, exact_div(D, QUERY_HEADS)>,
+    in x[(B * Q), D],
+    out y[(B * Q), D]
+)
+{
+    extent total = add(a=past, b=Q);
+
+    // Each layer keeps rotated keys and unrotated values.
+    state cache: cache_tensors_2<B, jagged(past), MAX_T, KV_HEADS, exact_div(D, QUERY_HEADS)>;
+
+
+    q_projection = fc<OUTPUT_DIM=D>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV_HEADS * exact_div(D, QUERY_HEADS)>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV_HEADS * exact_div(D, QUERY_HEADS)>(x=x);
+
+    // Flattened token n belongs to row b and query q where n = b * Q + q.
+    q_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=q_projection.y);
+    q_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=q_heads_tokens.y);
+    k_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=k_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=k_heads_tokens.y);
+    v_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=v_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=v_heads_tokens.y);
+
+    q_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    q_rotary = apply_rope(x=q_head_first.y, rope=rope);
+    k_rotary = apply_rope(x=k_head_first.y, rope=rope);
+    cache_keys = swap_axis<AXIS0=1, AXIS1=2>(x=k_rotary.y);
+
+    append_keys = cat<AXIS=1>(a=cache.keys, b=cache_keys.y, y=next(cache.keys));
+    append_values = cat<AXIS=1>(a=cache.values, b=v_heads.y, y=next(cache.values));
+
+    // Include the current chunk and expand KV heads into query-head groups.
+    keys = repeat_interleave<AXIS=2, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=2, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(
+        x=next(cache.values));
+    head_first_keys = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    head_first_values = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=head_first_keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=head_first_values.y);
+
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged_heads = flatten<AXIS=2>(x=token_context.y);
+    merged = flatten<AXIS=0>(x=merged_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module llama_ffn<N, D, FFN_DIM>
+(
+    in x[N, D],
+    out y[N, D]
+)
+{
+    gate = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    activated = silu(x=gate.y);
+    gated = mul(a=activated.y, b=up.y);
+    down = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+// Llama 2 70B and Llama 3 share grouped-query attention.
+module llama_gqa_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, LAYERS, VOCAB, MAX_T>
+(
+    in extent past[B],
+    in token_ids[B * Q],
+    out logits
+)
+{
+    decoder = llama_decoder<
+        D=D, FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:LAYERS) {
+        replace decoder.layers[i].block.attention with llama_gqa_attention<
+            QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, MAX_T=MAX_T>;
+    }
+}
+
+// Llama 3.1 adds scaled frequencies; tables and rotary application stay shared.
+module llama3_1_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, LAYERS, VOCAB, MAX_T>
+(
+    in extent past[B],
+    in token_ids[B * Q],
+    out logits
+)
+{
+    base = llama_gqa_decoder<
+        D=D, FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, LAYERS=LAYERS,
+        VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    replace base.decoder.frequencies with llama3_rope_frequencies<D=exact_div(D, QUERY_HEADS)>;
+}

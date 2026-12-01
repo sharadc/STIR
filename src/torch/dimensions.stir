@@ -1,0 +1,276 @@
+// Dimension programs consume metadata and always return a fixed-length dimension tuple.
+dimfn axis_dim(S, A) {
+    require(A >= 0);
+    require(A < len(S));
+    return S;
+}
+
+dimfn row_axis_dim(S, A) {
+    checked = axis_dim(S, A);
+    IF (has_jagged(S)) {
+        require(A != 0);
+    }
+    return checked;
+}
+
+dimfn bcast(A, B, ...REST) {
+    R = A;
+    operands = (B,) + REST;
+    FOR (k in 0:len(operands)) {
+        S = operands[k];
+        N = len(R);
+        IF (N < len(S)) {
+            N = len(S);
+        }
+        IF (has_jagged(R)) {
+            require(len(R) == N);
+        }
+        IF (has_jagged(S)) {
+            require(len(S) == N);
+        }
+        IF (has_jagged(R)) {
+            IF (has_jagged(S)) {
+                require(R[0] == S[0]);
+                require(jagged_axis(R) == jagged_axis(S));
+            }
+        }
+        left = ();
+        right = ();
+        FOR (i in 0:N - len(R)) {
+            left = left + (1,);
+        }
+        FOR (i in 0:N - len(S)) {
+            right = right + (1,);
+        }
+        left = left + R;
+        right = right + S;
+        R = ();
+        FOR (i in 0:N) {
+            R = R + (bcd(left[i], right[i]),);
+        }
+    }
+    return R;
+}
+
+dimfn reduce_dim(S, AXIS, KEEPDIM) {
+    require(KEEPDIM >= 0);
+    require(KEEPDIM <= 1);
+    axes = (AXIS,);
+    IF (is_tuple(AXIS)) {
+        axes = AXIS;
+    }
+    require(len(axes) > 0);
+    FOR (i in 0:len(axes)) {
+        checked = row_axis_dim(S, axes[i]);
+        FOR (j in 0:i) {
+            require(axes[i] != axes[j]);
+        }
+    }
+    R = ();
+    FOR (i in 0:len(S)) {
+        selected = 0;
+        FOR (j in 0:len(axes)) {
+            IF (i == axes[j]) {
+                selected = 1;
+            }
+        }
+        IF (selected) {
+            IF (KEEPDIM) {
+                R = R + (1,);
+            }
+        }
+        else {
+            R = R + (S[i],);
+        }
+    }
+    return R;
+}
+
+dimfn pad_dim(S, A, LEFT, RIGHT) {
+    checked = row_axis_dim(S, A);
+    require(has_jagged((LEFT, RIGHT)) == 0);
+    require(LEFT >= 0);
+    require(RIGHT >= 0);
+    return S[:A] + (S[A] + LEFT + RIGHT,) + S[A + 1:];
+}
+
+dimfn flatten_dim(S, A) {
+    checked = row_axis_dim(S, A);
+    require(A + 1 < len(S));
+    return S[:A] + (S[A] * S[A + 1],) + S[A + 2:];
+}
+
+dimfn unflatten_dim(S, A, FACTOR) {
+    checked = row_axis_dim(S, A);
+    require(has_jagged((FACTOR,)) == 0);
+    require(FACTOR > 0);
+    return S[:A] + (FACTOR, exact_div(S[A], FACTOR)) + S[A + 1:];
+}
+
+dimfn swap_dim(S, A, B) {
+    left = axis_dim(S, A);
+    right = axis_dim(S, B);
+    IF (has_jagged(S)) {
+        require((A == 0) == (B == 0));
+    }
+    R = ();
+    FOR (i in 0:len(S)) {
+        IF (i == A) {
+            R = R + (S[B],);
+        }
+        else {
+            IF (i == B) {
+                R = R + (S[A],);
+            }
+            else {
+                R = R + (S[i],);
+            }
+        }
+    }
+    return R;
+}
+
+dimfn permute_dim(S, ORDER) {
+    require(len(ORDER) == len(S));
+    R = ();
+    FOR (i in 0:len(ORDER)) {
+        checked = axis_dim(S, ORDER[i]);
+        FOR (j in 0:i) {
+            require(ORDER[i] != ORDER[j]);
+        }
+        R = R + (S[ORDER[i]],);
+    }
+    IF (has_jagged(S)) {
+        require(ORDER[0] == 0);
+    }
+    return R;
+}
+
+dimfn insert_dim(S, A, N) {
+    require(A >= 0);
+    require(A <= len(S));
+    IF (has_jagged(S)) {
+        require(A != 0);
+    }
+    return S[:A] + (N,) + S[A:];
+}
+
+dimfn squeeze_dim(S, A) {
+    checked = row_axis_dim(S, A);
+    require(S[A] == 1);
+    return S[:A] + S[A + 1:];
+}
+
+dimfn expand_dim(S, A, SIZE) {
+    checked = row_axis_dim(S, A);
+    require(S[A] == 1);
+    require(SIZE >= 0);
+    return S[:A] + (SIZE,) + S[A + 1:];
+}
+
+dimfn cat_dim(A, B, AXIS) {
+    checked = row_axis_dim(A, AXIS);
+    require(len(A) == len(B));
+    FOR (i in 0:len(A)) {
+        IF (i != AXIS) {
+            require(A[i] == B[i]);
+        }
+    }
+    IF (has_jagged(A)) {
+        IF (has_jagged(B)) {
+            require(jagged_axis(A) == jagged_axis(B));
+        }
+    }
+    return A[:AXIS] + (A[AXIS] + B[AXIS],) + A[AXIS + 1:];
+}
+
+dimfn chunk_dim(S, A) {
+    checked = row_axis_dim(S, A);
+    require(S[A] > 0);
+    return S[:A] + (exact_div(S[A], 2),) + S[A + 1:];
+}
+
+dimfn split_dim(S, A, FIRST, SIDE) {
+    checked = row_axis_dim(S, A);
+    require(FIRST >= 0);
+    require(FIRST <= S[A]);
+    require(SIDE >= 0);
+    require(SIDE <= 1);
+    IF (SIDE == 0) {
+        return S[:A] + (FIRST,) + S[A + 1:];
+    }
+    return S[:A] + (S[A] - FIRST,) + S[A + 1:];
+}
+
+dimfn repeat_dim(S, REPEATS) {
+    require(len(REPEATS) >= len(S));
+    prefix = ();
+    FOR (i in 0:len(REPEATS) - len(S)) {
+        prefix = prefix + (1,);
+    }
+    R = ();
+    source = prefix + S;
+    IF (has_jagged(S)) {
+        require(len(REPEATS) == len(S));
+        require(REPEATS[0] == 1);
+    }
+    FOR (i in 0:len(REPEATS)) {
+        require(REPEATS[i] >= 0);
+        R = R + (source[i] * REPEATS[i],);
+    }
+    return R;
+}
+
+dimfn repeat_axis_dim(S, A, REPEATS) {
+    checked = row_axis_dim(S, A);
+    require(REPEATS >= 0);
+    return S[:A] + (S[A] * REPEATS,) + S[A + 1:];
+}
+
+dimfn slice_dim(S, A, START, STOP, STEP) {
+    checked = row_axis_dim(S, A);
+    require(START >= 0);
+    require(STOP >= START);
+    require(STOP <= S[A]);
+    require(STEP > 0);
+    return S[:A] + (floor_div(STOP - START + STEP - 1, STEP),) + S[A + 1:];
+}
+
+dimfn select_dim(S, A, INDEX) {
+    checked = row_axis_dim(S, A);
+    require(INDEX >= 0);
+    require(INDEX < S[A]);
+    return S[:A] + S[A + 1:];
+}
+
+dimfn slice_scatter_dim(S, SRC, A, START, STOP, STEP) {
+    selected = slice_dim(S, A, START, STOP, STEP);
+    require(len(selected) == len(SRC));
+    FOR (i in 0:len(SRC)) {
+        require(selected[i] == SRC[i]);
+    }
+    return S;
+}
+
+dimfn select_scatter_dim(S, SRC, A, INDEX) {
+    selected = select_dim(S, A, INDEX);
+    require(len(selected) == len(SRC));
+    FOR (i in 0:len(SRC)) {
+        require(selected[i] == SRC[i]);
+    }
+    return S;
+}
+
+dimfn real_dim(S) = S + (2,);
+
+dimfn complex_dim(S) {
+    require(len(S) > 0);
+    require(S[-1] == 2);
+    return S[:-1];
+}
+
+dimfn block_dim(S, BLOCK) {
+    require(len(S) == 3);
+    require(BLOCK > 0);
+    return S[:1] + (exact_div(S[1], BLOCK), BLOCK) + S[2:];
+}
