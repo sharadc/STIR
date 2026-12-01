@@ -1,0 +1,30 @@
+import starlight from '@astrojs/starlight';
+import { defineConfig } from 'astro/config';
+
+export default defineConfig({
+  site: 'https://sharadc.github.io',
+  base: '/STIR',
+  integrations: [
+    starlight({
+      title: 'STIR',
+      description: 'Symbolic Transformer IR language guide and reference.',
+      social: [
+        { icon: 'github', label: 'STIR on GitHub', href: 'https://github.com/sharadc/STIR' },
+      ],
+      sidebar: [
+        { label: 'Overview', link: '/' },
+        { slug: 'getting-started' },
+        {
+          label: 'Language reference',
+          items: [
+            { slug: 'reference/modules' },
+            { slug: 'reference/shapes' },
+            { slug: 'reference/shape-functions' },
+            { slug: 'reference/control-flow' },
+            { slug: 'reference/state-and-bindings' },
+          ],
+        },
+      ],
+    }),
+  ],
+});
