@@ -30,7 +30,7 @@ Parameter functions take positional arguments and can be imported or aliased. Th
 
 Functions can use integer arithmetic, unary signs, and other parameter functions. Unresolved integrality, broadcast compatibility, and divisor constraints become runtime checks. A check survives simplification of the surrounding expression.
 
-A function can accept eligible runtime scalars, dense rank-one length vectors, or jagged descriptors. Scalar operands broadcast across rows. Vector operands share a batch domain and retain their dependencies even if the function returns a constant. A scalar extent predicate can select a runtime result. Structural consumers still require a static result.
+A function can accept eligible runtime scalars, dense rank-one length vectors, or jagged descriptors. Scalar operands broadcast across rows. Vector operands share a batch domain and retain their dependencies even if the function returns a constant. Use `?` with a compile-time predicate and `??` with a scalar extent predicate. Evaluating the `??` operator requires a runtime expression.
 
 ### Check exact division at runtime
 
@@ -44,6 +44,25 @@ module even_sequence<D>(in extent n[], in x[even_length(n), D], out y)
 ```
 
 With `D=4` and `n=6`, the division yields three pairs and `y` has shape `[6, 4]`. With `n=5`, the division fails its integrality check. Multiplying the quotient by two still requires that the quotient be integral.
+
+### Check only the selected extent
+
+```text
+paramfn maybe_half(P, N) = (P > 0) ?? exact_div(N, 2) : N;
+
+module optional_half(in extent halve[], in extent n[], in x[maybe_half(halve, n)], out y)
+{
+    y = x;
+}
+```
+
+The shape of `x` must match the selected extent. The checker validates both arms. Runtime integrality, divisor, and broadcast checks from an arm apply only when that arm is selected, including when later arithmetic simplifies away its result.
+
+| `halve` | `n` | Required shape of `x` and resulting shape of `y` |
+| --- | --- | --- |
+| 0 | 5 | `[5]`. |
+| 1 | 6 | `[3]`. |
+| 1 | 5 | Invocation fails because the selected quotient is fractional. |
 
 ## Generic primitive contracts
 
@@ -79,7 +98,7 @@ The primitive inserts a singleton axis at `AXIS`. The checks cover the valid ins
 
 Tuples include `()`, `(N,)`, and `(B, Q, D)`. Tuple `+` concatenates. Indexing and half-open slicing accept negative indices and omitted slice endpoints. `len`, `has_jagged`, `jagged_axis`, and `is_tuple` inspect metadata. A trailing variadic parameter such as `...REST` collects a fixed tuple of shape arguments.
 
-A block permits local assignments, `require(predicate);`, structural `IF` and `FOR`, and `return`. Arguments and tuple elements are immutable. Local variables can be reassigned. Branches, loop bounds, indices, and tuple lengths resolve during elaboration. A false requirement fails checking, and an unresolved scalar or per-row requirement becomes a runtime guard in the caller's region. Arithmetic and tuple transformations preserve dependencies and derive bounds where possible. A removed axis can still carry a guard that must be satisfied.
+A block permits local assignments, `require(predicate);`, structural `IF` and `FOR`, and `return`. Arguments and tuple elements are immutable. Local variables can be reassigned. Branches, loop bounds, indices, and tuple lengths resolve during elaboration. Use `?` for conditional selection inside a dimension function. Individual extents can remain symbolic, and a scalar or per-row requirement that remains unresolved becomes a runtime guard in the caller's region. A false requirement fails checking. Arithmetic and tuple transformations preserve dependencies and derive bounds where possible. A removed axis can still carry a guard that must be satisfied.
 
 Dimension functions use ordinary imports, aliases, and forward declarations. Calls must be acyclic. They manipulate shape metadata, with tensor operations declared separately.
 

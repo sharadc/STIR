@@ -73,4 +73,6 @@ Add `next(cache) = replacement;` to the same body and the checker rejects two ac
 
 Elaboration expands a bundle declaration into individual tensor fields. Whole-bundle connections match named field paths, and each matched field follows the usual shape and single-producer rules. A qualifier on the bundle declaration, such as `in extent`, applies to each field.
 
+Both arms of a whole-bundle conditional must have identical named fields. Bundle expansion checks this layout before a structural `?` selects an arm. A runtime `??` selects the corresponding fields together. [Runtime shape rules](../control-flow/#runtime-value-selection)
+
 Use bundles for tensors that share an interface. Use static records for integer configuration such as layer kinds and widths. [Static records and lists](../modules/#static-records-and-lists)
