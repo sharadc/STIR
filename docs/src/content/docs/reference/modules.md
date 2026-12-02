@@ -38,7 +38,7 @@ An exact equation can determine one missing factor after the other factor is kno
 
 Use `static NAME = expression;` for immutable elaboration data at file or module scope. Record fields contain integers, and records in a list may have different fields.
 
-```text
+```stir
 static ATTENTION = 1;
 static MIXER = 2;
 static PLAN = [{kind: ATTENTION, heads: 8}, {kind: MIXER, width: 32}];
@@ -75,7 +75,7 @@ Both layers preserve the input width, so `y` has shape `[16]`. Use `len(PLAN)` f
 
 An unmarked primitive parameter can bind a static integer, scalar runtime extent, or jagged dimension descriptor. Inference uses exact input extents, including a shape descriptor's actual extent for an anonymous bounded dimension.
 
-```text
+```stir
 primitive module scale_vector<N>(in x[N], in factor[], out y[N]);
 
 module scale_sequence(in extent count[], in x[count], in factor[], out y)
@@ -104,7 +104,7 @@ Outputs, bounds, parameter values, and datatypes play no part in overload select
 
 ### Select a fixed-rank or generic overload
 
-```text
+```stir
 primitive module copy_value(in x[], out y[]);
 generic primitive module copy_value(in x&, out y&x.dim);
 
@@ -124,7 +124,7 @@ module copy_inputs(in scalar[], in vector[3], out scalar_y, out vector_y)
 
 This program produces an ambiguous overload error. Each declaration matches both inputs and fixes the rank of a different port.
 
-```text
+```stir
 generic primitive module copy_other(in a[], in b&, out y&b.dim);
 generic primitive module copy_other(in a&, in b[], out y&a.dim);
 
@@ -140,7 +140,7 @@ For this scalar pair, an overload with fixed rank zero on both inputs would be m
 
 Use `replace path with provider;` to select the implementation of a concrete or abstract descendant instance. Primitive instances retain their external identities.
 
-```text
+```stir
 abstract module activation<D>(in x[D], out y[D]);
 primitive module relu<N>(in x[N], out y[N]);
 

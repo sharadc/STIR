@@ -10,7 +10,7 @@ import optionalHalf from '../../../../../example/optional_half.stir?raw';
 
 A `paramfn` computes an integer expression from its arguments in the scope where it is defined. Use it to name a dimension calculation.
 
-```text
+```stir
 paramfn head_dim(MODEL_DIM, HEADS) = exact_div(MODEL_DIM, HEADS);
 
 module head_view<MODEL_DIM, HEADS>(
@@ -37,7 +37,7 @@ A function can accept eligible runtime scalars, dense rank-one length vectors, o
 
 ### Check exact division at runtime
 
-```text
+```stir
 paramfn even_length(N) = exact_div(N, 2) * 2;
 
 module even_sequence<D>(in extent n[], in x[even_length(n), D], out y)
@@ -50,7 +50,7 @@ With `D=4` and `n=6`, the division yields three pairs and `y` has shape `[6, 4]`
 
 ### Check only the selected extent
 
-<Code code={optionalHalf} lang="text" title="optional_half.stir" />
+<Code code={optionalHalf} lang="stir" title="optional_half.stir" />
 
 [Optional exact division source on GitHub](https://github.com/sharadc/STIR/blob/main/example/optional_half.stir)
 
@@ -66,7 +66,7 @@ The shape of `x` must match the selected extent. The checker validates both arms
 
 A `generic primitive module` can capture the entire input shape and compute a complete output shape. `in x&` captures a rank and its dimensions, and `out y&expression` declares the resulting shape. A capture can appear alongside fixed-rank ports, such as a scalar `in value[]`.
 
-```text
+```stir
 generic primitive module negate(in x&, out y&x.dim);
 ```
 
@@ -78,7 +78,7 @@ Generic primitives may accept fixed-length tuples as parameters. A `static` tupl
 
 A `dimfn` returns a complete dimension tuple. It is callable from a generic primitive output contract or another `dimfn`. Use a single expression such as `dimfn identity_shape(S) = S;`, or a block when the contract needs checks or structural control.
 
-```text
+```stir
 dimfn insert_unit_axis(S, AXIS) {
     require(AXIS >= 0);
     require(AXIS <= len(S));
@@ -118,7 +118,7 @@ Axis transformations preserve untouched dimensions, bounds, and jagged domains. 
 
 The dimension function checks the ranks of a matrix and a bias vector. It keeps the matrix's row count and applies `bcd` to the column and bias extents.
 
-```text
+```stir
 dimfn matrix_with_bias(MATRIX, BIAS) {
     require(len(MATRIX) == 2);
     require(len(BIAS) == 1);

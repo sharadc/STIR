@@ -9,7 +9,7 @@ A bundle groups related tensors under named fields. Use the same bundle declarat
 
 Declare a bundle with `bundle` and use it after a port or resource name. Bundle parameters supply dimensions to its fields, including fields in nested bundles.
 
-```text
+```stir
 bundle key_value<N, D> {
     keys[N, D];
     values[N, D];
@@ -47,7 +47,7 @@ In a module with parameters `N` and `D`, `const initial: key_value<N, D>;` decla
 
 A state bundle uses the same field paths for entry and next-state values. This program updates just the keys.
 
-```text
+```stir
 bundle key_value<N, D> {
     keys[N, D];
     values[N, D];

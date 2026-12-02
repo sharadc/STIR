@@ -15,7 +15,7 @@ import chooseVector from '../../../../../example/choose_vector_value.stir?raw';
 
 A named `FOR` creates instances in indexed scopes over a half-open range. This example requires a positive `LAYERS` and connects the output of each layer to the input of the next.
 
-```text
+```stir
 primitive module normalize<D>(in x[D], out y[D]);
 
 module stack<LAYERS, D>(in x[D], out y[D])
@@ -44,7 +44,7 @@ Use `?` in compile-time settings such as static arguments and capacity bounds, o
 
 `condition ?? yes : no` selects a value at invocation. The checker validates both arms even when the predicate is a literal. Only the selected arm runs and incurs its deferred checks. For tensors, both arms must have the same rank. Use extent-qualified values in a predicate that selects between different shapes.
 
-<Code code={chooseVector} lang="text" title="choose_vector_value.stir" />
+<Code code={chooseVector} lang="stir" title="choose_vector_value.stir" />
 
 [Runtime conditional source on GitHub](https://github.com/sharadc/STIR/blob/main/example/choose_vector_value.stir)
 
@@ -58,7 +58,7 @@ Lowercase `if` checks both branches and executes the active branch at invocation
 
 ### Join branches with different lengths
 
-```text
+```stir
 module choose_vector(
     in extent choose_short[],
     in short[2],
@@ -81,7 +81,7 @@ With `choose_short=1`, `y` has shape `[2]`. With `choose_short=0`, it has shape 
 
 A runtime `for` has a named family, a half-open range `start:stop`, and explicit carries. Bounds are scalar integer extents and must satisfy `0 <= start <= stop`. The body is checked once. The loop index is a scalar extent.
 
-```text
+```stir
 primitive module add(in a[], in b[], out y[]);
 
 module repeat_add(in extent count[], in increment[], in seed[], out result[])

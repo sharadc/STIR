@@ -11,7 +11,7 @@ A static integer literal, parameter expression, or parameter-function call used 
 
 ### Bind a weight and a scalar factor
 
-```text
+```stir
 primitive module project<M, K, N>(in x[M, K], in weight[K, N], out y[M, N]);
 primitive module scale_matrix<M, N>(in x[M, N], in factor[], out y[M, N]);
 
@@ -30,7 +30,7 @@ With `B=2`, `D=4`, `H=3`, and `FACTOR=2`, the backend binds a `[4, 3]` tensor to
 
 A `state` declares a persistent resource. The name of the state always reads its value at invocation entry. `next(state)` reads or defines its next value. The spelling is the same whether it appears as an assignment destination, a source, or a module output argument.
 
-```text
+```stir
 primitive module add(in a[], in b[], out y[]);
 
 module accumulator(in enabled[], in increment[], out previous[], out current[])
@@ -59,7 +59,7 @@ Entry and next values are two logical versions of **one persistent allocation**.
 
 A state view can resize a bounded axis within its capacity. The update preserves rank, fixed axes, batch domain, and extent category.
 
-```text
+```stir
 primitive module append<B, Q, D>(
     in extent past[B],
     in a[B, jagged(past), D],

@@ -1,5 +1,11 @@
+import { readFileSync } from 'node:fs';
 import starlight from '@astrojs/starlight';
 import { defineConfig } from 'astro/config';
+
+const stirGrammar = JSON.parse(readFileSync(
+  new URL('./syntax/stir.tmLanguage.json', import.meta.url),
+  'utf8',
+));
 
 export default defineConfig({
   site: 'https://sharadc.github.io',
@@ -8,6 +14,9 @@ export default defineConfig({
     starlight({
       title: 'STIR',
       description: 'Symbolic Transformer IR language guide and reference.',
+      expressiveCode: {
+        shiki: { langs: [stirGrammar] },
+      },
       social: [
         { icon: 'github', label: 'STIR on GitHub', href: 'https://github.com/sharadc/STIR' },
       ],

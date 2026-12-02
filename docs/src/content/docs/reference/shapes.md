@@ -22,7 +22,7 @@ Use explicit input shapes, or whole-shape captures for generic primitives. A con
 
 Mark an input as `in extent` when its value is used in shape calculations or primitive parameter bindings.
 
-```text
+```stir
 module bounded_sequence<D, MAX_T>(
     in extent tokens[],
     in x[(tokens:MAX_T), D],
@@ -41,7 +41,7 @@ Zero-length axes and empty jagged rows are valid wherever the operation permits 
 
 ### Check named and anonymous dimensions
 
-```text
+```stir
 module bounded_inputs<D, MAX_T>(
     in extent tokens[],
     in a[(tokens:MAX_T), D],
@@ -68,7 +68,7 @@ With `D=4` and `MAX_T=8`, `a` must have `tokens` rows. The actual shape of `b` s
 
 Mark a named instance with `extent` to make its outputs available to shape expressions. Every input to that instance must already have extent provenance.
 
-```text
+```stir
 primitive module add(in a[], in b[], out y[]);
 primitive module arange<N>(out y[N]);
 
@@ -87,7 +87,7 @@ Use `const extent` or `state extent` when a resource supplies values to shapes. 
 
 A jagged axis can have a different extent for each row of the leading batch axis.
 
-```text
+```stir
 module jagged_sequence<B, D, MAX_T>(
     in extent lengths[B],
     in x[B, (jagged(lengths):MAX_T), D],
