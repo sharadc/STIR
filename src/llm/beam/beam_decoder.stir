@@ -1,0 +1,62 @@
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from llm.granite.ops import norm;
+from llm.qwen3_5.ops import fc, ffn;
+from ops import beam_attention, sparse_moe, depth_residual, attention_scaling, softcap;
+from torch.shape_ops import unflatten, flatten;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+
+module beam_decoder<B, Q, D, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS, H, KV, HD,
+    VOCAB, WINDOW, MAX_T, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    query_scale = attention_scaling<Q=Q>(past=past);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = beam_block<
+            FFN_DIM=FFN_DIM, MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS,
+            TOP_GROUPS=TOP_GROUPS, H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, INDEX=i,
+            LOCAL=CFG.local, SPARSE=CFG.sparse>(
+            past=past, x=((i == 0) ? rows.y : layers[(i - 1)].block.y), rope=tables.rope,
+            query_scale=query_scale.y);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    capped = softcap(x=output_projection.y);
+    output = flatten<AXIS=0>(x=capped.y, y=logits);
+}
+
+module beam_block<B, Q, D, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS,
+    H, KV, HD, WINDOW, MAX_T, INDEX, LOCAL, SPARSE>(
+    in extent past[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>,
+    in query_scale[B, 1, Q, 1],
+    out y[B, Q, D]
+) {
+    attention_norm = norm(x=x);
+    attention = beam_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=LOCAL>(
+        past=past, x=attention_norm.y, rope=rope, query_scale=query_scale);
+    post_attention_norm = norm(x=attention.y);
+    attention_residual = depth_residual<INDEX=2 *(INDEX + 1)>(x=post_attention_norm.y, residual=x);
+    ffn_norm = norm(x=attention_residual.y);
+    IF (SPARSE > 0) {
+        ffn = sparse_moe<
+            MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(
+            x=ffn_norm.y);
+    }
+    else {
+        ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    }
+    post_ffn_norm = norm(x=ffn.y);
+    result = depth_residual<INDEX=2 *(INDEX + 1) + 1>(
+        x=post_ffn_norm.y, residual=attention_residual.y, y=y);
+}

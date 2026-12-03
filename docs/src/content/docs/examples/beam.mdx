@@ -1,0 +1,27 @@
+---
+title: Reflection AI Beam 1.0
+description: Use the Beam text decoder with grouped expert selection and mixed attention.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import beam from '../../../../../src/llm/beam/Beam-1.0-501B-A23B.stir?raw';
+
+Beam 1.0 has 52 decoder blocks. The first three use dense feed-forward layers,
+and later blocks select eight of 256 experts across four of eight expert
+groups. Group selection uses corrected sigmoid scores. Expert weighting
+uses the selected experts' original scores.
+[Beam model card](https://huggingface.co/reflection/Beam-1.0-501B-A23B)
+
+## Continue a prompt
+
+Call `beam_1_0` with batch-major token IDs and one prefix length per sequence.
+Start with `past[B]` set to zero and empty keys and values. For a cached
+chunk or a single-token continuation, pass each layer's previous key and
+value snapshots and advance `past[B]` by the number of tokens consumed.
+
+Local attention has a 512-token window and uses rotary embeddings. Full
+attention uses absolute-position query scaling and keeps the complete prefix.
+The final block always uses full attention. The vocabulary projection applies
+a logit softcap and returns FP32 logits under the BF16 binding.
+
+<Code code={beam} lang="stir" title="Beam-1.0-501B-A23B.stir" />
