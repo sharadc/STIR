@@ -1,0 +1,64 @@
+// inclusionAI/SingVL_S1_4B complete-prompt decision forward
+from singvl_decision import singvl_text, singvl_image;
+
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+
+module singvl_s1_4b_text<B, Q, K, KEY_MASKED>(
+    in extent lengths[B], in extent candidate_counts[B], in ids[B, Q],
+    out last_index[B], out candidate_logits[B, K], out probabilities[B, K]) {
+    model = singvl_text<
+        K=K, KEY_MASKED=KEY_MASKED, D=2560, FFN=9216, H=16, KV=4, HD=256, KH=16, VH=32, KD=128,
+        VD=128, KERNEL=4, VOCAB=248320, MAX_T=262144, ROPE_DIM=64, MROPE_H=11, MROPE_W=10, CHUNK=64,
+        PLAN=PLAN>(
+        lengths=lengths, candidate_counts=candidate_counts, ids=ids, last_index=last_index,
+        candidate_logits=candidate_logits, probabilities=probabilities);
+}
+
+module singvl_s1_4b_image<Q, N, K>(
+    in extent lengths[1], in extent candidate_counts[1],
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4], in ids[1, Q], in positions[3, 1, Q],
+    out last_index[1], out candidate_logits[1, K], out probabilities[1, K]) {
+    model = singvl_image<
+        K=K, D=2560, FFN=9216, H=16, KV=4, HD=256, KH=16, VH=32, KD=128, VD=128, KERNEL=4,
+        VOCAB=248320, MAX_T=262144, ROPE_DIM=64, MROPE_H=11, MROPE_W=10, CHUNK=64, VC=3, VTP=2,
+        PATCH=16, VDIM=1024, VFFN=4096, VHEADS=16, VLAYERS=24, TABLE=2304, MERGE=2, PLAN=PLAN>(
+        lengths=lengths, candidate_counts=candidate_counts, segments=segments,
+        boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, positions=positions,
+        last_index=last_index, candidate_logits=candidate_logits, probabilities=probabilities);
+}

@@ -1,0 +1,43 @@
+---
+title: SingVL S1 4B
+description: Score answer candidates from complete text and image prompts.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/singvl/SingVL_S1_4B.stir?raw';
+
+SingVL S1 4B scores candidate answers after reading a complete prompt. Its
+32 text layers repeat three causal Gated DeltaNet layers and one
+bidirectional full-attention layer. Each invocation starts with fresh
+DeltaNet memory. The vocabulary projection shares weights with token
+embeddings. [Checkpoint](https://huggingface.co/inclusionAI/SingVL_S1_4B/tree/c0846efa6a53bd21537f0f78e262dadcdabf39f7)
+
+## Score a text batch
+
+Use `singvl_s1_4b_text` with IDs of shape `[B, Q]`, valid token counts
+in `lengths[B]`, and `KEY_MASKED=1` for right-padded rows. Set
+`KEY_MASKED=0` when every row has length `Q`.
+
+With `Q=7`, `K=4`, `lengths=[3, 7]`, and `candidate_counts=[2, 4]`,
+the last valid indices are 2 and 6. Each row returns four FP32 logits
+from the first four of the checkpoint's 256 ordered choice IDs. The first row
+normalizes over two choices and returns zero in its last two
+probability slots.
+
+## Score an image prompt
+
+Use `singvl_s1_4b_image` for one unpadded text-and-image prompt. Pass
+`lengths=[Q]`, packed patches, span boundaries, spatial positions,
+bilinear interpolation inputs, and three-plane token positions.
+The 24-layer vision tower merges patches and inserts its outputs
+at the prompt's image placeholders. Image resizing, patch packing,
+and tokenization run before the STIR entry. The publisher's default
+resize cap is 1,638,400 pixels per image. Two image grids
+`1 × 2 × 4` and `1 × 4 × 4` use boundaries `[0, 8, 24]`.
+[Publisher inference source](https://huggingface.co/inclusionAI/SingVL_S1_4B/blob/c0846efa6a53bd21537f0f78e262dadcdabf39f7/inference/model.py)
+
+The BF16 cases cover padded and unpadded text, a single token,
+a 65-token prompt across two DeltaNet chunks, and a prompt with two
+unequal image spans.
+
+<Code code={model} lang="stir" title="SingVL_S1_4B.stir" />
