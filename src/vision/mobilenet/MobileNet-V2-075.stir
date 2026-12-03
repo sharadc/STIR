@@ -1,0 +1,25 @@
+from mobilenet import mobilenet_classifier;
+
+module mobilenet_v2_075<B, H, W>(in pixels[B, 3, H, W], out logits, out features) {
+    model = mobilenet_classifier<
+        STEM=24, STEM_OUTPUT=16, CLASSES=1001, TF=1, EXTRA=0, FINAL=1280,
+        PLAN=[
+            {width: 24, expanded: 96, stride: 2, dilation: 1},
+            {width: 24, expanded: 144, stride: 1, dilation: 1},
+            {width: 24, expanded: 144, stride: 2, dilation: 1},
+            {width: 24, expanded: 144, stride: 1, dilation: 1},
+            {width: 24, expanded: 144, stride: 1, dilation: 1},
+            {width: 48, expanded: 144, stride: 2, dilation: 1},
+            {width: 48, expanded: 288, stride: 1, dilation: 1},
+            {width: 48, expanded: 288, stride: 1, dilation: 1},
+            {width: 48, expanded: 288, stride: 1, dilation: 1},
+            {width: 72, expanded: 288, stride: 1, dilation: 1},
+            {width: 72, expanded: 432, stride: 1, dilation: 1},
+            {width: 72, expanded: 432, stride: 1, dilation: 1},
+            {width: 120, expanded: 432, stride: 2, dilation: 1},
+            {width: 120, expanded: 720, stride: 1, dilation: 1},
+            {width: 120, expanded: 720, stride: 1, dilation: 1},
+            {width: 240, expanded: 720, stride: 1, dilation: 1}
+        ]>(
+        pixels=pixels, logits=logits, features=features);
+}
