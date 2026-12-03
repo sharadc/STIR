@@ -1,0 +1,15 @@
+---
+title: Tencent Hy3
+description: Hy3's grouped-query attention, routed experts, and KV cache interface.
+---
+
+Use the `hy3` entry with batch-major token IDs and the current cache
+lengths. For an empty-cache prefill of three tokens, pass `B=1`, `Q=3`,
+and `past=[0]`. Carry the returned key and value snapshots into the next
+call and advance `past` to `[3]` for a one-token decode.
+
+The configured stack has 80 layers and supports a context capacity of
+262,144 tokens. It uses 64 query heads and eight KV heads, with 128
+features per head. The first layer has a dense feed-forward block. Each
+remaining layer selects eight of 192 routed experts and runs one shared
+expert.
