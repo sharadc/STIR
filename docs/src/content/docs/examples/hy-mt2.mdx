@@ -1,0 +1,17 @@
+---
+title: Hy-MT2 text decoders
+description: Tencent Hy-MT2 text decoders for translation prompts.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import example from '../../../../../src/llm/hunyuan/dense/Hy-MT2-1.8B.stir?raw';
+
+Pass token IDs in batch-major order and the current cache lengths to the
+entry listed for your checkpoint. Start with an empty cache for prefill.
+Carry the entry’s updated state snapshots into the next call and advance
+each cache length by the number of new tokens. Read the vocabulary logits
+for each input position.
+
+<Code code={example} lang="stir" title="Hy-MT2-1.8B.stir" />
+
+The 1.8B and 7B entries apply learned query and key normalization after rotary positions. The 30B-A3B entry includes the configured dense first block followed by shared and routed experts. Tokenization and translation prompts are supplied by the caller.

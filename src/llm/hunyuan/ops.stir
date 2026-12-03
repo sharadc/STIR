@@ -1,0 +1,53 @@
+from llm.qwen3_5.ops import fc, ffn;
+from llm.lfm2.moe.ops import packed_experts;
+from torch.nn_ops import rms_norm, linear;
+from torch.binary_ops import add, div, mul;
+from torch.unary_ops import sigmoid;
+from torch.reduction_ops import sum;
+from torch.selection_ops import topk, gather;
+from torch.shape_ops import flatten, unflatten;
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+
+module norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module norm<B, H, Q, D>(in x[B, H, Q, D], out y[B, H, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module hy3_router<N, D, EXPERTS, TOP_K>(in x[N, D], in bias[EXPERTS], out logits[N, EXPERTS],
+    out routing: routing_tensors<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    const epsilon[];
+    const scale[];
+    projection = linear(x=x, weight=weight, y=logits);
+    probabilities = sigmoid(x=logits);
+    corrected = add(a=probabilities.y, b=bias);
+    chosen = topk<AXIS=1, K=TOP_K, SORTED=0>(x=corrected.y, indices=routing.indices);
+    original = gather<AXIS=1>(x=probabilities.y, indices=routing.indices);
+    denominator = sum<AXIS=1, KEEPDIM=1>(x=original.y);
+    safe = add(a=denominator.y, b=epsilon);
+    normalized = div(a=original.y, b=safe.y);
+    scaled = mul(a=normalized.y, b=scale, y=routing.weights);
+}
+
+module hy3_moe<B, Q, D, MOE_DIM, SHARED, EXPERTS, TOP_K>(in x[B, Q, D], out y[B, Q, D]) {
+    const correction_bias[EXPERTS];
+    flat = flatten<AXIS=0>(x=x);
+    router = hy3_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=flat.y, bias=correction_bias);
+    experts = packed_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=flat.y, routing=router.routing);
+    shared_expert = ffn<FFN_DIM=MOE_DIM * SHARED>(x=flat.y);
+    combined = add(a=experts.y, b=shared_expert.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=combined.y, y=y);
+}
