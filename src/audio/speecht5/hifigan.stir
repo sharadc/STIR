@@ -1,0 +1,14 @@
+from hifigan_ops import hifigan_normalize, hifigan_convolution, hifigan_stage, hifigan_output;
+from torch.shape_ops import swap_axis;
+
+module hifigan_vocoder<static STAGES, static BRANCHES, static DILATIONS, B, T, MEL, CHANNELS>(
+    in spectrogram[B, T, MEL], out waveform) {
+    normalization = hifigan_normalize(x=spectrogram);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=normalization.y);
+    input = hifigan_convolution<CO=CHANNELS, KERNEL=7, DILATION=1>(x=channels.y);
+    FOR stages[i in 0:len(STAGES)] {
+        stage = hifigan_stage<SPEC=STAGES[i], BRANCHES=BRANCHES, DILATIONS=DILATIONS>(
+            x=i == 0 ? input.y : stages[i - 1].stage.y);
+    }
+    output = hifigan_output(x=stages[len(STAGES) - 1].stage.y, waveform=waveform);
+}

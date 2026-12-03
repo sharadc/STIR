@@ -1,0 +1,17 @@
+from torch.dimensions import reduce_dim;
+generic primitive module elu(in x&, out y&x.dim);
+
+primitive module reflect_pad1d<LEFT, RIGHT, B, C, T>(
+    in x[B, C, T], out y[B, C, T + LEFT + RIGHT]);
+
+primitive module conv_transpose1d<static STRIDE, static PADDING, static DILATION,
+    static OUTPUT_PADDING, static GROUPS, B, CIG, COG, T, K>(
+    in x[B, GROUPS * CIG, T], in weight[GROUPS * CIG, COG, K], in bias[GROUPS * COG],
+    out y[B, GROUPS * COG,
+        (T - 1) * STRIDE - 2 * PADDING + DILATION * (K - 1) + OUTPUT_PADDING + 1]);
+
+generic primitive module leaky_relu(in x&, in slope[], out y&x.dim);
+
+generic primitive module max<static AXIS, static KEEPDIM>(in x&,
+    out values&reduce_dim(x.dim, AXIS, KEEPDIM),
+    out indices&reduce_dim(x.dim, AXIS, KEEPDIM));

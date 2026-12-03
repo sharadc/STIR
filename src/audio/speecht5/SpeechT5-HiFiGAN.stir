@@ -1,0 +1,14 @@
+from hifigan import hifigan_vocoder;
+
+module speecht5_hifigan<B, T>(in spectrogram[B, T, 80], out waveform[B, T * 256]) {
+    model = hifigan_vocoder<
+        MEL=80, CHANNELS=512,
+        STAGES=[{channels: 256, stride: 4, kernel: 8, first: 0}, {channels: 128, stride: 4,
+            kernel: 8, first: 3}, {channels: 64, stride: 4, kernel: 8, first: 6}, {channels: 32,
+            stride: 4, kernel: 8, first: 9}],
+        BRANCHES=[{kernel: 3, first: 0, steps: 3}, {kernel: 7, first: 3, steps: 3}, {kernel: 11,
+            first: 6, steps: 3}],
+        DILATIONS=[{dilation: 1}, {dilation: 3}, {dilation: 5}, {dilation: 1}, {dilation: 3},
+            {dilation: 5}, {dilation: 1}, {dilation: 3}, {dilation: 5}]>(
+        spectrogram=spectrogram, waveform=waveform);
+}

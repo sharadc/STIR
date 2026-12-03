@@ -1,0 +1,21 @@
+---
+title: SpeechT5 HiFi-GAN
+description: Convert a mel spectrogram to a waveform with the SpeechT5 vocoder.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/audio/speecht5/SpeechT5-HiFiGAN.stir?raw';
+
+The vocoder takes a mel spectrogram with shape `[B, T, 80]` and produces a
+16 kHz waveform with shape `[B, T * 256]`. For instance, five mel frames produce
+1,280 samples per item. The caller supplies mel features.
+
+<Code code={source} lang="stir" title="SpeechT5-HiFiGAN.stir" />
+
+The model normalizes the mel features using its configured buffers. Four
+transposed convolutions each upsample by a factor of four. Each stage averages
+parallel residual paths with different receptive fields. A final convolution
+and `tanh` bound the waveform values.
+
+The BF16 comparisons cover a single mel frame, odd transposed-convolution
+padding, and stages with different residual dilation schedules.

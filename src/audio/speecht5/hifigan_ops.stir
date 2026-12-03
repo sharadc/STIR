@@ -1,0 +1,87 @@
+from torch.codec_primitives import conv_transpose1d, leaky_relu;
+from torch.nn_ops import conv1d;
+from torch.binary_ops import add, sub, div;
+from torch.unary_ops import tanh;
+from torch.shape_ops import squeeze;
+
+bundle affine_parameters<CO, CI, KERNEL> {
+    weight[CO, CI, KERNEL];
+    bias[CO];
+}
+
+bundle affine_parameters_2<CI, CO, KERNEL> {
+    weight[CI, CO, KERNEL];
+    bias[CO];
+}
+
+
+paramfn hifigan_length(T, KERNEL, STRIDE) =
+    (T - 1) * STRIDE - 2 * floor_div(KERNEL - STRIDE, 2) + KERNEL;
+
+module hifigan_convolution<B, CI, T, CO, KERNEL, DILATION>(in x[B, CI, T], out y[B, CO, T]) {
+    const parameters: affine_parameters<CO, CI, KERNEL>;
+
+    convolution = conv1d<
+        STRIDE=1, PADDING=floor_div(((KERNEL - 1) * DILATION), 2), DILATION=DILATION, GROUPS=1>(
+        x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module hifigan_upsample<B, CI, T, CO, KERNEL, STRIDE>(in x[B, CI, T],
+    out y[B, CO, hifigan_length(T, KERNEL, STRIDE)]) {
+    const parameters: affine_parameters_2<CI, CO, KERNEL>;
+
+    convolution = conv_transpose1d<
+        STRIDE=STRIDE, PADDING=floor_div((KERNEL - STRIDE), 2), DILATION=1, OUTPUT_PADDING=0,
+        GROUPS=1>(
+        x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module hifigan_residual<static SPEC, static DILATIONS, B, C, T>(in x[B, C, T], out y[B, C, T]) {
+    const slope[];
+    FOR steps[j in 0:SPEC.steps] {
+        before = j == 0 ? x : steps[j - 1].residual.y;
+        first_activation = leaky_relu(x=before, slope=slope);
+        first = hifigan_convolution<
+            CO=C, KERNEL=SPEC.kernel, DILATION=DILATIONS[SPEC.first + j].dilation>(
+            x=first_activation.y);
+        second_activation = leaky_relu(x=first.y, slope=slope);
+        second = hifigan_convolution<CO=C, KERNEL=SPEC.kernel, DILATION=1>(x=second_activation.y);
+        residual = add(a=second.y, b=before);
+    }
+    y = steps[SPEC.steps - 1].residual.y;
+}
+
+module hifigan_stage<static SPEC, static BRANCHES, static DILATIONS, B, CI, T>(in x[B, CI, T],
+    out y[B, SPEC.channels, hifigan_length(T, SPEC.kernel, SPEC.stride)]) {
+    const slope[];
+    const branch_count[];
+    activation = leaky_relu(x=x, slope=slope);
+    upsample = hifigan_upsample<CO=SPEC.channels, KERNEL=SPEC.kernel, STRIDE=SPEC.stride>(
+        x=activation.y);
+    FOR branches[r in SPEC.first:SPEC.first + len(BRANCHES)] {
+        block = hifigan_residual<SPEC=BRANCHES[r % len(BRANCHES)], DILATIONS=DILATIONS>(
+            x=upsample.y);
+        IF (r == SPEC.first) {
+            combined = block.y;
+        }
+        else {
+            sum = add(a=branches[r - 1].combined, b=block.y, y=combined);
+        }
+    }
+    average = div(a=branches[SPEC.first + len(BRANCHES) - 1].combined, b=branch_count, y=y);
+}
+
+module hifigan_normalize<B, T, MEL>(in x[B, T, MEL], out y[B, T, MEL]) {
+    const mean[MEL];
+    const scale[MEL];
+    centered = sub(a=x, b=mean);
+    standardized = div(a=centered.y, b=scale, y=y);
+}
+
+module hifigan_output<B, C, T>(in x[B, C, T], out waveform[B, T]) {
+    const slope[];
+    activation = leaky_relu(x=x, slope=slope);
+    convolution = hifigan_convolution<CO=1, KERNEL=7, DILATION=1>(x=activation.y);
+    bounded = tanh(x=convolution.y);
+    mono = squeeze<AXIS=1>(x=bounded.y, y=waveform);
+}
