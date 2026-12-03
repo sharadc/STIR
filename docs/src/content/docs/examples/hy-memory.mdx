@@ -1,0 +1,25 @@
+---
+title: Hy-Memory text decoder
+description: The STIR inference entry for Tencent Hy-Memory 30B-A3B.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import example from '../../../../../src/llm/hunyuan/Hy-Memory-30B-A3B.stir?raw';
+
+`hy_memory_30b_a3b` takes `B * Q` token IDs in batch-major order and one
+past length per sequence. Start prefill with zero past lengths. For each
+continuation, carry the updated key and value snapshots into the next call
+and advance each past length by `Q`. The context capacity is 262,144 tokens
+and the output contains 120,832 logits per input token.
+
+<Code code={example} lang="stir" title="Hy-Memory-30B-A3B.stir" />
+
+The model starts with a dense feed-forward block and follows it with 47
+blocks that combine one shared expert and eight selected routed experts.
+Both expert paths have an intermediate width of 768, as recorded by the
+published checkpoint tensor metadata. The BF16 inference binding uses FP32
+for the expert sum and the bias-free vocabulary projection.
+
+Supply tokenization, prompt formatting, and sampling in the caller.
+
+[Tencent model card](https://huggingface.co/tencent/Hy-Memory-30B-A3B)

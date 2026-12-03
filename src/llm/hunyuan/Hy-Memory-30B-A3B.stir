@@ -1,0 +1,60 @@
+from llm.hunyuan.hy3_decoder import hy3_decoder;
+from hy_memory_head import hy_memory_head;
+
+module hy_memory_30b_a3b<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    static DECODER_PLAN = [
+        {sparse_ffn: 0},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1}
+    ];
+    decoder = hy3_decoder<
+        D=2048, FFN_DIM=6912, H=32, KV=4, HD=128, VOCAB=120832, MOE_DIM=768, EXPERTS=128, TOP_K=8,
+        SHARED=1, MAX_T=262144, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+    replace decoder.output_projection with hy_memory_head<OUTPUT_DIM=120832>;
+}

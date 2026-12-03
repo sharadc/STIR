@@ -1,0 +1,10 @@
+from torch.linalg_ops import matmul;
+from torch.shape_ops import flatten, swap_axis, unflatten;
+
+module hy_memory_head<B, Q, INPUT_DIM, OUTPUT_DIM>(in x[B, Q, INPUT_DIM], out y[B, Q, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    rows = flatten<AXIS=0>(x=x);
+    columns = swap_axis<AXIS0=0, AXIS1=1>(x=weight);
+    projection = matmul(a=rows.y, b=columns.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=projection.y, y=y);
+}
