@@ -1,0 +1,13 @@
+from resnet import resnet_classifier;
+
+module resnet_26<B, H, W>(in pixels[B, 3, H, W], out logits[B, 1000]) {
+    model = resnet_classifier<
+        EMBED=64, CLASSES=1000, FIRST_DOWNSAMPLE=0,
+        PLAN=[
+            {width: 256, depth: 2, stride: 1, kind: 1},
+            {width: 512, depth: 2, stride: 2, kind: 1},
+            {width: 1024, depth: 2, stride: 2, kind: 1},
+            {width: 2048, depth: 2, stride: 2, kind: 1}
+        ]>(
+        pixels=pixels, logits=logits);
+}

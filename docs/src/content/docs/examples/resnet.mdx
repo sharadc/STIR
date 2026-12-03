@@ -21,9 +21,20 @@ after the first downsample with a stride of two. Adaptive average pooling
 reduces the final spatial dimensions to one value per channel. The
 classification head projects that vector to the 1,000 class logits.
 
-ResNet-50 uses the same interface and shared stage implementation. Its
-bottleneck blocks use a 1-by-1 convolution, a 3-by-3 convolution, and a
-final 1-by-1 projection. The stage plan selects depths 3, 4, 6, and 3.
+## ResNet variants
+
+Each entry uses the same image and logits interface. Bottleneck blocks
+use a 1-by-1 convolution, a 3-by-3 convolution, and a final 1-by-1
+projection. The stage plan selects the block type and depth.
+
+| Model | Block type | Blocks per stage |
+| --- | --- | --- |
+| ResNet-18 | Basic | 2, 2, 2, 2 |
+| ResNet-26 | Bottleneck | 2, 2, 2, 2 |
+| ResNet-34 | Basic | 3, 4, 6, 3 |
+| ResNet-50 | Bottleneck | 3, 4, 6, 3 |
+| ResNet-101 | Bottleneck | 3, 4, 23, 3 |
+| ResNet-152 | Bottleneck | 3, 8, 36, 3 |
 
 A backend supplies convolution and classifier weights, the batch
 normalization parameters and running statistics, and the primitive
