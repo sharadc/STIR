@@ -1,0 +1,18 @@
+from swin_ops import swin_patches, swin_stage, swin_global_pool;
+from vision.common.transformer_ops import vision_norm, biased_fc;
+from torch.shape_ops import flatten;
+
+module swin_classifier<B, C, H, W, PATCH, D, WINDOW, CLASSES, static PLAN>(in pixels[B, C, H, W],
+    out logits[B, CLASSES]) {
+    patches = swin_patches<D=D, PATCH=PATCH>(x=pixels);
+    FOR stages[i in 0:len(PLAN)] {
+        stage = swin_stage<
+            FFN=PLAN[i].ffn, WINDOW=WINDOW, HEADS=PLAN[i].heads, DEPTH=PLAN[i].depth,
+            DOWNSAMPLE=len(PLAN) - 1 - i>(
+            x=i == 0 ? patches.y : stages[i - 1].stage.y);
+    }
+    sequence = flatten<AXIS=1>(x=stages[len(PLAN) - 1].stage.y);
+    normalization = vision_norm(x=sequence.y);
+    pooled = swin_global_pool(x=normalization.y);
+    classifier = biased_fc<OUTPUT=CLASSES>(x=pooled.y, y=logits);
+}

@@ -1,0 +1,63 @@
+from torch.shape_ops import swap_axis as swap_grid_axes;
+from torch.tensor_primitives import to_index;
+from torch.creation_ops import arange;
+from torch.binary_ops import add, sub, mul, ge, ne, eq;
+from torch.selection_ops import where;
+from torch.shape_ops import flatten, unflatten, unsqueeze;
+
+paramfn round_up(N, FACTOR) = floor_div(N + FACTOR - 1, FACTOR) * FACTOR;
+
+module window_partition<B, H, W, D, WINDOW>(in x[B, H, W, D],
+    out y[B * exact_div(H, WINDOW) * exact_div(W, WINDOW), WINDOW * WINDOW, D]) {
+    height_groups = unflatten<AXIS=1, FACTOR=exact_div(H, WINDOW)>(x=x);
+    width_groups = unflatten<AXIS=3, FACTOR=exact_div(W, WINDOW)>(x=height_groups.y);
+    regroup = swap_grid_axes<AXIS0=2, AXIS1=3>(x=width_groups.y);
+    batch_height = flatten<AXIS=0>(x=regroup.y);
+    batch_windows = flatten<AXIS=0>(x=batch_height.y);
+    tokens = flatten<AXIS=1>(x=batch_windows.y, y=y);
+}
+
+module window_reverse<B, H, W, D, WINDOW>(
+    in x[B * exact_div(H, WINDOW) * exact_div(W, WINDOW), WINDOW * WINDOW, D],
+    out y[B, H, W, D]) {
+    batches = unflatten<AXIS=0, FACTOR=B>(x=x);
+    height_groups = unflatten<AXIS=1, FACTOR=exact_div(H, WINDOW)>(x=batches.y);
+    token_grid = unflatten<AXIS=3, FACTOR=WINDOW>(x=height_groups.y);
+    regroup = swap_grid_axes<AXIS0=2, AXIS1=3>(x=token_grid.y);
+    rows = flatten<AXIS=1>(x=regroup.y);
+    columns = flatten<AXIS=2>(x=rows.y, y=y);
+}
+
+module shift_regions<N, WINDOW, SHIFT>(out y[N]) {
+    indices = arange<N=N>();
+    window_edge = ge(a=indices.y, b=N - WINDOW);
+    shift_edge = ge(a=indices.y, b=N - SHIFT);
+    window_index = to_index(x=window_edge.y);
+    shift_index = to_index(x=shift_edge.y);
+    regions = add(a=window_index.y, b=shift_index.y, y=y);
+}
+
+module shifted_window_mask<H, W, WINDOW, SHIFT>(
+    out y[exact_div(H, WINDOW) * exact_div(W, WINDOW), WINDOW * WINDOW, WINDOW * WINDOW]) {
+    const negative[];
+    const zero[];
+    heights = shift_regions<N=H, WINDOW=WINDOW, SHIFT=SHIFT>();
+    widths = shift_regions<N=W, WINDOW=WINDOW, SHIFT=SHIFT>();
+    h_batch = unsqueeze<AXIS=0>(x=heights.y);
+    h_columns = unsqueeze<AXIS=2>(x=h_batch.y);
+    h_channel = unsqueeze<AXIS=3>(x=h_columns.y);
+    w_batch = unsqueeze<AXIS=0>(x=widths.y);
+    w_rows = unsqueeze<AXIS=1>(x=w_batch.y);
+    w_channel = unsqueeze<AXIS=3>(x=w_rows.y);
+    row_groups = mul(a=h_channel.y, b=3);
+    grid = add(a=row_groups.y, b=w_channel.y);
+    windows = window_partition<WINDOW=WINDOW>(x=grid.y);
+    tokens = flatten<AXIS=1>(x=windows.y);
+    query = unsqueeze<AXIS=1>(x=tokens.y);
+    key = unsqueeze<AXIS=2>(x=tokens.y);
+    difference = sub(a=query.y, b=key.y);
+    different = ne(a=difference.y, b=0);
+    blocked = where(condition=different.y, a=negative, b=difference.y);
+    same = eq(a=difference.y, b=0);
+    allowed = where(condition=same.y, a=zero, b=blocked.y, y=y);
+}

@@ -1,0 +1,151 @@
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from swin_windows import window_partition, window_reverse, shifted_window_mask, round_up;
+from torch.layout_primitives import roll, adaptive_avg_pool1d;
+from torch.shape_ops import expand;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import embedding, softmax, linear;
+from torch.shape_ops import flatten, unflatten, swap_axis, unsqueeze, pad, slice, cat;
+from torch.linalg_ops import matmul;
+
+module swin_global_pool<B, Q, D>(in x[B, Q, D], out y[B, D]) {
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    pooled = adaptive_avg_pool1d<OUTPUT=1>(x=channels.y);
+    vector = flatten<AXIS=1>(x=pooled.y, y=y);
+}
+
+module swin_patches<B, C, H, W, D, PATCH>(in x[B, C, H, W],
+    out y[B, exact_div(round_up(H, PATCH), PATCH), exact_div(round_up(W, PATCH), PATCH), D]) {
+    IF (W % PATCH > 0) {
+        width_padding = pad<AXIS=3, LEFT=0, RIGHT=PATCH - W % PATCH>(x=x, value=0, y=wide);
+    }
+    else {
+        wide = x;
+    }
+    IF (H % PATCH > 0) {
+        height_padding = pad<AXIS=2, LEFT=0, RIGHT=PATCH - H % PATCH>(x=wide, value=0, y=padded);
+    }
+    else {
+        padded = wide;
+    }
+    projection = spatial_conv<OUTPUT=D, KERNEL=PATCH, STRIDE=PATCH, PADDING=0, GROUPS=1>(x=padded);
+    sequence = flatten<AXIS=2>(x=projection.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=sequence.y);
+    normalization = vision_norm(x=rows.y);
+    grid = unflatten<AXIS=1, FACTOR=exact_div(round_up(H, PATCH), PATCH)>(x=normalization.y, y=y);
+}
+
+module swin_relative_bias<WINDOW, HEADS>(out y[1, HEADS, WINDOW * WINDOW, WINDOW * WINDOW]) {
+    const table[(2 * WINDOW - 1) * (2 * WINDOW - 1), HEADS];
+    const indices[WINDOW * WINDOW * WINDOW * WINDOW];
+    lookup = embedding(indices=indices, weight=table);
+    rows = unflatten<AXIS=0, FACTOR=WINDOW * WINDOW>(x=lookup.y);
+    heads_first = swap_axis<AXIS0=0, AXIS1=2>(x=rows.y);
+    ordered_rows = swap_axis<AXIS0=1, AXIS1=2>(x=heads_first.y);
+    batch = unsqueeze<AXIS=0>(x=ordered_rows.y, y=y);
+}
+
+module swin_attention<T, D, M, WINDOW, HEADS>(in x[T, WINDOW * WINDOW, D],
+    in bias[M, HEADS, WINDOW * WINDOW, WINDOW * WINDOW], out y[T, WINDOW * WINDOW, D]) {
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = mul(a=product.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module swin_block<B, H, W, D, FFN, WINDOW, HEADS, SHIFT>(in x[B, H, W, D], out y[B, H, W, D]) {
+    sequence = flatten<AXIS=1>(x=x);
+    attention_norm = vision_norm(x=sequence.y);
+    image = unflatten<AXIS=1, FACTOR=H>(x=attention_norm.y);
+    width_padding = pad<AXIS=2, LEFT=0, RIGHT=round_up(W, WINDOW) - W>(x=image.y, value=0);
+    height_padding = pad<AXIS=1, LEFT=0, RIGHT=round_up(H, WINDOW) - H>(x=width_padding.y, value=0);
+    relative = swin_relative_bias<WINDOW=WINDOW, HEADS=HEADS>();
+    IF (SHIFT > 0) {
+        shift = roll<AXIS0=1, AXIS1=2, SHIFT0=0 - SHIFT, SHIFT1=0 - SHIFT>(
+            x=height_padding.y, y=shifted);
+        shift_mask = shifted_window_mask<
+            H=round_up(H, WINDOW), W=round_up(W, WINDOW), WINDOW=WINDOW, SHIFT=SHIFT>();
+        mask_head = unsqueeze<AXIS=1>(x=shift_mask.y);
+        mask_batch = unsqueeze<AXIS=0>(x=mask_head.y);
+        repeated_mask = expand<AXIS=0, SIZE=B>(x=mask_batch.y);
+        packed_mask = flatten<AXIS=0>(x=repeated_mask.y);
+        combined_mask = add(a=relative.y, b=packed_mask.y, y=bias);
+    }
+    else {
+        shifted = height_padding.y;
+        bias = relative.y;
+    }
+    windows = window_partition<WINDOW=WINDOW>(x=shifted);
+    attention = swin_attention<WINDOW=WINDOW, HEADS=HEADS>(x=windows.y, bias=bias);
+    restored = window_reverse<B=B, H=round_up(H, WINDOW), W=round_up(W, WINDOW), WINDOW=WINDOW>(
+        x=attention.y);
+    IF (SHIFT > 0) {
+        unshift = roll<AXIS0=1, AXIS1=2, SHIFT0=SHIFT, SHIFT1=SHIFT>(x=restored.y, y=unshifted);
+    }
+    else {
+        unshifted = restored.y;
+    }
+    height_crop = slice<AXIS=1, START=0, STOP=H, STEP=1>(x=unshifted);
+    width_crop = slice<AXIS=2, START=0, STOP=W, STEP=1>(x=height_crop.y);
+    attended_sequence = flatten<AXIS=1>(x=width_crop.y);
+    residual = add(a=sequence.y, b=attended_sequence.y);
+    mlp_norm = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=mlp_norm.y);
+    output = add(a=mlp.y, b=residual.y);
+    grid = unflatten<AXIS=1, FACTOR=H>(x=output.y, y=y);
+}
+
+module patch_merge_projection<B, Q, INPUT, OUTPUT>(in x[B, Q, INPUT], out y[B, Q, OUTPUT]) {
+    const weight[OUTPUT, INPUT];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module swin_merging<B, H, W, D>(in x[B, H, W, D],
+    out y[B, floor_div(H + 1, 2), floor_div(W + 1, 2), 2 * D]) {
+    width_padding = pad<AXIS=2, LEFT=0, RIGHT=W % 2>(x=x, value=0);
+    height_padding = pad<AXIS=1, LEFT=0, RIGHT=H % 2>(x=width_padding.y, value=0);
+    even_rows = slice<AXIS=1, START=0, STOP=round_up(H, 2), STEP=2>(x=height_padding.y);
+    odd_rows = slice<AXIS=1, START=1, STOP=round_up(H, 2), STEP=2>(x=height_padding.y);
+    even_even = slice<AXIS=2, START=0, STOP=round_up(W, 2), STEP=2>(x=even_rows.y);
+    odd_even = slice<AXIS=2, START=0, STOP=round_up(W, 2), STEP=2>(x=odd_rows.y);
+    even_odd = slice<AXIS=2, START=1, STOP=round_up(W, 2), STEP=2>(x=even_rows.y);
+    odd_odd = slice<AXIS=2, START=1, STOP=round_up(W, 2), STEP=2>(x=odd_rows.y);
+    even_columns = cat<AXIS=3>(a=even_even.y, b=odd_even.y);
+    odd_columns = cat<AXIS=3>(a=even_odd.y, b=odd_odd.y);
+    joined = cat<AXIS=3>(a=even_columns.y, b=odd_columns.y);
+    sequence = flatten<AXIS=1>(x=joined.y);
+    normalization = vision_norm(x=sequence.y);
+    reduction = patch_merge_projection<OUTPUT=2 * D>(x=normalization.y);
+    grid = unflatten<AXIS=1, FACTOR=floor_div(H + 1, 2)>(x=reduction.y, y=y);
+}
+
+module swin_stage<B, H, W, D, FFN, WINDOW, HEADS, DEPTH, static DOWNSAMPLE>(
+    in x[B, H, W, D], out y) {
+    FOR blocks[j in 0:DEPTH] {
+        block = swin_block<
+            FFN=FFN, WINDOW=WINDOW, HEADS=HEADS,
+            SHIFT=(minimum(H, W) <= WINDOW ? 0 : j % 2 * floor_div(WINDOW, 2))>(
+            x=j == 0 ? x : blocks[j - 1].block.y);
+    }
+    IF (DOWNSAMPLE > 0) {
+        downsample = swin_merging(x=blocks[DEPTH - 1].block.y, y=y);
+    }
+    else {
+        y = blocks[DEPTH - 1].block.y;
+    }
+}

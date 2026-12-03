@@ -1,0 +1,13 @@
+---
+title: Swin Tiny image classifier
+description: Shifted-window image classification with Microsoft Swin Tiny.
+---
+
+The `swin_tiny` entry takes preprocessed pixels in `[B, 3, H, W]` order
+and returns 1,000 class logits. The source configuration uses 224 × 224
+inputs, four stages, 4 × 4 patches, and 7 × 7 attention windows.
+
+Alternating blocks shift the windows. They use learned relative position
+bias and mask attention across the edges introduced by a cyclic shift.
+Patch merging reduces spatial resolution between stages. The classifier
+normalizes and pools the final stage before projecting to the class logits.

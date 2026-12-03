@@ -1,0 +1,38 @@
+from torch.nn_ops import linear, layer_norm;
+from torch.unary_ops import gelu;
+
+bundle projection_parameters<OUTPUT, INPUT> {
+    weight[OUTPUT, INPUT];
+    bias[OUTPUT];
+}
+
+bundle normalization_parameters<D> {
+    weight[D];
+    bias[D];
+}
+
+module biased_fc<B, INPUT, OUTPUT>(in x[B, INPUT], out y[B, OUTPUT]) {
+    const parameters: projection_parameters<OUTPUT, INPUT>;
+
+    project = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module biased_fc<B, T, INPUT, OUTPUT>(in x[B, T, INPUT], out y[B, T, OUTPUT]) {
+    const parameters: projection_parameters<OUTPUT, INPUT>;
+
+    project = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module vision_norm<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const parameters: normalization_parameters<D>;
+
+    const epsilon[];
+    normalized = layer_norm(
+        x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon, y=y);
+}
+
+module vision_mlp<B, T, D, FFN, APPROXIMATE>(in x[B, T, D], out y[B, T, D]) {
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    activated = gelu<APPROXIMATE=APPROXIMATE>(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y, y=y);
+}
