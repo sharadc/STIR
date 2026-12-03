@@ -1,0 +1,20 @@
+---
+title: Mistral 7B text decoders
+description: Full-attention Mistral 7B v0.2 and v0.3 prefill and cached generation.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import v03 from '../../../../../src/llm/mistral/Mistral-7B-v0.3.stir?raw';
+
+Pass token IDs as `token_ids[B * Q]` in batch-major order, along with
+the cache length `past[B]` for each sequence. Use `past=0` for prefill.
+Continue with the updated key and value snapshots and the new cache
+lengths. The decoder returns the vocabulary logits for each position.
+
+<Code code={v03} lang="stir" title="Mistral-7B-v0.3.stir" />
+
+The v0.2 Instruct entry returns 32,000 logits per token. The v0.3 Base and
+Instruct entries share a 32,768-token vocabulary and one STIR entry.
+Each decoder has 32 layers, 32 query heads, eight KV heads, and a
+32,768-token cache capacity. These releases attend across the full
+eligible prefix using default rotary positions.
