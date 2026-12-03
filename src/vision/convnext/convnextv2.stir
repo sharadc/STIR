@@ -1,0 +1,14 @@
+from convnext import convnext_classifier;
+from convnextv2_ops import convnextv2_block;
+
+module convnextv2_classifier<B, C, H, W, PATCH, CLASSES, static PLAN>(
+    in pixels[B, C, H, W], out logits[B, CLASSES], out features) {
+    trunk = convnext_classifier<PATCH=PATCH, CLASSES=CLASSES, SCALE=0, PLAN=PLAN>(
+        pixels=pixels, logits=logits);
+    FOR (i in 0:len(PLAN)) {
+        FOR (j in 0:PLAN[i].depth) {
+            replace trunk.stages[i].stage.layers[j].block with convnextv2_block;
+        }
+    }
+    features = trunk.stages[len(PLAN) - 1].stage.y;
+}

@@ -1,0 +1,104 @@
+from torch.cnn_primitives import conv2d;
+from torch.nn_ops import linear, layer_norm;
+from torch.shape_ops import swap_axis;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import gelu;
+
+bundle affine_parameters<OUTPUT, HEAD_DIM, KERNEL> {
+    weight[OUTPUT, HEAD_DIM, KERNEL, KERNEL];
+    bias[OUTPUT];
+}
+
+bundle affine_parameters_2<C> {
+    weight[C];
+    bias[C];
+}
+
+bundle affine_parameters_3<OUTPUT, INPUT> {
+    weight[OUTPUT, INPUT];
+    bias[OUTPUT];
+}
+
+
+module spatial_conv<B, C, H, W, OUTPUT, KERNEL, STRIDE, PADDING, GROUPS>(
+    in x[B, C, H, W], out y) {
+    const parameters: affine_parameters<OUTPUT, exact_div(C, GROUPS), KERNEL>;
+
+    convolution = conv2d<SH=STRIDE, SW=STRIDE, PH=PADDING, PW=PADDING, DH=1, DW=1, GROUPS=GROUPS>(
+        x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module channels_last_norm<B, H, W, C>(in x[B, H, W, C], out y[B, H, W, C]) {
+    const parameters: affine_parameters_2<C>;
+
+    const epsilon[];
+    normalization = layer_norm(
+        x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon, y=y);
+}
+
+module channels_first_norm<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const parameters: affine_parameters_2<C>;
+
+    const epsilon[];
+    move_channels = swap_axis<AXIS0=1, AXIS1=3>(x=x);
+    move_height = swap_axis<AXIS0=1, AXIS1=2>(x=move_channels.y);
+    normalization = layer_norm(
+        x=move_height.y, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon);
+    restore_height = swap_axis<AXIS0=1, AXIS1=2>(x=normalization.y);
+    restore_channels = swap_axis<AXIS0=1, AXIS1=3>(x=restore_height.y, y=y);
+}
+
+module pointwise_fc<B, H, W, INPUT, OUTPUT>(in x[B, H, W, INPUT], out y[B, H, W, OUTPUT]) {
+    const parameters: affine_parameters_3<OUTPUT, INPUT>;
+
+    project = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module channel_vector_norm<B, C>(in x[B, C], out y[B, C]) {
+    const parameters: affine_parameters_2<C>;
+
+    const epsilon[];
+    normalization = layer_norm(
+        x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon, y=y);
+}
+
+module classifier_projection<B, INPUT, OUTPUT>(in x[B, INPUT], out y[B, OUTPUT]) {
+    const parameters: affine_parameters_3<OUTPUT, INPUT>;
+
+    project = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module convnext_block<B, C, H, W, SCALE>(in x[B, C, H, W], out y[B, C, H, W]) {
+    depthwise = spatial_conv<OUTPUT=C, KERNEL=7, STRIDE=1, PADDING=3, GROUPS=C>(x=x);
+    move_channels = swap_axis<AXIS0=1, AXIS1=3>(x=depthwise.y);
+    move_height = swap_axis<AXIS0=1, AXIS1=2>(x=move_channels.y);
+    normalization = channels_last_norm(x=move_height.y);
+    expand = pointwise_fc<OUTPUT=4 * C>(x=normalization.y);
+    activation = gelu<APPROXIMATE=0>(x=expand.y);
+    project = pointwise_fc<OUTPUT=C>(x=activation.y);
+    IF (SCALE > 0) {
+        const scale[C];
+        scaled = mul(a=scale, b=project.y, y=branch);
+    }
+    else {
+        branch = project.y;
+    }
+    restore_height = swap_axis<AXIS0=1, AXIS1=2>(x=branch);
+    restore_channels = swap_axis<AXIS0=1, AXIS1=3>(x=restore_height.y);
+    residual = add(a=x, b=restore_channels.y, y=y);
+}
+
+module convnext_stage<B, C, H, W, OUTPUT, DEPTH, DOWNSAMPLE, SCALE>(in x[B, C, H, W], out y) {
+    IF (DOWNSAMPLE > 0) {
+        normalization = channels_first_norm(x=x);
+        downsample = spatial_conv<OUTPUT=OUTPUT, KERNEL=2, STRIDE=2, PADDING=0, GROUPS=1>(
+            x=normalization.y, y=stage_input);
+    }
+    else {
+        stage_input = x;
+    }
+    FOR layers[j in 0:DEPTH] {
+        block = convnext_block<SCALE=SCALE>(x=j == 0 ? stage_input : layers[j - 1].block.y);
+    }
+    y = layers[DEPTH - 1].block.y;
+}

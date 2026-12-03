@@ -1,0 +1,39 @@
+from convnext_ops import spatial_conv, channels_last_norm, pointwise_fc;
+from torch.shape_ops import swap_axis;
+from torch.reduction_ops import mean, norm;
+from torch.binary_ops import add, mul, div;
+from torch.unary_ops import gelu;
+
+bundle affine_parameters<C> {
+    weight[1, 1, 1, C];
+    bias[1, 1, 1, C];
+}
+
+
+module global_response<B, H, W, C>(in x[B, H, W, C], out y[B, H, W, C]) {
+    const parameters: affine_parameters<C>;
+
+    const epsilon[];
+    magnitude = norm<AXIS=(1, 2), KEEPDIM=1>(x=x);
+    channels = mean<AXIS=3, KEEPDIM=1>(x=magnitude.y);
+    stabilized = add(a=channels.y, b=epsilon);
+    normalized = div(a=magnitude.y, b=stabilized.y);
+    response = mul(a=x, b=normalized.y);
+    weighted = mul(a=parameters.weight, b=response.y);
+    shifted = add(a=weighted.y, b=parameters.bias);
+    residual = add(a=shifted.y, b=x, y=y);
+}
+
+module convnextv2_block<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    depthwise = spatial_conv<OUTPUT=C, KERNEL=7, STRIDE=1, PADDING=3, GROUPS=C>(x=x);
+    move_channels = swap_axis<AXIS0=1, AXIS1=3>(x=depthwise.y);
+    move_height = swap_axis<AXIS0=1, AXIS1=2>(x=move_channels.y);
+    normalization = channels_last_norm(x=move_height.y);
+    expand = pointwise_fc<OUTPUT=4 * C>(x=normalization.y);
+    activation = gelu<APPROXIMATE=0>(x=expand.y);
+    grn = global_response(x=activation.y);
+    project = pointwise_fc<OUTPUT=C>(x=grn.y);
+    restore_height = swap_axis<AXIS0=1, AXIS1=2>(x=project.y);
+    restore_channels = swap_axis<AXIS0=1, AXIS1=3>(x=restore_height.y);
+    residual = add(a=x, b=restore_channels.y, y=y);
+}

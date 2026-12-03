@@ -1,0 +1,17 @@
+---
+title: ConvNeXt image classifiers
+description: ConvNeXt-Tiny and ConvNeXt V2 Atto inference in STIR.
+---
+
+Both entry points take preprocessed pixels in `[B, 3, H, W]` order and return
+1,000 class logits for each image. ConvNeXt V2 Atto also returns the last
+spatial feature map before pooling.
+
+The models share a patch stem, depthwise convolution, channel normalization,
+and a projection head. ConvNeXt-Tiny applies a learned channel scale in each
+residual block. ConvNeXt V2 Atto composes global response normalization across
+the spatial axes in place of layer scale.
+
+The CPU comparisons used local configurations and synthetic BF16 weights.
+Reduced cases exercised rectangular inputs, repeated blocks and, for V2,
+uneven channel widths and the minimum input geometry.

@@ -1,0 +1,20 @@
+from convnext_ops import spatial_conv, channels_first_norm, convnext_stage;
+from convnext_ops import channel_vector_norm, classifier_projection;
+from torch.shape_ops import flatten;
+from torch.reduction_ops import mean;
+
+module convnext_classifier<B, C, H, W, PATCH, CLASSES, SCALE, static PLAN>(
+    in pixels[B, C, H, W], out logits[B, CLASSES]) {
+    patches = spatial_conv<OUTPUT=PLAN[0].width, KERNEL=PATCH, STRIDE=PATCH, PADDING=0, GROUPS=1>(
+        x=pixels);
+    normalization = channels_first_norm(x=patches.y);
+    FOR stages[i in 0:len(PLAN)] {
+        stage = convnext_stage<
+            OUTPUT=PLAN[i].width, DEPTH=PLAN[i].depth, DOWNSAMPLE=i, SCALE=SCALE>(
+            x=i == 0 ? normalization.y : stages[i - 1].stage.y);
+    }
+    spatial_rows = flatten<AXIS=2>(x=stages[len(PLAN) - 1].stage.y);
+    pooled = mean<AXIS=2, KEEPDIM=0>(x=spatial_rows.y);
+    final_norm = channel_vector_norm(x=pooled.y);
+    classifier = classifier_projection<OUTPUT=CLASSES>(x=final_norm.y, y=logits);
+}
