@@ -1,0 +1,29 @@
+---
+title: Qwen3.8 text decoder
+description: Explore Qwen3.8's gated DeltaNet, full attention, routed experts, and cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/qwen3_5/Qwen3.8-2.4T-A95B.stir?raw';
+
+Qwen3.8-2.4T-A95B interleaves 69 gated DeltaNet layers with 23 full-attention
+layers. Each layer has a shared expert and routes each token to ten of
+512 experts. The wrapper declares the layer order and controls the cache
+paths for prefill, token decode, and cached chunks.
+
+<Code code={source} lang="stir" title="Qwen3.8-2.4T-A95B.stir" />
+
+The entry accepts token IDs and the cached length of each sequence
+through `past[B]`. It returns one vocabulary logit row per input token.
+The attention cache holds keys and values. DeltaNet keeps a short
+convolution window and a recurrent state.
+
+Use `DECODE=1` and `CACHED=1` when processing one token from an existing
+cache. A cached multi-token chunk uses `DECODE=0` and `CACHED=1`, passing
+the previous recurrent state into the chunked update. The BF16 review
+also follows a 65-token prefill with token decode to cross the 64-token
+DeltaNet chunk boundary.
+
+The entry covers the checkpoint's standard causal language model.
+The optional multi-token prediction weights use a separate inference
+path. [Qwen3.8 release](https://github.com/QwenLM/Qwen3.8)
