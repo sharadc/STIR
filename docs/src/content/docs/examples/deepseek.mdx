@@ -1,0 +1,26 @@
+---
+title: DeepSeek-V2-Lite latent attention
+description: Read the latent cache and sparse feed-forward layer plan in DeepSeek-V2-Lite.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/deepseek/DeepSeek-V2-Lite.stir?raw';
+
+DeepSeek-V2-Lite uses multi-head latent attention and a static plan of
+dense and sparse feed-forward layers. `B` and `Q` give the batch size
+and query length. The runtime supplies the cached length of each
+sequence through `past[B]`.
+
+<Code code={source} lang="stir" title="DeepSeek-V2-Lite.stir" />
+
+Each attention layer retains the normalized key-value latent and the
+rotary key as separate cache tensors. It appends the new latent and key
+through `next()` and expands the latent into per-head keys and values for
+the current invocation. For example, when `past` is `[3, 5]` and
+`Q=2`, the next cached lengths are `[5, 7]`.
+
+The first feed-forward layer is dense. Each later layer selects six
+experts per token and adds the shared feed-forward output to their
+weighted result.
+
+Find the source and entry point in the [public model catalog](../../models/).

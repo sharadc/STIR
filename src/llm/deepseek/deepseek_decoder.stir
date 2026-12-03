@@ -1,0 +1,115 @@
+// The first block is dense; later blocks replace its FFN with routed/shared experts.
+
+from llm.llama.ops import embedding, fc, rms_norm, llama4_rope_tables, qk_scores, causal_mask;
+from llm.llama.llama_decoder import llama_ffn;
+from ops import yarn_rope_frequencies, apply_rotary, expand_kv, routed_experts, router, latent_norm;
+from torch.binary_ops import add;
+from torch.shape_ops import swap_axis, split, cat, flatten, unsqueeze, unflatten;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+
+bundle cache_tensors<B, T, MAX_T, LATENT_DIM, ROPE_DIM> {
+    latent[B, (T:MAX_T), 1, LATENT_DIM];
+    rotary[B, (T:MAX_T), 1, ROPE_DIM];
+}
+
+
+module deepseek_decoder<B, Q, D, FFN_DIM, MOE_DIM, QUERY_HEADS, LATENT_DIM, NOPE_DIM, ROPE_DIM,
+    VALUE_DIM, EXPERTS, TOP_K, SHARED, VOCAB, MAX_T, static PLAN>
+(
+    in extent past[B], in token_ids[B * Q], out logits
+)
+{
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    frequencies = yarn_rope_frequencies<D=ROPE_DIM>();
+    tables = llama4_rope_tables<Q=Q, D=ROPE_DIM>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = deepseek_block<
+            FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, LATENT_DIM=LATENT_DIM, NOPE_DIM=NOPE_DIM,
+            ROPE_DIM=ROPE_DIM, VALUE_DIM=VALUE_DIM, MAX_T=MAX_T>(
+            past=past, frequencies=tables.frequencies);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+        IF (CFG.sparse_ffn) {
+            replace block.ffn with deepseek_moe<
+                MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED>;
+        }
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module deepseek_block<
+    B, Q, D, FFN_DIM, QUERY_HEADS, LATENT_DIM, NOPE_DIM, ROPE_DIM, VALUE_DIM, MAX_T>
+(
+    in extent past[B], in frequencies[B, Q, exact_div(ROPE_DIM, 2)],
+    in x[B * Q, D], out y[B * Q, D]
+)
+{
+    attention_norm = rms_norm(x=x);
+    attention = deepseek_attention<
+        QUERY_HEADS=QUERY_HEADS, LATENT_DIM=LATENT_DIM, NOPE_DIM=NOPE_DIM, ROPE_DIM=ROPE_DIM,
+        VALUE_DIM=VALUE_DIM, MAX_T=MAX_T>(
+        past=past, frequencies=frequencies, x=attention_norm.y);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = rms_norm(x=attention_residual.y);
+    ffn = llama_ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    ffn_residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module deepseek_attention<
+    B, Q, D, QUERY_HEADS, LATENT_DIM, NOPE_DIM, ROPE_DIM, VALUE_DIM, MAX_T>
+(
+    in extent past[B], in frequencies[B, Q, exact_div(ROPE_DIM, 2)],
+    in x[B * Q, D], out y[B * Q, D]
+)
+{
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, jagged(past), MAX_T, LATENT_DIM, ROPE_DIM>;
+
+
+    q_projection = fc<OUTPUT_DIM=QUERY_HEADS *(NOPE_DIM + ROPE_DIM)>(x=x);
+    q_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=q_projection.y);
+    q_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=q_heads_tokens.y);
+    q_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    query_parts = split<AXIS=3, FIRST=NOPE_DIM>(x=q_head_first.y);
+
+    kv_a_projection = fc<OUTPUT_DIM=LATENT_DIM + ROPE_DIM>(x=x);
+    latent_rows_tokens = unflatten<AXIS=0, FACTOR=B>(x=kv_a_projection.y);
+    latent_rows = unflatten<AXIS=2, FACTOR=1>(x=latent_rows_tokens.y);
+    latent_tokens = flatten<AXIS=2>(x=latent_rows.y);
+    latent_parts = split<AXIS=2, FIRST=LATENT_DIM>(x=latent_tokens.y);
+    kv_norm = latent_norm(x=latent_parts.first);
+    latent_heads = unsqueeze<AXIS=2>(x=kv_norm.y);
+    rotary_heads = unsqueeze<AXIS=2>(x=latent_parts.second);
+    rotary_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=rotary_heads.y);
+    q_rotary = apply_rotary(x=query_parts.second, frequencies=frequencies);
+    k_rotary = apply_rotary(x=rotary_head_first.y, frequencies=frequencies);
+    rotary_cache_rows = swap_axis<AXIS0=1, AXIS1=2>(x=k_rotary.y);
+
+    append_latents = cat<AXIS=1>(a=cache.latent, b=latent_heads.y, y=next(cache.latent));
+    append_rotary = cat<AXIS=1>(a=cache.rotary, b=rotary_cache_rows.y, y=next(cache.rotary));
+    cached_latents = swap_axis<AXIS0=1, AXIS1=2>(x=next(cache.latent));
+    cached_rotary = swap_axis<AXIS0=1, AXIS1=2>(x=next(cache.rotary));
+    expanded = expand_kv<QUERY_HEADS=QUERY_HEADS, NOPE_DIM=NOPE_DIM, VALUE_DIM=VALUE_DIM>(
+        total=total.y, latent=cached_latents.y, rotary=cached_rotary.y);
+    queries = cat<AXIS=3>(a=query_parts.first, b=q_rotary.y);
+    scores = qk_scores(total=total.y, q=queries.y, k=expanded.cache.keys);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=expanded.cache.values);
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged_heads = flatten<AXIS=2>(x=token_context.y);
+    merged = flatten<AXIS=0>(x=merged_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module deepseek_moe<N, D, MOE_DIM, EXPERTS, TOP_K, SHARED>(in x[N, D], out y[N, D])
+{
+    router = router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=x);
+    experts = routed_experts<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=x, routing=router.routing);
+    shared_expert = llama_ffn<FFN_DIM=SHARED * MOE_DIM>(x=x);
+    combined = add(a=experts.y, b=shared_expert.y, y=y);
+}

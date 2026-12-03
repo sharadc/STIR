@@ -1,0 +1,276 @@
+from torch.binary_ops import add, sub, mul, div, pow;
+from torch.unary_ops import clamp, silu, sigmoid, bitwise_not;
+from torch.shape_ops import unsqueeze, unflatten, view_as_complex, view_as_real;
+from torch.shape_ops import flatten, swap_axis, split, chunk, cat, expand;
+from torch.shape_ops import repeat_interleave, squeeze, slice;
+from torch.creation_ops import arange, full_like;
+from torch.nn_ops import linear, softmax, rms_norm as torch_rms_norm;
+from torch.selection_ops import topk, index_select, scatter, gather, where;
+from torch.linalg_ops import bmm, matmul;
+from torch.reduction_ops import sum;
+from llm.llama.ops import qk_scores, causal_mask;
+from torch.binary_ops import mul as extent_mul;
+
+bundle cache_tensors<B, QUERY_HEADS, T, T2, VALUE_DIM> {
+    keys[B, QUERY_HEADS, T, T2];
+    values[B, QUERY_HEADS, T, VALUE_DIM];
+}
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+bundle routing_tensors_2<N, TOP_K> {
+    indices[N, TOP_K];
+    weights[N, TOP_K];
+}
+
+bundle routing_tensors_3<size, TOP_K> {
+    indices[size, TOP_K];
+    weights[size, TOP_K];
+}
+
+bundle rope_tensors<B, Q, D> {
+    cosine[B, Q, D];
+    sine[B, Q, D];
+}
+
+
+module yarn_rope_frequencies<D>(out inv_freq[exact_div(D, 2)])
+{
+    const theta[];
+    const factor[];
+    const low[];
+    const width[];
+    indices = arange<N=exact_div(D, 2)>();
+    even_indices = mul(a=indices.y, b=2);
+    exponents = div(a=even_indices.y, b=D);
+    position_frequencies = pow(a=theta, b=exponents.y);
+    extrapolated = div(a=1, b=position_frequencies.y);
+    scaled_positions = mul(a=factor, b=position_frequencies.y);
+    interpolated = div(a=1, b=scaled_positions.y);
+    shifted = sub(a=indices.y, b=low);
+    ramp = div(a=shifted.y, b=width);
+    bounded = clamp(x=ramp.y, minimum=0, maximum=1);
+    extrapolation = sub(a=1, b=bounded.y);
+    interpolation = sub(a=1, b=extrapolation.y);
+    interpolated_part = mul(a=interpolated.y, b=interpolation.y);
+    extrapolated_part = mul(a=extrapolated.y, b=extrapolation.y);
+    combined = add(a=interpolated_part.y, b=extrapolated_part.y, y=inv_freq);
+}
+
+module apply_rotary<B, HEADS, Q, D>
+(
+    in x[B, HEADS, Q, D], in frequencies[B, Q, exact_div(D, 2)], out y[B, HEADS, Q, D]
+)
+{
+    paired = unflatten<AXIS=3, FACTOR=exact_div(D, 2)>(x=x);
+    coordinates = view_as_complex(x=paired.y);
+    table = unsqueeze<AXIS=1>(x=frequencies);
+    rotated = mul(a=coordinates.y, b=table.y);
+    real_coordinates = view_as_real(x=rotated.y);
+    merged = flatten<AXIS=3>(x=real_coordinates.y, y=y);
+}
+
+module latent_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D])
+{
+    const weight[D];
+    const epsilon[];
+    normalized = torch_rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module latent_projection<B, INPUT_DIM, OUTPUT_DIM>
+(
+    in extent total[B], in x[B, 1, jagged(total), INPUT_DIM],
+    out y[B, 1, jagged(total), OUTPUT_DIM]
+)
+{
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module expand_kv<B, QUERY_HEADS, LATENT_DIM, NOPE_DIM, ROPE_DIM, VALUE_DIM>
+(
+    in extent total[B],
+    in latent[B, 1, jagged(total), LATENT_DIM],
+    in rotary[B, 1, jagged(total), ROPE_DIM],
+    out cache: cache_tensors<B, QUERY_HEADS, jagged(total), (NOPE_DIM + ROPE_DIM), VALUE_DIM>
+)
+{
+    kv_b_projection = latent_projection<OUTPUT_DIM=QUERY_HEADS *(NOPE_DIM + VALUE_DIM)>(
+        total=total, x=latent);
+    token_first = swap_axis<AXIS0=1, AXIS1=2>(x=kv_b_projection.y);
+    joined = flatten<AXIS=2>(x=token_first.y);
+    heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=joined.y);
+    head_first = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y);
+    parts = split<AXIS=3, FIRST=NOPE_DIM>(x=head_first.y, second=cache.values);
+    rotary_heads = expand<AXIS=1, SIZE=QUERY_HEADS>(x=rotary);
+    keys_joined = cat<AXIS=3>(a=parts.first, b=rotary_heads.y, y=cache.keys);
+}
+
+module router<N, D, EXPERTS, TOP_K>
+(in x[N, D], out logits[N, EXPERTS], out routing: routing_tensors<N, TOP_K>)
+{
+    const weight[EXPERTS, D];
+    const scale[];
+    row_view = unflatten<AXIS=0, FACTOR=N>(x=x);
+    rows = flatten<AXIS=0>(x=row_view.y);
+    projection = linear(x=rows.y, weight=weight, y=logits);
+    probabilities = softmax<AXIS=1>(x=projection.y);
+    chosen = topk<K=TOP_K, SORTED=0, AXIS=1>(x=probabilities.y, indices=routing.indices);
+    scaled = mul(a=chosen.values, b=scale, y=routing.weights);
+}
+
+module expert_fc<N, D, EXPERTS, OUTPUT_DIM>(in x[N, D], in indices[N], out y[N, OUTPUT_DIM])
+{
+    const weight[EXPERTS, OUTPUT_DIM, D];
+    selected = index_select<AXIS=0>(x=weight, indices=indices);
+    columns = unsqueeze<AXIS=2>(x=x);
+    projection = bmm(a=selected.y, b=columns.y);
+    merged = squeeze<AXIS=2>(x=projection.y, y=y);
+}
+
+module routed_experts<N, D, MOE_DIM, EXPERTS, TOP_K>
+(in x[N, D], in routing: routing_tensors_2<N, TOP_K>, out y[N, D])
+{
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    expert_ids = flatten<AXIS=0>(x=routing.indices);
+    gate_up_projection = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * MOE_DIM>(
+        x=repeated.y, indices=expert_ids.y);
+    halves = chunk<AXIS=1>(x=gate_up_projection.y);
+    activated = silu(x=halves.left);
+    gated = mul(a=activated.y, b=halves.right);
+    down_projection = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=gated.y, indices=expert_ids.y);
+    flat_weights = flatten<AXIS=0>(x=routing.weights);
+    weight_column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down_projection.y, b=weight_column.y);
+    token_choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=token_choices.y, y=y);
+}
+
+module r1_rotary<B, HEADS, Q, D>
+(in x[B, HEADS, Q, D], in rope: rope_tensors<B, Q, D>, out y[B, HEADS, Q, D])
+{
+    cos_half = slice<AXIS=2, START=0, STOP=exact_div(D, 2), STEP=1>(x=rope.cosine);
+    sin_half = slice<AXIS=2, START=0, STOP=exact_div(D, 2), STEP=1>(x=rope.sine);
+    cos_table = unsqueeze<AXIS=1>(x=cos_half.y);
+    sin_table = unsqueeze<AXIS=1>(x=sin_half.y);
+    even = slice<AXIS=3, START=0, STOP=D, STEP=2>(x=x);
+    odd = slice<AXIS=3, START=1, STOP=D, STEP=2>(x=x);
+    real_cos = mul(a=even.y, b=cos_table.y);
+    imag_sin = mul(a=odd.y, b=sin_table.y);
+    real = sub(a=real_cos.y, b=imag_sin.y);
+    imag_cos = mul(a=odd.y, b=cos_table.y);
+    real_sin = mul(a=even.y, b=sin_table.y);
+    imag = add(a=imag_cos.y, b=real_sin.y);
+    rotated = cat<AXIS=3>(a=real.y, b=imag.y, y=y);
+}
+
+module r1_router<N, D, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>
+(in x[N, D], out logits[N, EXPERTS], out routing: routing_tensors<N, TOP_K>)
+{
+    const weight[EXPERTS, D];
+    const correction_bias[EXPERTS];
+    const scale[];
+    const epsilon[];
+    const zero[];
+    const one[];
+    const minimum[];
+    row_view = unflatten<AXIS=0, FACTOR=N>(x=x);
+    rows = flatten<AXIS=0>(x=row_view.y);
+    projection = linear(x=rows.y, weight=weight, y=logits);
+    scores = sigmoid(x=projection.y);
+    choices = add(a=scores.y, b=correction_bias);
+    grouped = unflatten<AXIS=1, FACTOR=GROUPS>(x=choices.y);
+    group_top = topk<AXIS=2, K=2, SORTED=1>(x=grouped.y);
+    group_scores = sum<AXIS=2, KEEPDIM=0>(x=group_top.values);
+    groups = topk<AXIS=1, K=TOP_GROUPS, SORTED=0>(x=group_scores.y);
+    empty = full_like(x=group_scores.y, value=zero);
+    selected_ones = full_like(x=groups.values, value=one);
+    group_mask = scatter<AXIS=1>(x=empty.y, indices=groups.indices, values=selected_ones.y);
+    group_column = unsqueeze<AXIS=2>(x=group_mask.y);
+    group_batch = unsqueeze<AXIS=1>(x=group_column.y);
+    expanded = expand<AXIS=3, SIZE=exact_div(EXPERTS, GROUPS)>(x=group_batch.y);
+    joined = flatten<AXIS=2>(x=expanded.y);
+    mask = squeeze<AXIS=1>(x=joined.y);
+    excluded = bitwise_not(x=mask.y);
+    masked = where(condition=excluded.y, a=minimum, b=choices.y);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=0>(x=masked.y, indices=routing.indices);
+    original_scores = gather<AXIS=1>(x=scores.y, indices=selected.indices);
+    denominator = sum<AXIS=1, KEEPDIM=1>(x=original_scores.y);
+    stabilized = add(a=denominator.y, b=epsilon);
+    normalized = div(a=original_scores.y, b=stabilized.y);
+    scaled = mul(a=normalized.y, b=scale, y=routing.weights);
+}
+
+module expanded_mla<B, Q, QUERY_HEADS, LATENT_DIM, NOPE_DIM, ROPE_DIM, VALUE_DIM>
+(
+    in extent past[B], in extent total[B], in q[B, QUERY_HEADS, Q, NOPE_DIM],
+    in q_rotary[B, QUERY_HEADS, Q, ROPE_DIM],
+    in latent[B, 1, jagged(total), LATENT_DIM], in rotary[B, 1, jagged(total), ROPE_DIM],
+    out context[B, QUERY_HEADS, Q, VALUE_DIM]
+)
+{
+    expanded = expand_kv<QUERY_HEADS=QUERY_HEADS, NOPE_DIM=NOPE_DIM, VALUE_DIM=VALUE_DIM>(
+        total=total, latent=latent, rotary=rotary);
+    queries = cat<AXIS=3>(a=q, b=q_rotary);
+    scores = qk_scores(total=total, q=queries.y, k=expanded.cache.keys);
+    masked = causal_mask(past=past, total=total, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    result = matmul(a=probabilities.y, b=expanded.cache.values, y=context);
+}
+
+module absorbed_mla<B, QUERY_HEADS, LATENT_DIM, NOPE_DIM, ROPE_DIM, VALUE_DIM>
+(
+    in extent past[B], in extent total[B], in q[B, QUERY_HEADS, 1, NOPE_DIM],
+    in q_rotary[B, QUERY_HEADS, 1, ROPE_DIM],
+    in latent[B, 1, jagged(total), LATENT_DIM], in rotary[B, 1, jagged(total), ROPE_DIM],
+    out context[B, QUERY_HEADS, 1, VALUE_DIM]
+)
+{
+    const weight[QUERY_HEADS * (NOPE_DIM + VALUE_DIM), LATENT_DIM];
+    const scale[];
+    heads = unflatten<AXIS=0, FACTOR=QUERY_HEADS>(x=weight);
+    parts = split<AXIS=1, FIRST=NOPE_DIM>(x=heads.y);
+    query_latent = matmul(a=q, b=parts.first);
+    latent_keys = swap_axis<AXIS0=2, AXIS1=3>(x=latent);
+    latent_scores = matmul(a=query_latent.y, b=latent_keys.y);
+    rotary_keys = swap_axis<AXIS0=2, AXIS1=3>(x=rotary);
+    rotary_scores = matmul(a=q_rotary, b=rotary_keys.y);
+    combined = add(a=latent_scores.y, b=rotary_scores.y);
+    scaled = mul(a=combined.y, b=scale);
+    probabilities = softmax<AXIS=3>(x=scaled.y);
+    latent_context = matmul(a=probabilities.y, b=latent);
+    value_weights = swap_axis<AXIS0=1, AXIS1=2>(x=parts.second);
+    result = matmul(a=latent_context.y, b=value_weights.y, y=context);
+}
+
+module expert_fc<D, EXPERTS, OUTPUT_DIM>(in extent size[], in x[size, D], in indices[size],
+    out y[size, OUTPUT_DIM]) {
+    const weight[EXPERTS, OUTPUT_DIM, D];
+    selected = index_select<AXIS=0>(x=weight, indices=indices);
+    columns = unsqueeze<AXIS=2>(x=x);
+    projection = bmm(a=selected.y, b=columns.y);
+    merged = squeeze<AXIS=2>(x=projection.y, y=y);
+}
+
+module routed_experts<D, MOE_DIM, EXPERTS, TOP_K>(in extent size[], in x[size, D],
+    in routing: routing_tensors_3<size, TOP_K>, out y[size, D]) {
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    expert_ids = flatten<AXIS=0>(x=routing.indices);
+    extent extent_value_0 = extent_mul(a=size, b=TOP_K);
+    gate_up_projection = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=(2 * MOE_DIM)>(
+        size=extent_value_0.y, x=repeated.y, indices=expert_ids.y);
+    halves = chunk<AXIS=1>(x=gate_up_projection.y);
+    activated = silu(x=halves.left);
+    gated = mul(a=activated.y, b=halves.right);
+    extent extent_value_1 = extent_mul(a=size, b=TOP_K);
+    down_projection = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(
+        size=extent_value_1.y, x=gated.y, indices=expert_ids.y);
+    flat_weights = flatten<AXIS=0>(x=routing.weights);
+    weight_column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down_projection.y, b=weight_column.y);
+    token_choices = unflatten<AXIS=0, FACTOR=size>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=token_choices.y, y=y);
+}

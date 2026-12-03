@@ -1,0 +1,41 @@
+// DeepSeek V2-Lite: compressed latent attention, YaRN, and routed/shared experts.
+
+from deepseek_decoder import deepseek_decoder;
+
+module deepseek_v2_lite<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 102400])
+{
+    static DECODER_PLAN = [
+        {sparse_ffn: 0},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1}
+    ];
+    decoder = deepseek_decoder<
+        D=2048, FFN_DIM=10944, MOE_DIM=1408, QUERY_HEADS=16, LATENT_DIM=512, NOPE_DIM=128,
+        ROPE_DIM=64, VALUE_DIM=128, EXPERTS=64, TOP_K=6, SHARED=2, VOCAB=102400, MAX_T=163840,
+        PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
