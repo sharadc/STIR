@@ -1,0 +1,40 @@
+---
+import models from '../data/public-models.json';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const groups = Object.groupBy(models, (model) => model.developer);
+---
+
+{Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([developer, entries]) => (
+  <section>
+    <h2>{developer}</h2>
+    {Object.entries(Object.groupBy(entries ?? [], (model) => model.family))
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([family, familyModels]) => (
+        <section>
+          <h3>{family}</h3>
+          <table>
+            <thead>
+              <tr><th scope="col">Model</th><th scope="col">Entry point</th><th scope="col">Source</th></tr>
+            </thead>
+            <tbody>
+              {familyModels?.map((model) => (
+                <tr>
+                  <th scope="row">
+                    <a href={`${base}/${model.guide}/`}>{model.name}</a>
+                    {model.scope && <small> · {model.scope}</small>}
+                  </th>
+                  <td><code>{model.entry}</code></td>
+                  <td>
+                    <a href={`https://github.com/sharadc/STIR/blob/main/src/${model.source.split('/').map(encodeURIComponent).join('/')}`}>
+                      {model.source.split('/').at(-1)}
+                    </a>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      ))}
+  </section>
+))}

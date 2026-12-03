@@ -23,6 +23,7 @@ export default defineConfig({
       sidebar: [
         { label: 'Overview', link: '/' },
         { slug: 'getting-started' },
+        { slug: 'models' },
         {
           label: 'Language reference',
           items: [
@@ -38,8 +39,6 @@ export default defineConfig({
           label: 'Examples',
           items: [
             { slug: 'examples/runtime-regions' },
-            { slug: 'examples/llama' },
-            { slug: 'examples/resnet' },
           ],
         },
       ],
