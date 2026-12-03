@@ -1,0 +1,212 @@
+from llm.qwen3_5.ops import fc, unit_norm, partial_rope, rope_tensors_3;
+from llm.qwen3_5.ops import delta_conv_prefill, chunk_delta, gated_norm;
+from llm.qwen3_5.qwen3_5_decoder import qwen3_5_block;
+from multimodal.qwen3_5.qwen35_multimodal import qwen35_embeddings, multimodal_rope;
+from multimodal.qwen3_5.qwen35_media import qwen35_insert_media;
+from torch.binary_ops import add, sub, mul, lt;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import safe_softmax, softmax;
+from torch.selection_ops import where, index_select;
+from torch.vision_primitives import index2d;
+from torch.shape_ops import swap_axis, unflatten, flatten, split, chunk, repeat_interleave;
+from torch.shape_ops import unsqueeze, expand, slice, select;
+from torch.unary_ops import exp, neg, softplus, sigmoid, log;
+
+// The full-attention layers see every valid key in a complete prompt.
+module full_prompt_scores<B, Q, H, KV, HD, KEY_MASKED>(
+    in extent lengths[B], in q[B, H, Q, HD], in k[B, KV, Q, HD], in v[B, KV, Q, HD],
+    out y[B, H, Q, HD]) {
+    const sqrt_scale[];
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=k);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v);
+    scaled_query = mul(a=q, b=sqrt_scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scaled_key = mul(a=columns.y, b=sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_key.y);
+    IF (KEY_MASKED) {
+        const zero[];
+        token_index = arange<N=Q>();
+        length_column = unsqueeze<AXIS=1>(x=lengths);
+        valid_key = lt(a=token_index.y, b=length_column.y);
+        no_head = unsqueeze<AXIS=1>(x=valid_key.y);
+        no_query = unsqueeze<AXIS=2>(x=no_head.y);
+        blocked = log(x=zero);
+        bias = where(condition=no_query.y, a=zero, b=blocked.y);
+        biased = add(a=scores.y, b=bias.y, y=attention_scores);
+    }
+    else {
+        attention_scores = scores.y;
+    }
+    probabilities = safe_softmax<AXIS=3>(x=attention_scores);
+    context = matmul(a=probabilities.y, b=values.y, y=y);
+}
+
+// The inherited block calls the extent port past. For this replacement it
+// carries valid prompt lengths and does not offset positions or start a cache.
+module full_prompt_attention<B, Q, D, QUERY_HEADS, KV_HEADS, HEAD_DIM, ROPE_DIM, KEY_MASKED>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors_3<B, Q, ROPE_DIM>,
+    out y[B, Q, D]) {
+    q_projection = fc<OUTPUT_DIM=QUERY_HEADS * HEAD_DIM * 2>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV_HEADS * HEAD_DIM>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV_HEADS * HEAD_DIM>(x=x);
+    query_gate_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=q_projection.y);
+    query_gate = chunk<AXIS=3>(x=query_gate_heads.y);
+    gate = flatten<AXIS=2>(x=query_gate.right);
+    k_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=v_projection.y);
+    q_norm = unit_norm(x=query_gate.left);
+    k_norm = unit_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_full = partial_rope(x=q.y, rope=rope);
+    k_full = partial_rope(x=k.y, rope=rope);
+    scores = full_prompt_scores<KEY_MASKED=KEY_MASKED>(lengths=past, q=q_full.y, k=k_full.y, v=v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=scores.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_sigmoid = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=gate_sigmoid.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module cold_prompt_convolution<B, Q, C, KERNEL>(in x[B, Q, C], out y[B, Q, C]) {
+    const weight[C, 1, KERNEL];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    filter = delta_conv_prefill<Q=Q>(x=channels.y, weight=weight);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=filter.y, y=y);
+}
+
+module cold_prompt_delta<B, Q, D, KH, VH, KD, VD, KERNEL, CHUNK>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    const A_log[VH];
+    const dt_bias[VH];
+    qkv_projection = fc<OUTPUT_DIM=2 * KH * KD + VH * VD>(x=x);
+    convolution = cold_prompt_convolution<KERNEL=KERNEL>(x=qkv_projection.y);
+    first = split<AXIS=2, FIRST=KH * KD>(x=convolution.y);
+    rest = split<AXIS=2, FIRST=KH * KD>(x=first.second);
+    q_heads = unflatten<AXIS=2, FACTOR=KH>(x=first.first);
+    k_heads = unflatten<AXIS=2, FACTOR=KH>(x=rest.first);
+    v_heads = unflatten<AXIS=2, FACTOR=VH>(x=rest.second);
+    IF (VH > KH) {
+        repeated_q = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=q_heads.y, y=queries);
+        repeated_k = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=k_heads.y, y=keys);
+    }
+    else {
+        queries = q_heads.y;
+        keys = k_heads.y;
+    }
+    z_projection = fc<OUTPUT_DIM=VH * VD>(x=x);
+    b_projection = fc<OUTPUT_DIM=VH>(x=x);
+    a_projection = fc<OUTPUT_DIM=VH>(x=x);
+    beta = sigmoid(x=b_projection.y);
+    A_exp = exp(x=A_log);
+    negative_A = neg(x=A_exp.y);
+    shifted_a = add(a=a_projection.y, b=dt_bias);
+    smooth_a = softplus(x=shifted_a.y);
+    g = mul(a=negative_A.y, b=smooth_a.y);
+    // The cold chunk provider uses only this input's shape to allocate zero
+    // recurrent memory for the intra-prompt scan.
+    first_value = select<AXIS=1, INDEX=0>(x=v_heads.y);
+    initial_column = unsqueeze<AXIS=2>(x=first_value.y);
+    extent_carrier = expand<AXIS=2, SIZE=KD>(x=initial_column.y);
+    core = chunk_delta<CACHED=0, CHUNK=CHUNK>(
+        query=queries, key=keys, value=v_heads.y, g=g.y, beta=beta.y, previous=extent_carrier.y);
+    core_rows = flatten<AXIS=0>(x=core.y);
+    core_flat = flatten<AXIS=0>(x=core_rows.y);
+    z_heads = unflatten<AXIS=2, FACTOR=VH>(x=z_projection.y);
+    z_rows = flatten<AXIS=0>(x=z_heads.y);
+    z_flat = flatten<AXIS=0>(x=z_rows.y);
+    norm = gated_norm(x=core_flat.y, gate=z_flat.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=norm.y);
+    tokens = unflatten<AXIS=1, FACTOR=Q>(x=batches.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+// Use the configured prefix of the ordered choice IDs. Each row normalizes
+// over its own candidate count; the other probability slots are zero.
+module candidate_readout<B, Q, D, VOCAB, K>(
+    in extent lengths[B], in extent candidate_counts[B], in x[B, Q, D],
+    out last_index[B], out candidate_logits[B, K], out probabilities[B, K]) {
+    const choice_ids[256];
+    const zero[];
+    last = sub(a=lengths, b=1, y=last_index);
+    rows = arange<N=B>();
+    selected = index2d(x=x, rows=rows.y, columns=last.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=selected.y);
+    choices = slice<AXIS=0, START=0, STOP=K, STEP=1>(x=choice_ids);
+    logits = index_select<AXIS=1>(x=output_projection.y, indices=choices.y, y=candidate_logits);
+    candidate_position = arange<N=K>();
+    counts = unsqueeze<AXIS=1>(x=candidate_counts);
+    retained = lt(a=candidate_position.y, b=counts.y);
+    blocked = log(x=zero);
+    masked = where(condition=retained.y, a=logits.y, b=blocked.y);
+    scores = softmax<AXIS=1>(x=masked.y, y=probabilities);
+}
+
+module singvl_decision_decoder<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, VOCAB, MAX_T, MROPE_H, MROPE_W, K, KEY_MASKED, static PLAN>(
+    in extent lengths[B], in extent candidate_counts[B], in x[B, Q, D],
+    in positions[3, B, Q], out last_index[B], out candidate_logits[B, K], out probabilities[B, K]) {
+    tables = multimodal_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=positions);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = qwen3_5_block<
+            FFN_DIM=FFN, QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD, ROPE_DIM=ROPE_DIM,
+            KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T,
+            DECODE=0, CACHED=0, ATTENTION=CFG.attention>(
+            past=lengths, rope=tables.rope, x=(i == 0 ? x : layers[i - 1].block.y));
+        IF (CFG.attention) {
+            replace block.mixer with full_prompt_attention<
+                QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD, ROPE_DIM=ROPE_DIM, KEY_MASKED=KEY_MASKED>;
+        }
+        else {
+            replace block.linear_attention with cold_prompt_delta<
+                KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK>;
+        }
+    }
+    final_norm = unit_norm(x=layers[len(PLAN) - 1].block.y);
+    decisions = candidate_readout<VOCAB=VOCAB, K=K>(
+        lengths=lengths, candidate_counts=candidate_counts, x=final_norm.y, last_index=last_index,
+        candidate_logits=candidate_logits, probabilities=probabilities);
+}
+
+module singvl_text<B, Q, K, KEY_MASKED, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, VOCAB, MAX_T, MROPE_H, MROPE_W, static PLAN>(
+    in extent lengths[B], in extent candidate_counts[B], in ids[B, Q],
+    out last_index[B], out candidate_logits[B, K], out probabilities[B, K]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    prompt_indices = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=prompt_indices.y);
+    batch = expand<AXIS=0, SIZE=B>(x=row.y);
+    plane = unsqueeze<AXIS=0>(x=batch.y);
+    coordinates = expand<AXIS=0, SIZE=3>(x=plane.y);
+    decoder = singvl_decision_decoder<
+        FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL,
+        CHUNK=CHUNK, VOCAB=VOCAB, MAX_T=MAX_T, MROPE_H=MROPE_H, MROPE_W=MROPE_W,
+        K=K, KEY_MASKED=KEY_MASKED, PLAN=PLAN>(
+        lengths=lengths, candidate_counts=candidate_counts, x=embedded.y, positions=coordinates.y,
+        last_index=last_index, candidate_logits=candidate_logits, probabilities=probabilities);
+}
+
+module singvl_image<Q, N, K, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK, VOCAB,
+    MAX_T, MROPE_H, MROPE_W, VC, VTP, PATCH, VDIM, VFFN, VHEADS, VLAYERS, TABLE, MERGE, static PLAN>(
+    in extent lengths[1], in extent candidate_counts[1],
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VC * VTP * PATCH * PATCH], in vision_positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4], in ids[1, Q], in positions[3, 1, Q],
+    out last_index[1], out candidate_logits[1, K], out probabilities[1, K]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    image = qwen35_insert_media<
+        VC=VC, VTP=VTP, PATCH=PATCH, VDIM=VDIM, VFFN=VFFN, VHEADS=VHEADS, VLAYERS=VLAYERS,
+        TABLE=TABLE, MERGE=MERGE>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, x=embedded.y);
+    decoder = singvl_decision_decoder<
+        FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL,
+        CHUNK=CHUNK, VOCAB=VOCAB, MAX_T=MAX_T, MROPE_H=MROPE_H, MROPE_W=MROPE_W,
+        K=K, KEY_MASKED=0, PLAN=PLAN>(
+        lengths=lengths, candidate_counts=candidate_counts, x=image.y, positions=positions,
+        last_index=last_index, candidate_logits=candidate_logits, probabilities=probabilities);
+}

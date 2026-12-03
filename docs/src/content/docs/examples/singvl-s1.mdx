@@ -1,0 +1,42 @@
+---
+title: SingVL S1 27B
+description: Score answer candidates from complete text and image prompts.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/singvl/SingVL_S1_27B.stir?raw';
+
+SingVL S1 reads a complete prompt before scoring candidate answers. Its
+64 text layers repeat three causal Gated DeltaNet layers and one
+bidirectional full-attention layer. Full attention sees every valid key.
+The DeltaNet starts with fresh memory at each invocation.
+[Checkpoint](https://huggingface.co/inclusionAI/SingVL_S1_27B)
+
+## Score a text batch
+
+Use `singvl_s1_27b_text` with token IDs of shape `[B, Q]`. Set
+`KEY_MASKED=1` for right-padded rows and pass their real token counts in
+`lengths[B]`. Set `KEY_MASKED=0` when every row has length `Q`.
+
+For a two-row batch with `Q=7` and `K=4`, pass `lengths=[3, 7]` and
+`candidate_counts=[2, 4]`. The entry reads hidden states at positions 2
+and 6. It projects each through the untied vocabulary head and returns
+FP32 logits for the first four of the checkpoint's 256 ordered choice IDs.
+The first row's probabilities cover two choices, with zeros in its
+last two columns. The second row's probabilities cover all four.
+
+## Score an image prompt
+
+Use `singvl_s1_27b_image` for one unpadded image-and-text prompt and pass
+`lengths=[Q]`. Supply packed patches, interpolation inputs, and the
+processor's three-plane token positions. Two images with patch grids
+`1×2×4` and `1×4×4` use span boundaries `[0, 8, 24]`. The vision tower
+inserts its merged features at the corresponding placeholder tokens.
+
+Both entries return the last valid index, candidate logits, and
+probabilities. They take the complete prompt on each call. The synthetic
+BF16 review covers padded and unpadded text, a one-token prompt, a
+65-token prompt that crosses a DeltaNet chunk, and a two-image prompt.
+[Publisher inference source](https://huggingface.co/inclusionAI/SingVL_S1_27B/blob/d8282123fdb9a345767477a676bd1e53faded594/inference/model.py)
+
+<Code code={model} lang="stir" title="SingVL_S1_27B.stir" />
