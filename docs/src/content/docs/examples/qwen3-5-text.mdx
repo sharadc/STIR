@@ -1,0 +1,28 @@
+---
+title: Qwen3.5 hybrid text decoders
+description: Follow gated DeltaNet layers, full attention and cache updates in Qwen3.5 text models.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/qwen3_5/Qwen3.5-2B-no-robots-sft.stir?raw';
+
+The Qwen3.5 text decoder alternates three gated DeltaNet blocks with one
+full-attention block. Each entry declares the sequence of mixers in
+`DECODER_PLAN`. The model returns a vocabulary logit row for each input
+token.
+
+<Code code={source} lang="stir" title="Qwen3.5-2B-no-robots-sft.stir" />
+
+## Cache and execution phases
+
+DeltaNet stores a convolution window and a recurrent state. Attention
+stores keys and values. The `past[B]` extent gives each sequence's
+cached length. The blocks publish their next cache values through
+`next()`.
+
+A single token with an existing cache uses the recurrent DeltaNet
+update. A prompt or a cached multi-token chunk uses the chunked path.
+The cache also carries across a prefill longer than the 64-token chunk
+size.
+
+Find each wrapper and model entry in the [public model catalog](../../models/).

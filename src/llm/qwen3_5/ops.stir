@@ -1,0 +1,810 @@
+from torch.nn_ops import linear, rms_norm, conv1d, softmax;
+from torch.binary_ops import add, sub, mul, div, gt;
+from torch.unary_ops import silu, sigmoid, exp, neg, softplus, rsqrt, cos, sin;
+from torch.reduction_ops import sum, cumsum;
+from torch.creation_ops import full_like, arange;
+from torch.selection_ops import where;
+from torch.linalg_ops import matmul, solve_triangular;
+from torch.shape_ops import swap_axis, unflatten, flatten, split, chunk, cat;
+from torch.shape_ops import slice, pad, unsqueeze, select, select_scatter, repeat_interleave;
+from torch.shape_ops import expand, slice_scatter;
+from llm.llama.ops import apply_rope, qk_scores, causal_mask;
+from llm.lfm2.ops import conv_prefill, conv_decode;
+from llm.deepseek.ops import routed_experts;
+from torch.selection_ops import topk;
+from torch.binary_ops import add as extent_add, mul as extent_mul;
+
+bundle rope_tensors<B, Q, D> {
+    cosine[B, Q, D];
+    sine[B, Q, D];
+}
+
+bundle rope_tensors_2<B, size, D> {
+    cosine[B, size, D];
+    sine[B, size, D];
+}
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+bundle routing_tensors_2<size, TOP_K> {
+    weights[size, TOP_K];
+    indices[size, TOP_K];
+}
+
+bundle rope_tensors_3<B, Q, ROPE_DIM> {
+    cosine[B, Q, ROPE_DIM];
+    sine[B, Q, ROPE_DIM];
+}
+
+bundle rope_tensors_4<B, size, ROPE_DIM> {
+    cosine[B, size, ROPE_DIM];
+    sine[B, size, ROPE_DIM];
+}
+
+bundle cache_tensors<B, KV_HEADS, T, MAX_T, HEAD_DIM> {
+    keys[B, KV_HEADS, (T:MAX_T), HEAD_DIM];
+    values[B, KV_HEADS, (T:MAX_T), HEAD_DIM];
+}
+
+
+module qwen_rope_tables<B, Q, D, H_SECTION, W_SECTION>(in extent past[B], in inv_freq[exact_div(D,
+    2)], out rope: rope_tensors<B, Q, D>) {
+    const attention_factor[];
+    indices = arange<N=Q>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=past_column.y, b=token_row.y);
+    column = unsqueeze<AXIS=2>(x=positions.y);
+    plane = unsqueeze<AXIS=0>(x=column.y);
+    coordinates = expand<AXIS=0, SIZE=3>(x=plane.y);
+    angles = mul(a=coordinates.y, b=inv_freq);
+    cosines = cos(x=angles.y);
+    sines = sin(x=angles.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor);
+    scaled_sine = mul(a=sines.y, b=attention_factor);
+    cosine_planes = mrope_recomposition<H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        x=scaled_cosine.y, y=rope.cosine);
+    sine_planes = mrope_recomposition<H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        x=scaled_sine.y, y=rope.sine);
+}
+
+module mrope_recomposition<B, Q, F, H_SECTION, W_SECTION>(in x[3, B, Q, F], out y[B, Q, 2 * F]) {
+    time = select<AXIS=0, INDEX=0>(x=x);
+    height = select<AXIS=0, INDEX=1>(x=x);
+    height_slice = slice<
+        AXIS=2, START=minimum(1, F),
+        STOP=(H_SECTION > 0 ? minimum(3 * H_SECTION, F) : minimum(1, F)), STEP=3>(
+        x=height.y);
+    with_height = slice_scatter<
+        AXIS=2, START=minimum(1, F),
+        STOP=(H_SECTION > 0 ? minimum(3 * H_SECTION, F) : minimum(1, F)), STEP=3>(
+        x=time.y, src=height_slice.y);
+    height_planes = select_scatter<AXIS=0, INDEX=0>(x=x, src=with_height.y);
+    updated_time = select<AXIS=0, INDEX=0>(x=height_planes.y);
+    width = select<AXIS=0, INDEX=2>(x=height_planes.y);
+    width_slice = slice<
+        AXIS=2, START=minimum(2, F),
+        STOP=(W_SECTION > 0 ? minimum(3 * W_SECTION, F) : minimum(2, F)), STEP=3>(
+        x=width.y);
+    with_width = slice_scatter<
+        AXIS=2, START=minimum(2, F),
+        STOP=(W_SECTION > 0 ? minimum(3 * W_SECTION, F) : minimum(2, F)), STEP=3>(
+        x=updated_time.y, src=width_slice.y);
+    width_planes = select_scatter<AXIS=0, INDEX=0>(x=height_planes.y, src=with_width.y);
+    result = select<AXIS=0, INDEX=0>(x=width_planes.y);
+    joined = cat<AXIS=2>(a=result.y, b=result.y, y=y);
+}
+
+module fc<N, INPUT_DIM, OUTPUT_DIM>(in x[N, INPUT_DIM], out y[N, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module fc<B, Q, INPUT_DIM, OUTPUT_DIM>(in x[B, Q, INPUT_DIM], out y[B, Q, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module unit_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    const one[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=offset_weight.y, y=y);
+}
+
+module unit_norm<B, Q, H, D>(in x[B, Q, H, D], out y[B, Q, H, D]) {
+    const weight[D];
+    const epsilon[];
+    const one[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=offset_weight.y, y=y);
+}
+
+module gated_norm<N, D>(in x[N, D], in gate[N, D], out y[N, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon);
+    activated = silu(x=gate);
+    gated = mul(a=normalized.y, b=activated.y, y=y);
+}
+
+module ffn<B, Q, D, FFN_DIM>(in x[B, Q, D], out y[B, Q, D]) {
+    gate = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    down = fc<OUTPUT_DIM=D>(x=product.y, y=y);
+}
+
+module ffn<N, D, FFN_DIM>(in x[N, D], out y[N, D]) {
+    gate = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    down = fc<OUTPUT_DIM=D>(x=product.y, y=y);
+}
+
+module softmax_router<N, D, EXPERTS, TOP_K>(in x[N, D], out logits[N, EXPERTS],
+    out routing: routing_tensors<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    projection = linear(x=x, weight=weight, y=logits);
+    probabilities = softmax<AXIS=1>(x=projection.y);
+    chosen = topk<AXIS=1, K=TOP_K, SORTED=1>(x=probabilities.y, indices=routing.indices);
+    denominator = sum<AXIS=1, KEEPDIM=1>(x=chosen.values);
+    normalized = div(a=chosen.values, b=denominator.y, y=routing.weights);
+}
+
+module qwen3_5_moe<B, Q, D, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    shared = ffn<FFN_DIM=SHARED_DIM>(x=rows.y);
+    router = softmax_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y);
+    experts = routed_experts<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    shared_gate = fc<OUTPUT_DIM=1>(x=rows.y);
+    shared_probability = sigmoid(x=shared_gate.y);
+    gated_shared = mul(a=shared_probability.y, b=shared.y);
+    combined = add(a=experts.y, b=gated_shared.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=combined.y, y=y);
+}
+
+module delta_conv_prefill<B, C, M, Q, KERNEL>(in x[B, C, M], in weight[C, 1, KERNEL],
+    out y[B, C, Q]) {
+    filter = conv_prefill<Q=M>(x=x, weight=weight);
+    activated = silu(x=filter.y);
+    current = slice<AXIS=2, START=M - Q, STOP=M, STEP=1>(x=activated.y, y=y);
+}
+
+module delta_conv_decode<B, C, KERNEL>(in x[B, C, KERNEL + 1], in weight[C, 1, KERNEL],
+    out y[B, C, 1]) {
+    filter = conv_decode(x=x, weight=weight);
+    activated = silu(x=filter.y, y=y);
+}
+
+module delta_convolution<B, Q, C, KERNEL, DECODE, CACHED>(in x[B, Q, C], out y[B, Q, C]) {
+    const weight[C, 1, KERNEL];
+    state conv_cache[B, C, KERNEL];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    IF (CACHED > 0) {
+        joined = cat<AXIS=2>(a=conv_cache, b=channels.y, y=window);
+        save = slice<AXIS=2, START=Q, STOP=KERNEL + Q, STEP=1>(x=window, y=next(conv_cache));
+    }
+    else {
+        IF (Q < KERNEL) {
+            const zero[];
+            padded = pad<AXIS=2, LEFT=KERNEL - Q, RIGHT=0>(x=channels.y, value=zero, y=window);
+            next(conv_cache) = padded.y;
+        }
+        else {
+            window = channels.y;
+            save = slice<AXIS=2, START=Q - KERNEL, STOP=Q, STEP=1>(x=window, y=next(conv_cache));
+        }
+    }
+    filter = delta_conv_prefill<Q=Q>(x=window, weight=weight);
+    IF (Q == 1) {
+        IF (CACHED > 0) {
+            replace filter with delta_conv_decode;
+        }
+    }
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=filter.y, y=y);
+}
+
+module l2_norm<B, H, Q, D>(in x[B, H, Q, D], out y[B, H, Q, D]) {
+    const epsilon[];
+    squared = mul(a=x, b=x);
+    magnitude = sum<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=magnitude.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module chunk_delta<B, Q, H, KD, VD, CACHED, CHUNK>(in query[B, Q, H, KD], in key[B, Q, H, KD],
+    in value[B, Q, H, VD], in g[B, Q, H], in beta[B, Q, H], in previous[B, H, KD, VD], out y[B, Q,
+    H, VD], out new_state[B, H, KD, VD]) {
+    const zero[];
+    const minimum[];
+    const scale[];
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value);
+    betas = swap_axis<AXIS0=1, AXIS1=2>(x=beta);
+    decays = swap_axis<AXIS0=1, AXIS1=2>(x=g);
+    q_norm = l2_norm(x=queries.y);
+    k_norm = l2_norm(x=keys.y);
+    scaled_q = mul(a=q_norm.y, b=scale);
+    q_padded = pad<AXIS=2, LEFT=0, RIGHT=((CHUNK -(Q % CHUNK)) % CHUNK)>(x=scaled_q.y, value=zero);
+    k_padded = pad<AXIS=2, LEFT=0, RIGHT=((CHUNK -(Q % CHUNK)) % CHUNK)>(x=k_norm.y, value=zero);
+    v_padded = pad<AXIS=2, LEFT=0, RIGHT=((CHUNK -(Q % CHUNK)) % CHUNK)>(x=values.y, value=zero);
+    b_padded = pad<AXIS=2, LEFT=0, RIGHT=((CHUNK -(Q % CHUNK)) % CHUNK)>(x=betas.y, value=zero);
+    g_padded = pad<AXIS=2, LEFT=0, RIGHT=((CHUNK -(Q % CHUNK)) % CHUNK)>(x=decays.y, value=zero);
+    expanded_beta = unsqueeze<AXIS=3>(x=b_padded.y);
+    v_beta = mul(a=v_padded.y, b=expanded_beta.y);
+    k_beta = mul(a=k_padded.y, b=expanded_beta.y);
+    q_chunks = unflatten<AXIS=2, FACTOR=floor_div(((Q + CHUNK) - 1), CHUNK)>(x=q_padded.y);
+    k_chunks = unflatten<AXIS=2, FACTOR=floor_div(((Q + CHUNK) - 1), CHUNK)>(x=k_padded.y);
+    kb_chunks = unflatten<AXIS=2, FACTOR=floor_div(((Q + CHUNK) - 1), CHUNK)>(x=k_beta.y);
+    vb_chunks = unflatten<AXIS=2, FACTOR=floor_div(((Q + CHUNK) - 1), CHUNK)>(x=v_beta.y);
+    g_chunks = unflatten<AXIS=2, FACTOR=floor_div(((Q + CHUNK) - 1), CHUNK)>(x=g_padded.y);
+    cumulative = cumsum<AXIS=3>(x=g_chunks.y);
+    decay_rows = unsqueeze<AXIS=4>(x=cumulative.y);
+    decay_columns = unsqueeze<AXIS=3>(x=cumulative.y);
+    differences = sub(a=decay_rows.y, b=decay_columns.y);
+    positions = arange<N=CHUNK>();
+    mask_rows = unsqueeze<AXIS=1>(x=positions.y);
+    upper_mask = gt(a=positions.y, b=mask_rows.y);
+    masked_decay = where(condition=upper_mask.y, a=minimum, b=differences.y);
+    pairwise = exp(x=masked_decay.y);
+    k_transposed = swap_axis<AXIS0=3, AXIS1=4>(x=k_chunks.y);
+    system_product = matmul(a=kb_chunks.y, b=k_transposed.y);
+    system = mul(a=system_product.y, b=pairwise.y);
+    attention_product = matmul(a=q_chunks.y, b=k_transposed.y);
+    attention = mul(a=attention_product.y, b=pairwise.y);
+    cumulative_exp = exp(x=cumulative.y);
+    cumulative_expanded = unsqueeze<AXIS=4>(x=cumulative_exp.y);
+    decayed_k = mul(a=kb_chunks.y, b=cumulative_expanded.y);
+    new_values = solve_triangular<UPPER=0, UNITRIANGULAR=1>(a=system.y, b=vb_chunks.y);
+    k_cumulative = solve_triangular<UPPER=0, UNITRIANGULAR=1>(a=system.y, b=decayed_k.y);
+    IF ((CACHED > 0)) {
+        initial = previous;
+    }
+    else {
+        empty = full_like(x=previous, value=zero, y=initial);
+    }
+    blank = full_like(x=new_values.y, value=zero);
+    decayed_q = mul(a=q_chunks.y, b=cumulative_expanded.y);
+    last_decay = slice<AXIS=3, START=(CHUNK - 1), STOP=CHUNK, STEP=1>(x=cumulative.y);
+    remaining_decay = sub(a=last_decay.y, b=cumulative.y);
+    remaining_exp = exp(x=remaining_decay.y);
+    remaining_expanded = unsqueeze<AXIS=4>(x=remaining_exp.y);
+    decayed_keys = mul(a=k_chunks.y, b=remaining_expanded.y);
+    final_decay = select<AXIS=3, INDEX=(CHUNK - 1)>(x=cumulative.y);
+    final_exp = exp(x=final_decay.y);
+    final_expanded = unsqueeze<AXIS=3>(x=final_exp.y);
+    chunk_decay = unsqueeze<AXIS=4>(x=final_expanded.y);
+    for chunks[i in 0:floor_div(((Q + CHUNK) - 1), CHUNK); carry memory=initial, output=blank.y] {
+        step = delta_chunk<C=CHUNK>(
+            state=memory, query=chunk_q.y, key=chunk_k.y, attention=chunk_attention.y,
+            values=chunk_values.y, k_cumulative=chunk_k_cum.y, decay=chunk_d.y);
+        chunk_q = select<AXIS=2, INDEX=i>(x=decayed_q.y);
+        chunk_k = select<AXIS=2, INDEX=i>(x=decayed_keys.y);
+        chunk_attention = select<AXIS=2, INDEX=i>(x=attention.y);
+        chunk_values = select<AXIS=2, INDEX=i>(x=new_values.y);
+        chunk_k_cum = select<AXIS=2, INDEX=i>(x=k_cumulative.y);
+        chunk_d = select<AXIS=2, INDEX=i>(x=chunk_decay.y);
+        write = select_scatter<AXIS=2, INDEX=i>(x=output, src=step.y);
+        next(memory) = step.new_state;
+        next(output) = write.y;
+    }
+    new_state = memory;
+    merged = flatten<AXIS=2>(x=output);
+    trimmed = slice<AXIS=2, START=0, STOP=Q, STEP=1>(x=merged.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=trimmed.y, y=y);
+}
+
+module delta_chunk<B, H, C, KD, VD>(
+    in state[B, H, KD, VD], in query[B, H, C, KD], in key[B, H, C, KD],
+    in attention[B, H, C, C], in values[B, H, C, VD], in k_cumulative[B, H, C, KD],
+    in decay[B, H, 1, 1], out y[B, H, C, VD], out new_state[B, H, KD, VD]) {
+    memory = matmul(a=k_cumulative, b=state);
+    correction = sub(a=values, b=memory.y);
+    inter_chunk = matmul(a=query, b=state);
+    intra_chunk = matmul(a=attention, b=correction.y);
+    output = add(a=inter_chunk.y, b=intra_chunk.y, y=y);
+    decayed = mul(a=state, b=decay);
+    key_transposed = swap_axis<AXIS0=2, AXIS1=3>(x=key);
+    update = matmul(a=key_transposed.y, b=correction.y);
+    state_update = add(a=decayed.y, b=update.y, y=new_state);
+}
+
+module recurrent_delta<B, Q, H, KD, VD>(
+    in query[B, Q, H, KD], in key[B, Q, H, KD], in value[B, Q, H, VD],
+    in g[B, Q, H], in beta[B, Q, H], in previous[B, H, KD, VD],
+    out y[B, 1, H, VD], out new_state[B, H, KD, VD]) {
+    const divisor[];
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value);
+    betas = swap_axis<AXIS0=1, AXIS1=2>(x=beta);
+    decays = swap_axis<AXIS0=1, AXIS1=2>(x=g);
+    q_norm = l2_norm(x=queries.y);
+    k_norm = l2_norm(x=keys.y);
+    scaled_q = div(a=q_norm.y, b=divisor);
+    q = select<AXIS=2, INDEX=0>(x=scaled_q.y);
+    k = select<AXIS=2, INDEX=0>(x=k_norm.y);
+    v = select<AXIS=2, INDEX=0>(x=values.y);
+    b = select<AXIS=2, INDEX=0>(x=betas.y);
+    decay = select<AXIS=2, INDEX=0>(x=decays.y);
+    decay_exp = exp(x=decay.y);
+    decay_row = unsqueeze<AXIS=2>(x=decay_exp.y);
+    decay_matrix = unsqueeze<AXIS=3>(x=decay_row.y);
+    decayed = mul(a=previous, b=decay_matrix.y);
+    key_column = unsqueeze<AXIS=3>(x=k.y);
+    memory_product = mul(a=decayed.y, b=key_column.y);
+    memory = sum<AXIS=2, KEEPDIM=0>(x=memory_product.y);
+    error = sub(a=v.y, b=memory.y);
+    learning_rate = unsqueeze<AXIS=2>(x=b.y);
+    delta = mul(a=error.y, b=learning_rate.y);
+    delta_row = unsqueeze<AXIS=2>(x=delta.y);
+    update = mul(a=key_column.y, b=delta_row.y);
+    updated = add(a=decayed.y, b=update.y, y=new_state);
+    query_column = unsqueeze<AXIS=3>(x=q.y);
+    read_product = mul(a=updated.y, b=query_column.y);
+    read = sum<AXIS=2, KEEPDIM=0>(x=read_product.y);
+    token = unsqueeze<AXIS=1>(x=read.y, y=y);
+}
+
+module gated_delta<B, Q, D, KH, VH, KD, VD, KERNEL, DECODE, CACHED, CHUNK>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    const A_log[VH];
+    const dt_bias[VH];
+    state recurrent_cache[B, VH, KD, VD];
+    qkv_projection = fc<OUTPUT_DIM=2 * KH * KD + VH * VD>(x=x);
+    convolution = delta_convolution<KERNEL=KERNEL, DECODE=DECODE, CACHED=CACHED>(
+        x=qkv_projection.y);
+    first = split<AXIS=2, FIRST=KH * KD>(x=convolution.y);
+    rest = split<AXIS=2, FIRST=KH * KD>(x=first.second);
+    q_heads = unflatten<AXIS=2, FACTOR=KH>(x=first.first);
+    k_heads = unflatten<AXIS=2, FACTOR=KH>(x=rest.first);
+    v_heads = unflatten<AXIS=2, FACTOR=VH>(x=rest.second);
+    IF (VH > KH) {
+        repeated_q = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=q_heads.y, y=queries);
+        repeated_k = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=k_heads.y, y=keys);
+    }
+    else {
+        queries = q_heads.y;
+        keys = k_heads.y;
+    }
+    z_projection = fc<OUTPUT_DIM=VH * VD>(x=x);
+    b_projection = fc<OUTPUT_DIM=VH>(x=x);
+    a_projection = fc<OUTPUT_DIM=VH>(x=x);
+    beta = sigmoid(x=b_projection.y);
+    A_exp = exp(x=A_log);
+    negative_A = neg(x=A_exp.y);
+    shifted_a = add(a=a_projection.y, b=dt_bias);
+    smooth_a = softplus(x=shifted_a.y);
+    g = mul(a=negative_A.y, b=smooth_a.y);
+    core = chunk_delta<CACHED=CACHED, CHUNK=CHUNK>(
+        query=queries, key=keys, value=v_heads.y, g=g.y, beta=beta.y, previous=recurrent_cache,
+        new_state=next(recurrent_cache));
+    IF (Q == 1) {
+        IF (CACHED > 0) {
+            replace core with recurrent_delta;
+        }
+    }
+    core_rows = flatten<AXIS=0>(x=core.y);
+    core_flat = flatten<AXIS=0>(x=core_rows.y);
+    z_heads = unflatten<AXIS=2, FACTOR=VH>(x=z_projection.y);
+    z_rows = flatten<AXIS=0>(x=z_heads.y);
+    z_flat = flatten<AXIS=0>(x=z_rows.y);
+    norm = gated_norm(x=core_flat.y, gate=z_flat.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=norm.y);
+    tokens = unflatten<AXIS=1, FACTOR=Q>(x=batches.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module partial_rope<B, H, Q, D, ROPE_DIM>(in x[B, H, Q, D], in rope: rope_tensors_3<B, Q,
+    ROPE_DIM>, out y[B, H, Q, D]) {
+    parts = split<AXIS=3, FIRST=ROPE_DIM>(x=x);
+    rotated = apply_rope(x=parts.first, rope=rope);
+    joined = cat<AXIS=3>(a=rotated.y, b=parts.second, y=y);
+}
+
+module attention<B, Q, D, QUERY_HEADS, KV_HEADS, HEAD_DIM, ROPE_DIM, MAX_T>(in extent past[B],
+    in x[B, Q, D], in rope: rope_tensors_3<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, KV_HEADS, jagged(past), MAX_T, HEAD_DIM>;
+
+    q_projection = fc<OUTPUT_DIM=QUERY_HEADS * HEAD_DIM * 2>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV_HEADS * HEAD_DIM>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV_HEADS * HEAD_DIM>(x=x);
+    query_gate_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=q_projection.y);
+    query_gate = chunk<AXIS=3>(x=query_gate_heads.y);
+    gate = flatten<AXIS=2>(x=query_gate.right);
+    k_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=v_projection.y);
+    q_norm = unit_norm(x=query_gate.left);
+    k_norm = unit_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_full = partial_rope(x=q.y, rope=rope);
+    k_full = partial_rope(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_full.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(
+        x=next(cache.values));
+    scores = qk_scores(total=total.y, q=q_full.y, k=keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_sigmoid = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=gate_sigmoid.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module qwen_rope_tables<B, D, H_SECTION, W_SECTION>(
+    in extent size[],
+    in extent past[B],
+    in inv_freq[exact_div(D, 2)],
+    out rope: rope_tensors_2<B, size, D>
+) {
+    const attention_factor[];
+    indices = arange<N=size>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=past_column.y, b=token_row.y);
+    column = unsqueeze<AXIS=2>(x=positions.y);
+    plane = unsqueeze<AXIS=0>(x=column.y);
+    coordinates = expand<AXIS=0, SIZE=3>(x=plane.y);
+    angles = mul(a=coordinates.y, b=inv_freq);
+    cosines = cos(x=angles.y);
+    sines = sin(x=angles.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor);
+    scaled_sine = mul(a=sines.y, b=attention_factor);
+    cosine_planes = mrope_recomposition<H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        size=size, x=scaled_cosine.y, y=rope.cosine);
+    sine_planes = mrope_recomposition<H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        size=size, x=scaled_sine.y, y=rope.sine);
+}
+
+module mrope_recomposition<B, F, H_SECTION, W_SECTION>(in extent size[], in x[3, B, size, F],
+    out y[B, size, (2 * F)]) {
+    time = select<AXIS=0, INDEX=0>(x=x);
+    height = select<AXIS=0, INDEX=1>(x=x);
+    height_slice = slice<
+        AXIS=2, START=minimum(1, F),
+        STOP=((H_SECTION > 0) ? minimum((3 * H_SECTION), F) : minimum(1, F)), STEP=3>(
+        x=height.y);
+    with_height = slice_scatter<
+        AXIS=2, START=minimum(1, F),
+        STOP=((H_SECTION > 0) ? minimum((3 * H_SECTION), F) : minimum(1, F)), STEP=3>(
+        x=time.y, src=height_slice.y);
+    height_planes = select_scatter<AXIS=0, INDEX=0>(x=x, src=with_height.y);
+    updated_time = select<AXIS=0, INDEX=0>(x=height_planes.y);
+    width = select<AXIS=0, INDEX=2>(x=height_planes.y);
+    width_slice = slice<
+        AXIS=2, START=minimum(2, F),
+        STOP=((W_SECTION > 0) ? minimum((3 * W_SECTION), F) : minimum(2, F)), STEP=3>(
+        x=width.y);
+    with_width = slice_scatter<
+        AXIS=2, START=minimum(2, F),
+        STOP=((W_SECTION > 0) ? minimum((3 * W_SECTION), F) : minimum(2, F)), STEP=3>(
+        x=updated_time.y, src=width_slice.y);
+    width_planes = select_scatter<AXIS=0, INDEX=0>(x=height_planes.y, src=with_width.y);
+    result = select<AXIS=0, INDEX=0>(x=width_planes.y);
+    joined = cat<AXIS=2>(a=result.y, b=result.y, y=y);
+}
+
+module fc<INPUT_DIM, OUTPUT_DIM>(in extent size[], in x[size, INPUT_DIM], out y[size, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module fc<B, INPUT_DIM, OUTPUT_DIM>(in extent size[], in x[B, size, INPUT_DIM], out y[B, size,
+    OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module unit_norm<B, H, D>(in extent size[], in x[B, size, H, D], out y[B, size, H, D]) {
+    const weight[D];
+    const epsilon[];
+    const one[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=offset_weight.y, y=y);
+}
+
+module gated_norm<D>(in extent size[], in x[size, D], in gate[size, D], out y[size, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon);
+    activated = silu(x=gate);
+    gated = mul(a=normalized.y, b=activated.y, y=y);
+}
+
+module ffn<D, FFN_DIM>(in extent size[], in x[size, D], out y[size, D]) {
+    gate = fc<OUTPUT_DIM=FFN_DIM>(size=size, x=x);
+    up = fc<OUTPUT_DIM=FFN_DIM>(size=size, x=x);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    down = fc<OUTPUT_DIM=D>(size=size, x=product.y, y=y);
+}
+
+module softmax_router<D, EXPERTS, TOP_K>(
+    in extent size[],
+    in x[size, D],
+    out logits[size, EXPERTS],
+    out routing: routing_tensors_2<size, TOP_K>
+) {
+    const weight[EXPERTS, D];
+    projection = linear(x=x, weight=weight, y=logits);
+    probabilities = softmax<AXIS=1>(x=projection.y);
+    chosen = topk<AXIS=1, K=TOP_K, SORTED=1>(x=probabilities.y, indices=routing.indices);
+    denominator = sum<AXIS=1, KEEPDIM=1>(x=chosen.values);
+    normalized = div(a=chosen.values, b=denominator.y, y=routing.weights);
+}
+
+module qwen3_5_moe<B, D, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K>(in extent size[], in x[B, size, D],
+    out y[B, size, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    extent extent_value_0 = extent_mul(a=B, b=size);
+    shared = ffn<FFN_DIM=SHARED_DIM>(size=extent_value_0.y, x=rows.y);
+    extent extent_value_1 = extent_mul(a=B, b=size);
+    router = softmax_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(size=extent_value_1.y, x=rows.y);
+    extent extent_value_2 = extent_mul(a=B, b=size);
+    experts = routed_experts<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        size=extent_value_2.y, x=rows.y, routing=router.routing);
+    extent extent_value_3 = extent_mul(a=B, b=size);
+    shared_gate = fc<OUTPUT_DIM=1>(size=extent_value_3.y, x=rows.y);
+    shared_probability = sigmoid(x=shared_gate.y);
+    gated_shared = mul(a=shared_probability.y, b=shared.y);
+    combined = add(a=experts.y, b=gated_shared.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=combined.y, y=y);
+}
+
+module delta_conv_prefill<B, C, KERNEL>(in extent size[], in extent size1[], in x[B, C, size],
+    in weight[C, 1, KERNEL], out y[B, C, size1]) {
+    filter = conv_prefill(size=size, size1=size, x=x, weight=weight);
+    activated = silu(x=filter.y);
+    current = slice<AXIS=2, START=(size - size1), STOP=size, STEP=1>(x=activated.y, y=y);
+}
+
+module delta_convolution<B, C, KERNEL, DECODE>(in extent size[], in extent size1[], in x[B, size,
+    C], out y[B, size, C]) {
+    const weight[C, 1, KERNEL];
+    state conv_cache[B, C, KERNEL];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    if ((size1 > 0)) {
+        joined = cat<AXIS=2>(a=conv_cache, b=channels.y, y=window);
+        save_branch_1 = slice<AXIS=2, START=size, STOP=(KERNEL + size), STEP=1>(
+            x=window, y=next(conv_cache));
+    }
+    else {
+        if ((size < KERNEL)) {
+            const zero[];
+            padded = pad<AXIS=2, LEFT=(KERNEL - size), RIGHT=0>(x=channels.y, value=zero, y=window);
+            next(conv_cache) = padded.y;
+        }
+        else {
+            window = channels.y;
+            save_branch_2 = slice<AXIS=2, START=(size - KERNEL), STOP=size, STEP=1>(
+                x=window, y=next(conv_cache));
+        }
+    }
+    if (((size == 1) * (size1 > 0))) {
+        decode_filter = delta_conv_decode(x=window, weight=weight, y=filter_output);
+    }
+    else {
+        extent extent_value_0 = extent_add(a=KERNEL, b=size);
+        filter = delta_conv_prefill(
+            size=((size1 > 0) ?? extent_value_0.y : ((size < KERNEL) ?? KERNEL : size)), size1=size,
+            x=window, weight=weight, y=filter_output);
+    }
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=filter_output, y=y);
+}
+
+module l2_norm<B, H, D>(in extent size[], in x[B, H, size, D], out y[B, H, size, D]) {
+    const epsilon[];
+    squared = mul(a=x, b=x);
+    magnitude = sum<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=magnitude.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module chunk_delta<B, H, KD, VD, CHUNK>(in extent size[], in extent size1[], in query[B, size, H,
+    KD], in key[B, size, H, KD], in value[B, size, H, VD], in g[B, size, H], in beta[B, size, H],
+    in previous[B, H, KD, VD], out y[B, size, H, VD], out new_state[B, H, KD, VD]) {
+    const zero[];
+    const minimum[];
+    const scale[];
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value);
+    betas = swap_axis<AXIS0=1, AXIS1=2>(x=beta);
+    decays = swap_axis<AXIS0=1, AXIS1=2>(x=g);
+    q_norm = l2_norm(size=size, x=queries.y);
+    k_norm = l2_norm(size=size, x=keys.y);
+    scaled_q = mul(a=q_norm.y, b=scale);
+    q_padded = pad<AXIS=2, LEFT=0, RIGHT=((CHUNK -(size % CHUNK)) % CHUNK)>(
+        x=scaled_q.y, value=zero);
+    k_padded = pad<AXIS=2, LEFT=0, RIGHT=((CHUNK -(size % CHUNK)) % CHUNK)>(x=k_norm.y, value=zero);
+    v_padded = pad<AXIS=2, LEFT=0, RIGHT=((CHUNK -(size % CHUNK)) % CHUNK)>(x=values.y, value=zero);
+    b_padded = pad<AXIS=2, LEFT=0, RIGHT=((CHUNK -(size % CHUNK)) % CHUNK)>(x=betas.y, value=zero);
+    g_padded = pad<AXIS=2, LEFT=0, RIGHT=((CHUNK -(size % CHUNK)) % CHUNK)>(x=decays.y, value=zero);
+    expanded_beta = unsqueeze<AXIS=3>(x=b_padded.y);
+    v_beta = mul(a=v_padded.y, b=expanded_beta.y);
+    k_beta = mul(a=k_padded.y, b=expanded_beta.y);
+    q_chunks = unflatten<AXIS=2, FACTOR=floor_div(((size + CHUNK) - 1), CHUNK)>(x=q_padded.y);
+    k_chunks = unflatten<AXIS=2, FACTOR=floor_div(((size + CHUNK) - 1), CHUNK)>(x=k_padded.y);
+    kb_chunks = unflatten<AXIS=2, FACTOR=floor_div(((size + CHUNK) - 1), CHUNK)>(x=k_beta.y);
+    vb_chunks = unflatten<AXIS=2, FACTOR=floor_div(((size + CHUNK) - 1), CHUNK)>(x=v_beta.y);
+    g_chunks = unflatten<AXIS=2, FACTOR=floor_div(((size + CHUNK) - 1), CHUNK)>(x=g_padded.y);
+    cumulative = cumsum<AXIS=3>(x=g_chunks.y);
+    decay_rows = unsqueeze<AXIS=4>(x=cumulative.y);
+    decay_columns = unsqueeze<AXIS=3>(x=cumulative.y);
+    differences = sub(a=decay_rows.y, b=decay_columns.y);
+    positions = arange<N=CHUNK>();
+    mask_rows = unsqueeze<AXIS=1>(x=positions.y);
+    upper_mask = gt(a=positions.y, b=mask_rows.y);
+    masked_decay = where(condition=upper_mask.y, a=minimum, b=differences.y);
+    pairwise = exp(x=masked_decay.y);
+    k_transposed = swap_axis<AXIS0=3, AXIS1=4>(x=k_chunks.y);
+    system_product = matmul(a=kb_chunks.y, b=k_transposed.y);
+    system = mul(a=system_product.y, b=pairwise.y);
+    attention_product = matmul(a=q_chunks.y, b=k_transposed.y);
+    attention = mul(a=attention_product.y, b=pairwise.y);
+    cumulative_exp = exp(x=cumulative.y);
+    cumulative_expanded = unsqueeze<AXIS=4>(x=cumulative_exp.y);
+    decayed_k = mul(a=kb_chunks.y, b=cumulative_expanded.y);
+    new_values = solve_triangular<UPPER=0, UNITRIANGULAR=1>(a=system.y, b=vb_chunks.y);
+    k_cumulative = solve_triangular<UPPER=0, UNITRIANGULAR=1>(a=system.y, b=decayed_k.y);
+    if ((size1 > 0)) {
+        initial = previous;
+    }
+    else {
+        empty = full_like(x=previous, value=zero, y=initial);
+    }
+    blank = full_like(x=new_values.y, value=zero);
+    decayed_q = mul(a=q_chunks.y, b=cumulative_expanded.y);
+    last_decay = slice<AXIS=3, START=(CHUNK - 1), STOP=CHUNK, STEP=1>(x=cumulative.y);
+    remaining_decay = sub(a=last_decay.y, b=cumulative.y);
+    remaining_exp = exp(x=remaining_decay.y);
+    remaining_expanded = unsqueeze<AXIS=4>(x=remaining_exp.y);
+    decayed_keys = mul(a=k_chunks.y, b=remaining_expanded.y);
+    final_decay = select<AXIS=3, INDEX=(CHUNK - 1)>(x=cumulative.y);
+    final_exp = exp(x=final_decay.y);
+    final_expanded = unsqueeze<AXIS=3>(x=final_exp.y);
+    chunk_decay = unsqueeze<AXIS=4>(x=final_expanded.y);
+    for chunks[i in 0:floor_div(((size + CHUNK) - 1), CHUNK); carry memory=initial, output=
+        blank.y] {
+        step = delta_chunk<C=CHUNK>(
+            state=memory, query=chunk_q.y, key=chunk_k.y, attention=chunk_attention.y,
+            values=chunk_values.y, k_cumulative=chunk_k_cum.y, decay=chunk_d.y);
+        chunk_q = select<AXIS=2, INDEX=i>(x=decayed_q.y);
+        chunk_k = select<AXIS=2, INDEX=i>(x=decayed_keys.y);
+        chunk_attention = select<AXIS=2, INDEX=i>(x=attention.y);
+        chunk_values = select<AXIS=2, INDEX=i>(x=new_values.y);
+        chunk_k_cum = select<AXIS=2, INDEX=i>(x=k_cumulative.y);
+        chunk_d = select<AXIS=2, INDEX=i>(x=chunk_decay.y);
+        write = select_scatter<AXIS=2, INDEX=i>(x=output, src=step.y);
+        next(memory) = step.new_state;
+        next(output) = write.y;
+    }
+    new_state = memory;
+    merged = flatten<AXIS=2>(x=output);
+    trimmed = slice<AXIS=2, START=0, STOP=size, STEP=1>(x=merged.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=trimmed.y, y=y);
+}
+
+module recurrent_delta<B, H, KD, VD>(in extent size[], in query[B, size, H, KD], in key[B, size, H,
+    KD], in value[B, size, H, VD], in g[B, size, H], in beta[B, size, H], in previous[B, H, KD,
+    VD], out y[B, 1, H, VD], out new_state[B, H, KD, VD]) {
+    const divisor[];
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value);
+    betas = swap_axis<AXIS0=1, AXIS1=2>(x=beta);
+    decays = swap_axis<AXIS0=1, AXIS1=2>(x=g);
+    q_norm = l2_norm(size=size, x=queries.y);
+    k_norm = l2_norm(size=size, x=keys.y);
+    scaled_q = div(a=q_norm.y, b=divisor);
+    q = select<AXIS=2, INDEX=0>(x=scaled_q.y);
+    k = select<AXIS=2, INDEX=0>(x=k_norm.y);
+    v = select<AXIS=2, INDEX=0>(x=values.y);
+    b = select<AXIS=2, INDEX=0>(x=betas.y);
+    decay = select<AXIS=2, INDEX=0>(x=decays.y);
+    decay_exp = exp(x=decay.y);
+    decay_row = unsqueeze<AXIS=2>(x=decay_exp.y);
+    decay_matrix = unsqueeze<AXIS=3>(x=decay_row.y);
+    decayed = mul(a=previous, b=decay_matrix.y);
+    key_column = unsqueeze<AXIS=3>(x=k.y);
+    memory_product = mul(a=decayed.y, b=key_column.y);
+    memory = sum<AXIS=2, KEEPDIM=0>(x=memory_product.y);
+    error = sub(a=v.y, b=memory.y);
+    learning_rate = unsqueeze<AXIS=2>(x=b.y);
+    delta = mul(a=error.y, b=learning_rate.y);
+    delta_row = unsqueeze<AXIS=2>(x=delta.y);
+    update = mul(a=key_column.y, b=delta_row.y);
+    updated = add(a=decayed.y, b=update.y, y=new_state);
+    query_column = unsqueeze<AXIS=3>(x=q.y);
+    read_product = mul(a=updated.y, b=query_column.y);
+    read = sum<AXIS=2, KEEPDIM=0>(x=read_product.y);
+    token = unsqueeze<AXIS=1>(x=read.y, y=y);
+}
+
+module gated_delta<B, D, KH, VH, KD, VD, KERNEL, DECODE, CHUNK>(in extent size[],
+    in extent size1[], in x[B, size, D], out y[B, size, D]) {
+    const A_log[VH];
+    const dt_bias[VH];
+    state recurrent_cache[B, VH, KD, VD];
+    qkv_projection = fc<OUTPUT_DIM=(((2 * KH) * KD) +(VH * VD))>(size=size, x=x);
+    convolution = delta_convolution<KERNEL=KERNEL, DECODE=DECODE>(
+        size=size, size1=size1, x=qkv_projection.y);
+    first = split<AXIS=2, FIRST=(KH * KD)>(x=convolution.y);
+    rest = split<AXIS=2, FIRST=(KH * KD)>(x=first.second);
+    q_heads = unflatten<AXIS=2, FACTOR=KH>(x=first.first);
+    k_heads = unflatten<AXIS=2, FACTOR=KH>(x=rest.first);
+    v_heads = unflatten<AXIS=2, FACTOR=VH>(x=rest.second);
+    IF ((VH > KH)) {
+        repeated_q = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=q_heads.y, y=queries);
+        repeated_k = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=k_heads.y, y=keys);
+    }
+    else {
+        queries = q_heads.y;
+        keys = k_heads.y;
+    }
+    z_projection = fc<OUTPUT_DIM=(VH * VD)>(size=size, x=x);
+    b_projection = fc<OUTPUT_DIM=VH>(size=size, x=x);
+    a_projection = fc<OUTPUT_DIM=VH>(size=size, x=x);
+    beta = sigmoid(x=b_projection.y);
+    A_exp = exp(x=A_log);
+    negative_A = neg(x=A_exp.y);
+    shifted_a = add(a=a_projection.y, b=dt_bias);
+    smooth_a = softplus(x=shifted_a.y);
+    g = mul(a=negative_A.y, b=smooth_a.y);
+    if (((size == 1) * (size1 > 0))) {
+        decode_core = recurrent_delta(
+            size=size, query=queries, key=keys, value=v_heads.y, g=g.y, beta=beta.y,
+            previous=recurrent_cache, new_state=next(recurrent_cache), y=core_output);
+    }
+    else {
+        core = chunk_delta<CHUNK=CHUNK>(
+            size=size, size1=size1, query=queries, key=keys, value=v_heads.y, g=g.y, beta=beta.y,
+            previous=recurrent_cache, new_state=next(recurrent_cache), y=core_output);
+    }
+    core_rows = flatten<AXIS=0>(x=core_output);
+    core_flat = flatten<AXIS=0>(x=core_rows.y);
+    z_heads = unflatten<AXIS=2, FACTOR=VH>(x=z_projection.y);
+    z_rows = flatten<AXIS=0>(x=z_heads.y);
+    z_flat = flatten<AXIS=0>(x=z_rows.y);
+    extent extent_value_0 = extent_mul(a=B, b=size);
+    extent extent_value_1 = extent_mul(a=extent_value_0.y, b=VH);
+    norm = gated_norm(size=extent_value_1.y, x=core_flat.y, gate=z_flat.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=norm.y);
+    tokens = unflatten<AXIS=1, FACTOR=size>(x=batches.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(size=size, x=merged.y, y=y);
+}
+
+module partial_rope<B, H, D, ROPE_DIM>(
+    in extent size[],
+    in x[B, H, size, D],
+    in rope: rope_tensors_4<B, size, ROPE_DIM>,
+    out y[B, H, size, D]
+) {
+    parts = split<AXIS=3, FIRST=ROPE_DIM>(x=x);
+    rotated = apply_rope(size=size, x=parts.first, rope=rope);
+    joined = cat<AXIS=3>(a=rotated.y, b=parts.second, y=y);
+}

@@ -1,0 +1,53 @@
+from ops import fc, unit_norm, gated_delta, attention, ffn, qwen_rope_tables;
+from llm.llama.ops import embedding, default_rope_frequencies;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten, flatten;
+
+bundle rope_tensors<B, Q, ROPE_DIM> {
+    cosine[B, Q, ROPE_DIM];
+    sine[B, Q, ROPE_DIM];
+}
+
+
+module qwen3_5_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, VOCAB, MAX_T, MROPE_H, MROPE_W, DECODE, CACHED, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=ROPE_DIM>();
+    tables = qwen_rope_tables<Q=Q, D=ROPE_DIM, H_SECTION=MROPE_H, W_SECTION=MROPE_W>(
+        past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = qwen3_5_block<
+            FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+            ROPE_DIM=ROPE_DIM, KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T,
+            DECODE=DECODE, CACHED=CACHED, ATTENTION=CFG.attention>(
+            past=past, rope=tables.rope, x=((i == 0) ? rows.y : layers[(i - 1)].block.y));
+    }
+    final_norm = unit_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module qwen3_5_block<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, ROPE_DIM,
+    KH, VH, KD, VD, KERNEL, CHUNK, MAX_T, DECODE, CACHED, ATTENTION>(in extent past[B], in x[B, Q,
+        D], in rope: rope_tensors<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    operator_norm = unit_norm(x=x);
+    IF (ATTENTION > 0) {
+        mixer = attention<
+            QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM,
+            MAX_T=MAX_T>(
+            past=past, rope=rope, x=operator_norm.y, y=mixed);
+    }
+    else {
+        linear_attention = gated_delta<
+            KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, DECODE=DECODE, CACHED=CACHED>(
+            x=operator_norm.y, y=mixed);
+    }
+    residual = add(a=x, b=mixed);
+    ffn_norm = unit_norm(x=residual.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    final = add(a=residual.y, b=ffn.y, y=y);
+}
