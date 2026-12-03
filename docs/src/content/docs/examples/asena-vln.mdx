@@ -1,0 +1,36 @@
+---
+title: ASENA-VLN 4B
+description: Run NVIDIA's Qwen3-VL-based image and text model with explicit KV snapshots.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/qwen3_vl/ASENA-VLN-4B.stir?raw';
+
+ASENA-VLN 4B uses a 24-layer vision tower and a 36-layer text decoder. Its
+vocabulary has 153,279 entries, including the navigation tokens that NVIDIA
+adds to Qwen3-VL. The embedding and logits projection share a learned table.
+[Model card](https://huggingface.co/nvidia/asenavln-4b/blob/main/MODEL_CARD.md)
+
+<Code code={source} lang="stir" title="ASENA-VLN-4B.stir" />
+
+## Prefill an image prompt
+
+Call `asena_vln_4b_prefill` with token IDs, the three planes of rotary position
+IDs, and the additive causal bias. At the start of a prompt, set `past` to zero
+and provide empty keys and values for each decoder layer.
+
+Pass flattened image patches with the packed span boundaries, vision positions,
+and interpolation indices and weights. The model inserts the merged image
+features at the image token positions. It also injects three intermediate
+vision features into the first three text blocks through DeepStack.
+
+## Continue with cached text
+
+Call `asena_vln_4b_continue` for text-only prefill, one-token decode, or a
+multi-token chunk. Pass the previous KV snapshots and increment `past` by the
+number of tokens consumed. Generate the continuation position IDs using the
+prompt's rotary offset. The causal bias has shape `[B, 1, Q, past + Q]`.
+
+Each entry returns vocabulary logits and advances the 72 KV state tensors.
+The BF16 review covers packed image prefill, text prefill, decode, and cached
+chunks and passes the image-produced snapshots through both continuation steps.

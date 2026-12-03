@@ -1,0 +1,40 @@
+from multimodal.qwen.packed_vision import video_patch_embedding, interpolated_positions, axial_rope;
+from multimodal.qwen.packed_vision import qwen_vision_block, patch_merger;
+from torch.binary_ops import add;
+from torch.shape_ops import cat, unsqueeze;
+
+bundle vision_tensors<N, D, DEPTH> {
+    features[N, D];
+    deep[DEPTH, N, D];
+}
+
+module qwen3_vl_vision<N, C, TP, PATCH, D, FFN, H, L, TABLE, MERGE, OUTPUT, static TAPS>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, C * TP * PATCH * PATCH], in positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4],
+    out vision: vision_tensors<exact_div(N, MERGE * MERGE), OUTPUT, len(TAPS)>
+) {
+    patches = video_patch_embedding<C=C, TP=TP, PATCH=PATCH, D=D>(pixels=pixels);
+    positions_lookup = interpolated_positions<TABLE=TABLE, D=D>(
+        interpolation.indices=interp_indices, interpolation.weights=interp_weights);
+    embedded = add(a=patches.y, b=positions_lookup.y);
+    rope = axial_rope<HD=exact_div(D, H)>(positions=positions);
+    FOR blocks[i in 0:L] {
+        block = qwen_vision_block<FFN=FFN, H=H>(segments=segments, boundaries=boundaries,
+            x=((i == 0) ? embedded.y : blocks[i - 1].block.y), rope=rope.rope);
+    }
+    final_merger = patch_merger<MERGE=MERGE, OUTPUT=OUTPUT, POSTSHUFFLE=0>(
+        x=blocks[L - 1].block.y, y=vision.features);
+    FOR taps[i in 0:len(TAPS)] {
+        merger = patch_merger<MERGE=MERGE, OUTPUT=OUTPUT, POSTSHUFFLE=1>(
+            x=blocks[TAPS[i].layer].block.y);
+        row = unsqueeze<AXIS=0>(x=merger.y);
+        IF (i == 0) {
+            packed = row.y;
+        }
+        else {
+            append = cat<AXIS=0>(a=taps[i - 1].packed, b=row.y, y=packed);
+        }
+    }
+    vision.deep = taps[len(TAPS) - 1].packed;
+}

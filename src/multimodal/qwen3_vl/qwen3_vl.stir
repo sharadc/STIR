@@ -1,0 +1,50 @@
+from qwen3_vl_vision import qwen3_vl_vision;
+from qwen3_vl_text import qwen3_vl_text;
+from llm.qwen3_5.ops import fc;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding;
+from torch.binary_ops import eq;
+from torch.shape_ops import unsqueeze, slice;
+
+module token_embeddings<B, Q, VOCAB, D>(in ids[B, Q], out y[B, Q, D]) {
+    const weight[VOCAB, D];
+    lookup = embedding(indices=ids, weight=weight, y=y);
+}
+
+module visual_placeholder<B, Q>(in ids[B, Q], out mask[B, Q]) {
+    const token_id[];
+    comparison = eq(a=ids, b=token_id, y=mask);
+}
+
+module qwen3_vl_prefill<B, Q, N, C, TP, PATCH, VD, VFFN, VH, VL, TABLE, MERGE, static TAPS,
+    VOCAB, D, FFN, H, KV, HD, L, H_SECTION, W_SECTION, MAX_T>(
+    in extent past[], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, C * TP * PATCH * PATCH], in vision_positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q],
+    in bias[B, 1, Q, past + Q], out logits[B, Q, VOCAB]) {
+    vision = qwen3_vl_vision<
+        C=C, TP=TP, PATCH=PATCH, D=VD, FFN=VFFN, H=VH, L=VL, TABLE=TABLE, MERGE=MERGE, OUTPUT=D,
+        TAPS=TAPS>(segments=segments, boundaries=boundaries, pixels=pixels, positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights);
+    words = token_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    placeholder = visual_placeholder(ids=ids);
+    mask = unsqueeze<AXIS=2>(x=placeholder.mask);
+    merged = masked_scatter(x=words.y, mask=mask.y, source=vision.vision.features);
+    decoder = qwen3_vl_text<FFN=FFN, H=H, KV=KV, HD=HD, L=L,
+        H_SECTION=H_SECTION, W_SECTION=W_SECTION, DEEP=len(TAPS), MAX_T=MAX_T>(past=past,
+        x=merged.y, positions=positions, bias=bias, visual_mask=placeholder.mask, deep=vision.vision.deep);
+    head = fc<OUTPUT_DIM=VOCAB>(x=decoder.y, y=logits);
+}
+
+module qwen3_vl_continue<B, Q, VOCAB, D, FFN, H, KV, HD, L, H_SECTION, W_SECTION, MAX_T>(
+    in extent past[], in ids[B, Q], in positions[3, B, Q], in bias[B, 1, Q, past + Q],
+    out logits[B, Q, VOCAB]) {
+    words = token_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    no_media = eq(a=ids, b=-1);
+    empty_batch = slice<AXIS=0, START=0, STOP=0, STEP=1>(x=words.y);
+    empty_deep = slice<AXIS=1, START=0, STOP=0, STEP=1>(x=empty_batch.y);
+    decoder = qwen3_vl_text<FFN=FFN, H=H, KV=KV, HD=HD, L=L,
+        H_SECTION=H_SECTION, W_SECTION=W_SECTION, DEEP=0, VIS=0, MAX_T=MAX_T>(past=past,
+        x=words.y, positions=positions, bias=bias, visual_mask=no_media.y, deep=empty_deep.y);
+    head = fc<OUTPUT_DIM=VOCAB>(x=decoder.y, y=logits);
+}

@@ -1,0 +1,112 @@
+from llm.granite.ops import norm as qwen_norm;
+from llm.llama.ops import apply_rope;
+from llm.qwen3.ops import head_rms_norm;
+from llm.qwen3_5.ops import fc, ffn, mrope_recomposition;
+from torch.masked_row_ops import masked_rows, masked_update;
+from torch.nn_ops import softmax;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import cos, sin;
+from torch.shape_ops import select, unsqueeze, unflatten, swap_axis, cat, repeat_interleave, flatten;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module interleaved_rope<B, Q, HD, H_SECTION, W_SECTION>(in positions[3, B, Q],
+    out rope: rope_tensors<B, Q, HD>) {
+    const inv_freq[exact_div(HD, 2)];
+    columns = unsqueeze<AXIS=3>(x=positions);
+    phase = mul(a=columns.y, b=inv_freq);
+    cosines = cos(x=phase.y);
+    sines = sin(x=phase.y);
+    scaled_cosine = mul(a=cosines.y, b=1);
+    scaled_sine = mul(a=sines.y, b=1);
+    cosine_planes = mrope_recomposition<H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        x=scaled_cosine.y, y=rope.cosine);
+    sine_planes = mrope_recomposition<H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        x=scaled_sine.y, y=rope.sine);
+}
+
+module qwen_attention<B, Q, D, H, KV, HD, MAX_T>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    state cache: cache_tensors<B, KV, past, MAX_T, HD>;
+    extent total = add(a=past, b=Q);
+    query = fc<OUTPUT_DIM=H * HD>(x=x);
+    key = fc<OUTPUT_DIM=KV * HD>(x=x);
+    value = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    query_norm = head_rms_norm(x=query_heads.y);
+    key_norm = head_rms_norm(x=key_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotated_q = apply_rope(x=q.y, rope=rope);
+    rotated_k = apply_rope(x=k.y, rope=rope);
+    append_keys = cat<AXIS=2>(a=cache.keys, b=rotated_k.y, y=next(cache.keys));
+    append_values = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    grouped_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_keys.y);
+    grouped_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_values.y);
+    scores = scaled_scores(total=total.y, q=rotated_q.y, k=grouped_keys.y);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=grouped_values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module scaled_scores<B, H, Q, HD>(in extent total[], in q[B, H, Q, HD],
+    in k[B, H, total, HD], out y[B, H, Q, total]) {
+    const scale[];
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=q, b=transposed.y);
+    scaled = mul(a=product.y, b=scale, y=y);
+}
+
+module qwen_block<B, Q, D, FFN, H, KV, HD, MAX_T>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    attention_norm = qwen_norm(x=x);
+    attention = qwen_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = qwen_norm(x=residual.y);
+    mlp = ffn<FFN_DIM=FFN>(x=mlp_norm.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module deepstack_update<B, Q, D, VIS>(in x[B, Q, D], in mask[B, Q],
+    in features[VIS, D], out y[B, Q, D]) {
+    selected = masked_rows<N=VIS>(x=x, mask=mask);
+    combined = add(a=selected.y, b=features);
+    updated = masked_update(x=x, mask=mask, values=combined.y, y=y);
+}
+
+module qwen3_vl_text<B, Q, D, FFN, H, KV, HD, L, H_SECTION, W_SECTION, DEEP, VIS, MAX_T>(
+    in extent past[], in x[B, Q, D], in positions[3, B, Q], in bias[B, 1, Q, past + Q],
+    in visual_mask[B, Q], in deep[DEEP, VIS, D], out y[B, Q, D]) {
+    rope = interleaved_rope<HD=HD, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(positions=positions);
+    FOR layers[i in 0:L] {
+        block = qwen_block<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+            past=past, x=((i == 0) ? x : layers[i - 1].hidden), rope=rope.rope, bias=bias);
+        IF (i < DEEP) {
+            features = select<AXIS=0, INDEX=i>(x=deep);
+            injection = deepstack_update(
+                x=block.y, mask=visual_mask, features=features.y, y=hidden);
+        }
+        else {
+            hidden = block.y;
+        }
+    }
+    final_norm = qwen_norm(x=layers[L - 1].hidden, y=y);
+}
