@@ -1,0 +1,36 @@
+from qwen3_5_decoder import qwen3_5_decoder;
+
+module qwen3_5_0_8b_qwen38_27b_draft<B, Q, DECODE, CACHED>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, 248320]) {
+    static DECODER_PLAN = [
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1}
+    ];
+    decoder = qwen3_5_decoder<
+        D=1024, FFN_DIM=3584, QUERY_HEADS=8, KV_HEADS=2, HEAD_DIM=256, ROPE_DIM=64, KH=16, VH=16,
+        KD=128, VD=128, KERNEL=4, CHUNK=64, VOCAB=248320, MAX_T=262144, MROPE_H=11, MROPE_W=10,
+        DECODE=DECODE, CACHED=CACHED, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
