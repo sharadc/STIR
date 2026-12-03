@@ -1,0 +1,22 @@
+from llm.youtu.youtu_decoder import youtu_decoder;
+from llm.deepseek.deepseek_decoder import deepseek_moe;
+from llm.deepseek.ops import r1_router;
+
+module glm_lite_decoder<B, Q, D, FFN_DIM, MOE_DIM, VOCAB, H, LATENT, QRANK, NOPE, R, V, SHARED,
+    EXPERTS, TOP_K, GROUPS, TOP_GROUPS, MAX_T, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    trunk = youtu_decoder<
+        D=D, FFN_DIM=FFN_DIM, LAYERS=LAYERS, VOCAB=VOCAB, H=H, LATENT=LATENT, QRANK=QRANK,
+        NOPE=NOPE, R=R, V=V, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:len(PLAN)) {
+        static CFG = PLAN[i];
+        IF (CFG.sparse_ffn) {
+            replace trunk.layers[i].block.ffn with deepseek_moe<
+                MOE_DIM=MOE_DIM, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+            replace trunk.layers[i].block.ffn.router with r1_router<
+                EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>;
+        }
+    }
+}

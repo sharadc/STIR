@@ -1,0 +1,17 @@
+---
+title: GLM text decoders
+description: Multi-head latent attention and routed experts in GLM-4.7-Flash.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import example from '../../../../../src/llm/glm_lite/GLM-4.7-Flash.stir?raw';
+
+Pass token IDs in batch-major order and the current cache lengths to the
+entry listed for your checkpoint. Start with an empty cache for prefill.
+Carry the entry’s updated state snapshots into the next call and advance
+each cache length by the number of new tokens. Read the vocabulary logits
+for each input position.
+
+<Code code={example} lang="stir" title="GLM-4.7-Flash.stir" />
+
+The decoder uses expanded multi-head latent attention. Its state stores a compact latent and a separate rotary key for each cached position. The first block uses a dense feed-forward path. The later blocks select routed experts and run a shared feed-forward path.

@@ -1,0 +1,58 @@
+from glm_lite_decoder import glm_lite_decoder;
+
+module glm4_7_flash<B,Q>(in extent past[B],in token_ids[B*Q],out logits) {
+ static DECODER_PLAN = [
+     {sparse_ffn: 0},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1},
+     {sparse_ffn: 1}
+ ];
+    decoder = glm_lite_decoder<
+        D=2048, FFN_DIM=10240, VOCAB=154880, H=20, LATENT=512, QRANK=768, NOPE=192, R=64, V=256,
+        MAX_T=202752, MOE_DIM=1536, SHARED=1, EXPERTS=64, TOP_K=4, GROUPS=1, TOP_GROUPS=1,
+        PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
