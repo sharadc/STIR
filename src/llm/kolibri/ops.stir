@@ -1,0 +1,35 @@
+from torch.nn_ops import linear;
+from torch.binary_ops import add;
+from torch.unary_ops import sigmoid;
+from torch.selection_ops import topk, gather;
+from torch.shape_ops import flatten, unflatten;
+from llm.qwen3_5.ops import ffn;
+from llm.lfm2.moe.ops import packed_experts;
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+
+module kolibri_router<N, D, EXPERTS, TOP_K>(in x[N, D], out logits[N, EXPERTS],
+    out routing: routing_tensors<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    const correction_bias[EXPERTS];
+    projection = linear(x=x, weight=weight, y=logits);
+    corrected = add(a=logits, b=correction_bias);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(x=corrected.y, indices=routing.indices);
+    original = gather<AXIS=1>(x=logits, indices=routing.indices);
+    probabilities = sigmoid(x=original.y, y=routing.weights);
+}
+
+module sparse_moe<B, Q, D, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = kolibri_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y);
+    experts = packed_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+    shared_expert = ffn<FFN_DIM=SHARED_DIM>(x=x);
+    combined = add(a=tokens.y, b=shared_expert.y, y=y);
+}

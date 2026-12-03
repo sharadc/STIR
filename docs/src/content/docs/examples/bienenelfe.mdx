@@ -1,0 +1,26 @@
+---
+title: Aleph Alpha Bienenelfe 1
+description: Run the BF16 Bienenelfe decoder with a repeating local and global attention plan.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/kolibri/Kolibri-1-BF16.stir?raw';
+
+The `kolibri1_bf16` entry describes Bienenelfe-1-BF16. The original
+`Aleph-Alpha/Kolibri-1-BF16` Hugging Face ID redirects to the renamed repository.
+[Bienenelfe model card](https://huggingface.co/Aleph-Alpha/Bienenelfe-1-BF16)
+
+The 50 layers repeat four local-attention blocks and one full-attention
+block. Local attention rotates normalized queries and keys. Full attention
+uses the same head normalization and the unrotated projections. Each
+feed-forward layer combines one shared expert and six of 384 routed experts.
+The router uses corrected FP32 logits to select experts, then applies
+sigmoid to the original selected logits.
+
+Pass batch-major token IDs, `past[B]`, and the previous per-layer cache.
+For the first call, supply zero prefix lengths and empty snapshots.
+Local layers keep the last 512 tokens and full layers keep the entire
+prefix. The entry returns 128,000 logits per token and updates the
+100 key and value snapshots.
+
+<Code code={model} lang="stir" title="Kolibri-1-BF16.stir" />
