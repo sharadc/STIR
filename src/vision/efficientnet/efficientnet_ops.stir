@@ -1,0 +1,68 @@
+from torch.cnn_primitives import conv2d, adaptive_avg_pool2d;
+from vision.mobilenet.mobilenet_ops import mobile_batch_norm as inference_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.unary_ops import silu, sigmoid;
+from torch.binary_ops import add, mul;
+from torch.shape_ops import pad;
+
+module eff_conv<B, C, H, W, OUTPUT, KERNEL, STRIDE, PADDING, GROUPS, ACT>(
+    in x[B, C, H, W], out y) {
+    const weight[OUTPUT, exact_div(C, GROUPS), KERNEL, KERNEL];
+    convolution = conv2d<SH=STRIDE, SW=STRIDE, PH=PADDING, PW=PADDING, DH=1, DW=1, GROUPS=GROUPS>(
+        x=x, weight=weight);
+    normalization = inference_norm(x=convolution.y);
+    IF (ACT > 0) {
+        activation = silu(x=normalization.y, y=y);
+    }
+    else {
+        y = normalization.y;
+    }
+}
+
+module eff_padding<B, C, H, W, LEFT, RIGHT, TOP, BOTTOM>(in x[B, C, H, W], out y) {
+    const zero[];
+    horizontal = pad<AXIS=3, LEFT=LEFT, RIGHT=RIGHT>(x=x, value=zero);
+    vertical = pad<AXIS=2, LEFT=TOP, RIGHT=BOTTOM>(x=horizontal.y, value=zero, y=y);
+}
+
+module eff_squeeze<B, C, H, W, SQUEEZE>(in x[B, C, H, W], out y[B, C, H, W]) {
+    pool = adaptive_avg_pool2d<OH=1, OW=1>(x=x);
+    reduce = spatial_conv<OUTPUT=SQUEEZE, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=pool.y);
+    activation = silu(x=reduce.y);
+    expand = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=activation.y);
+    gate = sigmoid(x=expand.y);
+    response = mul(a=x, b=gate.y, y=y);
+}
+
+module eff_block<B, C, H, W, OUTPUT, EXPAND, SQUEEZE, KERNEL, STRIDE, ADJUST, SKIP>(
+    in x[B, C, H, W], out y) {
+    IF (EXPAND == 1) {
+        expanded = x;
+    }
+    else {
+        expansion = eff_conv<OUTPUT=C * EXPAND, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1, ACT=1>(
+            x=x, y=expanded);
+    }
+    IF (STRIDE == 2) {
+        padding = eff_padding<
+            LEFT=floor_div(KERNEL, 2) - ADJUST, RIGHT=floor_div(KERNEL, 2),
+            TOP=floor_div(KERNEL, 2) - ADJUST, BOTTOM=floor_div(KERNEL, 2)>(
+            x=expanded, y=depthwise_input);
+    }
+    else {
+        depthwise_input = expanded;
+    }
+    depthwise = eff_conv<
+        OUTPUT=C * EXPAND, KERNEL=KERNEL, STRIDE=STRIDE,
+        PADDING=(STRIDE == 2 ? 0 : floor_div(KERNEL, 2)), GROUPS=C * EXPAND, ACT=1>(
+        x=depthwise_input);
+    squeeze = eff_squeeze<SQUEEZE=SQUEEZE>(x=depthwise.y);
+    projection = eff_conv<OUTPUT=OUTPUT, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1, ACT=0>(
+        x=squeeze.y);
+    IF (SKIP > 0) {
+        residual = add(a=projection.y, b=x, y=y);
+    }
+    else {
+        y = projection.y;
+    }
+}

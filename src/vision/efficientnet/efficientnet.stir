@@ -1,0 +1,32 @@
+from efficientnet_ops import eff_padding, eff_conv, eff_block;
+from torch.cnn_primitives import max_pool2d;
+from torch.pooling_primitives import avg_pool2d;
+from vision.resnet.resnet_ops import resnet_projection;
+from torch.shape_ops import flatten;
+
+module efficientnet_classifier<B, C, H, W, STEM, HIDDEN, CLASSES, MAX_POOL, static PLAN>(
+    in pixels[B, C, H, W], out logits[B, CLASSES], out features) {
+    padding = eff_padding<LEFT=0, RIGHT=1, TOP=0, BOTTOM=1>(x=pixels);
+    stem = eff_conv<OUTPUT=STEM, KERNEL=3, STRIDE=2, PADDING=0, GROUPS=1, ACT=1>(x=padding.y);
+    FOR blocks[i in 0:len(PLAN)] {
+        block = eff_block<
+            OUTPUT=PLAN[i].width, EXPAND=PLAN[i].expand, SQUEEZE=PLAN[i].squeeze,
+            KERNEL=PLAN[i].kernel, STRIDE=PLAN[i].stride, ADJUST=PLAN[i].adjust, SKIP=PLAN[i].skip>(
+            x=i == 0 ? stem.y : blocks[i - 1].block.y);
+    }
+    features = blocks[len(PLAN) - 1].block.y;
+    top = eff_conv<OUTPUT=HIDDEN, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1, ACT=1>(x=features);
+    IF (MAX_POOL > 0) {
+        pool = max_pool2d<
+            KH=HIDDEN, KW=HIDDEN, SH=HIDDEN, SW=HIDDEN, PH=0, PW=0, DH=1, DW=1, CEIL=1>(
+            x=top.y, y=pooled);
+    }
+    else {
+        pool = avg_pool2d<
+            KH=HIDDEN, KW=HIDDEN, SH=HIDDEN, SW=HIDDEN, PH=0, PW=0, CEIL=1, COUNT_PAD=1>(
+            x=top.y, y=pooled);
+    }
+    spatial = flatten<AXIS=2>(x=pooled);
+    vector = flatten<AXIS=1>(x=spatial.y);
+    classifier = resnet_projection<OUTPUT=CLASSES>(x=vector.y, y=logits);
+}
