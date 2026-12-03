@@ -1,0 +1,97 @@
+// Qwen/Qwen3.5-4B
+from qwen35_multimodal import qwen35_image_prefill, qwen35_continue;
+
+from qwen35_media import qwen35_video_prefill, qwen35_mixed_prefill;
+
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+
+module qwen35_4b_image_prefill<B, Q, N>(
+    in extent past[B], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4],
+    in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q],
+    out logits[B, Q, 248320], out rope_delta[B, 1]) {
+    model = qwen35_image_prefill<
+        VOCAB=248320, D=2560, FFN=9216, H=16, KV=4, HD=256, ROPE_DIM=64, KH=16, VH=32, KD=128,
+        VD=128, KERNEL=4, CHUNK=64, MAX_T=262144, MROPE_H=11, MROPE_W=10, VC=3, VTP=2, PATCH=16,
+        VDIM=1024, VFFN=4096, VHEADS=16, VLAYERS=24, TABLE=2304, MERGE=2, PLAN=PLAN>(
+        past=past, segments=segments, boundaries=boundaries, pixels=pixels,
+        vision_positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, ids=ids, positions=positions, logits=logits,
+        rope_delta=rope_delta);
+}
+
+module qwen35_4b_continue<B, Q, CACHED>(
+    in extent past[B], in ids[B, Q], in rope_delta[B, 1], out logits[B, Q, 248320]) {
+    model = qwen35_continue<
+        VOCAB=248320, D=2560, FFN=9216, H=16, KV=4, HD=256, ROPE_DIM=64, KH=16, VH=32, KD=128,
+        VD=128, KERNEL=4, CHUNK=64, MAX_T=262144, MROPE_H=11, MROPE_W=10, CACHED=CACHED, PLAN=PLAN>(
+        past=past, ids=ids, rope_delta=rope_delta, logits=logits);
+}
+
+module qwen35_4b_video_prefill<B, Q, NV>(in extent past[B],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, 248320], out rope_delta[B, 1]) {
+    model = qwen35_video_prefill<
+        VOCAB=248320, D=2560, FFN=9216, H=16, KV=4, HD=256, ROPE_DIM=64, KH=16, VH=32, KD=128,
+        VD=128, KERNEL=4, CHUNK=64, MAX_T=262144, MROPE_H=11, MROPE_W=10, VC=3, VTP=2, PATCH=16,
+        VDIM=1024, VFFN=4096, VHEADS=16, VLAYERS=24, TABLE=2304, MERGE=2, PLAN=PLAN>(
+        past=past, video_segments=video_segments, video_boundaries=video_boundaries,
+        video_pixels=video_pixels, video_positions=video_positions, video_indices=video_indices,
+        video_weights=video_weights, ids=ids, positions=positions, logits=logits,
+        rope_delta=rope_delta);
+}
+
+module qwen35_4b_mixed_prefill<B, Q, NI, NV>(in extent past[B],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, 1536], in image_positions[NI, 2],
+    in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, 248320], out rope_delta[B, 1]) {
+    model = qwen35_mixed_prefill<
+        VOCAB=248320, D=2560, FFN=9216, H=16, KV=4, HD=256, ROPE_DIM=64, KH=16, VH=32, KD=128,
+        VD=128, KERNEL=4, CHUNK=64, MAX_T=262144, MROPE_H=11, MROPE_W=10, VC=3, VTP=2, PATCH=16,
+        VDIM=1024, VFFN=4096, VHEADS=16, VLAYERS=24, TABLE=2304, MERGE=2, PLAN=PLAN>(
+        past=past, image_segments=image_segments, image_boundaries=image_boundaries,
+        image_pixels=image_pixels, image_positions=image_positions, image_indices=image_indices,
+        image_weights=image_weights, video_segments=video_segments,
+        video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights,
+        ids=ids, positions=positions, logits=logits, rope_delta=rope_delta);
+}
