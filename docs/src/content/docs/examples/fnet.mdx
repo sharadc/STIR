@@ -1,0 +1,23 @@
+---
+title: FNet Base
+description: Read the Fourier mixer and pretraining outputs in FNet.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/fnet/FNet-Base.stir?raw';
+
+The FNet encoder mixes each sequence with a two-dimensional Fourier transform
+over the token and hidden axes. It takes the real part, adds the residual, and
+applies layer normalization. The feed-forward sublayer uses the expanded
+tanh GELU with a second residual and normalization.
+
+<Code code={source} lang="stir" title="FNet-Base.stir" />
+
+For a batch of two seven-token sequences, pass `ids`, `positions`, and `types`
+with shape `[2, 7]`. The model returns token scores `[2, 7, 32000]`,
+next-sentence scores `[2, 2]`, and the final encoder features `[2, 7, 768]`.
+The token embedding and masked-token output share the vocabulary table.
+
+The reduced comparison uses native CPU BF16 autocast, including FP32 Fourier
+computation. Cases exercise shifted position IDs, single-token input, and
+repeated Fourier blocks.

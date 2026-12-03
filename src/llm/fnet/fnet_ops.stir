@@ -1,0 +1,47 @@
+from torch.spectral_primitives import fft2, real;
+from llm.bert.bert_ops import bert_embeddings,
+    bert_linear as biased_fc, bert_norm as vision_norm;
+from torch.binary_ops import add, mul, pow;
+from torch.unary_ops import tanh;
+
+module new_gelu<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const half[];
+    const one[];
+    const cubic_power[];
+    const cubic_coefficient[];
+    const root_two_over_pi[];
+    cubed = pow(a=x, b=cubic_power);
+    correction = mul(a=cubic_coefficient, b=cubed.y);
+    corrected = add(a=x, b=correction.y);
+    scaled = mul(a=root_two_over_pi, b=corrected.y);
+    activation = tanh(x=scaled.y);
+    shifted = add(a=one, b=activation.y);
+    halved = mul(a=half, b=x);
+    product = mul(a=halved.y, b=shifted.y, y=y);
+}
+
+module fnet_embeddings<B, Q, VOCAB, POSITIONS, TYPES, D>(in ids[B, Q], in positions[B, Q],
+    in types[B, Q], out y[B, Q, D]) {
+    base = bert_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=D>(
+        ids=ids, positions=positions, types=types);
+    projection = biased_fc<OUTPUT=D>(x=base.y, y=y);
+}
+
+module fnet_block<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    transformed = fft2<AXIS0=1, AXIS1=2, NORM=0>(x=x);
+    real_part = real(x=transformed.y);
+    fourier_residual = add(a=x, b=real_part.y);
+    fourier_norm = vision_norm(x=fourier_residual.y);
+    up = biased_fc<OUTPUT=FFN>(x=fourier_norm.y);
+    activation = new_gelu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y);
+    mlp_residual = add(a=down.y, b=fourier_norm.y);
+    output_norm = vision_norm(x=mlp_residual.y, y=y);
+}
+
+module fnet_prediction<B, Q, D, VOCAB>(in x[B, Q, D], out y[B, Q, VOCAB]) {
+    transform = biased_fc<OUTPUT=D>(x=x);
+    activation = new_gelu(x=transform.y);
+    normalization = vision_norm(x=activation.y);
+    output = biased_fc<OUTPUT=VOCAB>(x=normalization.y, y=y);
+}

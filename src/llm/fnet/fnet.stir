@@ -1,0 +1,15 @@
+from fnet_ops import fnet_embeddings, fnet_block, fnet_prediction;
+from llm.bert.bert_ops import bert_relationship;
+
+module fnet_pretraining<B, Q, VOCAB, POSITIONS, TYPES, D, FFN, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q],
+    out prediction[B, Q, VOCAB], out relationship[B, 2], out encoded[B, Q, D]) {
+    embeddings = fnet_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=D>(
+        ids=ids, positions=positions, types=types);
+    FOR layers[i in 0:LAYERS] {
+        block = fnet_block<FFN=FFN>(x=i == 0 ? embeddings.y : layers[i - 1].block.y);
+    }
+    encoded = layers[LAYERS - 1].block.y;
+    prediction_head = fnet_prediction<VOCAB=VOCAB>(x=encoded, y=prediction);
+    relationship_head = bert_relationship(x=encoded, y=relationship);
+}

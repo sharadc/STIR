@@ -1,0 +1,8 @@
+from fnet import fnet_pretraining;
+
+module fnet_base<B, Q>(in ids[B, Q], in positions[B, Q], in types[B, Q],
+    out prediction[B, Q, 32000], out relationship[B, 2], out encoded[B, Q, 768]) {
+    model = fnet_pretraining<VOCAB=32000, POSITIONS=512, TYPES=4, D=768, FFN=3072, LAYERS=12>(
+        ids=ids, positions=positions, types=types, prediction=prediction, relationship=relationship,
+        encoded=encoded);
+}
