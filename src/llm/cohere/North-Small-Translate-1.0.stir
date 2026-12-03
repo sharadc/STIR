@@ -1,0 +1,42 @@
+from cohere_decoder import cohere_decoder;
+
+module north_small_translate_1_0<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    static DECODER_PLAN = [
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 0},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 0},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 0},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 0},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 0},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 0},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 0},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 1},
+        {dense: 0, local: 0}
+    ];
+    decoder = cohere_decoder<
+        D=4096, FFN_DIM=4096, DENSE_DIM=16384, H=128, KV=8, HD=128, VOCAB=262144, WINDOW=4096,
+        MAX_T=5000000, RMS=0, EXPERTS=128, TOP_K=8, SHARED=4, NORMALIZE=1, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

@@ -1,0 +1,26 @@
+---
+title: Cohere North Small Translate
+description: Use North Small Translate 1.0 with local and global attention and explicit KV state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/cohere/North-Small-Translate-1.0.stir?raw';
+
+The `north_small_translate_1_0` entry takes batch-major token IDs and
+the number of tokens already processed in each row. Use the model's prompt
+format to choose the target language. The entry produces logits and the
+updated layer caches.
+[North Small Translate model card](https://huggingface.co/CohereLabs/North-Small-Translate-1.0)
+
+The 32-layer decoder repeats three local rotary-attention blocks and
+one global unrotated-attention block. Attention and the feed-forward
+layer run in parallel on the same normalized activation. The feed-forward
+layer combines eight selected experts with four shared experts. The
+embedding and vocabulary projection share one learned weight.
+
+Start a prefill with empty key and value snapshots and `past[B]` set to
+zero. On the next call, use the previous snapshots and advance the prefix
+by the number of tokens consumed. Local layers retain a windowed tail,
+while global layers retain the full prefix.
+
+<Code code={model} lang="stir" title="North-Small-Translate-1.0.stir" />

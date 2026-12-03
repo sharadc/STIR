@@ -1,0 +1,103 @@
+from llm.qwen3_5.ops import fc, ffn;
+from llm.lfm2.moe.ops import packed_experts;
+from torch.binary_ops import add, sub, mul, div, pow;
+from torch.unary_ops import rsqrt, neg, cos, sin, sigmoid;
+from torch.reduction_ops import mean, sum;
+from torch.selection_ops import topk;
+from torch.nn_ops import linear;
+from torch.shape_ops import flatten, unflatten, unsqueeze, repeat_interleave, slice, cat;
+from torch.creation_ops import arange;
+
+bundle rope_tensors<B, Q, D> {
+    cosine[B, Q, D];
+    sine[B, Q, D];
+}
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+
+module layer_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    average = mean<AXIS=2, KEEPDIM=1>(x=x);
+    centered = sub(a=x, b=average.y);
+    squared = pow(a=centered.y, b=2);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=centered.y, b=inverse.y);
+    scaled = mul(a=weight, b=normalized.y, y=y);
+}
+
+module rope_tables<B, Q, D>(in extent past[B], in inv_freq[exact_div(D, 2)],
+    out rope: rope_tensors<B, Q, D>) {
+    const attention_factor[];
+    indices = arange<N=Q>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=past_column.y, b=token_row.y);
+    positions_column = unsqueeze<AXIS=2>(x=positions.y);
+    angles = mul(a=positions_column.y, b=inv_freq);
+    repeated = repeat_interleave<AXIS=2, REPEATS=2>(x=angles.y);
+    cosines = cos(x=repeated.y);
+    sines = sin(x=repeated.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor, y=rope.cosine);
+    scaled_sine = mul(a=sines.y, b=attention_factor, y=rope.sine);
+}
+
+module apply_rope<B, H, Q, D>(in x[B, H, Q, D], in rope: rope_tensors<B, Q, D>, out y[B, H, Q, D]) {
+    even = slice<AXIS=3, START=0, STOP=D, STEP=2>(x=x);
+    odd = slice<AXIS=3, START=1, STOP=D, STEP=2>(x=x);
+    negative = neg(x=odd.y);
+    negative_column = unsqueeze<AXIS=4>(x=negative.y);
+    even_column = unsqueeze<AXIS=4>(x=even.y);
+    paired = cat<AXIS=4>(a=negative_column.y, b=even_column.y);
+    rotated = flatten<AXIS=3>(x=paired.y);
+    cos_table = unsqueeze<AXIS=1>(x=rope.cosine);
+    sin_table = unsqueeze<AXIS=1>(x=rope.sine);
+    real = mul(a=x, b=cos_table.y);
+    imaginary = mul(a=rotated.y, b=sin_table.y);
+    combined = add(a=real.y, b=imaginary.y, y=y);
+}
+
+module router<N, D, EXPERTS, TOP_K, NORMALIZE>(in x[N, D], out logits[N, EXPERTS],
+    out routing: routing_tensors<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    projection = linear(x=x, weight=weight, y=logits);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(x=logits, indices=routing.indices);
+    activated = sigmoid(x=selected.values);
+    IF (NORMALIZE > 0) {
+        denominator = sum<AXIS=1, KEEPDIM=1>(x=activated.y);
+        normalized = div(a=activated.y, b=denominator.y, y=routing.weights);
+    }
+    else {
+        routing.weights = activated.y;
+    }
+}
+
+module sparse_moe<B, Q, D, FFN_DIM, EXPERTS, TOP_K, SHARED, NORMALIZE>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = router<EXPERTS=EXPERTS, TOP_K=TOP_K, NORMALIZE=NORMALIZE>(x=rows.y);
+    experts = packed_experts<FFN_DIM=FFN_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    IF (SHARED > 0) {
+        const two[];
+        shared_expert = ffn<FFN_DIM=FFN_DIM * SHARED>(x=x);
+        shared_rows = flatten<AXIS=0>(x=shared_expert.y);
+        combined = add(a=experts.y, b=shared_rows.y);
+        averaged = div(a=combined.y, b=two, y=output_rows);
+    }
+    else {
+        output_rows = experts.y;
+    }
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=output_rows, y=y);
+}
+
+module logit_scale<B, Q, V>(in x[B, Q, V], out y[B, Q, V]) {
+    const scale[];
+    scaled = mul(a=x, b=scale, y=y);
+}
