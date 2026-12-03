@@ -1,0 +1,89 @@
+from llm.llama.ops import embedding, qk_scores, causal_mask;
+from llm.qwen3_5.ops import fc, ffn;
+from llm.granite.ops import norm;
+from ops import olmo_delta;
+from torch.binary_ops import add;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import unflatten, flatten, swap_axis, cat, repeat_interleave;
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+
+module olmo_hybrid_decoder<B, Q, D, FFN_DIM, H, KV, HD, KH, VH, KD, VD, KERNEL, CHUNK, VOCAB,
+    MAX_T, DECODE, CACHED, static PLAN>(in extent past[B],
+    in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        IF (CFG.attention) {
+            block = attention_block<FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+                past=past, x=i == 0 ? rows.y : layers[i - 1].block.y);
+        }
+        else {
+            block = linear_block<
+                FFN_DIM=FFN_DIM, KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK,
+                DECODE=DECODE, CACHED=CACHED>(
+                x=i == 0 ? rows.y : layers[i - 1].block.y);
+        }
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    flat = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module linear_block<B, Q, D, FFN_DIM, KH, VH, KD, VD, KERNEL, CHUNK, DECODE, CACHED>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    operator_norm = norm(x=x);
+    linear_attention = olmo_delta<
+        KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, DECODE=DECODE, CACHED=CACHED>(
+        x=operator_norm.y);
+    residual = add(a=x, b=linear_attention.y);
+    ffn_norm = norm(x=residual.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    result = add(a=residual.y, b=ffn.y, y=y);
+}
+
+module attention_block<B, Q, D, FFN_DIM, H, KV, HD, MAX_T>(in extent past[B],
+    in x[B, Q, D], out y[B, Q, D]) {
+    attention = nope_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(past=past, x=x);
+    attention_output_norm = norm(x=attention.y);
+    residual = add(a=x, b=attention_output_norm.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=residual.y);
+    ffn_output_norm = norm(x=ffn.y);
+    result = add(a=residual.y, b=ffn_output_norm.y, y=y);
+}
+
+module nope_attention<B, Q, D, H, KV, HD, MAX_T>(in extent past[B],
+    in x[B, Q, D], out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, KV, jagged(past), MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_norm = norm(x=q_projection.y);
+    k_norm = norm(x=k_projection.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_norm.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_norm.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.values));
+    scores = qk_scores(total=total.y, q=q.y, k=keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

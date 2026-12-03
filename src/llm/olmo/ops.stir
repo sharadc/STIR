@@ -1,0 +1,51 @@
+from llm.qwen3_5.ops import fc, delta_convolution, chunk_delta, recurrent_delta, gated_norm;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import sigmoid, exp, neg, softplus;
+from torch.shape_ops import cat, split, unflatten, flatten;
+
+module olmo_delta<B, Q, D, KH, VH, KD, VD, KERNEL, CHUNK, DECODE, CACHED>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    const A_log[VH];
+    const dt_bias[VH];
+    const two[];
+    state recurrent_cache[B, VH, KD, VD];
+    q_projection = fc<OUTPUT_DIM=KH * KD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KH * KD>(x=x);
+    v_projection = fc<OUTPUT_DIM=VH * VD>(x=x);
+    qk = cat<AXIS=2>(a=q_projection.y, b=k_projection.y);
+    qkv = cat<AXIS=2>(a=qk.y, b=v_projection.y);
+    convolution = delta_convolution<KERNEL=KERNEL, DECODE=DECODE, CACHED=CACHED>(x=qkv.y);
+    first = split<AXIS=2, FIRST=KH * KD>(x=convolution.y);
+    rest = split<AXIS=2, FIRST=KH * KD>(x=first.second);
+    queries = unflatten<AXIS=2, FACTOR=KH>(x=first.first);
+    keys = unflatten<AXIS=2, FACTOR=KH>(x=rest.first);
+    values = unflatten<AXIS=2, FACTOR=VH>(x=rest.second);
+    a_projection = fc<OUTPUT_DIM=VH>(x=x);
+    b_projection = fc<OUTPUT_DIM=VH>(x=x);
+    beta = sigmoid(x=b_projection.y);
+    scaled_beta = mul(a=beta.y, b=two);
+    A_exp = exp(x=A_log);
+    negative_A = neg(x=A_exp.y);
+    shifted_a = add(a=a_projection.y, b=dt_bias);
+    smooth_a = softplus(x=shifted_a.y);
+    g = mul(a=negative_A.y, b=smooth_a.y);
+    core = chunk_delta<CACHED=CACHED, CHUNK=CHUNK>(
+        query=queries.y, key=keys.y, value=values.y, g=g.y, beta=scaled_beta.y,
+        previous=recurrent_cache, new_state=next(recurrent_cache));
+    IF (Q == 1) {
+        IF (CACHED > 0) {
+            replace core with recurrent_delta;
+        }
+    }
+    gate_projection = fc<OUTPUT_DIM=VH * VD>(x=x);
+    gate_heads = unflatten<AXIS=2, FACTOR=VH>(x=gate_projection.y);
+    core_rows = flatten<AXIS=0>(x=core.y);
+    core_flat = flatten<AXIS=0>(x=core_rows.y);
+    gate_rows = flatten<AXIS=0>(x=gate_heads.y);
+    gate_flat = flatten<AXIS=0>(x=gate_rows.y);
+    norm = gated_norm(x=core_flat.y, gate=gate_flat.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=norm.y);
+    tokens = unflatten<AXIS=1, FACTOR=Q>(x=batches.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

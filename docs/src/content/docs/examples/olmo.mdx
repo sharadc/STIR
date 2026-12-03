@@ -1,0 +1,36 @@
+---
+title: OLMo text decoders
+description: Read the OLMo 3.1 sliding/global and OLMo Hybrid recurrent decoder entries.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import hybrid from '../../../../../src/llm/olmo/Olmo-Hybrid-7B.stir?raw';
+
+The OLMo entries take a batch of new token IDs and the prior token count
+per sequence. At elaboration, `B` fixes the batch size and `Q` fixes the
+number of new tokens. The entries return one vocabulary logit row per
+token and update each layer's state through `next()`.
+
+## OLMo 3.1 32B Instruct
+
+The entry preserves the 64-layer schedule. Every group of four layers
+has three sliding-attention layers followed by one full-attention layer.
+Sliding layers use default RoPE, attend within a 4,096-token window, and
+retain up to 4,095 cached tokens for the next call. Full-attention layers
+use YaRN and retain the full cache. `past[B]` tracks absolute positions
+after sliding layers evict old tokens. The context capacity is 65,536.
+
+## OLMo Hybrid 7B
+
+Every group of four layers has three gated DeltaNet layers followed by
+one full-attention layer. The full-attention layers use NoPE. DeltaNet
+layers carry a convolution history and an FP32 recurrent matrix.
+
+<Code code={hybrid} lang="stir" title="Olmo-Hybrid-7B.stir" />
+
+Set `CACHED` when passing prior state into the call. The cached
+single-token case uses the recurrent update. Prefill and multi-token
+chunks use the chunk update. `DECODE` selects the single-token
+convolution interface for cached decode calls.
+
+Find the exact entry points, source files, and model IDs in the [public model catalog](../../models/).
