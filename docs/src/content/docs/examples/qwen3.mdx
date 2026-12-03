@@ -1,0 +1,24 @@
+---
+title: Qwen3 dense decoders
+description: Explore learned attention-head normalization and the Qwen3 decoder's cache interface.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/qwen3/Qwen3-0.6B.stir?raw';
+
+The Qwen3 entries choose the decoder geometry for each model size. At
+elaboration, `B` selects the batch size and `Q` selects the number of query
+tokens per sequence. At runtime, `past[B]` gives the cached length of each
+sequence and `token_ids[B * Q]` supplies the new tokens. The decoder returns
+one vocabulary logit row per token.
+
+<Code code={source} lang="stir" title="Qwen3-0.6B.stir" />
+
+Qwen3-0.6B has residual width 1,024 and 16 query heads of width 128. Its query
+projection therefore returns 2,048 features. Each attention block normalizes
+query and key heads with learned per-head RMS scales before rotary embedding.
+Grouped-query attention reuses the cached keys and values across query heads.
+The model appends the current keys and values through the layer's `next()`
+state assignments.
+
+Find each dense variant's entry point and source in the [public model catalog](../../models/).

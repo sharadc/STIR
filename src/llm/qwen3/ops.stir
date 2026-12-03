@@ -1,0 +1,10 @@
+// Learned RMS normalization along the attention head's feature axis.
+
+from torch.nn_ops import rms_norm as torch_rms_norm;
+
+module head_rms_norm<B, Q, HEADS, D>(in x[B, Q, HEADS, D], out y[B, Q, HEADS, D])
+{
+    const weight[D];
+    const epsilon[];
+    normalized = torch_rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}

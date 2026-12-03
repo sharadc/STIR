@@ -1,0 +1,109 @@
+// Dense Qwen3 decoder with a head width independent of the residual width.
+
+from llm.llama.ops import embedding, fc, rms_norm, default_rope_frequencies, rope_tables, apply_rope;
+from llm.llama.ops import qk_scores, causal_mask;
+from llm.llama.llama_decoder import llama_ffn;
+from ops import head_rms_norm;
+from torch.binary_ops import add;
+from torch.shape_ops import cat, repeat_interleave, flatten, swap_axis, unflatten;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, HEAD_DIM> {
+    cosine[B, Q, HEAD_DIM];
+    sine[B, Q, HEAD_DIM];
+}
+
+bundle cache_tensors<B, T, MAX_T, KV_HEADS, HEAD_DIM> {
+    keys[B, (T:MAX_T), KV_HEADS, HEAD_DIM];
+    values[B, (T:MAX_T), KV_HEADS, HEAD_DIM];
+}
+
+
+module qwen3_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, LAYERS, VOCAB, MAX_T>
+(
+    in extent past[B], in token_ids[B * Q], out logits
+)
+{
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    frequencies = default_rope_frequencies<D=HEAD_DIM>();
+    tables = rope_tables<Q=Q, D=HEAD_DIM>(past=past, inv_freq=frequencies.inv_freq);
+
+    FOR layers[i in 0:LAYERS] {
+        block = qwen3_block<
+            FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+            MAX_T=MAX_T>(
+            past=past, rope=tables.rope);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+    }
+
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module qwen3_block<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, MAX_T>
+(
+    in extent past[B],
+    in rope: rope_tensors<B, Q, HEAD_DIM>,
+    in x[(B * Q), D],
+    out y[(B * Q), D]
+)
+{
+    attention_norm = rms_norm(x=x);
+    attention = qwen3_attention<
+        QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM, MAX_T=MAX_T>(
+        past=past, rope=rope, x=attention_norm.y);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = rms_norm(x=attention_residual.y);
+    ffn = llama_ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    ffn_residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module qwen3_attention<B, Q, D, QUERY_HEADS, KV_HEADS, HEAD_DIM, MAX_T>
+(
+    in extent past[B],
+    in rope: rope_tensors<B, Q, HEAD_DIM>,
+    in x[(B * Q), D],
+    out y[(B * Q), D]
+)
+{
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, jagged(past), MAX_T, KV_HEADS, HEAD_DIM>;
+
+
+    q_projection = fc<OUTPUT_DIM=QUERY_HEADS * HEAD_DIM>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV_HEADS * HEAD_DIM>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV_HEADS * HEAD_DIM>(x=x);
+    q_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=q_projection.y);
+    q_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=q_heads_tokens.y);
+    k_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=k_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=k_heads_tokens.y);
+    v_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=v_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=v_heads_tokens.y);
+
+    // Normalize each head with learned scales before applying rotary positions.
+    q_norm = head_rms_norm(x=q_heads.y);
+    k_norm = head_rms_norm(x=k_heads.y);
+    q_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    q_rotary = apply_rope(x=q_head_first.y, rope=rope);
+    k_rotary = apply_rope(x=k_head_first.y, rope=rope);
+    cache_keys = swap_axis<AXIS0=1, AXIS1=2>(x=k_rotary.y);
+
+    append_keys = cat<AXIS=1>(a=cache.keys, b=cache_keys.y, y=next(cache.keys));
+    append_values = cat<AXIS=1>(a=cache.values, b=v_heads.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=2, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=2, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(
+        x=next(cache.values));
+    head_first_keys = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    head_first_values = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=head_first_keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=head_first_values.y);
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged_heads = flatten<AXIS=2>(x=token_context.y);
+    merged = flatten<AXIS=0>(x=merged_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
