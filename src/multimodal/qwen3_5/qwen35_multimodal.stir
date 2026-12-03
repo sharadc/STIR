@@ -1,0 +1,102 @@
+from multimodal.qwen.packed_vision import qwen_packed_vision;
+from llm.qwen3_5.qwen3_5_decoder import qwen3_5_block, rope_tensors;
+from llm.qwen3_5.ops import fc, unit_norm, mrope_recomposition;
+from torch.nn_ops import embedding;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.binary_ops import add, sub, mul, eq;
+from torch.creation_ops import arange;
+from torch.reduction_ops import amax;
+from torch.shape_ops import unsqueeze, expand;
+from torch.unary_ops import cos, sin;
+
+module multimodal_rope<B, Q, ROPE_DIM, MROPE_H, MROPE_W>(
+    in positions[3, B, Q], out rope: rope_tensors<B, Q, ROPE_DIM>) {
+    const inv_freq[exact_div(ROPE_DIM, 2)];
+    const attention_factor[];
+    columns = unsqueeze<AXIS=3>(x=positions);
+    phase = mul(a=columns.y, b=inv_freq);
+    cosines = cos(x=phase.y);
+    sines = sin(x=phase.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor);
+    scaled_sine = mul(a=sines.y, b=attention_factor);
+    cosine_planes = mrope_recomposition<H_SECTION=MROPE_H, W_SECTION=MROPE_W>(
+        x=scaled_cosine.y, y=rope.cosine);
+    sine_planes = mrope_recomposition<H_SECTION=MROPE_H, W_SECTION=MROPE_W>(
+        x=scaled_sine.y, y=rope.sine);
+}
+
+module qwen35_embeddings<B, Q, VOCAB, D>(in ids[B, Q], out y[B, Q, D]) {
+    const weight[VOCAB, D];
+    lookup = embedding(indices=ids, weight=weight, y=y);
+}
+
+module qwen35_decode_embeddings<B, Q, VOCAB, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, MAX_T, MROPE_H, MROPE_W, CACHED, static PLAN>(
+    in extent past[B], in x[B, Q, D], in positions[3, B, Q], out logits[B, Q, VOCAB]) {
+    static LAYERS = len(PLAN);
+    static DECODE = (Q == 1 ? 1 : 0);
+    tables = multimodal_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(
+        positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        static CFG = PLAN[i];
+        block = qwen3_5_block<
+            FFN_DIM=FFN, QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH,
+            KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T, DECODE=DECODE, CACHED=CACHED,
+            ATTENTION=CFG.attention>(
+            past=past, rope=tables.rope, x=i == 0 ? x : layers[i - 1].block.y);
+    }
+    final_norm = unit_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module qwen35_image_prefill<B, Q, N, VC, VTP, PATCH, VDIM, VFFN, VHEADS, VLAYERS, TABLE, MERGE,
+    VOCAB, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK, MAX_T,
+    MROPE_H, MROPE_W, static PLAN>(
+    in extent past[B], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VC * VTP * PATCH * PATCH],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, VOCAB], out rope_delta[B, 1]) {
+    const image_token_id[];
+    vision = qwen_packed_vision<
+        C=VC, TP=VTP, PATCH=PATCH, D=VDIM, FFN=VFFN, H=VHEADS, L=VLAYERS, TABLE=TABLE, MERGE=MERGE,
+        OUTPUT=D>(
+        segments=segments, boundaries=boundaries, pixels=pixels, positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights);
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    image = eq(a=ids, b=image_token_id);
+    mask = unsqueeze<AXIS=2>(x=image.y);
+    merged = masked_scatter(x=embedded.y, mask=mask.y, source=vision.merged);
+    decoder = qwen35_decode_embeddings<
+        VOCAB=VOCAB, FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH, KD=KD, VD=VD,
+        KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T, MROPE_H=MROPE_H, MROPE_W=MROPE_W, CACHED=0,
+        PLAN=PLAN>(
+        past=past, x=merged.y, positions=positions, logits=logits);
+    axes_max = amax<AXIS=0, KEEPDIM=0>(x=positions);
+    last = amax<AXIS=1, KEEPDIM=1>(x=axes_max.y);
+    following = add(a=last.y, b=1);
+    shift = sub(a=following.y, b=Q, y=rope_delta);
+}
+
+module qwen35_continue<B, Q, VOCAB, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, MAX_T, MROPE_H, MROPE_W, CACHED, static PLAN>(
+    in extent past[B], in ids[B, Q], in rope_delta[B, 1], out logits[B, Q, VOCAB]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_offsets = arange<N=Q>();
+    sequence = add(a=past_column.y, b=token_offsets.y);
+    IF (CACHED > 0) {
+        plane = unsqueeze<AXIS=0>(x=sequence.y);
+        lattice = expand<AXIS=0, SIZE=3>(x=plane.y);
+        shifted = add(a=lattice.y, b=rope_delta, y=positions);
+    }
+    else {
+        shifted = add(a=sequence.y, b=rope_delta);
+        plane = unsqueeze<AXIS=0>(x=shifted.y);
+        lattice = expand<AXIS=0, SIZE=3>(x=plane.y, y=positions);
+    }
+    decoder = qwen35_decode_embeddings<
+        VOCAB=VOCAB, FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH, KD=KD, VD=VD,
+        KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T, MROPE_H=MROPE_H, MROPE_W=MROPE_W, CACHED=CACHED,
+        PLAN=PLAN>(
+        past=past, x=embedded.y, positions=positions, logits=logits);
+}

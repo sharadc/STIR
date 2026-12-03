@@ -1,0 +1,32 @@
+---
+title: Qwen3.5 0.8B multimodal inference
+description: Run text, image, and video prompts and continue with Qwen3.5's hybrid cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/qwen3_5/Qwen3.5-0.8B.stir?raw';
+
+## Choose an entry
+
+| Input | Entry |
+| --- | --- |
+| Text prefill or cached continuation | `qwen35_08b_continue` |
+| Image prompts | `qwen35_08b_image_prefill` |
+| Video prompts | `qwen35_08b_video_prefill` |
+| Prompts with both images and video | `qwen35_08b_mixed_prefill` |
+
+Feed batch-major token IDs of shape `[B, Q]`. These entries take unpadded token batches. At prefill, set each value in `past[B]` to zero and start with empty attention history and zero convolution and recurrent state. For a text prompt, use `CACHED=0` and pass a zero `rope_delta[B, 1]`.
+
+## Prepare media
+
+Use the checkpoint processor to produce token IDs with image or video placeholders. Supply the flattened patches, spatial rotary coordinates, and interpolation indices and weights for each modality. The span boundaries start at zero and end at the packed patch count. Pass one span per image or video frame group, in processor order. For a video with two groups of 16 patches, pass two spans and boundaries `[0, 16, 32]`.
+
+The three position planes describe the temporal, row, and column coordinates of every prompt token. The vision tower merges each spatial patch group, and the prefill entry inserts the features at the corresponding placeholder tokens. Image and video use the same vision weights.
+
+## Continue generation
+
+Use `qwen35_08b_continue` with `CACHED=1`. Pass the previous convolution history, recurrent matrices, attention keys and values, and the returned `rope_delta`. Advance `past` by the actual number of tokens consumed, including media placeholders. The position offset accounts for the difference between that count and the multimodal rotary positions. Keep returning the updated snapshots to the next call.
+
+Each entry returns one vocabulary-logit row per input token. The model uses three Gated DeltaNet blocks before each full-attention block. The token embedding and logit projection share weights.
+
+<Code code={model} lang="stir" title="Qwen3.5-0.8B.stir" />

@@ -1,0 +1,82 @@
+from qwen35_multimodal import qwen35_embeddings, qwen35_decode_embeddings;
+from multimodal.qwen.packed_vision import qwen_packed_vision;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.binary_ops import eq, add, sub;
+from torch.reduction_ops import amax;
+from torch.shape_ops import unsqueeze;
+
+module qwen35_insert_media<B, Q, N, D, VC, VTP, PATCH, VDIM, VFFN, VHEADS, VLAYERS, TABLE, MERGE>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VC * VTP * PATCH * PATCH],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in x[B, Q, D], out y[B, Q, D]) {
+    const token_id[];
+    vision = qwen_packed_vision<
+        C=VC, TP=VTP, PATCH=PATCH, D=VDIM, FFN=VFFN, H=VHEADS, L=VLAYERS, TABLE=TABLE, MERGE=MERGE,
+        OUTPUT=D>(
+        segments=segments, boundaries=boundaries, pixels=pixels, positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights);
+    placeholder = eq(a=ids, b=token_id);
+    mask = unsqueeze<AXIS=2>(x=placeholder.y);
+    merged = masked_scatter(x=x, mask=mask.y, source=vision.merged, y=y);
+}
+
+module qwen35_prefill_delta<B, Q>(in positions[3, B, Q], out y[B, 1]) {
+    axes_max = amax<AXIS=0, KEEPDIM=0>(x=positions);
+    last = amax<AXIS=1, KEEPDIM=1>(x=axes_max.y);
+    following = add(a=last.y, b=1);
+    shift = sub(a=following.y, b=Q, y=y);
+}
+
+module qwen35_video_prefill<B, Q, NV, VC, VTP, PATCH, VDIM, VFFN, VHEADS, VLAYERS, TABLE, MERGE,
+    VOCAB, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK, MAX_T,
+    MROPE_H, MROPE_W, static PLAN>(
+    in extent past[B], in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, VC * VTP * PATCH * PATCH], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, VOCAB], out rope_delta[B, 1]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    video = qwen35_insert_media<
+        VC=VC, VTP=VTP, PATCH=PATCH, VDIM=VDIM, VFFN=VFFN, VHEADS=VHEADS, VLAYERS=VLAYERS,
+        TABLE=TABLE, MERGE=MERGE>(
+        segments=video_segments, boundaries=video_boundaries, pixels=video_pixels,
+        vision_positions=video_positions, interp_indices=video_indices,
+        interp_weights=video_weights, ids=ids, x=embedded.y);
+    decoder = qwen35_decode_embeddings<
+        VOCAB=VOCAB, FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH, KD=KD, VD=VD,
+        KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T, MROPE_H=MROPE_H, MROPE_W=MROPE_W, CACHED=0,
+        PLAN=PLAN>(
+        past=past, x=video.y, positions=positions, logits=logits);
+    delta = qwen35_prefill_delta(positions=positions, y=rope_delta);
+}
+
+module qwen35_mixed_prefill<B, Q, NI, NV, VC, VTP, PATCH, VDIM, VFFN, VHEADS, VLAYERS, TABLE, MERGE,
+    VOCAB, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK, MAX_T,
+    MROPE_H, MROPE_W, static PLAN>(
+    in extent past[B], in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, VC * VTP * PATCH * PATCH], in image_positions[NI, 2],
+    in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, VC * VTP * PATCH * PATCH], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, VOCAB], out rope_delta[B, 1]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    image = qwen35_insert_media<
+        VC=VC, VTP=VTP, PATCH=PATCH, VDIM=VDIM, VFFN=VFFN, VHEADS=VHEADS, VLAYERS=VLAYERS,
+        TABLE=TABLE, MERGE=MERGE>(
+        segments=image_segments, boundaries=image_boundaries, pixels=image_pixels,
+        vision_positions=image_positions, interp_indices=image_indices,
+        interp_weights=image_weights, ids=ids, x=embedded.y);
+    video = qwen35_insert_media<
+        VC=VC, VTP=VTP, PATCH=PATCH, VDIM=VDIM, VFFN=VFFN, VHEADS=VHEADS, VLAYERS=VLAYERS,
+        TABLE=TABLE, MERGE=MERGE>(
+        segments=video_segments, boundaries=video_boundaries, pixels=video_pixels,
+        vision_positions=video_positions, interp_indices=video_indices,
+        interp_weights=video_weights, ids=ids, x=image.y);
+    decoder = qwen35_decode_embeddings<
+        VOCAB=VOCAB, FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH, KD=KD, VD=VD,
+        KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T, MROPE_H=MROPE_H, MROPE_W=MROPE_W, CACHED=0,
+        PLAN=PLAN>(
+        past=past, x=video.y, positions=positions, logits=logits);
+    delta = qwen35_prefill_delta(positions=positions, y=rope_delta);
+}
