@@ -27,6 +27,19 @@ in `token_ids[B * Q]`.
 A cached single-token step uses incremental convolution. Prompt prefill
 and cached chunks use sequence convolution.
 
+## Dense variants
+
+Each dense entry selects its own layer plan and widths while sharing the
+same decoder implementation. In `DECODER_PLAN`, `attention: 1` selects
+attention and `attention: 0` selects convolution.
+
+| Model | Residual width | Feed-forward width | Layers | Attention layers |
+| --- | ---: | ---: | ---: | ---: |
+| LFM2.5-230M | 1,024 | 2,560 | 14 | 6 |
+| LFM2.5-350M | 1,024 | 4,608 | 16 | 6 |
+| LFM2.5-1.2B-Instruct | 2,048 | 8,192 | 16 | 6 |
+| LFM2.5-2.6B | 2,048 | 10,752 | 30 | 8 |
+
 ## Routed feed-forward layers
 
 The mixture-of-experts entries use the same convolution and attention cache
