@@ -1,0 +1,63 @@
+from ops import fc, norm, mamba_mixer, attention, direct_moe, latent_moe, dense_mlp;
+
+static MAMBA = 0;
+static ATTENTION = 1;
+static DIRECT_MOE = 2;
+static LATENT_MOE = 3;
+static DENSE_MLP = 4;
+from llm.llama.ops import embedding;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten, flatten;
+
+module nemotron_decoder<B, Q, D, static PLAN, VOCAB, MH, MP, GROUPS, STATE_DIM, KERNEL,
+    CHUNK, CACHED>(in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = nemotron_block<
+            MH=MH, MP=MP, GROUPS=GROUPS, STATE_DIM=STATE_DIM, KERNEL=KERNEL, CHUNK=CHUNK,
+            CACHED=CACHED, CFG=CFG>(
+            past=past, x=i == 0 ? rows.y : layers[i - 1].block.y);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module nemotron_block<B, Q, D, MH, MP, GROUPS, STATE_DIM, KERNEL, CHUNK, CACHED, static CFG>(
+    in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    input_norm = norm(x=x);
+    IF (CFG.kind == MAMBA) {
+        mixer = mamba_mixer<
+            MH=MH, MP=MP, GROUPS=GROUPS, STATE_DIM=STATE_DIM, KERNEL=KERNEL, CHUNK=CHUNK,
+            CACHED=CACHED>(
+            past=past, x=input_norm.y);
+    } else {
+        IF (CFG.kind == ATTENTION) {
+            mixer = attention<H=CFG.heads, KV=CFG.kv_heads, HD=CFG.head_dim, MAX_T=CFG.max_t>(
+                past=past, x=input_norm.y);
+        } else {
+            IF (CFG.kind == DIRECT_MOE) {
+                mixer = direct_moe<
+                    MOE_DIM=CFG.moe_dim, SHARED_DIM=CFG.shared_dim, EXPERTS=CFG.experts,
+                    TOP_K=CFG.top_k, GROUPS=CFG.groups, TOP_GROUPS=CFG.top_groups>(
+                    past=past, x=input_norm.y);
+            } else {
+                IF (CFG.kind == LATENT_MOE) {
+                    mixer = latent_moe<
+                        LATENT=CFG.latent_dim, MOE_DIM=CFG.moe_dim, SHARED_DIM=CFG.shared_dim,
+                        EXPERTS=CFG.experts, TOP_K=CFG.top_k, GROUPS=CFG.groups,
+                        TOP_GROUPS=CFG.top_groups>(
+                        past=past, x=input_norm.y);
+                } else {
+                    IF (CFG.kind == DENSE_MLP) {
+                        mixer = dense_mlp<FFN_DIM=CFG.ffn_dim>(past=past, x=input_norm.y);
+                    }
+                }
+            }
+        }
+    }
+    residual = add(a=x, b=mixer.y, y=y);
+}

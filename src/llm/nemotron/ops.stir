@@ -1,0 +1,265 @@
+from torch.nn_ops import linear, rms_norm, conv1d, softmax;
+from torch.binary_ops import add, sub, mul, pow, gt, le;
+from torch.unary_ops import silu, exp, neg, softplus, relu, clamp;
+from torch.reduction_ops import sum, cumsum;
+from torch.creation_ops import full_like, arange;
+from torch.selection_ops import where;
+from torch.shape_ops import swap_axis, unflatten, flatten, split, cat, slice, pad;
+from torch.shape_ops import unsqueeze, squeeze, select, repeat_interleave;
+from torch.linalg_ops import matmul;
+from llm.llama.ops import qk_scores, causal_mask;
+from llm.deepseek.ops import r1_router, expert_fc, routing_tensors as router_outputs;
+from mamba_ssd import mamba_chunk;
+
+bundle routing_tensors<N, TOP_K> {
+    indices[N, TOP_K];
+    weights[N, TOP_K];
+}
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+bundle affine_parameters<C, KERNEL> {
+    weight[C, 1, KERNEL];
+    bias[C];
+}
+
+
+module fc<N, INPUT_DIM, OUTPUT_DIM>(in x[N, INPUT_DIM], out y[N, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module fc<B, Q, INPUT_DIM, OUTPUT_DIM>(in x[B, Q, INPUT_DIM], out y[B, Q, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module relu_squared<N, D>(in x[N, D], out y[N, D]) {
+    const two[];
+    activated = relu(x=x);
+    squared = pow(a=activated.y, b=two, y=y);
+}
+
+module non_gated_ffn<N, D, FFN_DIM>(in x[N, D], out y[N, D]) {
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    activated = relu_squared(x=up.y);
+    down = fc<OUTPUT_DIM=D>(x=activated.y, y=y);
+}
+
+module routed_experts<N, D, MOE_DIM, EXPERTS, TOP_K>(in x[N, D], in routing: routing_tensors<N,
+    TOP_K>, out y[N, D]) {
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    ids = flatten<AXIS=0>(x=routing.indices);
+    up_projection = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=MOE_DIM>(x=repeated.y, indices=ids.y);
+    activated = relu_squared(x=up_projection.y);
+    down_projection = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=activated.y, indices=ids.y);
+    flat_weights = flatten<AXIS=0>(x=routing.weights);
+    column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down_projection.y, b=column.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=choices.y, y=y);
+}
+
+module token_router<B, Q, D, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(
+    in x[B, Q, D], out logits[B * Q, EXPERTS], out routing: router_outputs<(B * Q), TOP_K>) {
+    rows = flatten<AXIS=0>(x=x);
+    selection = r1_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(
+        x=rows.y, logits=logits, routing=routing);
+}
+
+module latent_moe<B, Q, D, LATENT, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(
+    in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = token_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(x=x);
+    latent_projection = fc<OUTPUT_DIM=LATENT>(x=rows.y);
+    experts = routed_experts<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=latent_projection.y, routing=router.routing);
+    latent_output = fc<OUTPUT_DIM=D>(x=experts.y);
+    shared_expert = non_gated_ffn<FFN_DIM=SHARED_DIM>(x=rows.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=latent_output.y);
+    shared_tokens = unflatten<AXIS=0, FACTOR=B>(x=shared_expert.y);
+    combined = add(a=tokens.y, b=shared_tokens.y, y=y);
+}
+
+module attention<B, Q, D, H, KV, HD, MAX_T>(in extent past[B], in x[B, Q, D],
+    out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, KV, jagged(past), MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    keys = cat<AXIS=2>(a=cache.keys, b=k.y, y=next(cache.keys));
+    values = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    repeated_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=keys.y);
+    repeated_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=values.y);
+    scores = qk_scores(total=total.y, q=q.y, k=repeated_keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=repeated_values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module mamba_convolution<B, Q, C, KERNEL, CACHED>(in x[B, Q, C], out y[B, Q, C]) {
+    const parameters: affine_parameters<C, KERNEL>;
+
+    state conv_cache[B, C, KERNEL];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    IF (CACHED > 0) {
+        joined = cat<AXIS=2>(a=conv_cache, b=channels.y, y=window);
+        save = slice<AXIS=2, START=Q, STOP=KERNEL + Q, STEP=1>(x=window, y=next(conv_cache));
+    }
+    else {
+        IF (Q < KERNEL) {
+            const zero[];
+            padded = pad<AXIS=2, LEFT=KERNEL - Q, RIGHT=0>(x=channels.y, value=zero, y=window);
+            next(conv_cache) = window;
+        }
+        else {
+            window = channels.y;
+            save = slice<AXIS=2, START=Q - KERNEL, STOP=Q, STEP=1>(x=window, y=next(conv_cache));
+        }
+    }
+    IF (Q == 1 ? CACHED : 0) {
+        filter = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=C>(
+            x=window, weight=parameters.weight, bias=parameters.bias);
+        current = slice<AXIS=2, START=1, STOP=2, STEP=1>(x=filter.y);
+        activated = silu(x=current.y, y=filtered);
+    }
+    else {
+        filter = conv1d<STRIDE=1, PADDING=(KERNEL - 1), DILATION=1, GROUPS=C>(
+            x=window, weight=parameters.weight, bias=parameters.bias);
+        trimmed = slice<
+            AXIS=2, START=0, STOP=(CACHED > 0 ? KERNEL + Q : Q < KERNEL ? KERNEL : Q), STEP=1>(
+            x=filter.y);
+        activated = silu(x=trimmed.y);
+        current = slice<
+            AXIS=2, START=(CACHED > 0 ? KERNEL : Q < KERNEL ? KERNEL - Q : 0),
+            STOP=(CACHED > 0 ? KERNEL + Q : Q < KERNEL ? KERNEL : Q), STEP=1>(
+            x=activated.y, y=filtered);
+    }
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=filtered, y=y);
+}
+
+module grouped_gate_norm<B, Q, H, P, GROUPS>(in x[B, Q, H * P], in gate[B, Q, H * P],
+    out y[B, Q, H * P]) {
+    const weight[H * P];
+    const epsilon[];
+    activated = silu(x=gate);
+    gated = mul(a=x, b=activated.y);
+    grouped = unflatten<AXIS=2, FACTOR=GROUPS>(x=gated.y);
+    normalized = rms_norm(x=grouped.y, epsilon=epsilon);
+    merged = flatten<AXIS=2>(x=normalized.y);
+    scaled = mul(a=merged.y, b=weight, y=y);
+}
+
+module mamba_mixer<B, Q, D, MH, MP, GROUPS, STATE_DIM, KERNEL, CHUNK, CACHED>(
+    in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    const A_log[MH];
+    const dt_bias[MH];
+    const skip[MH];
+    state recurrent_cache[B, MH, MP, STATE_DIM];
+    in_projection = fc<OUTPUT_DIM=2 * MH * MP + 2 * GROUPS * STATE_DIM + MH>(x=x);
+    first = split<AXIS=2, FIRST=MH * MP>(x=in_projection.y);
+    second = split<AXIS=2, FIRST=MH * MP + 2 * GROUPS * STATE_DIM>(x=first.second);
+    convolution = mamba_convolution<KERNEL=KERNEL, CACHED=CACHED>(x=second.first);
+    parts = split<AXIS=2, FIRST=MH * MP>(x=convolution.y);
+    bc = split<AXIS=2, FIRST=GROUPS * STATE_DIM>(x=parts.second);
+    hidden = unflatten<AXIS=2, FACTOR=MH>(x=parts.first);
+    b_heads = unflatten<AXIS=2, FACTOR=GROUPS>(x=bc.first);
+    c_heads = unflatten<AXIS=2, FACTOR=GROUPS>(x=bc.second);
+    magnitudes = exp(x=A_log);
+    decay = neg(x=magnitudes.y);
+    IF (Q == 1 ? CACHED : 0) {
+        scan = mamba_recurrent<G=GROUPS>(
+            x=hidden.y, dt=second.second, A=decay.y, b=b_heads.y, c=c_heads.y, skip=skip,
+            dt_bias=dt_bias, previous=recurrent_cache, new_state=next(recurrent_cache));
+    }
+    else {
+        scan = mamba_chunk<G=GROUPS, CHUNK=CHUNK, CACHED=CACHED>(
+            x=hidden.y, dt=second.second, A=decay.y, b=b_heads.y, c=c_heads.y, skip=skip,
+            dt_bias=dt_bias, previous=recurrent_cache, new_state=next(recurrent_cache));
+    }
+    merged = flatten<AXIS=2>(x=scan.y);
+    norm = grouped_gate_norm<H=MH, P=MP, GROUPS=GROUPS>(x=merged.y, gate=first.first);
+    out_projection = fc<OUTPUT_DIM=D>(x=norm.y, y=y);
+}
+
+module mamba_recurrent<B, H, P, G, S>(in x[B, 1, H, P], in dt[B, 1, H], in A[H],
+    in b[B, 1, G, S], in c[B, 1, G, S], in skip[H], in dt_bias[H],
+    in previous[B, H, P, S], out y[B, 1, H, P], out new_state[B, H, P, S]) {
+    h = select<AXIS=1, INDEX=0>(x=x);
+    dt_heads = swap_axis<AXIS0=1, AXIS1=2>(x=dt);
+    dt_features = repeat_interleave<AXIS=2, REPEATS=P>(x=dt_heads.y);
+    bias_column = unsqueeze<AXIS=1>(x=dt_bias);
+    bias_features = repeat_interleave<AXIS=1, REPEATS=P>(x=bias_column.y);
+    shifted = add(a=dt_features.y, b=bias_features.y);
+    positive = softplus(x=shifted.y);
+    delta = unsqueeze<AXIS=3>(x=positive.y);
+    a_column = unsqueeze<AXIS=1>(x=A);
+    a_state = unsqueeze<AXIS=2>(x=a_column.y);
+    a_features = repeat_interleave<AXIS=1, REPEATS=P>(x=a_state.y);
+    a_states = repeat_interleave<AXIS=2, REPEATS=S>(x=a_features.y);
+    decay_product = mul(a=delta.y, b=a_states.y);
+    discrete_a = exp(x=decay_product.y);
+    b_row = select<AXIS=1, INDEX=0>(x=b);
+    b_column = unsqueeze<AXIS=2>(x=b_row.y);
+    b_repeated = repeat_interleave<AXIS=2, REPEATS=exact_div(H, G)>(x=b_column.y);
+    b_heads = flatten<AXIS=1>(x=b_repeated.y);
+    b_expanded = unsqueeze<AXIS=2>(x=b_heads.y);
+    discrete_b = mul(a=delta.y, b=b_expanded.y);
+    h_column = unsqueeze<AXIS=3>(x=h.y);
+    driven = mul(a=discrete_b.y, b=h_column.y);
+    retained = mul(a=previous, b=discrete_a.y);
+    updated = add(a=retained.y, b=driven.y, y=new_state);
+    c_row = select<AXIS=1, INDEX=0>(x=c);
+    c_column = unsqueeze<AXIS=2>(x=c_row.y);
+    c_repeated = repeat_interleave<AXIS=2, REPEATS=exact_div(H, G)>(x=c_column.y);
+    c_heads = flatten<AXIS=1>(x=c_repeated.y);
+    c_vector = unsqueeze<AXIS=3>(x=c_heads.y);
+    flat_state = flatten<AXIS=0>(x=updated.y);
+    flat_c = flatten<AXIS=0>(x=c_vector.y);
+    projection = matmul(a=flat_state.y, b=flat_c.y);
+    projected = squeeze<AXIS=2>(x=projection.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=projected.y);
+    skip_column = unsqueeze<AXIS=1>(x=skip);
+    skip_features = repeat_interleave<AXIS=1, REPEATS=P>(x=skip_column.y);
+    residual = mul(a=h.y, b=skip_features.y);
+    combined = add(a=rows.y, b=residual.y);
+    tokens = unsqueeze<AXIS=1>(x=combined.y, y=y);
+}
+
+module direct_moe<B, Q, D, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(
+    in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = token_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(x=x);
+    experts = routed_experts<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    shared_expert = non_gated_ffn<FFN_DIM=SHARED_DIM>(x=rows.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+    shared_tokens = unflatten<AXIS=0, FACTOR=B>(x=shared_expert.y);
+    combined = add(a=tokens.y, b=shared_tokens.y, y=y);
+}
+
+module dense_mlp<B, Q, D, FFN_DIM>(in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    core = non_gated_ffn<FFN_DIM=FFN_DIM>(x=rows.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=core.y, y=y);
+}

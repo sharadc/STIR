@@ -1,0 +1,132 @@
+from torch.binary_ops import add, sub, mul, gt, le;
+from torch.unary_ops import exp, softplus, clamp;
+from torch.reduction_ops import cumsum;
+from torch.creation_ops import arange, full_like;
+from torch.selection_ops import where;
+from torch.shape_ops import swap_axis, unflatten, flatten, repeat_interleave, unsqueeze;
+from torch.shape_ops import pad, select, slice, cat, squeeze;
+from torch.linalg_ops import matmul;
+
+module segment_sum<A0, A1, N>(in x[A0, A1, N], out y[A0, A1, N, N]) {
+    const zero[];
+    const minimum[];
+    column = unsqueeze<AXIS=3>(x=x);
+    square = repeat_interleave<AXIS=3, REPEATS=N>(x=column.y);
+    positions = arange<N=N>();
+    rows = unsqueeze<AXIS=1>(x=positions.y);
+    excluded = le(a=rows.y, b=positions.y);
+    masked = where(condition=excluded.y, a=zero, b=square.y);
+    cumulative = cumsum<AXIS=2>(x=masked.y);
+    excluded_upper = gt(a=positions.y, b=rows.y);
+    result = where(condition=excluded_upper.y, a=minimum, b=cumulative.y, y=y);
+}
+
+module chunk_heads<B, Q, H, P, CHUNK>(in x[B, Q, H, P],
+    out y[B * exact_div(Q, CHUNK), H, CHUNK, P]) {
+    chunks = unflatten<AXIS=1, FACTOR=exact_div(Q, CHUNK)>(x=x);
+    heads = swap_axis<AXIS0=2, AXIS1=3>(x=chunks.y);
+    merged = flatten<AXIS=0>(x=heads.y, y=y);
+}
+
+module token_chunks<B, U, H, L, P>(in x[B * U, H, L, P], out y[B, U, L, H, P]) {
+    chunks = unflatten<AXIS=0, FACTOR=B>(x=x);
+    tokens = swap_axis<AXIS0=2, AXIS1=3>(x=chunks.y, y=y);
+}
+
+module mamba_chunk<B, Q, H, P, G, S, CHUNK, CACHED>(
+    in x[B, Q, H, P], in dt[B, Q, H], in A[H], in b[B, Q, G, S], in c[B, Q, G, S],
+    in skip[H], in dt_bias[H], in previous[B, H, P, S],
+    out y[B, Q, H, P], out new_state[B, H, P, S]) {
+    const zero[];
+    const dt_minimum[];
+    const dt_maximum[];
+    shifted = add(a=dt, b=dt_bias);
+    positive = softplus(x=shifted.y);
+    limited = clamp(x=positive.y, minimum=dt_minimum, maximum=dt_maximum);
+    delta = unsqueeze<AXIS=3>(x=limited.y);
+    scaled_hidden = mul(a=x, b=delta.y);
+    scaled_a = mul(a=A, b=limited.y);
+    b_repeated = repeat_interleave<AXIS=2, REPEATS=exact_div(H, G)>(x=b);
+    c_repeated = repeat_interleave<AXIS=2, REPEATS=exact_div(H, G)>(x=c);
+    padded_x = pad<AXIS=1, LEFT=0, RIGHT=(CHUNK - Q % CHUNK) % CHUNK>(
+        x=scaled_hidden.y, value=zero);
+    padded_raw = pad<AXIS=1, LEFT=0, RIGHT=(CHUNK - Q % CHUNK) % CHUNK>(x=x, value=zero);
+    skip_column = unsqueeze<AXIS=1>(x=skip);
+    direct = mul(a=skip_column.y, b=padded_raw.y);
+    padded_b = pad<AXIS=1, LEFT=0, RIGHT=(CHUNK - Q % CHUNK) % CHUNK>(x=b_repeated.y, value=zero);
+    padded_c = pad<AXIS=1, LEFT=0, RIGHT=(CHUNK - Q % CHUNK) % CHUNK>(x=c_repeated.y, value=zero);
+    a_column = unsqueeze<AXIS=3>(x=scaled_a.y);
+    a_padding = pad<AXIS=1, LEFT=0, RIGHT=(CHUNK - Q % CHUNK) % CHUNK>(x=a_column.y, value=zero);
+    padded_a = squeeze<AXIS=3>(x=a_padding.y);
+    a_tokens = unflatten<AXIS=1, FACTOR=floor_div(Q + CHUNK - 1, CHUNK)>(x=padded_a.y);
+    a_heads = swap_axis<AXIS0=1, AXIS1=3>(x=a_tokens.y);
+    a_chunks = swap_axis<AXIS0=2, AXIS1=3>(x=a_heads.y);
+    cumulative = cumsum<AXIS=3>(x=a_chunks.y);
+    a_rows = flatten<AXIS=0>(x=a_chunks.y);
+    segments = segment_sum(x=a_rows.y);
+    l_flat = exp(x=segments.y);
+    l_heads = unflatten<AXIS=0, FACTOR=B>(x=l_flat.y);
+    l_chunks = swap_axis<AXIS0=1, AXIS1=2>(x=l_heads.y);
+    l_rows = swap_axis<AXIS0=2, AXIS1=3>(x=l_chunks.y);
+    l_tokens = swap_axis<AXIS0=3, AXIS1=4>(x=l_rows.y);
+    x_chunks = chunk_heads<CHUNK=CHUNK>(x=padded_x.y);
+    b_chunks = chunk_heads<CHUNK=CHUNK>(x=padded_b.y);
+    c_chunks = chunk_heads<CHUNK=CHUNK>(x=padded_c.y);
+    b_transposed = swap_axis<AXIS0=2, AXIS1=3>(x=b_chunks.y);
+    gram = matmul(a=c_chunks.y, b=b_transposed.y);
+    gram_chunks = unflatten<AXIS=0, FACTOR=B>(x=gram.y);
+    gram_rows = swap_axis<AXIS0=2, AXIS1=3>(x=gram_chunks.y);
+    gram_tokens = swap_axis<AXIS0=3, AXIS1=4>(x=gram_rows.y);
+    weighted = mul(a=gram_tokens.y, b=l_tokens.y);
+    weighted_columns = swap_axis<AXIS0=3, AXIS1=4>(x=weighted.y);
+    weighted_heads = swap_axis<AXIS0=2, AXIS1=3>(x=weighted_columns.y);
+    weighted_batch = flatten<AXIS=0>(x=weighted_heads.y);
+    diagonal_product = matmul(a=weighted_batch.y, b=x_chunks.y);
+    diagonal = token_chunks<B=B, U=floor_div(Q + CHUNK - 1, CHUNK)>(x=diagonal_product.y);
+    last = slice<AXIS=3, START=CHUNK - 1, STOP=CHUNK, STEP=1>(x=cumulative.y);
+    differences = sub(a=last.y, b=cumulative.y);
+    decays = exp(x=differences.y);
+    decay_chunks = swap_axis<AXIS0=1, AXIS1=2>(x=decays.y);
+    decay_tokens = swap_axis<AXIS0=2, AXIS1=3>(x=decay_chunks.y);
+    decay_column = unflatten<AXIS=3, FACTOR=H>(x=decay_tokens.y);
+    native_b = unflatten<AXIS=1, FACTOR=floor_div(Q + CHUNK - 1, CHUNK)>(x=padded_b.y);
+    b_decay = mul(a=native_b.y, b=decay_column.y);
+    b_decay_heads = swap_axis<AXIS0=2, AXIS1=3>(x=b_decay.y);
+    b_decay_batch = flatten<AXIS=0>(x=b_decay_heads.y);
+    x_transposed = swap_axis<AXIS0=2, AXIS1=3>(x=x_chunks.y);
+    state_product = matmul(a=x_transposed.y, b=b_decay_batch.y);
+    states = unflatten<AXIS=0, FACTOR=B>(x=state_product.y);
+    IF (CACHED > 0) {
+        initial_chunk = unsqueeze<AXIS=1>(x=previous, y=initial);
+    }
+    else {
+        prototype = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=states.y);
+        blank = full_like(x=prototype.y, value=zero, y=initial);
+    }
+    starts = cat<AXIS=1>(a=initial, b=states.y);
+    a_ends = select<AXIS=3, INDEX=CHUNK - 1>(x=cumulative.y);
+    a_padded = pad<AXIS=2, LEFT=1, RIGHT=0>(x=a_ends.y, value=zero);
+    chunk_segments = segment_sum(x=a_padded.y);
+    chunk_decays = exp(x=chunk_segments.y);
+    start_heads = swap_axis<AXIS0=1, AXIS1=2>(x=starts.y);
+    flat_starts = flatten<AXIS=3>(x=start_heads.y);
+    next_chunks = matmul(a=chunk_decays.y, b=flat_starts.y);
+    next_parts = unflatten<AXIS=3, FACTOR=P>(x=next_chunks.y);
+    expanded_states = swap_axis<AXIS0=1, AXIS1=2>(x=next_parts.y);
+    chunk_states = slice<AXIS=1, START=0, STOP=floor_div(Q + CHUNK - 1, CHUNK), STEP=1>(
+        x=expanded_states.y);
+    final = select<AXIS=1, INDEX=floor_div(Q + CHUNK - 1, CHUNK)>(x=expanded_states.y, y=new_state);
+    state_batch = flatten<AXIS=0>(x=chunk_states.y);
+    state_for_output = swap_axis<AXIS0=2, AXIS1=3>(x=state_batch.y);
+    off_product = matmul(a=c_chunks.y, b=state_for_output.y);
+    off_tokens = token_chunks<B=B, U=floor_div(Q + CHUNK - 1, CHUNK)>(x=off_product.y);
+    state_decay = exp(x=cumulative.y);
+    output_decay_chunks = swap_axis<AXIS0=1, AXIS1=2>(x=state_decay.y);
+    output_decay_tokens = swap_axis<AXIS0=2, AXIS1=3>(x=output_decay_chunks.y);
+    output_decay_column = unflatten<AXIS=3, FACTOR=H>(x=output_decay_tokens.y);
+    off_diagonal = mul(a=off_tokens.y, b=output_decay_column.y);
+    combined = add(a=diagonal.y, b=off_diagonal.y);
+    sequence = flatten<AXIS=1>(x=combined.y);
+    residual = add(a=sequence.y, b=direct.y);
+    trimmed = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=residual.y, y=y);
+}

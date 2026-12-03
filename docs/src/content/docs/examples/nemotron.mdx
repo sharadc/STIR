@@ -1,0 +1,17 @@
+---
+title: Nemotron text decoders
+description: Nemotron decoders with state-space, attention, and expert blocks.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import example from '../../../../../src/llm/nemotron/NVIDIA-Nemotron-3-Ultra.stir?raw';
+
+Pass token IDs in batch-major order and the current cache lengths to the
+entry listed for your checkpoint. Start with an empty cache for prefill.
+Carry the entry’s updated state snapshots into the next call and advance
+each cache length by the number of new tokens. Read the vocabulary logits
+for each input position.
+
+<Code code={example} lang="stir" title="NVIDIA-Nemotron-3-Ultra.stir" />
+
+The configured block plan combines Mamba-style sequence mixers, grouped-query attention, and routed experts. Carry each mixer’s convolution and recurrent snapshots, and the attention blocks’ key and value snapshots. The Ultra entry uses latent experts, and Lightning uses direct experts.
