@@ -1,0 +1,43 @@
+---
+title: Liquid AI LFM3
+description: Run LFM3 1.7B on unpadded prefixes with gated convolution, full attention, and sliding attention.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/lfm3/LFM3-1.7B.stir?raw';
+
+LFM3 1.7B and LFM3 1.7B Base use `lfm3_1_7b<B, Q, CACHED>`. Feed the batch-major
+token IDs as `token_ids[B * Q]` and the absolute count of consumed tokens as
+`past[B]`. The entry returns `logits[B * Q, 128000]`. The checkpoints share
+the architecture and source entry, and each has its own learned weights.
+[Liquid AI model card](https://huggingface.co/LiquidAI/LFM3-1.7B)
+
+The 24-layer plan includes 13 gated short-convolution layers, six
+full-attention layers, and five sliding-attention layers. RMS normalization
+runs before and after each mixer and feed-forward block. Each attention head
+uses a sigmoid output gate. The embedding and logits projection share a
+weight.
+
+## Use convolution and attention snapshots
+
+Start an unpadded prefix with `CACHED=0`, zero convolution state, empty
+key/value state and `past[B]=0`. For a continuation, use `CACHED=1`, pass the
+returned snapshots and advance each `past` count by the number of input
+tokens. This works for a single token and for a chunk.
+
+- The convolution layers carry a fixed seven-position history.
+- Full-attention layers carry the complete key/value history, bounded by the
+  262,144-token context limit.
+- Sliding-attention layers carry the latest 255 key/value rows for a
+  256-token attention window.
+
+Full attention uses the full head width to space its rotary frequencies
+and fills the upper half of the frequency vector with zeros. Sliding
+attention uses every frequency. Both take their positions from the absolute
+prefix count after cache eviction.
+
+The BF16 review follows short and long prompts into token and chunk
+continuations, comparing logits and the convolution and KV snapshots at
+each step.
+
+<Code code={model} lang="stir" title="LFM3-1.7B.stir" />

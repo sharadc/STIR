@@ -1,0 +1,161 @@
+from llm.lfm2.ops import fc, norm, head_norm, ffn, conv_prefill;
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables, apply_rope, qk_scores;
+from llm.cohere_dense.ops import attention_mask;
+from torch.binary_ops import add, sub, mul, div, pow, minimum;
+from torch.creation_ops import arange;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import unflatten, flatten, swap_axis, cat, slice, pad, split,
+    repeat_interleave, unsqueeze, expand;
+from torch.unary_ops import sigmoid;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+// The active frequencies keep the full-head denominator.
+module partial_frequencies<D, ROTARY>(out inv_freq[exact_div(D, 2)]) {
+    const theta[];
+    const two[];
+    const one[];
+    const zero[];
+    indices = arange<N=exact_div(ROTARY, 2)>();
+    even_indices = mul(a=indices.y, b=two);
+    exponents = div(a=even_indices.y, b=D);
+    powers = pow(a=theta, b=exponents.y);
+    active = div(a=one, b=powers.y);
+    zero_element = unsqueeze<AXIS=0>(x=zero);
+    tail = expand<AXIS=0, SIZE=exact_div(D - ROTARY, 2)>(x=zero_element.y);
+    frequencies = cat(a=active.y, b=tail.y, y=inv_freq);
+}
+
+module lfm3_decoder<B, Q, D, FFN_DIM, H, KV, HD, ROTARY, VOCAB, KERNEL, WINDOW, MAX_T, CACHED,
+    static PLAN>(in extent past[B], in token_ids[B * Q], out logits[B * Q, VOCAB]) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    local_frequencies = default_rope_frequencies<D=HD>();
+    global_frequencies = partial_frequencies<D=HD, ROTARY=ROTARY>();
+    local_tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=local_frequencies.inv_freq);
+    global_tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=global_frequencies.inv_freq);
+    extent local_past = minimum(a=past, b=WINDOW - 1);
+    extent local_total = add(a=local_past.y, b=Q);
+    extent local_keep = minimum(a=local_total.y, b=WINDOW - 1);
+    extent global_total = add(a=past, b=Q);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = lfm3_block<
+            FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, KERNEL=KERNEL, WINDOW=WINDOW, MAX_T=MAX_T,
+            CACHED=CACHED, KIND=CFG.kind>(
+            past=((CFG.kind == 2) ? local_past.y : past),
+            total=((CFG.kind == 2) ? local_total.y : global_total.y),
+            keep=((CFG.kind == 2) ? local_keep.y : global_total.y),
+            x=((i == 0) ? rows.y : layers[(i - 1)].block.y),
+            rope=((CFG.kind == 2) ? local_tables.rope : global_tables.rope));
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module lfm3_block<B, Q, D, FFN_DIM, H, KV, HD, KERNEL, WINDOW, MAX_T, CACHED, KIND>(
+    in extent past[B], in extent total[B], in extent keep[B], in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    operator_norm = norm(x=x);
+    IF (KIND == 0) {
+        short_conv = short_conv<KERNEL=KERNEL, CACHED=CACHED>(x=operator_norm.y, y=mixed);
+    }
+    else {
+        attention = lfm3_attention<
+            H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=(KIND == 2)>(
+            past=past, total=total, keep=keep, x=operator_norm.y, rope=rope, y=mixed);
+    }
+    post_operator_norm = norm(x=mixed);
+    residual = add(a=post_operator_norm.y, b=x);
+    ffn_norm = norm(x=residual.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    post_ffn_norm = norm(x=ffn.y);
+    result = add(a=residual.y, b=post_ffn_norm.y, y=y);
+}
+
+module short_conv<B, Q, D, KERNEL, CACHED>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D, 1, KERNEL];
+    state conv_cache[B, D, KERNEL];
+    input_projection = fc<OUTPUT_DIM=3 * D>(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=input_projection.y);
+    first = split<AXIS=1, FIRST=D>(x=channels.y);
+    remaining = split<AXIS=1, FIRST=D>(x=first.second);
+    gated_input = mul(a=first.first, b=remaining.second);
+    IF (CACHED > 0) {
+        joined = cat<AXIS=2>(a=conv_cache, b=gated_input.y, y=window);
+        save = slice<AXIS=2, START=Q, STOP=KERNEL + Q, STEP=1>(x=joined.y, y=next(conv_cache));
+    }
+    else {
+        IF (Q < KERNEL) {
+            const zero[];
+            padded = pad<AXIS=2, LEFT=KERNEL - Q, RIGHT=0>(x=gated_input.y, value=zero, y=window);
+            next(conv_cache) = padded.y;
+        }
+        else {
+            window = gated_input.y;
+            save = slice<AXIS=2, START=Q - KERNEL, STOP=Q, STEP=1>(
+                x=gated_input.y, y=next(conv_cache));
+        }
+    }
+    // The width-seven fallback uses padded convolution for tokens and chunks.
+    filter = conv_prefill<Q=Q>(x=window, weight=weight);
+    output_gate = mul(a=remaining.first, b=filter.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=output_gate.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=tokens.y, y=y);
+}
+
+module lfm3_attention<B, Q, D, H, KV, HD, WINDOW, LOCAL, MAX_T>(
+    in extent past[B], in extent total[B], in extent keep[B], in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    state cache: cache_tensors<B, KV, jagged(past), MAX_T, HD>;
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = head_norm(x=q_heads.y);
+    k_norm = head_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = apply_rope(x=q.y, rope=rope);
+    k_rotary = apply_rope(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y);
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y);
+    IF (LOCAL > 0) {
+        extent start = sub(a=total, b=keep);
+        save_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total), STEP=1>(
+            x=append_k.y, y=next(cache.keys));
+        save_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total), STEP=1>(
+            x=append_v.y, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = append_k.y;
+        next(cache.values) = append_v.y;
+    }
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    scores = qk_scores(total=total, q=q_rotary.y, k=keys.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=LOCAL>(past=past, total=total, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    gate_projection = fc<OUTPUT_DIM=H>(x=x);
+    gates = sigmoid(x=gate_projection.y);
+    gate = unsqueeze<AXIS=3>(x=gates.y);
+    gated = mul(a=tokens.y, b=gate.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

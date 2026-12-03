@@ -1,0 +1,35 @@
+// LiquidAI LFM3-1.7B
+from lfm3_decoder import lfm3_decoder;
+
+module lfm3_1_7b<B,Q,CACHED>(in extent past[B],in token_ids[B*Q],out logits[B*Q,128000]) {
+static PLAN = [
+    {kind: 0},
+    {kind: 0},
+    {kind: 1},
+    {kind: 0},
+    {kind: 2},
+    {kind: 0},
+    {kind: 1},
+    {kind: 0},
+    {kind: 2},
+    {kind: 0},
+    {kind: 1},
+    {kind: 0},
+    {kind: 2},
+    {kind: 0},
+    {kind: 1},
+    {kind: 0},
+    {kind: 2},
+    {kind: 0},
+    {kind: 1},
+    {kind: 0},
+    {kind: 2},
+    {kind: 0},
+    {kind: 1},
+    {kind: 0}
+];
+decoder = lfm3_decoder<
+    D=2048, FFN_DIM=7680, H=16, KV=4, HD=128, ROTARY=64, VOCAB=128000, KERNEL=7, WINDOW=256,
+    MAX_T=262144, CACHED=CACHED, PLAN=PLAN>(
+    past=past, token_ids=token_ids, logits=logits);
+}
