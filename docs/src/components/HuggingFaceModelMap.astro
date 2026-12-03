@@ -1,0 +1,24 @@
+---
+import models from '../data/public-models.json';
+
+const mappings = models.flatMap(({ id, aliases, entry, source }) =>
+  [id, ...(aliases ?? [])].map((modelId) => ({ modelId, entry, source })),
+).sort((a, b) => a.modelId.localeCompare(b.modelId));
+
+const encodePath = (path: string) => path.split('/').map(encodeURIComponent).join('/');
+---
+
+<table>
+  <thead>
+    <tr><th scope="col">Hugging Face model ID</th><th scope="col">STIR entry point</th><th scope="col">STIR source</th></tr>
+  </thead>
+  <tbody>
+    {mappings.map(({ modelId, entry, source }) => (
+      <tr id={modelId}>
+        <th scope="row"><a href={`https://huggingface.co/${encodePath(modelId)}`}><code>{modelId}</code></a></th>
+        <td><code>{entry}</code></td>
+        <td><a href={`https://github.com/sharadc/STIR/blob/main/src/${encodePath(source)}`}><code>src/{source}</code></a></td>
+      </tr>
+    ))}
+  </tbody>
+</table>

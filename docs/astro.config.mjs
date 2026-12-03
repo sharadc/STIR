@@ -24,6 +24,7 @@ export default defineConfig({
         { label: 'Overview', link: '/' },
         { slug: 'getting-started' },
         { slug: 'models' },
+        { slug: 'models/hugging-face' },
         {
           label: 'Language reference',
           items: [
