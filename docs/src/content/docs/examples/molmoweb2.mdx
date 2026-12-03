@@ -3,11 +3,17 @@ title: MolmoWeb2
 description: Run Ai2's MolmoWeb2 inference through the Qwen3.5 text and vision entry points.
 ---
 
-MolmoWeb2-4B uses the Qwen3.5 4B text and vision specialization. Use the
-`qwen35_4b` entries with the learned parameters from the MolmoWeb2 checkpoint
-you want to run. [Ai2 release](https://huggingface.co/blog/allenai/molmoweb2)
+MolmoWeb2 uses the Qwen3.5 text and vision specialization for its model size.
+Use the entry prefix for your checkpoint and supply the corresponding learned
+parameters. [Ai2 release](https://huggingface.co/blog/allenai/molmoweb2)
 
-| Prompt | STIR entry |
+| Size | Entry prefix | Text layers | Vision layers |
+| --- | --- | --- | --- |
+| 4B | `qwen35_4b` | 32 | 24 |
+| 9B | `qwen35_9b` | 32 | 27 |
+| 27B | `qwen35_27b` | 64 | 27 |
+
+| Prompt | Example entry for 4B |
 | --- | --- |
 | Text prefill or cached continuation | `qwen35_4b_continue` |
 | Text and images | `qwen35_4b_image_prefill` |
@@ -19,6 +25,10 @@ Prepare unpadded token batches and packed media patches as described in the
 `rope_delta`, attention keys and values, convolution history, and recurrent
 state for continuation. Advance `past` by the number of input tokens consumed.
 
-The stage 1 and stage 2 checkpoints share the 4B model's structural parameters.
-Find the Hugging Face IDs and source in the
+The 4B checkpoint shares its token embedding and output projection weights.
+The 9B and 27B checkpoints use separate weights for those two resources. The
+27B decoder uses three Gated DeltaNet value heads for each key head.
+
+The catalog lists the earlier training checkpoints with their corresponding
+specializations. Find the Hugging Face IDs and source in the
 [model catalog](../../models/#allenai/molmoweb2_4B).
