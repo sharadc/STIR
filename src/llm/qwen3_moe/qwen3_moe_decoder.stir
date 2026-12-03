@@ -1,0 +1,13 @@
+from llm.qwen3.qwen3_decoder import qwen3_decoder;
+from ops import moe;
+
+module qwen3_moe_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, LAYERS,
+    VOCAB, MAX_T, MOE_DIM, EXPERTS, TOP_K>(in extent past[B], in token_ids[B * Q], out logits) {
+    trunk = qwen3_decoder<
+        D=D, FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+        LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:LAYERS) {
+        replace trunk.layers[i].block.ffn with moe<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+    }
+}

@@ -1,0 +1,20 @@
+---
+title: Qwen3 mixture of experts
+description: Follow Qwen3-30B-A3B's routed feed-forward layers and attention cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/qwen3_moe/Qwen3-30B-A3B.stir?raw';
+
+The Qwen3-30B-A3B entry sets the decoder geometry. It reuses the
+[Qwen3 attention and cache](../qwen3/) and replaces the feed-forward
+module in every decoder block. Each replacement binds an expert width,
+expert count and routing count.
+
+<Code code={source} lang="stir" title="Qwen3-30B-A3B.stir" />
+
+Each token selects eight of 128 experts. The router normalizes the
+selected probabilities. The selected experts apply their own SwiGLU
+weights, and the block sums their outputs using those routing weights.
+
+The [public model catalog](../../models/) links to the model source and entry.
