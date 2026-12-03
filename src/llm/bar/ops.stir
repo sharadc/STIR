@@ -1,0 +1,27 @@
+from llm.deepseek.ops import routed_experts;
+from torch.nn_ops import linear, softmax;
+from torch.selection_ops import topk;
+from torch.shape_ops import flatten, unflatten;
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+
+module bar_router<N, D, EXPERTS, TOP_K>(in x[N, D], out logits[N, EXPERTS],
+    out routing: routing_tensors<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    projection = linear(x=x, weight=weight, y=logits);
+    probabilities = softmax<AXIS=1>(x=projection.y);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(
+        x=probabilities.y, values=routing.weights, indices=routing.indices);
+}
+
+module bar_moe<B, Q, D, FFN_DIM, EXPERTS, TOP_K>(in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = bar_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y);
+    experts = routed_experts<MOE_DIM=FFN_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=experts.y, y=y);
+}

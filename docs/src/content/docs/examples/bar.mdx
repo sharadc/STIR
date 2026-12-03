@@ -1,0 +1,25 @@
+---
+title: BAR text decoders
+description: Read the Ai2 BAR post-normalized attention and routed expert entries.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/bar/BAR-2x7B-Base.stir?raw';
+
+BAR uses full-context attention in all 32 layers. Each layer reuses the OLMo
+post-normalized attention block and binds its feed-forward operation to
+a routed mixture of experts. The router computes softmax probabilities
+and passes the selected probabilities directly to the weighted expert sum.
+
+| Checkpoint | Experts per layer | Selected per token | Context capacity |
+| --- | ---: | ---: | ---: |
+| BAR-2x7B-Base | 2 | 2 | 65,536 |
+| BAR-5x7B | 5 | 5 | 65,536 |
+
+<Code code={source} lang="stir" title="BAR-2x7B-Base.stir" />
+
+The caller supplies the prior token counts in `past[B]` and new tokens in
+`token_ids[B * Q]`. The entry returns logits for those tokens and appends
+to each layer's key and value states.
+
+Find the exact entry points, source files, and model IDs in the [public model catalog](../../models/).

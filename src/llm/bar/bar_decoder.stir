@@ -1,0 +1,27 @@
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from llm.qwen3_5.ops import fc;
+from llm.granite.ops import norm;
+from llm.olmo.olmo3_decoder import olmo3_block;
+from ops import bar_moe;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten, flatten;
+
+module bar_decoder<B, Q, D, FFN_DIM, H, HD, LAYERS, VOCAB, EXPERTS, TOP_K, MAX_T>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    extent total = add(a=past, b=Q);
+    FOR layers[i in 0:LAYERS] {
+        block = olmo3_block<FFN_DIM=FFN_DIM, H=H, KV=H, HD=HD, WINDOW=MAX_T, LOCAL=0, MAX_T=MAX_T>(
+            past=past, total=total.y, keep=total.y, rope=tables.rope,
+            x=((i == 0) ? rows.y : layers[(i - 1)].block.y));
+    }
+    FOR (i in 0:LAYERS) {
+        replace layers[i].block.ffn with bar_moe<FFN_DIM=FFN_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    flat = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
