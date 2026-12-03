@@ -1,0 +1,37 @@
+---
+title: Poolside Laguna
+description: Use the Laguna XS, S, and M model entries with local and global attention and explicit KV state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import xs from '../../../../../src/llm/laguna/Laguna-XS-2.1.stir?raw';
+
+The Laguna text decoders share query and key normalization, gated attention
+output, and a mixture of shared and routed experts. The layer plan specifies
+whether a block uses local or global attention, how many query heads it has,
+and whether its feed-forward layer is dense or sparse.
+[Transformers Laguna reference](https://huggingface.co/docs/transformers/model_doc/laguna)
+
+| Model | Layers | Global / local query heads | Routed experts per token | Attention gate |
+| --- | ---: | --- | ---: | --- |
+| XS 2.1 | 40 | 48 / 64 | 8 | Per head |
+| S 2.1 | 48 | 48 / 72 | 10 | Per head |
+| M.1 | 70 | 64 / global only | 16 | Per element |
+
+Local layers use full rotary embeddings. Global layers use YaRN with
+partial rotation for XS and S and full rotation for M.1. Each layer retains
+its own keys and values. A local layer keeps at most `WINDOW - 1` previous
+tokens, and a global layer keeps the whole prefix.
+
+## Run a continuation
+
+Start a prefill with `past[B]` set to zero and empty KV state. Supply
+`token_ids[B * Q]` in batch-major order. Carry every updated state tensor
+into the next call and advance `past[B]` by `Q`. Rotary positions use the
+absolute prefix length, including tokens that have left a local cache.
+
+For an XS sequence with a prefix of 512 tokens, a three-token continuation
+returns a 511-token local tail and a 515-token global history. The BF16
+review exercises eviction, decode, and cached chunks with synthetic weights.
+
+<Code code={xs} lang="stir" title="Laguna-XS-2.1.stir" />

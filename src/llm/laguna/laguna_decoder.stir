@@ -1,0 +1,61 @@
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from llm.deepseek.ops import yarn_rope_frequencies;
+from llm.qwen3_5.ops import fc, ffn;
+from llm.granite.ops import norm;
+from ops import attention, laguna_moe;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten, flatten;
+
+bundle rope_tensors<B, Q, ROPE_DIM> {
+    cosine[B, Q, ROPE_DIM];
+    sine[B, Q, ROPE_DIM];
+}
+
+
+module laguna_decoder<B, Q, D, FFN_DIM, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, KV, HD,
+    GLOBAL_ROTATED, LOCAL_ROTATED, PER_HEAD, VOCAB, WINDOW, MAX_T, static PLAN>(in extent past[B],
+    in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    global_frequencies = yarn_rope_frequencies<D=GLOBAL_ROTATED>();
+    global_tables = rope_tables<Q=Q, D=GLOBAL_ROTATED>(
+        past=past, inv_freq=global_frequencies.inv_freq);
+    IF (contains(PLAN, local=1)) {
+        local_frequencies = default_rope_frequencies<D=LOCAL_ROTATED>();
+        local_tables = rope_tables<Q=Q, D=LOCAL_ROTATED>(
+            past=past, inv_freq=local_frequencies.inv_freq);
+    }
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = laguna_block<
+            FFN_DIM=FFN_DIM, H=CFG.heads, KV=KV, HD=HD, ROPE_DIM=CFG.rope_dim, LOCAL=CFG.local,
+            PER_HEAD=PER_HEAD, WINDOW=WINDOW, MAX_T=MAX_T>(
+            past=past, x=((i == 0) ? rows.y : layers[(i - 1)].block.y),
+            rope=((CFG.local == 0) ? global_tables.rope : local_tables.rope));
+    }
+    FOR (i in 0:len(PLAN)) {
+        static CFG = PLAN[i];
+        IF (CFG.sparse_ffn) {
+            replace layers[i].block.ffn with laguna_moe<
+                MOE_DIM=MOE_DIM, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+        }
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module laguna_block<B, Q, D, FFN_DIM, H, KV, HD, ROPE_DIM, LOCAL, PER_HEAD, WINDOW,
+    MAX_T>(in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, ROPE_DIM>, out y[B, Q,
+        D]) {
+    attention_norm = norm(x=x);
+    attention = attention<
+        H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, LOCAL=LOCAL, PER_HEAD=PER_HEAD, WINDOW=WINDOW,
+        MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = norm(x=attention_residual.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}

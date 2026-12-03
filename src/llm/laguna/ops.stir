@@ -1,0 +1,115 @@
+from llm.qwen3_5.ops import fc, ffn, partial_rope;
+from llm.granite.ops import norm;
+from llm.lfm2.moe.ops import packed_experts;
+from llm.llama.ops import qk_scores;
+from llm.cohere_dense.ops import attention_mask;
+from torch.nn_ops import linear, softmax;
+from torch.binary_ops import add, sub, mul, div, minimum;
+from torch.unary_ops import sigmoid, softplus;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, topk;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import flatten, unflatten, unsqueeze, swap_axis, cat, slice;
+from torch.shape_ops import repeat_interleave;
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+bundle rope_tensors<B, Q, ROPE_DIM> {
+    cosine[B, Q, ROPE_DIM];
+    sine[B, Q, ROPE_DIM];
+}
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+
+module laguna_router<N, D, EXPERTS, TOP_K>(in x[N, D], out logits[N, EXPERTS],
+    out routing: routing_tensors<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    const e_score_correction_bias[EXPERTS];
+    projection = linear(x=x, weight=weight, y=logits);
+    probabilities = sigmoid(x=logits);
+    biased = add(a=probabilities.y, b=e_score_correction_bias);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(x=biased.y, indices=routing.indices);
+    chosen = gather<AXIS=1>(x=probabilities.y, indices=routing.indices);
+    denominator = sum<AXIS=1, KEEPDIM=1>(x=chosen.y);
+    normalized = div(a=chosen.y, b=denominator.y, y=routing.weights);
+}
+
+module laguna_moe<B, Q, D, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    const routed_scale[];
+    rows = flatten<AXIS=0>(x=x);
+    shared_expert = ffn<FFN_DIM=SHARED_DIM>(x=rows.y);
+    router = laguna_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y);
+    experts = packed_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    scaled = mul(a=experts.y, b=routed_scale);
+    combined = add(a=scaled.y, b=shared_expert.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=combined.y, y=y);
+}
+
+module attention<B, Q, D, H, KV, HD, ROPE_DIM, LOCAL, PER_HEAD, WINDOW, MAX_T>(in extent past[B],
+    in x[B, Q, D], in rope: rope_tensors<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    IF (LOCAL > 0) {
+        extent retained = minimum(a=past, b=WINDOW - 1, y=history);
+    }
+    else {
+        history = past;
+    }
+    extent total = add(a=history, b=Q);
+    state cache: cache_tensors<B, KV, jagged(history), MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = norm(x=q_heads.y);
+    k_norm = norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = partial_rope<ROPE_DIM=ROPE_DIM>(x=q.y, rope=rope);
+    k_rotary = partial_rope<ROPE_DIM=ROPE_DIM>(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y);
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y);
+    IF (LOCAL > 0) {
+        extent keep = minimum(a=total.y, b=WINDOW - 1);
+        extent start = sub(a=total.y, b=keep.y);
+        save_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_k.y, y=next(cache.keys));
+        save_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_v.y, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = append_k.y;
+        next(cache.values) = append_v.y;
+    }
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=keys.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=LOCAL>(
+        past=history, total=total.y, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_projection = fc<OUTPUT_DIM=(PER_HEAD > 0 ? H : H * HD)>(x=x);
+    positive_gate = softplus(x=gate_projection.y);
+    IF (PER_HEAD > 0) {
+        gate = unsqueeze<AXIS=3>(x=positive_gate.y);
+        gated_heads = mul(a=tokens.y, b=gate.y);
+        gated = flatten<AXIS=2>(x=gated_heads.y, y=attended);
+    }
+    else {
+        gated = mul(a=merged.y, b=positive_gate.y, y=attended);
+    }
+    output_projection = fc<OUTPUT_DIM=D>(x=attended, y=y);
+}
