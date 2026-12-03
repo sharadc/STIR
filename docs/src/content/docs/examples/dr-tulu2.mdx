@@ -1,0 +1,27 @@
+---
+title: Ai2 DR-Tulu2 4B
+description: Use the DR-Tulu2 model with packed media and explicit language-model state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/qwen3_5/Qwen3.5-4B.stir?raw';
+
+DR-Tulu2 4B uses the Qwen3.5 4B vision and text layout. The STIR entry
+accepts packed image and video patches, grid and interpolation data, and
+the prompt's rotary positions. The vision tower inserts its features
+at the designated image and video token positions.
+[Ai2 model card](https://huggingface.co/allenai/DR-Tulu2-4B)
+
+<Code code={source} lang="stir" title="Shared Qwen3.5 4B STIR definition" />
+
+## Continue after a media prompt
+
+Set `past[B]` to zero for a fresh media prefill. Keep the attention keys
+and values, the DeltaNet convolution windows, and the recurrent matrices.
+Continue with `qwen35_4b_continue` and pass the previous state snapshots.
+Advance `past[B]` by the consumed token count and keep the rotary offset
+computed from the original prompt.
+
+The BF16 review exercises packed image, video, combined media, and text.
+It passes the state produced by prefill through one-token and chunked
+continuations. A caller supplies the research tools and prompt formatting.
