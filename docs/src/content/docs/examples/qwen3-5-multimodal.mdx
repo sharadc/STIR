@@ -8,7 +8,16 @@ import model from '../../../../../src/multimodal/qwen3_5/Qwen3.5-0.8B.stir?raw';
 
 ## Choose an entry
 
-The 0.8B, 2B, and 4B checkpoints share an inference interface. The table uses the 0.8B entry names. Use the `qwen35_2b` or `qwen35_4b` prefix for the corresponding entries. The 2B and 4B checkpoints each use a 24-layer vision tower. The 4B text decoder has 32 layers and uses two gated DeltaNet value heads for each query and key head.
+The 0.8B, 2B, 4B, 9B, and 27B checkpoints share an inference interface. The
+table uses the 0.8B entry names. Use the prefix for your checkpoint.
+
+| Checkpoint | Entry prefix | Vision layers |
+| --- | --- | --- |
+| 0.8B | `qwen35_08b` | 12 |
+| 2B | `qwen35_2b` | 24 |
+| 4B | `qwen35_4b` | 24 |
+| 9B | `qwen35_9b` | 27 |
+| 27B | `qwen35_27b` | 27 |
 
 | Input | Entry |
 | --- | --- |
@@ -29,6 +38,10 @@ The three position planes describe the temporal, row, and column coordinates of 
 
 Use `qwen35_08b_continue` with `CACHED=1`. Pass the previous convolution history, recurrent matrices, attention keys and values, and the returned `rope_delta`. Advance `past` by the actual number of tokens consumed, including media placeholders. The position offset accounts for the difference between that count and the multimodal rotary positions. Keep returning the updated snapshots to the next call.
 
-Each entry returns one vocabulary-logit row per input token. The model uses three Gated DeltaNet blocks before each full-attention block. The token embedding and logit projection share weights.
+Each entry returns one vocabulary-logit row per input token. The model uses
+three Gated DeltaNet blocks before each full-attention block. The 4B and 9B
+decoders use two DeltaNet value heads per key head, and the 27B decoder uses
+three. The 0.8B, 2B, and 4B checkpoints share the token embedding and logit
+projection weights. The 9B and 27B checkpoints use separate weights.
 
 <Code code={model} lang="stir" title="Qwen3.5-0.8B.stir" />
