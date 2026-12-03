@@ -1,0 +1,19 @@
+---
+title: BERT Tiny
+description: Bidirectional BERT with masked-token and next-sentence prediction in STIR.
+---
+
+BERT Tiny takes token IDs, position IDs, segment IDs, and a Boolean
+padding mask, each with shape `[B, Q]`. Its two-layer encoder returns
+masked-token logits of shape `[B, Q, 30522]` and next-sentence logits of
+shape `[B, 2]`.
+
+The word embedding and masked-token decoder share the vocabulary table.
+The masked-token head projects every encoded position. The next-sentence
+head pools the first token and projects it to two logits. The model interface
+expects tokenization and position generation from the caller.
+
+The BF16 comparisons use the local Google configuration and synthetic
+weights. The native reference is `BertForPreTraining`. The reduced cases
+exercise padding, independent position rows, segment IDs, single-token
+inputs, and repeated encoder blocks.

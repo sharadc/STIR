@@ -1,0 +1,9 @@
+from bert import bert_pretraining;
+
+module bert_tiny<B, Q>(in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q],
+    out prediction[B, Q, 30522], out relationship[B, 2]) {
+    model = bert_pretraining<
+        VOCAB=30522, POSITIONS=512, TYPES=2, D=128, FFN=512, HEADS=2, LAYERS=2>(
+        ids=ids, positions=positions, types=types, mask=mask, prediction=prediction,
+        relationship=relationship);
+}

@@ -1,0 +1,16 @@
+from bert_ops import bert_embeddings, bert_padding, bert_block, bert_prediction, bert_relationship;
+
+module bert_pretraining<B, Q, VOCAB, POSITIONS, TYPES, D, FFN, HEADS, LAYERS>(in ids[B, Q],
+    in positions[B, Q], in types[B, Q], in mask[B, Q], out prediction[B, Q, VOCAB],
+    out relationship[B, 2]) {
+    embeddings = bert_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=D>(
+        ids=ids, positions=positions, types=types);
+    padding = bert_padding(mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = bert_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, bias=padding.bias,
+            all_valid=padding.all_valid);
+    }
+    prediction_head = bert_prediction<VOCAB=VOCAB>(x=layers[LAYERS - 1].block.y, y=prediction);
+    relationship_head = bert_relationship(x=layers[LAYERS - 1].block.y, y=relationship);
+}

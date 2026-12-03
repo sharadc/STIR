@@ -1,0 +1,132 @@
+from torch.binary_ops import add, mul, bitwise_and;
+from torch.unary_ops import gelu, tanh;
+from torch.nn_ops import embedding, layer_norm, linear, softmax;
+from torch.creation_ops import arange, full_like;
+from torch.vision_primitives import index2d;
+from torch.reduction_ops import all;
+from torch.selection_ops import where;
+from torch.shape_ops import flatten, unflatten, swap_axis, select, unsqueeze;
+from torch.linalg_ops import matmul;
+
+bundle projection_parameters<OUTPUT, INPUT> {
+    weight[OUTPUT, INPUT];
+    bias[OUTPUT];
+}
+
+bundle normalization_parameters<D> {
+    weight[D];
+    bias[D];
+}
+
+module bert_linear<B, INPUT, OUTPUT>(in x[B, INPUT], out y[B, OUTPUT]) {
+    const parameters: projection_parameters<OUTPUT, INPUT>;
+    project = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module bert_linear<B, Q, INPUT, OUTPUT>(in x[B, Q, INPUT], out y[B, Q, OUTPUT]) {
+    const parameters: projection_parameters<OUTPUT, INPUT>;
+    project = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module bert_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const parameters: normalization_parameters<D>;
+    const epsilon[];
+    normalized = layer_norm(
+        x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon, y=y);
+}
+
+module sequence_embedding<B, Q, ROWS, D>(in ids[B, Q], out y[B, Q, D]) {
+    const weight[ROWS, D];
+    lookup = embedding(indices=ids, weight=weight, y=y);
+}
+
+module padding_keys<B, T>(in mask[B, T], out y[B, 1, 1, T]) {
+    batches = arange<N=B>();
+    batch_rows = unsqueeze<AXIS=1>(x=batches.y);
+    batch_heads = unsqueeze<AXIS=1>(x=batch_rows.y);
+    batch_queries = unsqueeze<AXIS=1>(x=batch_heads.y);
+    keys = arange<N=T>();
+    key_rows = unsqueeze<AXIS=0>(x=keys.y);
+    key_heads = unsqueeze<AXIS=0>(x=key_rows.y);
+    key_queries = unsqueeze<AXIS=0>(x=key_heads.y);
+    selected = index2d(x=mask, rows=batch_queries.y, columns=key_queries.y, y=y);
+}
+
+module bert_embeddings<B, Q, VOCAB, POSITIONS, TYPES, D>(in ids[B, Q], in positions[B, Q],
+    in types[B, Q], out y[B, Q, D]) {
+    tokens = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    segments = sequence_embedding<ROWS=TYPES, D=D>(ids=types);
+    typed = add(a=tokens.y, b=segments.y);
+    position = sequence_embedding<ROWS=POSITIONS, D=D>(ids=positions);
+    positioned = add(a=typed.y, b=position.y);
+    normalization = bert_norm(x=positioned.y, y=y);
+}
+
+module bert_padding<B, Q>(in mask[B, Q], out bias[B, 1, Q, Q], out all_valid[]) {
+    const zero[];
+    const negative[];
+    flattened = flatten<AXIS=0>(x=mask);
+    complete = all<AXIS=0, KEEPDIM=0>(x=flattened.y, y=all_valid);
+    keys = padding_keys(mask=mask);
+    queries = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=queries.y);
+    head = unsqueeze<AXIS=0>(x=row.y);
+    column = unsqueeze<AXIS=3>(x=head.y);
+    full = full_like(x=column.y, value=1);
+    allowed = bitwise_and(a=full.y, b=keys.y);
+    additive = where(condition=allowed.y, a=zero, b=negative, y=bias);
+}
+
+module bert_attention<B, Q, D, HEADS>(in x[B, Q, D], in bias[B, 1, Q, Q], in all_valid[],
+    out y[B, Q, D]) {
+    const scale[];
+    query = bert_linear<OUTPUT=D>(x=x);
+    key = bert_linear<OUTPUT=D>(x=x);
+    value = bert_linear<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = mul(a=product.y, b=scale);
+    if (all_valid) {
+        scores = scaled.y;
+    }
+    else {
+        masked = add(a=scaled.y, b=bias, y=scores);
+    }
+    probabilities = softmax<AXIS=3>(x=scores);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = bert_linear<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module bert_block<B, Q, D, FFN, HEADS>(in x[B, Q, D], in bias[B, 1, Q, Q], in all_valid[],
+    out y[B, Q, D]) {
+    attention = bert_attention<HEADS=HEADS>(x=x, bias=bias, all_valid=all_valid);
+    residual = add(a=attention.y, b=x);
+    attention_norm = bert_norm(x=residual.y);
+    up = bert_linear<OUTPUT=FFN>(x=attention_norm.y);
+    activation = gelu<APPROXIMATE=0>(x=up.y);
+    down = bert_linear<OUTPUT=D>(x=activation.y);
+    mlp_residual = add(a=down.y, b=attention_norm.y);
+    output_norm = bert_norm(x=mlp_residual.y, y=y);
+}
+
+module bert_prediction<B, Q, D, VOCAB>(in x[B, Q, D], out y[B, Q, VOCAB]) {
+    transform = bert_linear<OUTPUT=D>(x=x);
+    activation = gelu<APPROXIMATE=0>(x=transform.y);
+    normalization = bert_norm(x=activation.y);
+    output = bert_linear<OUTPUT=VOCAB>(x=normalization.y, y=y);
+}
+
+module bert_relationship<B, Q, D>(in x[B, Q, D], out y[B, 2]) {
+    first_token = select<AXIS=1, INDEX=0>(x=x);
+    pooler = bert_linear<OUTPUT=D>(x=first_token.y);
+    pooled = tanh(x=pooler.y);
+    output = bert_linear<OUTPUT=2>(x=pooled.y, y=y);
+}
