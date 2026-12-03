@@ -1,0 +1,24 @@
+from dino_ops import dino_embeddings, dino_block;
+from vision.common.transformer_ops import vision_norm, biased_fc;
+from torch.shape_ops import select, slice, cat;
+from torch.reduction_ops import mean;
+
+module dino_classifier<B, C, H, W, D, PATCH, BASE, REGISTERS, LAYERS, HEADS, FFN, CLASSES>(
+    in pixels[B, C, H, W], in mask[B, floor_div(H, PATCH) * floor_div(W, PATCH)],
+    out logits[B, CLASSES], out features) {
+    embeddings = dino_embeddings<D=D, PATCH=PATCH, BASE=BASE, REGISTERS=REGISTERS>(
+        pixels=pixels, mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = dino_block<FFN=FFN, HEADS=HEADS>(x=i == 0 ? embeddings.y : layers[i - 1].block.y);
+    }
+    features = layers[LAYERS - 1].block.y;
+    normalization = vision_norm(x=features);
+    cls = select<AXIS=1, INDEX=0>(x=normalization.y);
+    patches = slice<
+        AXIS=1, START=1 + REGISTERS, STOP=1 + REGISTERS + floor_div(H, PATCH) * floor_div(W, PATCH),
+        STEP=1>(
+        x=normalization.y);
+    patch_mean = mean<AXIS=1, KEEPDIM=0>(x=patches.y);
+    pooled = cat<AXIS=1>(a=cls.y, b=patch_mean.y);
+    classifier = biased_fc<OUTPUT=CLASSES>(x=pooled.y, y=logits);
+}

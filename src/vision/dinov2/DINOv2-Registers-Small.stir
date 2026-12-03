@@ -1,0 +1,15 @@
+from dino import dino_classifier;
+
+module dino_registers_small<B, H, W>(in pixels[B, 3, H, W],
+    in mask[B, floor_div(H, 14) * floor_div(W, 14)],
+    out logits[B, 1000], out features) {
+    model = dino_classifier<
+        D=384, PATCH=14, BASE=37, REGISTERS=4, LAYERS=12, HEADS=6, FFN=1536, CLASSES=1000>(
+        pixels=pixels, mask=mask, logits=logits, features=features);
+}
+
+module dino_registers_small_resized<B, H, W>(in pixels[B, 3, H, W],
+    in mask[B, floor_div(H, 14) * floor_div(W, 14)], out logits[B, 1000], out features) {
+    model = dino_registers_small<B=B, H=H, W=W>(
+        pixels=pixels, mask=mask, logits=logits, features=features);
+}
