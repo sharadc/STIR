@@ -1,10 +1,10 @@
 ---
-title: ResNet-18 classifier
-description: Follow the ResNet-18 entry point from channel-first images to class logits.
+title: ResNet classifiers
+description: Follow the ResNet entry points from channel-first images to class logits.
 ---
 
 import { Code } from '@astrojs/starlight/components';
-import resnet from '../../../../../src/vision/ResNet-18.stir?raw';
+import resnet from '../../../../../src/vision/resnet/ResNet-18.stir?raw';
 
 The `resnet_18` entry point accepts preprocessed channel-first images of shape
 `[B, 3, H, W]` and returns logits of shape `[B, 1000]`. Supply the batch size
@@ -21,9 +21,14 @@ after the first downsample with a stride of two. Adaptive average pooling
 reduces the final spatial dimensions to one value per channel. The
 classification head projects that vector to the 1,000 class logits.
 
+ResNet-50 uses the same interface and shared stage implementation. Its
+bottleneck blocks use a 1-by-1 convolution, a 3-by-3 convolution, and a
+final 1-by-1 projection. The stage plan selects depths 3, 4, 6, and 3.
+
 A backend supplies convolution and classifier weights, the batch
 normalization parameters and running statistics, and the primitive
-implementations. Reduced CPU checks used synthetic weights and square and
-rectangular image inputs in BF16.
+implementations. The convolution, normalization, and pooling contracts
+are shared through `torch.cnn_primitives`. Reduced CPU checks used synthetic
+weights and square and rectangular image inputs in BF16.
 
-[ResNet-18 source](https://github.com/sharadc/STIR/blob/main/src/vision/ResNet-18.stir)
+Find the entry points and source links in the [public model catalog](../../models/).

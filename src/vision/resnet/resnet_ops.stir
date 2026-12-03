@@ -1,5 +1,6 @@
-from cnn_primitives import conv2d, batch_norm as torch_batch_norm;
+from torch.cnn_primitives import conv2d, batch_norm as torch_batch_norm;
 from torch.binary_ops import add;
+from torch.nn_ops import linear;
 from torch.unary_ops import relu;
 
 bundle affine_parameters<C> {
@@ -10,6 +11,16 @@ bundle affine_parameters<C> {
 bundle running_tensors<C> {
     mean[C];
     variance[C];
+}
+
+bundle classifier_parameters<OUTPUT, INPUT> {
+    weight[OUTPUT, INPUT];
+    bias[OUTPUT];
+}
+
+module resnet_projection<B, INPUT, OUTPUT>(in x[B, INPUT], out y[B, OUTPUT]) {
+    const parameters: classifier_parameters<OUTPUT, INPUT>;
+    project = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
 }
 
 

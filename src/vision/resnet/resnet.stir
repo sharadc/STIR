@@ -1,6 +1,5 @@
-from resnet_ops import resnet_conv, resnet_stage;
-from cnn_primitives import max_pool2d, adaptive_avg_pool2d;
-from vlm.vision_ops import biased_fc;
+from resnet_ops import resnet_conv, resnet_stage, resnet_projection;
+from torch.cnn_primitives import max_pool2d, adaptive_avg_pool2d;
 from torch.shape_ops import flatten;
 
 module resnet_classifier<B, C, H, W, EMBED, CLASSES, FIRST_DOWNSAMPLE, static PLAN>(
@@ -16,5 +15,5 @@ module resnet_classifier<B, C, H, W, EMBED, CLASSES, FIRST_DOWNSAMPLE, static PL
     pooler = adaptive_avg_pool2d<OH=1, OW=1>(x=stages[len(PLAN) - 1].stage.y);
     flatten_width = flatten<AXIS=1>(x=pooler.y);
     flatten_height = flatten<AXIS=1>(x=flatten_width.y);
-    classifier = biased_fc<OUTPUT=CLASSES>(x=flatten_height.y, y=logits);
+    classifier = resnet_projection<OUTPUT=CLASSES>(x=flatten_height.y, y=logits);
 }

@@ -24,5 +24,5 @@ weight values, numerical datatypes, and primitive implementations.
 
 - Read the projection, runtime conditional, optional exact division, and loop examples. [Teaching programs](example/)
 - Browse the Llama 2, 3, and 4 entry points and shared decoders. [Llama programs](src/llm/llama/)
-- Read the ResNet-18 classifier entry point and its residual blocks. [Vision programs](src/vision/)
+- Read the ResNet-18 and ResNet-50 entry points and their residual blocks. [ResNet programs](src/vision/resnet/)
 - Inspect the imported primitive and dimension contracts. [Torch contracts](src/torch/)
