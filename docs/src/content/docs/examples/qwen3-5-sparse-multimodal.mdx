@@ -1,0 +1,32 @@
+---
+title: Qwen3.5 sparse multimodal inference
+description: Run image, video, and text prompts with the 35B-A3B hybrid decoder and its routed experts.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/qwen3_5/Qwen3.5-35B-A3B.stir?raw';
+
+Qwen3.5-35B-A3B and WeMM-Ecom-35B-A3B share this generation entry. Their
+40-layer language decoder repeats three Gated DeltaNet layers and one
+gated attention layer. Each layer selects eight of 256 experts and adds a
+shared expert output. Both checkpoints use separate token embedding and
+vocabulary projection weights. [Qwen model card](https://huggingface.co/Qwen/Qwen3.5-35B-A3B), [Tencent model card](https://huggingface.co/tencent/WeMM-Ecom-35B-A3B)
+
+| Input | Entry |
+| --- | --- |
+| Image | `qwen35_35b_a3b_image_prefill` |
+| Video | `qwen35_35b_a3b_video_prefill` |
+| Image and video | `qwen35_35b_a3b_mixed_prefill` |
+| Text or cached continuation | `qwen35_35b_a3b_continue` |
+
+Use the checkpoint processor’s packed patches, patch spans, interpolation
+weights, and rotary coordinates for media prefill. Images and video use one
+27-layer vision tower. Pass the returned `rope_delta` and all 80 cache
+tensors to the continuation entry. Use `CACHED=0` and a zero `rope_delta`
+for a text-only prefill. Use `CACHED=1` for subsequent tokens and chunks.
+
+Each checkpoint passed its own BF16 review with synthetic weights. The
+review covers the language and vision forward paths and cache continuation.
+The Qwen checkpoint also provides a separate multi-token prediction head.
+
+<Code code={model} lang="stir" title="Qwen3.5-35B-A3B.stir" />

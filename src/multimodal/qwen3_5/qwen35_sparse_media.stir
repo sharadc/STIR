@@ -1,0 +1,100 @@
+// Ordinary generation shared by both 35B-A3B checkpoints.
+from llm.qwen3_5.ops import qwen3_5_moe;
+from qwen35_multimodal import qwen35_image_prefill, qwen35_continue;
+
+from qwen35_media import qwen35_video_prefill, qwen35_mixed_prefill;
+
+module qwen35_sparse_image_prefill<B, Q, N, static TEXT, static VISION, static PLAN>(
+    in extent past[B], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VISION.VC * VISION.VTP * VISION.PATCH * VISION.PATCH], in vision_positions[N, 2],
+        in interp_indices[N, 4],
+    in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q],
+    out logits[B, Q, TEXT.VOCAB], out rope_delta[B, 1]) {
+    model = qwen35_image_prefill<
+        VOCAB=TEXT.VOCAB, D=TEXT.D, FFN=TEXT.FFN, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD,
+        ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL,
+        CHUNK=TEXT.CHUNK, MAX_T=TEXT.MAX_T, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W,
+        VC=VISION.VC, VTP=VISION.VTP, PATCH=VISION.PATCH, VDIM=VISION.VDIM, VFFN=VISION.VFFN,
+        VHEADS=VISION.VHEADS, VLAYERS=VISION.VLAYERS, TABLE=VISION.TABLE, MERGE=VISION.MERGE,
+        PLAN=PLAN>(
+        past=past, segments=segments, boundaries=boundaries, pixels=pixels,
+        vision_positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, ids=ids, positions=positions, logits=logits,
+        rope_delta=rope_delta);
+    FOR (i in 0:len(PLAN)) {
+        replace model.decoder.layers[i].block.ffn with qwen3_5_moe<
+            MOE_DIM=TEXT.MOE_DIM, SHARED_DIM=TEXT.SHARED_DIM, EXPERTS=TEXT.EXPERTS,
+            TOP_K=TEXT.TOP_K>;
+    }
+}
+
+module qwen35_sparse_continue<B, Q, CACHED, static TEXT, static PLAN>(
+    in extent past[B], in ids[B, Q], in rope_delta[B, 1], out logits[B, Q, TEXT.VOCAB]) {
+    model = qwen35_continue<
+        VOCAB=TEXT.VOCAB, D=TEXT.D, FFN=TEXT.FFN, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD,
+        ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL,
+        CHUNK=TEXT.CHUNK, MAX_T=TEXT.MAX_T, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W,
+        CACHED=CACHED, PLAN=PLAN>(
+        past=past, ids=ids, rope_delta=rope_delta, logits=logits);
+    FOR (i in 0:len(PLAN)) {
+        replace model.decoder.layers[i].block.ffn with qwen3_5_moe<
+            MOE_DIM=TEXT.MOE_DIM, SHARED_DIM=TEXT.SHARED_DIM, EXPERTS=TEXT.EXPERTS,
+            TOP_K=TEXT.TOP_K>;
+    }
+}
+
+module qwen35_sparse_video_prefill<B, Q, NV, static TEXT, static VISION,
+    static PLAN>(in extent past[B],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, VISION.VC * VISION.VTP * VISION.PATCH * VISION.PATCH],
+        in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, TEXT.VOCAB], out rope_delta[B, 1]) {
+    model = qwen35_video_prefill<
+        VOCAB=TEXT.VOCAB, D=TEXT.D, FFN=TEXT.FFN, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD,
+        ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL,
+        CHUNK=TEXT.CHUNK, MAX_T=TEXT.MAX_T, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W,
+        VC=VISION.VC, VTP=VISION.VTP, PATCH=VISION.PATCH, VDIM=VISION.VDIM, VFFN=VISION.VFFN,
+        VHEADS=VISION.VHEADS, VLAYERS=VISION.VLAYERS, TABLE=VISION.TABLE, MERGE=VISION.MERGE,
+        PLAN=PLAN>(
+        past=past, video_segments=video_segments, video_boundaries=video_boundaries,
+        video_pixels=video_pixels, video_positions=video_positions, video_indices=video_indices,
+        video_weights=video_weights, ids=ids, positions=positions, logits=logits,
+        rope_delta=rope_delta);
+    FOR (i in 0:len(PLAN)) {
+        replace model.decoder.layers[i].block.ffn with qwen3_5_moe<
+            MOE_DIM=TEXT.MOE_DIM, SHARED_DIM=TEXT.SHARED_DIM, EXPERTS=TEXT.EXPERTS,
+            TOP_K=TEXT.TOP_K>;
+    }
+}
+
+module qwen35_sparse_mixed_prefill<B, Q, NI, NV, static TEXT, static VISION,
+    static PLAN>(in extent past[B],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, VISION.VC * VISION.VTP * VISION.PATCH * VISION.PATCH],
+        in image_positions[NI, 2],
+    in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, VISION.VC * VISION.VTP * VISION.PATCH * VISION.PATCH],
+        in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, TEXT.VOCAB], out rope_delta[B, 1]) {
+    model = qwen35_mixed_prefill<
+        VOCAB=TEXT.VOCAB, D=TEXT.D, FFN=TEXT.FFN, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD,
+        ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL,
+        CHUNK=TEXT.CHUNK, MAX_T=TEXT.MAX_T, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W,
+        VC=VISION.VC, VTP=VISION.VTP, PATCH=VISION.PATCH, VDIM=VISION.VDIM, VFFN=VISION.VFFN,
+        VHEADS=VISION.VHEADS, VLAYERS=VISION.VLAYERS, TABLE=VISION.TABLE, MERGE=VISION.MERGE,
+        PLAN=PLAN>(
+        past=past, image_segments=image_segments, image_boundaries=image_boundaries,
+        image_pixels=image_pixels, image_positions=image_positions, image_indices=image_indices,
+        image_weights=image_weights, video_segments=video_segments,
+        video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights,
+        ids=ids, positions=positions, logits=logits, rope_delta=rope_delta);
+    FOR (i in 0:len(PLAN)) {
+        replace model.decoder.layers[i].block.ffn with qwen3_5_moe<
+            MOE_DIM=TEXT.MOE_DIM, SHARED_DIM=TEXT.SHARED_DIM, EXPERTS=TEXT.EXPERTS,
+            TOP_K=TEXT.TOP_K>;
+    }
+}
