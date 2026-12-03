@@ -1,0 +1,67 @@
+from llm.llama.ops import qk_scores;
+from ops import fc, apply_rope, attention_mask;
+from torch.binary_ops import sub;
+from torch.shape_ops import unflatten, swap_axis, cat, slice, repeat_interleave, flatten;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module cohere_attention<B, Q, D, H, KV, HD, WINDOW, MAX_T, LOCAL, ROTARY>(
+    in extent past[B],
+    in extent total[B],
+    in extent keep[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>,
+    out y[B, Q, D]
+) {
+    state cache: cache_tensors<B, KV, jagged(past), MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    IF (ROTARY > 0) {
+        q_rotary = apply_rope(x=q.y, rope=rope, y=query);
+        k_rotary = apply_rope(x=k.y, rope=rope, y=key);
+    }
+    else {
+        query = q.y;
+        key = k.y;
+    }
+    append_k = cat<AXIS=2>(a=cache.keys, b=key);
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y);
+    IF (LOCAL > 0) {
+        extent start = sub(a=total, b=keep);
+        save_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total), STEP=1>(
+            x=append_k.y, y=next(cache.keys));
+        save_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total), STEP=1>(
+            x=append_v.y, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = append_k.y;
+        next(cache.values) = append_v.y;
+    }
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    scores = qk_scores(total=total, q=query, k=keys.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=LOCAL>(past=past, total=total, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

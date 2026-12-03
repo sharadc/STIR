@@ -1,0 +1,99 @@
+from torch.binary_ops import add, sub, mul, pow, le, gt, bitwise_and;
+from torch.creation_ops import arange;
+from torch.nn_ops import linear;
+from torch.reduction_ops import mean;
+from torch.selection_ops import where;
+from torch.shape_ops import unsqueeze, repeat_interleave, slice, cat, flatten;
+from torch.unary_ops import rsqrt, cos, sin, neg, silu;
+
+bundle rope_tensors<B, Q, D> {
+    cosine[B, Q, D];
+    sine[B, Q, D];
+}
+
+module layer_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    average = mean<AXIS=2, KEEPDIM=1>(x=x);
+    centered = sub(a=x, b=average.y);
+    squared = pow(a=centered.y, b=2);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=centered.y, b=inverse.y);
+    scaled = mul(a=weight, b=normalized.y, y=y);
+}
+
+module rope_tables<B, Q, D>(in extent past[B], in inv_freq[exact_div(D, 2)],
+    out rope: rope_tensors<B, Q, D>) {
+    const attention_factor[];
+    indices = arange<N=Q>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=past_column.y, b=token_row.y);
+    positions_column = unsqueeze<AXIS=2>(x=positions.y);
+    angles = mul(a=positions_column.y, b=inv_freq);
+    repeated = repeat_interleave<AXIS=2, REPEATS=2>(x=angles.y);
+    cosines = cos(x=repeated.y);
+    sines = sin(x=repeated.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor, y=rope.cosine);
+    scaled_sine = mul(a=sines.y, b=attention_factor, y=rope.sine);
+}
+
+module apply_rope<B, H, Q, D>(in x[B, H, Q, D], in rope: rope_tensors<B, Q, D>, out y[B, H, Q, D]) {
+    even = slice<AXIS=3, START=0, STOP=D, STEP=2>(x=x);
+    odd = slice<AXIS=3, START=1, STOP=D, STEP=2>(x=x);
+    negative = neg(x=odd.y);
+    negative_column = unsqueeze<AXIS=4>(x=negative.y);
+    even_column = unsqueeze<AXIS=4>(x=even.y);
+    paired = cat<AXIS=4>(a=negative_column.y, b=even_column.y);
+    rotated = flatten<AXIS=3>(x=paired.y);
+    cos_table = unsqueeze<AXIS=1>(x=rope.cosine);
+    sin_table = unsqueeze<AXIS=1>(x=rope.sine);
+    real = mul(a=x, b=cos_table.y);
+    imaginary = mul(a=rotated.y, b=sin_table.y);
+    combined = add(a=real.y, b=imaginary.y, y=y);
+}
+
+module logit_scale<B, Q, V>(in x[B, Q, V], out y[B, Q, V]) {
+    const scale[];
+    scaled = mul(a=x, b=scale, y=y);
+}
+
+module fc<B, Q, INPUT_DIM, OUTPUT_DIM>(in x[B, Q, INPUT_DIM], out y[B, Q, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module ffn<B, Q, D, FFN_DIM>(in x[B, Q, D], out y[B, Q, D]) {
+    gate = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    down = fc<OUTPUT_DIM=D>(x=product.y, y=y);
+}
+
+module attention_mask<B, Q, H, WINDOW, SLIDING>(in extent past[B], in extent total[B],
+    in x[B, H, Q, jagged(total)], out y[B, H, Q, jagged(total)]) {
+    const zero[];
+    const minimum[];
+    queries = arange<N=Q>();
+    p = unsqueeze<AXIS=1>(x=past);
+    q = unsqueeze<AXIS=0>(x=queries.y);
+    positions = add(a=p.y, b=q.y);
+    keys = arange(lengths=total);
+    row = unsqueeze<AXIS=2>(x=positions.y);
+    column = unsqueeze<AXIS=1>(x=keys.y);
+    causal = le(a=column.y, b=row.y);
+    IF (SLIDING > 0) {
+        start = sub(a=row.y, b=WINDOW);
+        in_window = gt(a=column.y, b=start.y);
+        visible = bitwise_and(a=causal.y, b=in_window.y, y=allowed);
+    }
+    else {
+        allowed = causal.y;
+    }
+    bias = where(condition=allowed, a=zero, b=minimum);
+    heads = unsqueeze<AXIS=1>(x=bias.y);
+    masked = add(a=x, b=heads.y, y=y);
+}
