@@ -1,0 +1,29 @@
+---
+title: Holo4 multimodal inference
+description: Run Holo4 27B or 35B-A3B with packed media and continue from the hybrid cache.
+---
+
+The Holo4 checkpoints use Qwen3.5's vision and language interface. Select
+an entry prefix based on the checkpoint. Append `_image_prefill`,
+`_video_prefill`, `_mixed_prefill`, or `_continue` for the input you are passing.
+
+| Checkpoint | Entry prefix | Decoder |
+| --- | --- | --- |
+| [Holo4-27B](https://huggingface.co/Hcompany/Holo4-27B) | `qwen35_27b` | Dense FFN |
+| [Holo4-35B-A3B](https://huggingface.co/Hcompany/Holo4-35B-A3B) | `qwen35_35b_a3b` | 256 routed experts with eight selections per token and one shared expert |
+
+Use the checkpoint processor to prepare placeholder token IDs, packed image
+or video patches, span boundaries, interpolation data, and rotary coordinates.
+For a prompt with only text, call `_continue` with `CACHED=0`, zero prefix
+lengths, and empty attention state. Initialize its DeltaNet states and
+rotary offsets to zero.
+
+For continuation, advance each row's prefix length by the consumed token
+count and pass the returned `rope_delta`, attention KV tensors, convolution
+histories, and recurrent matrices to `_continue` with `CACHED=1`. See the
+[dense inference guide](../qwen3-5-multimodal/) or
+[sparse inference guide](../qwen3-5-sparse-multimodal/) for the full input layout.
+
+Each exact mirrored Holo4 config has an independent BF16 review with synthetic
+weights. The checks cover text, image, video, mixed media, and reuse of the
+produced cache through one-token and chunk continuation.
