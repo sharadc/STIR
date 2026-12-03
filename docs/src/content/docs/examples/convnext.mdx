@@ -1,17 +1,36 @@
 ---
 title: ConvNeXt image classifiers
-description: ConvNeXt-Tiny and ConvNeXt V2 Atto inference in STIR.
+description: ConvNeXt-Tiny and ConvNeXt V2 inference in STIR.
 ---
 
-Both entry points take preprocessed pixels in `[B, 3, H, W]` order and return
-1,000 class logits for each image. ConvNeXt V2 Atto also returns the last
+The entry points take preprocessed pixels in `[B, 3, H, W]` order and return
+1,000 class logits for each image. ConvNeXt V2 also returns the last
 spatial feature map before pooling.
 
 The models share a patch stem, depthwise convolution, channel normalization,
 and a projection head. ConvNeXt-Tiny applies a learned channel scale in each
-residual block. ConvNeXt V2 Atto composes global response normalization across
+residual block. ConvNeXt V2 composes global response normalization across
 the spatial axes in place of layer scale.
 
-The CPU comparisons used local configurations and synthetic BF16 weights.
-Reduced cases exercised rectangular inputs, repeated blocks and, for V2,
-uneven channel widths and the minimum input geometry.
+## ConvNeXt V2 variants
+
+| Variant | Stage widths | Blocks per stage |
+| --- | --- | --- |
+| Atto | 40, 80, 160, 320 | 2, 2, 6, 2 |
+| Femto | 48, 96, 192, 384 | 2, 2, 6, 2 |
+| Pico | 64, 128, 256, 512 | 2, 2, 6, 2 |
+| Nano | 80, 160, 320, 640 | 2, 2, 8, 2 |
+| Tiny | 96, 192, 384, 768 | 3, 3, 9, 3 |
+| Base | 128, 256, 512, 1024 | 3, 3, 27, 3 |
+| Large | 192, 384, 768, 1536 | 3, 3, 27, 3 |
+| Huge | 352, 704, 1408, 2816 | 3, 3, 27, 3 |
+
+The final feature map has one channel for each unit in the last stage.
+Square inputs of 224, 384, and 512 pixels yield 7 × 7, 12 × 12, and
+16 × 16 feature maps respectively. Use the preprocessed dimensions for
+`H` and `W`.
+
+Snapshot IDs with identical mirrored model configurations share one STIR
+entry. Use the preprocessing size associated with each snapshot. The BF16
+workflow compares shared architecture paths using local configurations and
+synthetic weights.

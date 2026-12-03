@@ -1,0 +1,13 @@
+from convnextv2 import convnextv2_classifier;
+
+module convnextv2_base<B, H, W>(in pixels[B, 3, H, W], out logits[B, 1000], out features) {
+    model = convnextv2_classifier<
+        PATCH=4, CLASSES=1000,
+        PLAN=[
+            {width: 128, depth: 3},
+            {width: 256, depth: 3},
+            {width: 512, depth: 27},
+            {width: 1024, depth: 3}
+        ]>(
+        pixels=pixels, logits=logits, features=features);
+}
