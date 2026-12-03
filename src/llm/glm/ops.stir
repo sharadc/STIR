@@ -1,0 +1,135 @@
+from llm.llama.ops import qk_scores;
+from llm.deepseek.ops import r1_router, r1_rotary, latent_norm;
+from llm.llama.llama_decoder import llama_ffn;
+from llm.lfm2.moe.ops import packed_experts;
+from llm.qwen3_5.ops import fc;
+from torch.nn_ops import layer_norm, softmax;
+from torch.binary_ops import add, sub, mul, gt;
+from torch.unary_ops import relu;
+from torch.creation_ops import arange, full_like;
+from torch.selection_ops import where, topk, scatter;
+from torch.shape_ops import flatten, unflatten, swap_axis, unsqueeze, squeeze, slice;
+from torch.shape_ops import cat, split, expand;
+from torch.linalg_ops import matmul;
+
+bundle affine_parameters<D> {
+    weight[D];
+    bias[D];
+}
+
+bundle rope_tensors<B, Q, D> {
+    cosine[B, Q, D];
+    sine[B, Q, D];
+}
+
+bundle rope_tensors_2<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+
+module key_layer_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const parameters: affine_parameters<D>;
+
+    const epsilon[];
+    normalized = layer_norm(
+        x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon, y=y);
+}
+
+module index_rotary<B, Q, H, D>(in x[B, Q, H, D], in rope: rope_tensors<B, Q, D>, out y[B, Q, H,
+    D]) {
+    cos_half = slice<AXIS=2, START=0, STOP=exact_div(D, 2), STEP=1>(x=rope.cosine);
+    sin_half = slice<AXIS=2, START=0, STOP=exact_div(D, 2), STEP=1>(x=rope.sine);
+    cos_table = unsqueeze<AXIS=2>(x=cos_half.y);
+    sin_table = unsqueeze<AXIS=2>(x=sin_half.y);
+    even = slice<AXIS=3, START=0, STOP=D, STEP=2>(x=x);
+    odd = slice<AXIS=3, START=1, STOP=D, STEP=2>(x=x);
+    real_cos = mul(a=even.y, b=cos_table.y);
+    imag_sin = mul(a=odd.y, b=sin_table.y);
+    real = sub(a=real_cos.y, b=imag_sin.y);
+    imag_cos = mul(a=odd.y, b=cos_table.y);
+    real_sin = mul(a=even.y, b=sin_table.y);
+    imag = add(a=imag_cos.y, b=real_sin.y);
+    rotated = cat<AXIS=3>(a=real.y, b=imag.y, y=y);
+}
+
+module causal_bias<B, Q>(in extent past[B], out y) {
+    const zero[];
+    const minimum[];
+    extent total = add(a=past, b=Q);
+    keys = arange(lengths=total.y);
+    queries = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=queries.y);
+    prefix = unsqueeze<AXIS=1>(x=past);
+    positions = add(a=prefix.y, b=row.y);
+    limits = unsqueeze<AXIS=2>(x=positions.y);
+    columns = unsqueeze<AXIS=1>(x=keys.y);
+    future = gt(a=columns.y, b=limits.y);
+    selected = where(condition=future.y, a=minimum, b=zero);
+    heads = unsqueeze<AXIS=1>(x=selected.y, y=y);
+}
+
+module indexer<B, Q, D, QUERY_RANK, IH, ID, R, INDEX_TOPK, MAX_T>(
+    in extent past[B],
+    in x[B, Q, D],
+    in q_residual[B, Q, QUERY_RANK],
+    in rope: rope_tensors_2<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out indices
+) {
+    const scale[];
+    const weights_scale[];
+    extent total = add(a=past, b=Q);
+    state index_cache[B, (jagged(past):MAX_T), ID];
+    q_projection = fc<OUTPUT_DIM=IH * ID>(x=q_residual);
+    queries = unflatten<AXIS=2, FACTOR=IH>(x=q_projection.y);
+    q_parts = split<AXIS=3, FIRST=R>(x=queries.y);
+    k_projection = fc<OUTPUT_DIM=ID>(x=x);
+    k_norm = key_layer_norm(x=k_projection.y);
+    keys = unsqueeze<AXIS=2>(x=k_norm.y);
+    k_parts = split<AXIS=3, FIRST=R>(x=keys.y);
+    q_rotary = index_rotary(x=q_parts.first, rope=rope);
+    k_rotary = index_rotary(x=k_parts.first, rope=rope);
+    q_full = cat<AXIS=3>(a=q_rotary.y, b=q_parts.second);
+    k_full = cat<AXIS=3>(a=k_rotary.y, b=k_parts.second);
+    k_rows = squeeze<AXIS=2>(x=k_full.y);
+    append = cat<AXIS=1>(a=index_cache, b=k_rows.y, y=next(index_cache));
+    transposed_keys = swap_axis<AXIS0=1, AXIS1=2>(x=next(index_cache));
+    key_columns = unsqueeze<AXIS=1>(x=transposed_keys.y);
+    scores = matmul(a=q_full.y, b=key_columns.y);
+    scaled = mul(a=scores.y, b=scale);
+    positive = relu(x=scaled.y);
+    weights_projection = fc<OUTPUT_DIM=IH>(x=x);
+    weights = mul(a=weights_projection.y, b=weights_scale);
+    weight_row = unsqueeze<AXIS=2>(x=weights.y);
+    weighted = matmul(a=weight_row.y, b=positive.y);
+    combined = squeeze<AXIS=2>(x=weighted.y);
+    row_bias = squeeze<AXIS=1>(x=bias);
+    masked = add(a=combined.y, b=row_bias.y);
+    chosen = topk<AXIS=2, K=minimum(jagged(total.y), INDEX_TOPK), SORTED=1>(
+        x=masked.y, indices=indices);
+}
+
+module sparse_mask<B, H, Q, INDEX_TOPK>(in extent past[B], in extent total[B],
+    in x[B, H, Q, jagged(total)], in bias[B, 1, Q, jagged(total)],
+    in indices[B, Q, minimum(jagged(total), INDEX_TOPK)], out y[B, H, Q, jagged(total)]) {
+    const one[];
+    const zero[];
+    const minimum[];
+    rows = squeeze<AXIS=1>(x=bias);
+    all_tokens = full_like(x=rows.y, value=one);
+    selected_values = full_like(x=indices, value=zero);
+    selected = scatter<AXIS=2>(x=all_tokens.y, indices=indices, values=selected_values.y);
+    mask = unsqueeze<AXIS=1>(x=selected.y);
+    sparse_bias = where(condition=mask.y, a=minimum, b=bias);
+    masked = add(a=x, b=sparse_bias.y, y=y);
+}
+
+module sparse_moe<N, D, MOE_DIM, SHARED, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(
+    in x[N, D], out y[N, D]) {
+    router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(x=x);
+    experts = packed_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=x, routing=router.routing);
+    shared_expert = llama_ffn<FFN_DIM=MOE_DIM * SHARED>(x=x);
+    combined = add(a=experts.y, b=shared_expert.y, y=y);
+}

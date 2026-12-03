@@ -1,0 +1,33 @@
+---
+title: GLM-5 decoders
+description: Sparse attention, shared indexers, and cache snapshots for the GLM-5 family.
+---
+
+Pass token IDs in batch-major order and the current cache lengths to the
+entry for your checkpoint. The entry returns the vocabulary logits for each
+new token and the state snapshots for the next call.
+
+| Checkpoint | Entry | Context capacity | Indexer ownership |
+| --- | --- | ---: | --- |
+| GLM-5 | `glm_5` | 202,752 | 78 full indexers |
+| GLM-5.1 | `glm_5_1` | 202,752 | 78 full indexers |
+| GLM-5.2 | `glm_5_2` | 1,048,576 | 21 full indexers and 57 sharing layers |
+| GLM-5.3-BF16 | `glm_5_3` | 1,048,576 | 21 full indexers and 57 sharing layers |
+
+The first three blocks use dense feed-forward layers. The remaining 75
+blocks select eight of 256 routed experts and run one shared expert.
+Each attention block stores compressed KV latents and rotated key
+coordinates. An indexer owner also stores its index keys. A sharing
+layer uses the selected token indices from its configured owner in the
+same call.
+
+For example, prefill three tokens with `B=1`, `Q=3`, and `past=[0]`.
+Supply the returned snapshots to a one-token decode with `Q=1` and
+`past=[3]`. Continue with the decode snapshots and `past=[4]` for
+either another decode or a multi-token chunk.
+
+Each source selects up to 2,048 token indices per query. The reduced
+BF16 review uses a top-two limit so short prompts exercise sparse
+attention and the first-token clamp. It checks the native causal
+language model's logits and all cached latent, rotary-key, and index-key
+snapshots.
