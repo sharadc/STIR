@@ -1,0 +1,142 @@
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.nn_ops import conv1d, embedding, softmax, linear;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import gelu;
+from torch.creation_ops import arange;
+from torch.shape_ops import unflatten, flatten, swap_axis;
+from torch.linalg_ops import matmul;
+
+bundle affine_parameters<OUTPUT, INPUT> {
+    weight[OUTPUT, INPUT, 3];
+    bias[OUTPUT];
+}
+
+bundle cache_tensors<B, H, K, HEAD_DIM> {
+    keys[B, H, K, HEAD_DIM];
+    values[B, H, K, HEAD_DIM];
+}
+
+bundle cache_tensors_2<B, H, Q, HEAD_DIM> {
+    keys[B, H, Q, HEAD_DIM];
+    values[B, H, Q, HEAD_DIM];
+}
+
+
+module fc<B, Q, INPUT, OUTPUT>(in x[B, Q, INPUT], out y[B, Q, OUTPUT]) {
+    const weight[OUTPUT, INPUT];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module mel_convolution<B, INPUT, T, OUTPUT, STRIDE>(in x[B, INPUT, T], out y) {
+    const parameters: affine_parameters<OUTPUT, INPUT>;
+
+    convolution = conv1d<STRIDE=STRIDE, PADDING=1, DILATION=1, GROUPS=1>(
+        x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module encoder_positions<T, D>(out y[T, D]) {
+    const weight[T, D];
+    positions = arange<N=T>();
+    lookup = embedding(indices=positions.y, weight=weight, y=y);
+}
+
+module sequence_embedding<B, Q, ROWS, D>(in ids[B, Q], out y[B, Q, D]) {
+    const weight[ROWS, D];
+    lookup = embedding(indices=ids, weight=weight, y=y);
+}
+
+module whisper_qkv<B, Q, K, D, H>(
+    in x[B, Q, D],
+    in source[B, K, D],
+    out q[B, H, Q, exact_div(D, H)],
+    out cache: cache_tensors<B, H, K, exact_div(D, H)>
+) {
+    const query_scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    scaled_query = mul(a=query.y, b=query_scale);
+    key = fc<OUTPUT=D>(x=source);
+    value = biased_fc<OUTPUT=D>(x=source);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=scaled_query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    query_rows = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y, y=q);
+    key_rows = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y, y=cache.keys);
+    value_rows = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y, y=cache.values);
+}
+
+module whisper_scores<B, H, Q, K, HD>(in q[B, H, Q, HD], in keys[B, H, K, HD],
+    out y[B, H, Q, K]) {
+    const kernel_scale[];
+    transpose_keys = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
+    product = matmul(a=q, b=transpose_keys.y);
+    scaled = mul(a=product.y, b=kernel_scale, y=y);
+}
+
+module whisper_attention_output<B, H, Q, K, HD>(in scores[B, H, Q, K],
+    in values[B, H, K, HD], out y[B, Q, H * HD]) {
+    probabilities = softmax<AXIS=3>(x=scores);
+    attended = matmul(a=probabilities.y, b=values);
+    query_rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=query_rows.y);
+    project = biased_fc<OUTPUT=H * HD>(x=merged.y, y=y);
+}
+
+module whisper_attention<B, Q, K, D, H>(
+    in x[B, Q, D],
+    in source[B, K, D],
+    out y[B, Q, D],
+    out cache: cache_tensors<B, H, K, exact_div(D, H)>
+) {
+    qkv = whisper_qkv<H=H>(x=x, source=source, cache=cache);
+    scores = whisper_scores(q=qkv.q, keys=cache.keys);
+    output = whisper_attention_output(scores=scores.y, values=cache.values, y=y);
+}
+
+module whisper_attention<B, Q, K, D, H>(
+    in x[B, Q, D],
+    in source[B, K, D],
+    in bias[B, 1, Q, K],
+    out y[B, Q, D],
+    out cache: cache_tensors<B, H, K, exact_div(D, H)>
+) {
+    qkv = whisper_qkv<H=H>(x=x, source=source, cache=cache);
+    scores = whisper_scores(q=qkv.q, keys=cache.keys);
+    masked = add(a=scores.y, b=bias);
+    output = whisper_attention_output(scores=masked.y, values=cache.values, y=y);
+}
+
+module whisper_mlp<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    activation = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y, y=y);
+}
+
+module whisper_encoder_block<B, Q, D, FFN, H>(in x[B, Q, D], out y[B, Q, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = whisper_attention<H=H>(x=attention_norm.y, source=attention_norm.y);
+    attention_residual = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=attention_residual.y);
+    mlp = whisper_mlp<FFN=FFN>(x=mlp_norm.y);
+    mlp_residual = add(a=attention_residual.y, b=mlp.y, y=y);
+}
+
+module whisper_decoder_block<B, Q, K, D, FFN, H>(
+    in x[B, Q, D],
+    in encoded[B, K, D],
+    in bias[B, 1, Q, Q],
+    out y[B, Q, D],
+    out cache: cache_tensors_2<B, H, Q, exact_div(D, H)>,
+    out context_cache: cache_tensors<B, H, K, exact_div(D, H)>
+) {
+    attention_norm = vision_norm(x=x);
+    attention = whisper_attention<H=H>(
+        x=attention_norm.y, source=attention_norm.y, bias=bias, cache=cache);
+    attention_residual = add(a=x, b=attention.y);
+    context_norm = vision_norm(x=attention_residual.y);
+    context_attention = whisper_attention<H=H>(
+        x=context_norm.y, source=encoded, cache=context_cache);
+    context_residual = add(a=attention_residual.y, b=context_attention.y);
+    mlp_norm = vision_norm(x=context_residual.y);
+    mlp = whisper_mlp<FFN=FFN>(x=mlp_norm.y);
+    mlp_residual = add(a=context_residual.y, b=mlp.y, y=y);
+}

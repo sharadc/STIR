@@ -1,0 +1,14 @@
+---
+title: Whisper Tiny speech recognition
+description: OpenAI Whisper Tiny prefill and cached token inference in STIR.
+---
+
+Use `whisper_tiny` to encode preprocessed mel features of shape
+`[B, 80, 3000]` and prefill the decoder with `Q` tokens. The entry
+returns encoder states `[B, 1500, 384]`, decoder logits
+`[B, Q, 51865]`, and self- and cross-attention key and value caches.
+
+For subsequent tokens, pass the two cache groups to
+`whisper_tiny_decode` along with the current decoder positions and
+attention bias. The entry appends self-attention keys and values and
+returns the cross-attention cache unchanged for reuse.

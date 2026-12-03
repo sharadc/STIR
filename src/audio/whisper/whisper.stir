@@ -1,0 +1,103 @@
+from whisper_ops import mel_convolution, encoder_positions, sequence_embedding;
+from whisper_ops import whisper_encoder_block, whisper_decoder_block;
+from vision.common.transformer_ops import vision_norm;
+from whisper_ops import fc;
+from torch.binary_ops import add;
+from torch.unary_ops import gelu;
+from torch.shape_ops import swap_axis, unsqueeze, cat;
+
+bundle cache_tensors<L, B, H, Q, HEAD_DIM> {
+    keys[L, B, H, Q, HEAD_DIM];
+    values[L, B, H, Q, HEAD_DIM];
+}
+
+bundle context_cache_tensors<L, B, H, SOURCE, HEAD_DIM> {
+    keys[L, B, H, SOURCE, HEAD_DIM];
+    values[L, B, H, SOURCE, HEAD_DIM];
+}
+
+bundle cache_tensors_2<DL, B, DH, Q, HEAD_DIM> {
+    keys[DL, B, DH, Q, HEAD_DIM];
+    values[DL, B, DH, Q, HEAD_DIM];
+}
+
+bundle context_cache_tensors_2<DL, B, DH, SOURCE, HEAD_DIM> {
+    keys[DL, B, DH, SOURCE, HEAD_DIM];
+    values[DL, B, DH, SOURCE, HEAD_DIM];
+}
+
+
+module whisper_encoder<B, MEL, SOURCE, D, FFN, H, L>(
+    in features[B, MEL, 2 * SOURCE], out y[B, SOURCE, D]) {
+    conv1 = mel_convolution<OUTPUT=D, STRIDE=1>(x=features);
+    gelu1 = gelu<APPROXIMATE=0>(x=conv1.y);
+    conv2 = mel_convolution<OUTPUT=D, STRIDE=2>(x=gelu1.y);
+    gelu2 = gelu<APPROXIMATE=0>(x=conv2.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=gelu2.y);
+    positions = encoder_positions<T=SOURCE, D=D>();
+    embedded = add(a=rows.y, b=positions.y);
+    FOR layers[i in 0:L] {
+        block = whisper_encoder_block<FFN=FFN, H=H>(x=i == 0 ? embedded.y : layers[i - 1].block.y);
+    }
+    final_norm = vision_norm(x=layers[L - 1].block.y, y=y);
+}
+
+module whisper_decoder<B, Q, SOURCE, D, FFN, H, L, VOCAB, MAX_POS>(
+    in ids[B, Q],
+    in positions[B, Q],
+    in bias[B, 1, Q, Q],
+    in encoded[B, SOURCE, D],
+    out y[B, Q, D],
+    out cache: cache_tensors<L, B, H, Q, exact_div(D, H)>,
+    out context_cache: context_cache_tensors<L, B, H, SOURCE, exact_div(D, H)>
+) {
+    tokens = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    positional = sequence_embedding<ROWS=MAX_POS, D=D>(ids=positions);
+    embedded = add(a=tokens.y, b=positional.y);
+    FOR layers[i in 0:L] {
+        block = whisper_decoder_block<FFN=FFN, H=H>(
+            x=i == 0 ? embedded.y : layers[i - 1].block.y, encoded=encoded, bias=bias);
+        key_row = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value_row = unsqueeze<AXIS=0>(x=block.cache.values);
+        context_key_row = unsqueeze<AXIS=0>(x=block.context_cache.keys);
+        context_value_row = unsqueeze<AXIS=0>(x=block.context_cache.values);
+        IF (i == 0) {
+            packed_keys = key_row.y;
+            packed_values = value_row.y;
+            packed_context_keys = context_key_row.y;
+            packed_context_values = context_value_row.y;
+        }
+        else {
+            append_keys = cat<AXIS=0>(a=layers[i - 1].packed_keys, b=key_row.y, y=packed_keys);
+            append_values = cat<AXIS=0>(
+                a=layers[i - 1].packed_values, b=value_row.y, y=packed_values);
+            append_context_keys = cat<AXIS=0>(
+                a=layers[i - 1].packed_context_keys, b=context_key_row.y, y=packed_context_keys);
+            append_context_values = cat<AXIS=0>(
+                a=layers[i - 1].packed_context_values, b=context_value_row.y,
+                y=packed_context_values);
+        }
+    }
+    final_norm = vision_norm(x=layers[L - 1].block.y, y=y);
+    cache.keys = layers[L - 1].packed_keys;
+    cache.values = layers[L - 1].packed_values;
+    context_cache.keys = layers[L - 1].packed_context_keys;
+    context_cache.values = layers[L - 1].packed_context_values;
+}
+
+module whisper_model<B, Q, MEL, SOURCE, D, EFFN, DFFN, EH, DH, EL, DL, VOCAB, MAX_POS>(
+    in features[B, MEL, (2 * SOURCE)],
+    in ids[B, Q],
+    in positions[B, Q],
+    in bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB],
+    out encoded[B, SOURCE, D],
+    out cache: cache_tensors_2<DL, B, DH, Q, exact_div(D, DH)>,
+    out context_cache: context_cache_tensors_2<DL, B, DH, SOURCE, exact_div(D, DH)>
+) {
+    encoder = whisper_encoder<D=D, FFN=EFFN, H=EH, L=EL>(features=features, y=encoded);
+    decoder = whisper_decoder<FFN=DFFN, H=DH, L=DL, VOCAB=VOCAB, MAX_POS=MAX_POS>(
+        ids=ids, positions=positions, bias=bias, encoded=encoded, cache=cache,
+        context_cache=context_cache);
+    output = fc<OUTPUT=VOCAB>(x=decoder.y, y=logits);
+}

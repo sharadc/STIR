@@ -1,0 +1,80 @@
+from whisper_decode_ops import whisper_cached_block;
+from whisper_ops import sequence_embedding;
+from vision.common.transformer_ops import vision_norm;
+from whisper_ops import fc;
+from torch.binary_ops import add;
+from torch.shape_ops import select, unsqueeze, cat;
+
+bundle past_cache_tensors<L, B, H, past, HEAD_DIM> {
+    keys[L, B, H, past, HEAD_DIM];
+    values[L, B, H, past, HEAD_DIM];
+}
+
+bundle context_cache_tensors<L, B, H, SOURCE, HEAD_DIM> {
+    keys[L, B, H, SOURCE, HEAD_DIM];
+    values[L, B, H, SOURCE, HEAD_DIM];
+}
+
+bundle cache_tensors<L, B, H, T, HEAD_DIM> {
+    keys[L, B, H, T, HEAD_DIM];
+    values[L, B, H, T, HEAD_DIM];
+}
+
+
+module whisper_cached_decoder<B, Q, SOURCE, D, FFN, H, L, VOCAB, MAX_POS>(
+    in extent past[],
+    in ids[B, Q],
+    in positions[B, Q],
+    in bias[B, 1, Q, (past + Q)],
+    in past_cache: past_cache_tensors<L, B, H, past, exact_div(D, H)>,
+    in context_cache: context_cache_tensors<L, B, H, SOURCE, exact_div(D, H)>,
+    out y[B, Q, D],
+    out cache: cache_tensors<L, B, H, (past + Q), exact_div(D, H)>
+) {
+    tokens = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    positional = sequence_embedding<ROWS=MAX_POS, D=D>(ids=positions);
+    embedded = add(a=tokens.y, b=positional.y);
+    FOR layers[i in 0:L] {
+        entry_keys = select<AXIS=0, INDEX=i>(x=past_cache.keys);
+        entry_values = select<AXIS=0, INDEX=i>(x=past_cache.values);
+        audio_keys = select<AXIS=0, INDEX=i>(x=context_cache.keys);
+        audio_values = select<AXIS=0, INDEX=i>(x=context_cache.values);
+        block = whisper_cached_block<FFN=FFN, H=H>(
+            past=past, x=((i == 0) ? embedded.y : layers[(i - 1)].block.y), bias=bias,
+            past_cache.keys=entry_keys.y, past_cache.values=entry_values.y,
+            context_cache.keys=audio_keys.y, context_cache.values=audio_values.y);
+        key_row = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value_row = unsqueeze<AXIS=0>(x=block.cache.values);
+        IF (i == 0) {
+            packed_keys = key_row.y;
+            packed_values = value_row.y;
+        }
+        else {
+            append_keys = cat<AXIS=0>(a=layers[i - 1].packed_keys, b=key_row.y, y=packed_keys);
+            append_values = cat<AXIS=0>(
+                a=layers[i - 1].packed_values, b=value_row.y, y=packed_values);
+        }
+    }
+    final_norm = vision_norm(x=layers[L - 1].block.y, y=y);
+    cache.keys = layers[L - 1].packed_keys;
+    cache.values = layers[L - 1].packed_values;
+}
+
+module whisper_decode<B, Q, SOURCE, D, FFN, H, L, VOCAB, MAX_POS>(
+    in extent past[],
+    in ids[B, Q],
+    in positions[B, Q],
+    in bias[B, 1, Q, (past + Q)],
+    in past_cache: past_cache_tensors<L, B, H, past, exact_div(D, H)>,
+    in context_cache: context_cache_tensors<L, B, H, SOURCE, exact_div(D, H)>,
+    out logits[B, Q, VOCAB],
+    out cache: cache_tensors<L, B, H, (past + Q), exact_div(D, H)>,
+    out retained_cache: context_cache_tensors<L, B, H, SOURCE, exact_div(D, H)>
+) {
+    decoder = whisper_cached_decoder<D=D, FFN=FFN, VOCAB=VOCAB, MAX_POS=MAX_POS>(
+        past=past, ids=ids, positions=positions, bias=bias, past_cache=past_cache,
+        context_cache=context_cache, cache=cache);
+    output = fc<OUTPUT=VOCAB>(x=decoder.y, y=logits);
+    retained_cache.keys = context_cache.keys;
+    retained_cache.values = context_cache.values;
+}

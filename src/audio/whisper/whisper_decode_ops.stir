@@ -1,0 +1,92 @@
+from whisper_ops import whisper_qkv, whisper_scores, whisper_attention_output, whisper_mlp;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import unflatten, swap_axis, flatten, cat;
+from torch.linalg_ops import matmul;
+
+bundle past_cache_tensors<B, H, past, HEAD_DIM> {
+    keys[B, H, past, HEAD_DIM];
+    values[B, H, past, HEAD_DIM];
+}
+
+bundle cache_tensors<B, H, T, HEAD_DIM> {
+    keys[B, H, T, HEAD_DIM];
+    values[B, H, T, HEAD_DIM];
+}
+
+bundle cache_tensors_2<B, H, SOURCE, HEAD_DIM> {
+    keys[B, H, SOURCE, HEAD_DIM];
+    values[B, H, SOURCE, HEAD_DIM];
+}
+
+
+module whisper_runtime_scores<B, H, Q, HD>(in extent total[], in q[B, H, Q, HD],
+    in keys[B, H, total, HD], out y[B, H, Q, total]) {
+    const kernel_scale[];
+    transpose_keys = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
+    product = matmul(a=q, b=transpose_keys.y);
+    scaled = mul(a=product.y, b=kernel_scale, y=y);
+}
+
+module whisper_runtime_output<B, H, Q, HD>(in extent total[], in scores[B, H, Q, total],
+    in values[B, H, total, HD], out y[B, Q, H * HD]) {
+    probabilities = softmax<AXIS=3>(x=scores);
+    attended = matmul(a=probabilities.y, b=values);
+    query_rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=query_rows.y);
+    project = biased_fc<OUTPUT=H * HD>(x=merged.y, y=y);
+}
+
+module whisper_query<B, Q, D, H>(in x[B, Q, D], out q[B, H, Q, exact_div(D, H)]) {
+    const query_scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    scaled_query = mul(a=query.y, b=query_scale);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=scaled_query.y);
+    query_rows = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y, y=q);
+}
+
+module whisper_cached_attention<B, Q, D, H>(
+    in extent past[],
+    in x[B, Q, D],
+    in bias[B, 1, Q, (past + Q)],
+    in past_cache: past_cache_tensors<B, H, past, exact_div(D, H)>,
+    out y[B, Q, D],
+    out cache: cache_tensors<B, H, (past + Q), exact_div(D, H)>
+) {
+    extent total = add(a=past, b=Q);
+    qkv = whisper_qkv<H=H>(x=x, source=x);
+    append_keys = cat<AXIS=2>(a=past_cache.keys, b=qkv.cache.keys, y=cache.keys);
+    append_values = cat<AXIS=2>(a=past_cache.values, b=qkv.cache.values, y=cache.values);
+    scores = whisper_runtime_scores(total=total.y, q=qkv.q, keys=cache.keys);
+    masked = add(a=scores.y, b=bias);
+    output = whisper_runtime_output(total=total.y, scores=masked.y, values=cache.values, y=y);
+}
+
+module whisper_reused_attention<B, Q, SOURCE, D, H>(in x[B, Q, D], in cache: cache_tensors_2<B, H,
+    SOURCE, exact_div(D, H)>, out y[B, Q, D]) {
+    qkv = whisper_query<H=H>(x=x);
+    scores = whisper_scores(q=qkv.q, keys=cache.keys);
+    output = whisper_attention_output(scores=scores.y, values=cache.values, y=y);
+}
+
+module whisper_cached_block<B, Q, SOURCE, D, FFN, H>(
+    in extent past[],
+    in x[B, Q, D],
+    in bias[B, 1, Q, (past + Q)],
+    in past_cache: past_cache_tensors<B, H, past, exact_div(D, H)>,
+    in context_cache: cache_tensors_2<B, H, SOURCE, exact_div(D, H)>,
+    out y[B, Q, D],
+    out cache: cache_tensors<B, H, (past + Q), exact_div(D, H)>
+) {
+    attention_norm = vision_norm(x=x);
+    attention = whisper_cached_attention<H=H>(
+        past=past, x=attention_norm.y, bias=bias, past_cache=past_cache, cache=cache);
+    attention_residual = add(a=x, b=attention.y);
+    context_norm = vision_norm(x=attention_residual.y);
+    context_attention = whisper_reused_attention<H=H>(x=context_norm.y, cache=context_cache);
+    context_residual = add(a=attention_residual.y, b=context_attention.y);
+    mlp_norm = vision_norm(x=context_residual.y);
+    mlp = whisper_mlp<FFN=FFN>(x=mlp_norm.y);
+    mlp_residual = add(a=context_residual.y, b=mlp.y, y=y);
+}
