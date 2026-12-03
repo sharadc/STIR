@@ -1,0 +1,12 @@
+// Qwen3-14B-Base
+// The native bindings use RoPE theta 1000000 and use separate input embedding and vocabulary
+// projection weights.
+
+from qwen3_decoder import qwen3_decoder;
+
+module qwen3_14b_base<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 151936]) {
+    decoder = qwen3_decoder<
+        D=5120, FFN_DIM=17408, QUERY_HEADS=40, KV_HEADS=8, HEAD_DIM=128, LAYERS=40, VOCAB=151936,
+        MAX_T=32768>(
+        past=past, token_ids=token_ids, logits=logits);
+}

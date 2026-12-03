@@ -1,0 +1,12 @@
+// Qwen3 4B Instruct-2507 and Thinking-2507
+// The native bindings use RoPE theta 5000000 and share the input embedding and vocabulary
+// projection weight.
+
+from qwen3_decoder import qwen3_decoder;
+
+module qwen3_4b_2507<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 151936]) {
+    decoder = qwen3_decoder<
+        D=2560, FFN_DIM=9728, QUERY_HEADS=32, KV_HEADS=8, HEAD_DIM=128, LAYERS=36, VOCAB=151936,
+        MAX_T=262144>(
+        past=past, token_ids=token_ids, logits=logits);
+}

@@ -21,4 +21,18 @@ Grouped-query attention reuses the cached keys and values across query heads.
 The model appends the current keys and values through the layer's `next()`
 state assignments.
 
+## Base and 2507 releases
+
+| Checkpoints | Cache capacity | RoPE base | Input and output embedding weights |
+| --- | ---: | ---: | --- |
+| Qwen3 Base 0.6B, 1.7B, 4B | 32,768 | 1,000,000 | Shared |
+| Qwen3 Base 8B, 14B | 32,768 | 1,000,000 | Separate |
+| Qwen3 4B Instruct-2507 and Thinking-2507 | 262,144 | 5,000,000 | Shared |
+
+The Base entries retain each size's original attention-head geometry and
+feed-forward width. The two 2507 releases share a decoder entry because
+their model configurations are identical. Each release supplies its own
+checkpoint weights. Chat templates and generation settings are applied by
+the caller.
+
 Find each dense variant's entry point and source in the [public model catalog](../../models/).
