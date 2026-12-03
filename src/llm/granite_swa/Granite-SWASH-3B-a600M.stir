@@ -1,0 +1,38 @@
+from swash_decoder import swash_decoder;
+
+module granite_swash_3b_a600m<B,Q>(in extent past[B],in token_ids[B*Q],out logits) {
+ static DECODER_PLAN = [
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0}
+ ];
+    decoder = swash_decoder<
+        D=1280, FFN_DIM=512, SHARED_DIM=1280, H=20, KV=4, HD=64, VOCAB=100352, WINDOW=128,
+        MAX_T=8192, MOE=1, EXPERTS=48, TOP_K=4, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

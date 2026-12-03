@@ -1,0 +1,53 @@
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from llm.qwen3_5.ops import fc, ffn;
+from llm.granite.ops import embedding_scale, residual_scale, logits_scale, norm;
+from ops import attention, sparse_ffn;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten, flatten;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+
+module swash_decoder<B, Q, D, FFN_DIM, SHARED_DIM, H, KV, HD, VOCAB, WINDOW, MAX_T, MOE, EXPERTS,
+    TOP_K, static PLAN>(in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    scaled = embedding_scale(x=rows.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = swash_block<
+            FFN_DIM=FFN_DIM, SHARED_DIM=SHARED_DIM, H=H, KV=KV, WINDOW=WINDOW, LOCAL=CFG.local,
+            MAX_T=MAX_T, MOE=MOE, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+            past=past, x=((i == 0) ? scaled.y : layers[(i - 1)].block.y), rope=tables.rope);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    scaled_logits = logits_scale(x=output_projection.y);
+    flat = flatten<AXIS=0>(x=scaled_logits.y, y=logits);
+}
+
+module swash_block<B, Q, D, FFN_DIM, SHARED_DIM, H, KV, HD, WINDOW, LOCAL, MAX_T, MOE,
+    EXPERTS, TOP_K>(in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q,
+        D]) {
+    attention_norm = norm(x=x);
+    attention = attention<H=H, KV=KV, WINDOW=WINDOW, LOCAL=LOCAL, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope);
+    attention_scale = residual_scale(x=attention.y);
+    attention_residual = add(a=x, b=attention_scale.y);
+    ffn_norm = norm(x=attention_residual.y);
+    IF (MOE > 0) {
+        ffn = sparse_ffn<FFN_DIM=FFN_DIM, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+            x=ffn_norm.y, y=feedforward);
+    }
+    else {
+        ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y, y=feedforward);
+    }
+    ffn_scale = residual_scale(x=feedforward);
+    residual = add(a=attention_residual.y, b=ffn_scale.y, y=y);
+}

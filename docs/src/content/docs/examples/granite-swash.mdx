@@ -1,0 +1,24 @@
+---
+title: Granite SWASH
+description: Follow full and sliding attention, learned attention sinks, and cache retention in Granite SWASH.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/granite_swa/Granite-SWASH-2B.stir?raw';
+
+Granite SWASH combines full and sliding attention. The first layer and
+every fourth layer use full attention. The layer plan selects sliding
+attention in the remaining layers.
+
+<Code code={source} lang="stir" title="Granite-SWASH-2B.stir" />
+
+Each attention head has a learned sink. The attention composition uses
+the log-sum-exp of visible scores and the sink to scale its result.
+Sliding layers retain the last `WINDOW - 1` keys and values between
+calls. Full layers retain the complete prefix.
+
+Granite SWASH 2B uses dense feed-forward blocks. Granite SWASH
+3B-a600M uses a shared feed-forward branch and selects four of 48
+routed experts per token.
+
+Find the entries and source files in the [public model catalog](../../models/).
