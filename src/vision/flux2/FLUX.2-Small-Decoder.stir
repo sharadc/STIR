@@ -1,0 +1,18 @@
+from flux2_vae import flux2_vae;
+
+bundle statistics_tensors {
+    mean;
+    log_variance;
+    deviation;
+    variance;
+}
+
+
+module flux2_small_vae<B, H, W>(in pixels[B, 3, H, W], out reconstruction,
+    out statistics: statistics_tensors) {
+    model = flux2_vae<
+        ENCODER=[{width: 128}, {width: 256}, {width: 512}, {width: 512}],
+        DECODER=[{width: 384}, {width: 384}, {width: 192}, {width: 96}], CO=3, LATENT=32, GROUPS=32,
+        DEPTH=2, ATTENTION=1, QUANT=1, POST_QUANT=1>(
+        pixels=pixels, reconstruction=reconstruction, statistics=statistics);
+}

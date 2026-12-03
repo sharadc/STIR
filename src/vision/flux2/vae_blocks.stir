@@ -1,0 +1,57 @@
+from vae_ops import vae_residual, vae_downsample, vae_upsample, vae_middle, vae_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.unary_ops import silu;
+
+module vae_down_block<B, CI, H, W, CO, GROUPS, DEPTH, DOWNSAMPLE>(in x[B, CI, H, W], out y) {
+    FOR layers[i in 0:DEPTH] {
+        block = vae_residual<CO=CO, GROUPS=GROUPS>(x=i == 0 ? x : layers[i - 1].block.y);
+    }
+    IF (DOWNSAMPLE > 0) {
+        downsample = vae_downsample(x=layers[DEPTH - 1].block.y, y=y);
+    }
+    else {
+        y = layers[DEPTH - 1].block.y;
+    }
+}
+
+module vae_up_block<B, CI, H, W, CO, GROUPS, DEPTH, UPSAMPLE>(in x[B, CI, H, W], out y) {
+    FOR layers[i in 0:DEPTH] {
+        block = vae_residual<CO=CO, GROUPS=GROUPS>(x=i == 0 ? x : layers[i - 1].block.y);
+    }
+    IF (UPSAMPLE > 0) {
+        upsample = vae_upsample(x=layers[DEPTH - 1].block.y, y=y);
+    }
+    else {
+        y = layers[DEPTH - 1].block.y;
+    }
+}
+
+module vae_encoder<static STAGES, B, CI, H, W, LATENT, GROUPS, DEPTH, ATTENTION>(
+    in pixels[B, CI, H, W], out y) {
+    input = spatial_conv<OUTPUT=STAGES[0].width, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=pixels);
+    FOR downs[i in 0:len(STAGES)] {
+        stage = vae_down_block<
+            CO=STAGES[i].width, GROUPS=GROUPS, DEPTH=DEPTH, DOWNSAMPLE=(i < len(STAGES) - 1)>(
+            x=i == 0 ? input.y : downs[i - 1].stage.y);
+    }
+    middle = vae_middle<GROUPS=GROUPS, ATTENTION=ATTENTION>(x=downs[len(STAGES) - 1].stage.y);
+    normalization = vae_norm<GROUPS=GROUPS>(x=middle.y);
+    activation = silu(x=normalization.y);
+    output = spatial_conv<OUTPUT=2 * LATENT, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(
+        x=activation.y, y=y);
+}
+
+module vae_decoder<static STAGES, B, LATENT, H, W, CHANNELS, GROUPS, DEPTH, ATTENTION>(
+    in latent[B, LATENT, H, W], out y) {
+    input = spatial_conv<OUTPUT=STAGES[0].width, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=latent);
+    middle = vae_middle<GROUPS=GROUPS, ATTENTION=ATTENTION>(x=input.y);
+    FOR ups[i in 0:len(STAGES)] {
+        stage = vae_up_block<
+            CO=STAGES[i].width, GROUPS=GROUPS, DEPTH=DEPTH + 1, UPSAMPLE=(i < len(STAGES) - 1)>(
+            x=i == 0 ? middle.y : ups[i - 1].stage.y);
+    }
+    normalization = vae_norm<GROUPS=GROUPS>(x=ups[len(STAGES) - 1].stage.y);
+    activation = silu(x=normalization.y);
+    output = spatial_conv<OUTPUT=CHANNELS, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(
+        x=activation.y, y=y);
+}

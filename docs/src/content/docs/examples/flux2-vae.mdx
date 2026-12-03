@@ -1,0 +1,19 @@
+---
+title: FLUX.2 Small Decoder VAE
+description: Encode pixels, expose the Gaussian posterior, and reconstruct from its mode.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/vision/flux2/FLUX.2-Small-Decoder.stir?raw';
+
+Pass `pixels[B, 3, H, W]` to `flux2_small_vae`. The encoder compresses the
+image through four convolutional stages and a middle attention block.
+The output includes the mean, log variance, standard deviation, and variance
+of the latent distribution. The decoder reconstructs from the mean, using
+its own stage widths.
+
+<Code code={source} lang="stir" title="FLUX.2-Small-Decoder.stir" />
+
+The reduced cases cover rectangular and odd image geometry, repeated
+residual blocks, and structural choices for attention and the latent
+projections.

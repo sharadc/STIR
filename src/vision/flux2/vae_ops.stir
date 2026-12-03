@@ -1,0 +1,115 @@
+from torch.vae_primitives import group_norm2d, nearest_scale2d, sdpa;
+from torch.audio_primitives import group_norm as group_norm1d;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, div, mul;
+from torch.unary_ops import silu, clamp, exp;
+from torch.shape_ops import pad, flatten, unflatten, swap_axis, chunk;
+
+bundle affine_parameters<C> {
+    weight[C];
+    bias[C];
+}
+
+bundle statistics_tensors<B, C, H, W> {
+    mean[B, C, H, W];
+    log_variance[B, C, H, W];
+    deviation[B, C, H, W];
+    variance[B, C, H, W];
+}
+
+
+module vae_norm<B, C, T, GROUPS>(in x[B, C, T], out y[B, C, T]) {
+    const parameters: affine_parameters<C>;
+
+    const epsilon[];
+    normalized = group_norm1d<GROUPS=GROUPS>(
+        x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon, y=y);
+}
+
+module vae_norm<B, C, H, W, GROUPS>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const parameters: affine_parameters<C>;
+
+    const epsilon[];
+    normalized = group_norm2d<GROUPS=GROUPS>(
+        x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon, y=y);
+}
+
+module vae_residual<B, CI, H, W, CO, GROUPS>(in x[B, CI, H, W], out y[B, CO, H, W]) {
+    const output_scale[];
+    first_norm = vae_norm<GROUPS=GROUPS>(x=x);
+    first_activation = silu(x=first_norm.y);
+    first = spatial_conv<OUTPUT=CO, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=first_activation.y);
+    second_norm = vae_norm<GROUPS=GROUPS>(x=first.y);
+    second_activation = silu(x=second_norm.y);
+    second = spatial_conv<OUTPUT=CO, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(
+        x=second_activation.y);
+    IF (CI == CO) {
+        residual = x;
+    }
+    else {
+        shortcut = spatial_conv<OUTPUT=CO, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(
+            x=x, y=residual);
+    }
+    combined = add(a=residual, b=second.y);
+    scaled = div(a=combined.y, b=output_scale, y=y);
+}
+
+module vae_attention<B, C, H, W, GROUPS>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const output_scale[];
+    flattened = flatten<AXIS=2>(x=x);
+    normalization = vae_norm<GROUPS=GROUPS>(x=flattened.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=normalization.y);
+    query = biased_fc<OUTPUT=C>(x=rows.y);
+    key = biased_fc<OUTPUT=C>(x=rows.y);
+    value = biased_fc<OUTPUT=C>(x=rows.y);
+    query_heads = unflatten<AXIS=2, FACTOR=1>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=1>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=1>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    attention = sdpa<CAUSAL=0>(query=q.y, key=k.y, value=v.y);
+    token_heads = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    tokens = flatten<AXIS=2>(x=token_heads.y);
+    output = biased_fc<OUTPUT=C>(x=tokens.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=output.y);
+    image = unflatten<AXIS=2, FACTOR=H>(x=channels.y);
+    residual = add(a=image.y, b=x);
+    scaled = div(a=residual.y, b=output_scale, y=y);
+}
+
+module vae_middle<B, C, H, W, GROUPS, ATTENTION>(in x[B, C, H, W], out y[B, C, H, W]) {
+    first = vae_residual<CO=C, GROUPS=GROUPS>(x=x);
+    IF (ATTENTION > 0) {
+        attention = vae_attention<GROUPS=GROUPS>(x=first.y, y=attended);
+    }
+    else {
+        attended = first.y;
+    }
+    second = vae_residual<CO=C, GROUPS=GROUPS>(x=attended, y=y);
+}
+
+module vae_downsample<B, C, H, W>(in x[B, C, H, W], out y[B, C, floor_div(H, 2), floor_div(W, 2)]) {
+    const zero[];
+    right = pad<AXIS=3, LEFT=0, RIGHT=1>(x=x, value=zero);
+    bottom = pad<AXIS=2, LEFT=0, RIGHT=1>(x=right.y, value=zero);
+    convolution = spatial_conv<OUTPUT=C, KERNEL=3, STRIDE=2, PADDING=0, GROUPS=1>(x=bottom.y, y=y);
+}
+
+module vae_upsample<B, C, H, W>(in x[B, C, H, W], out y[B, C, H * 2, W * 2]) {
+    resized = nearest_scale2d<FACTOR=2>(x=x);
+    convolution = spatial_conv<OUTPUT=C, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=resized.y, y=y);
+}
+
+module vae_gaussian<B, C, H, W>(in moments[B, (2 * C), H, W], out statistics: statistics_tensors<B,
+    C, H, W>) {
+    const minimum[];
+    const maximum[];
+    const half[];
+    parts = chunk<AXIS=1>(x=moments, left=statistics.mean);
+    clipped = clamp(x=parts.right, minimum=minimum, maximum=maximum, y=statistics.log_variance);
+    half_log = mul(a=half, b=statistics.log_variance);
+    standard_deviation = exp(x=half_log.y, y=statistics.deviation);
+    exponential = exp(x=statistics.log_variance, y=statistics.variance);
+}

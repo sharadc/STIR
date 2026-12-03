@@ -1,0 +1,37 @@
+from vae_blocks import vae_encoder, vae_decoder;
+from vae_ops import vae_gaussian;
+from vision.convnext.convnext_ops import spatial_conv;
+
+bundle statistics_tensors {
+    mean;
+    log_variance;
+    deviation;
+    variance;
+}
+
+
+module flux2_vae<static ENCODER, static DECODER, B, CI, H, W, CO, LATENT, GROUPS, DEPTH,
+    ATTENTION, QUANT, POST_QUANT>(in pixels[B, CI, H, W], out reconstruction,
+        out statistics: statistics_tensors) {
+    encoder = vae_encoder<
+        STAGES=ENCODER, LATENT=LATENT, GROUPS=GROUPS, DEPTH=DEPTH, ATTENTION=ATTENTION>(
+        pixels=pixels);
+    IF (QUANT > 0) {
+        quant = spatial_conv<OUTPUT=2 * LATENT, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(
+            x=encoder.y, y=moments);
+    }
+    else {
+        moments = encoder.y;
+    }
+    posterior = vae_gaussian(moments=moments, statistics=statistics);
+    IF (POST_QUANT > 0) {
+        post_quant = spatial_conv<OUTPUT=LATENT, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(
+            x=statistics.mean, y=latent);
+    }
+    else {
+        latent = statistics.mean;
+    }
+    decoder = vae_decoder<
+        STAGES=DECODER, CHANNELS=CO, GROUPS=GROUPS, DEPTH=DEPTH, ATTENTION=ATTENTION>(
+        latent=latent, y=reconstruction);
+}
