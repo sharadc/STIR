@@ -1,0 +1,14 @@
+---
+title: Solar Open 100B
+description: Solar Open's YaRN rotary embedding, grouped-query attention, and expert routing.
+---
+
+Use the `solar_open_100b` entry with batch-major token IDs and the current
+cache lengths. Feed the returned key and value snapshots into the next
+call. For a five-token cached prefix and a three-token chunk, pass
+`B=1`, `Q=3`, and `past=[5]`. Advance `past` to `[8]` after the call.
+
+The 48-layer source uses 64 query heads and eight KV heads, with 128
+features per head. Each layer selects eight of 128 routed experts and
+runs one shared expert. Its YaRN configuration extends the rotary
+context from 65,536 to 131,072 positions.

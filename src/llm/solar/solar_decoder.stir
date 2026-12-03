@@ -1,0 +1,28 @@
+from llm.hunyuan.hy3_decoder import hy3_block;
+from llm.llama.ops import embedding, rope_tables;
+from llm.deepseek.ops import yarn_rope_frequencies;
+from llm.qwen3_5.ops import fc;
+from llm.hunyuan.ops import norm;
+from ops import sparse_moe;
+from llm.granite.ops import identity_head;
+from torch.shape_ops import unflatten, flatten;
+
+module solar_decoder<B, Q, D, MOE_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS,
+    SHARED, H, KV, HD, LAYERS, VOCAB, MAX_T>(in extent past[B], in token_ids[B * Q], out logits) {
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = yarn_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        block = hy3_block<FFN_DIM=MOE_DIM, H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+            past=past, x=((i == 0) ? rows.y : layers[(i - 1)].block.y), rope=tables.rope);
+        replace block.attention.q_norm with identity_head;
+        replace block.attention.k_norm with identity_head;
+        replace block.ffn with sparse_moe<
+            MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS,
+            SHARED=SHARED>;
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}

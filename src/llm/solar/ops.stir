@@ -1,0 +1,17 @@
+from llm.qwen3_5.ops import ffn;
+from llm.deepseek.ops import r1_router;
+from llm.lfm2.moe.ops import packed_experts;
+from torch.binary_ops import add;
+from torch.shape_ops import flatten, unflatten;
+
+module sparse_moe<B, Q, D, MOE_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS, SHARED>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(
+        x=rows.y);
+    experts = packed_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+    shared_expert = ffn<FFN_DIM=MOE_DIM * SHARED>(x=x);
+    combined = add(a=tokens.y, b=shared_expert.y, y=y);
+}

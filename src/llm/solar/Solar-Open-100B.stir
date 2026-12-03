@@ -1,0 +1,8 @@
+from solar_decoder import solar_decoder;
+
+module solar_open_100b<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = solar_decoder<
+        D=4096, MOE_DIM=1280, EXPERTS=128, TOP_K=8, GROUPS=1, TOP_GROUPS=1, SHARED=1, H=64, KV=8,
+        HD=128, LAYERS=48, VOCAB=196608, MAX_T=131072>(
+        past=past, token_ids=token_ids, logits=logits);
+}
