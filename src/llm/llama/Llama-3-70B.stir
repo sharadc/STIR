@@ -1,0 +1,15 @@
+// Llama 3 70B text decoder geometry shared by the base and Instruct models.
+
+from llama_decoder import llama_gqa_decoder;
+
+module llama3_0_70b<B, Q>
+(
+    in extent past[B],
+    in token_ids[B * Q],
+    out logits[B * Q, 128256]
+)
+{
+    model = llama_gqa_decoder<
+        D=8192, FFN_DIM=28672, QUERY_HEADS=64, KV_HEADS=8, LAYERS=80, VOCAB=128256, MAX_T=8192>(
+        past=past, token_ids=token_ids, logits=logits);
+}
