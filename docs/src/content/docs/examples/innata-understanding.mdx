@@ -1,0 +1,31 @@
+---
+title: BAAI Innata-0 Understanding
+description: Encode an image or video prompt with DeepStack features and continue generation from KV state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/qwen3_vl/Innata-0-Understanding.stir?raw';
+
+Innata-0 Understanding uses a Qwen3-VL decoder with 36 language layers
+and a 27-layer vision tower. The vision tower supplies DeepStack features
+from layers 8, 16, and 24. The decoder adds those features at the
+corresponding media tokens in its first three layers.
+[Innata-0 Understanding model card](https://huggingface.co/BAAI/Innata-0-Understanding)
+
+Use `innata_0_prefill` for an image or video prompt. Bind the
+placeholder token ID for the selected modality. Supply the packed patches,
+span boundaries, interpolation data, and rotary positions from the
+processor. For two video frames with four patches each, pass two spans
+with boundaries `[0, 4, 8]`.
+
+Use `innata_0_continue` for a text prompt or a cached continuation.
+Start prefill at `past=0` with empty state. For the next call, supply all
+72 returned key and value tensors and advance `past` by the number of
+tokens consumed. Carry the processor's rotary offset from the media prompt
+when building continuation positions.
+
+The entries take a causal bias and return one vocabulary-logit row per
+input token. The BF16 review uses synthetic weights and covers image and
+video prefill, text, and continuation from each media prompt's own cache.
+
+<Code code={model} lang="stir" title="Innata-0-Understanding.stir" />
