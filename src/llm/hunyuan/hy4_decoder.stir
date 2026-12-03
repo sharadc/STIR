@@ -1,0 +1,126 @@
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from llm.qwen3_5.ops import fc, ffn;
+from ops import norm;
+from llm.glm.ops import causal_bias;
+from hy4_ops import independent_hc, independent_head, hc_update, hy4_mla;
+from hy4_ops import hy4_attend, hy4_indexer, hy4_moe;
+from torch.shape_ops import unflatten, flatten, unsqueeze, expand;
+
+bundle rope_tensors<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+
+module hy4_decoder<B, Q, D, FFN_DIM, H, LR, QR, NOPE, R, V, IH, ID, INDEX_TOPK, MAX_T, VOCAB,
+    MOE_DIM, EXPERTS, TOP_K, SHARED, HC, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    column = unsqueeze<AXIS=2>(x=rows.y);
+    streams = expand<AXIS=2, SIZE=HC>(x=column.y);
+    frequencies = default_rope_frequencies<D=R>();
+    tables = rope_tables<Q=Q, D=R>(past=past, inv_freq=frequencies.inv_freq);
+    bias = causal_bias<Q=Q>(past=past);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        IF (CFG.index_source == -1) {
+            block = hy4_block<
+                FFN_DIM=FFN_DIM, H=H, LR=LR, QR=QR, NOPE=NOPE, V=V, IH=IH, ID=ID,
+                INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
+                past=past, x=((i == 0) ? streams.y : layers[(i - 1)].block.y), rope=tables.rope,
+                bias=bias.y);
+            selected = block.indices;
+        }
+        else {
+            block = hy4_shared_block<
+                FFN_DIM=FFN_DIM, H=H, LR=LR, QR=QR, NOPE=NOPE, V=V, IH=IH, ID=ID,
+                INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
+                past=past, x=layers[(i - 1)].block.y, rope=tables.rope, bias=bias.y,
+                previous_indices=layers[CFG.index_source].selected);
+            selected = layers[CFG.index_source].selected;
+        }
+    }
+    head = independent_head(x=layers[LAYERS - 1].block.y);
+    final_norm = norm(x=head.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    flat = flatten<AXIS=0>(x=output_projection.y, y=logits);
+    FOR (i in 0:len(PLAN)) {
+        static CFG = PLAN[i];
+        IF (CFG.sparse_ffn) {
+            replace layers[i].block.ffn with hy4_moe<
+                MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED>;
+        }
+    }
+}
+
+module hy4_block<B, Q, HC, D, FFN_DIM, H, LR, QR, NOPE, R, V, IH, ID, INDEX_TOPK, MAX_T>(
+    in extent past[B],
+    in x[B, Q, HC, D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out y[B, Q, HC, D],
+    out indices
+) {
+    attn_hc = independent_hc(x=x);
+    attention_norm = norm(x=attn_hc.collapsed);
+    attention = hy4_attention<
+        H=H, LR=LR, QR=QR, NOPE=NOPE, V=V, IH=IH, ID=ID, INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias, indices=indices);
+    attention_residual = hc_update(x=x, branch=attention.y, post=attn_hc.post);
+    ffn_hc = independent_hc(x=attention_residual.y);
+    ffn_norm = norm(x=ffn_hc.collapsed);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    residual = hc_update(x=attention_residual.y, branch=ffn.y, post=ffn_hc.post, y=y);
+}
+
+module hy4_shared_block<B, Q, HC, D, FFN_DIM, H, LR, QR, NOPE, R, V, IH, ID,
+    INDEX_TOPK, MAX_T>(
+    in extent past[B],
+    in x[B, Q, HC, D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    in previous_indices[B, Q, minimum((jagged(past) + Q), INDEX_TOPK)],
+    out y[B, Q, HC, D]
+) {
+    attn_hc = independent_hc(x=x);
+    attention_norm = norm(x=attn_hc.collapsed);
+    attention = hy4_shared_attention<
+        H=H, LR=LR, QR=QR, NOPE=NOPE, V=V, IH=IH, ID=ID, INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias, previous_indices=previous_indices);
+    attention_residual = hc_update(x=x, branch=attention.y, post=attn_hc.post);
+    ffn_hc = independent_hc(x=attention_residual.y);
+    ffn_norm = norm(x=ffn_hc.collapsed);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    residual = hc_update(x=attention_residual.y, branch=ffn.y, post=ffn_hc.post, y=y);
+}
+
+module hy4_attention<B, Q, D, H, LR, QR, NOPE, R, V, IH, ID, INDEX_TOPK, MAX_T>(
+    in extent past[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out y[B, Q, D],
+    out indices
+) {
+    mla = hy4_mla<H=H, LR=LR, QR=QR, NOPE=NOPE, V=V, MAX_T=MAX_T>(past=past, x=x, rope=rope);
+    indexer = hy4_indexer<IH=IH, ID=ID, INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
+        past=past, x=x, q_residual=mla.q_residual, rope=rope, bias=bias, indices=indices);
+    attend = hy4_attend<D=D, INDEX_TOPK=INDEX_TOPK>(
+        past=past, x=mla.query, cache=mla.cache, gate=mla.gate, indices=indices, bias=bias, y=y);
+}
+
+module hy4_shared_attention<B, Q, D, H, LR, QR, NOPE, R, V, IH, ID, INDEX_TOPK, MAX_T>(
+    in extent past[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    in previous_indices[B, Q, minimum((jagged(past) + Q), INDEX_TOPK)],
+    out y[B, Q, D]
+) {
+    mla = hy4_mla<H=H, LR=LR, QR=QR, NOPE=NOPE, V=V, MAX_T=MAX_T>(past=past, x=x, rope=rope);
+    attend = hy4_attend<D=D, INDEX_TOPK=INDEX_TOPK>(
+        past=past, x=mla.query, cache=mla.cache, gate=mla.gate, indices=previous_indices, bias=bias,
+        y=y);
+}

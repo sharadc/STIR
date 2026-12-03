@@ -1,0 +1,238 @@
+from llm.qwen3_5.ops import fc, ffn;
+from llm.deepseek.ops import latent_norm, expand_kv, r1_router;
+from llm.glm.ops import key_layer_norm, sparse_mask;
+from llm.glm5_next.ops import clamped_experts;
+from llm.llama.ops import apply_rope, qk_scores;
+from torch.nn_ops import linear, softmax;
+from torch.binary_ops import add, sub, mul, pow;
+from torch.unary_ops import sigmoid, rsqrt, relu, neg;
+from torch.reduction_ops import mean, sum, amax;
+from torch.shape_ops import flatten, unflatten, split, cat, unsqueeze, squeeze, select;
+from torch.shape_ops import slice, swap_axis, expand;
+from torch.linalg_ops import matmul;
+from torch.selection_ops import topk;
+
+bundle rope_tensors<B, Q, D> {
+    cosine[B, Q, D];
+    sine[B, Q, D];
+}
+
+bundle rope_tensors_2<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+bundle cache_tensors<B, H, T, T2, V> {
+    keys[B, H, T, T2];
+    values[B, H, T, V];
+}
+
+bundle cache_group_tensors<B, T, MAX_T, LR, R> {
+    latent[B, 1, (T:MAX_T), LR];
+    rotary[B, 1, (T:MAX_T), R];
+}
+
+bundle cache_tensors_2<B, H, T, KD, V> {
+    keys[B, H, T, KD];
+    values[B, H, T, V];
+}
+
+
+module inverse_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, 1]) {
+    const epsilon[];
+    squared = pow(a=x, b=2);
+    average = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    stabilized = add(a=average.y, b=epsilon);
+    inverse = rsqrt(x=stabilized.y, y=y);
+}
+
+module independent_hc<B, Q, HC, D>(in x[B, Q, HC, D], out post[B, Q, HC],
+    out collapsed[B, Q, D]) {
+    const fn[2 * HC, HC * D];
+    const base[2 * HC];
+    const scale[2];
+    const epsilon[];
+    const magnitude[];
+    flat = flatten<AXIS=2>(x=x);
+    projected = linear(x=flat.y, weight=fn);
+    input_norm = inverse_norm(x=flat.y);
+    normalized = mul(a=projected.y, b=input_norm.y);
+    logits = split<AXIS=2, FIRST=HC>(x=normalized.y);
+    pre_base = slice<AXIS=0, START=0, STOP=HC, STEP=1>(x=base);
+    post_base = slice<AXIS=0, START=HC, STOP=2 * HC, STEP=1>(x=base);
+    pre_scale = select<AXIS=0, INDEX=0>(x=scale);
+    post_scale = select<AXIS=0, INDEX=1>(x=scale);
+    pre_scaled = mul(a=logits.first, b=pre_scale.y);
+    post_scaled = mul(a=logits.second, b=post_scale.y);
+    pre_biased = add(a=pre_scaled.y, b=pre_base.y);
+    post_biased = add(a=post_scaled.y, b=post_base.y);
+    pre_activated = sigmoid(x=pre_biased.y);
+    post_activated = sigmoid(x=post_biased.y);
+    pre = add(a=pre_activated.y, b=epsilon);
+    post_magnitude = mul(a=post_activated.y, b=magnitude);
+    post_value = add(a=post_magnitude.y, b=epsilon, y=post);
+    columns = unsqueeze<AXIS=3>(x=pre.y);
+    weighted = mul(a=columns.y, b=x);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=collapsed);
+}
+
+module independent_head<B, Q, HC, D>(in x[B, Q, HC, D], out y[B, Q, D]) {
+    const fn[HC, HC * D];
+    const base[HC];
+    const scale[1];
+    const epsilon[];
+    flat = flatten<AXIS=2>(x=x);
+    projected = linear(x=flat.y, weight=fn);
+    input_norm = inverse_norm(x=flat.y);
+    normalized = mul(a=projected.y, b=input_norm.y);
+    scaled = mul(a=normalized.y, b=scale);
+    biased = add(a=scaled.y, b=base);
+    activated = sigmoid(x=biased.y);
+    pre = add(a=activated.y, b=epsilon);
+    columns = unsqueeze<AXIS=3>(x=pre.y);
+    weighted = mul(a=columns.y, b=x);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=y);
+}
+
+module hc_update<B, Q, HC, D>(in x[B, Q, HC, D], in branch[B, Q, D],
+    in post[B, Q, HC], out y[B, Q, HC, D]) {
+    coefficients = unsqueeze<AXIS=3>(x=post);
+    expanded = unsqueeze<AXIS=2>(x=branch);
+    weighted = mul(a=coefficients.y, b=expanded.y);
+    combined = add(a=weighted.y, b=x, y=y);
+}
+
+module index_rotary<B, Q, H, D>(in x[B, Q, H, D], in rope: rope_tensors<B, Q, D>, out y[B, Q, H,
+    D]) {
+    halves = split<AXIS=3, FIRST=exact_div(D, 2)>(x=x);
+    negative = neg(x=halves.second);
+    rotated = cat<AXIS=3>(a=negative.y, b=halves.first);
+    cos_table = unsqueeze<AXIS=2>(x=rope.cosine);
+    sin_table = unsqueeze<AXIS=2>(x=rope.sine);
+    real = mul(a=x, b=cos_table.y);
+    imaginary = mul(a=rotated.y, b=sin_table.y);
+    combined = add(a=real.y, b=imaginary.y, y=y);
+}
+
+module hy4_indexer<B, Q, D, QR, IH, ID, R, INDEX_TOPK, MAX_T>(
+    in extent past[B],
+    in x[B, Q, D],
+    in q_residual[B, Q, QR],
+    in rope: rope_tensors_2<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out indices
+) {
+    const head_scale[];
+    const scale[];
+    extent total = add(a=past, b=Q);
+    state index_cache[B, (jagged(past):MAX_T), ID];
+    q_projection = fc<OUTPUT_DIM=IH * ID>(x=q_residual);
+    q_heads = unflatten<AXIS=2, FACTOR=IH>(x=q_projection.y);
+    q_parts = split<AXIS=3, FIRST=ID - R>(x=q_heads.y);
+    k_projection = fc<OUTPUT_DIM=ID>(x=x);
+    k_norm = key_layer_norm(x=k_projection.y);
+    keys = unsqueeze<AXIS=2>(x=k_norm.y);
+    k_parts = split<AXIS=3, FIRST=ID - R>(x=keys.y);
+    q_rotary = index_rotary(x=q_parts.second, rope=rope);
+    k_rotary = index_rotary(x=k_parts.second, rope=rope);
+    q = cat<AXIS=3>(a=q_parts.first, b=q_rotary.y);
+    k = cat<AXIS=3>(a=k_parts.first, b=k_rotary.y);
+    key_rows = squeeze<AXIS=2>(x=k.y);
+    append = cat<AXIS=1>(a=index_cache, b=key_rows.y, y=next(index_cache));
+    key_transpose = swap_axis<AXIS0=1, AXIS1=2>(x=next(index_cache));
+    key_columns = unsqueeze<AXIS=1>(x=key_transpose.y);
+    scores = matmul(a=q.y, b=key_columns.y);
+    positive = relu(x=scores.y);
+    weights_projection = fc<OUTPUT_DIM=IH>(x=x);
+    head_weights = mul(a=weights_projection.y, b=head_scale);
+    weights = mul(a=head_weights.y, b=scale);
+    weight_rows = unsqueeze<AXIS=2>(x=weights.y);
+    weighted = matmul(a=weight_rows.y, b=positive.y);
+    combined = squeeze<AXIS=2>(x=weighted.y);
+    row_bias = squeeze<AXIS=1>(x=bias);
+    masked = add(a=combined.y, b=row_bias.y);
+    selected = topk<AXIS=2, K=minimum(jagged(total.y), INDEX_TOPK), SORTED=1>(
+        x=masked.y, indices=indices);
+}
+
+module hy4_mla<B, Q, D, H, LR, QR, NOPE, R, V, MAX_T>(
+    in extent past[B],
+    in x[B, Q, D],
+    in rope: rope_tensors_2<B, Q, R>,
+    out query[B, H, Q, (NOPE + R)],
+    out cache: cache_tensors<B, H, (jagged(past) + Q), (NOPE + R), V>,
+    out gate[B, Q, H, V],
+    out q_residual[B, Q, QR]
+) {
+    extent total = add(a=past, b=Q);
+    state cache_group: cache_group_tensors<B, jagged(past), MAX_T, LR, R>;
+
+    gate_projection = fc<OUTPUT_DIM=H * V>(x=x);
+    gate_heads = unflatten<AXIS=2, FACTOR=H>(x=gate_projection.y, y=gate);
+    q_a_projection = fc<OUTPUT_DIM=QR>(x=x);
+    q_a_norm = latent_norm(x=q_a_projection.y, y=q_residual);
+    q_b_projection = fc<OUTPUT_DIM=H *(NOPE + R)>(x=q_residual);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_b_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    q_parts = split<AXIS=3, FIRST=NOPE>(x=q.y);
+    kv_a_projection = fc<OUTPUT_DIM=LR + R>(x=x);
+    kv_parts = split<AXIS=2, FIRST=LR>(x=kv_a_projection.y);
+    kv_norm = latent_norm(x=kv_parts.first);
+    latent = unsqueeze<AXIS=1>(x=kv_norm.y);
+    rotary_key = unsqueeze<AXIS=1>(x=kv_parts.second);
+    q_rotary = apply_rope(x=q_parts.second, rope=rope);
+    k_rotary = apply_rope(x=rotary_key.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache_group.latent, b=latent.y, y=next(cache_group.latent));
+    append_v = cat<AXIS=2>(a=cache_group.rotary, b=k_rotary.y, y=next(cache_group.rotary));
+    expanded = expand_kv<QUERY_HEADS=H, NOPE_DIM=NOPE, VALUE_DIM=V>(
+        total=total.y, latent=next(cache_group.latent), rotary=next(cache_group.rotary),
+        cache=cache);
+    queries = cat<AXIS=3>(a=q_parts.first, b=q_rotary.y, y=query);
+}
+
+module sink_probabilities<B, H, Q>(in extent past[B],
+    in x[B, H, Q, jagged(past) + Q], in sinks[H], out y[B, H, Q, jagged(past) + Q]) {
+    column = unsqueeze<AXIS=1>(x=sinks);
+    row = unsqueeze<AXIS=2>(x=column.y);
+    batch = unsqueeze<AXIS=0>(x=row.y);
+    batches = expand<AXIS=0, SIZE=B>(x=batch.y);
+    queries = expand<AXIS=2, SIZE=Q>(x=batches.y);
+    joined = cat<AXIS=3>(a=x, b=queries.y);
+    maximum = amax<AXIS=3, KEEPDIM=1>(x=joined.y);
+    centered = sub(a=joined.y, b=maximum.y);
+    probabilities = softmax<AXIS=3>(x=centered.y);
+    selected = slice<AXIS=3, START=0, STOP=jagged(past) + Q, STEP=1>(x=probabilities.y, y=y);
+}
+
+module hy4_attend<B, Q, D, H, KD, V, INDEX_TOPK>(
+    in extent past[B],
+    in x[B, H, Q, KD],
+    in cache: cache_tensors_2<B, H, (jagged(past) + Q), KD, V>,
+    in gate[B, Q, H, V],
+    in indices[B, Q, minimum((jagged(past) + Q), INDEX_TOPK)],
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out y[B, Q, D]
+) {
+    const sinks[H];
+    extent total = add(a=past, b=Q);
+    scores = qk_scores(total=total.y, q=x, k=cache.keys);
+    masked = sparse_mask<INDEX_TOPK=INDEX_TOPK>(
+        past=past, total=total.y, x=scores.scores, bias=bias, indices=indices);
+    probabilities = sink_probabilities(past=past, x=masked.y, sinks=sinks);
+    context = matmul(a=probabilities.y, b=cache.values);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    activated_gate = sigmoid(x=gate);
+    gated = mul(a=tokens.y, b=activated_gate.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module hy4_moe<B, Q, D, MOE_DIM, EXPERTS, TOP_K, SHARED>(in x[B, Q, D], out y[B, Q, D]) {
+    flat = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=1, TOP_GROUPS=1>(x=flat.y);
+    experts = clamped_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=flat.y, routing=router.routing);
+    routed = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+    shared_expert = ffn<FFN_DIM=MOE_DIM * SHARED>(x=x);
+    combined = add(a=routed.y, b=shared_expert.y, y=y);
+}

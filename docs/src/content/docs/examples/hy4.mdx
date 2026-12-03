@@ -1,0 +1,27 @@
+---
+title: Tencent Hy4 Preview
+description: Use the Hy4 text decoder with compressed attention state and shared token selection.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/hunyuan/Hy4-preview.stir?raw';
+
+Hy4 carries four residual streams within each decoder call. Independent
+hyper-connections gate the streams before and after attention and
+feed-forward layers. After the first dense block, each layer combines
+one shared expert with eight selected experts from a bank of 256.
+[Hy4 model card](https://huggingface.co/tencent/Hy4-preview)
+
+## Reuse indexed attention state
+
+All 78 layers store a compressed attention latent and rotary keys. The
+21 full-selector layers also store index keys. Each shared-selector layer
+receives the selected positions from the most recent full-selector layer
+within the same call. This layout has 177 persistent tensors.
+
+Pass batch-major token IDs and the absolute prefix length with each
+invocation. Start with empty state. Carry all updated latents, rotary keys,
+and index keys into the next call. Prefill, decode, and cached chunks use
+expanded multi-head latent attention over the selected positions.
+
+<Code code={model} lang="stir" title="Hy4-preview.stir" />
