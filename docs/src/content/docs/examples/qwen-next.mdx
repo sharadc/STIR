@@ -1,0 +1,17 @@
+---
+title: Qwen3 Next text decoders
+description: Hybrid attention and routed experts in Qwen3-Coder-Next.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import example from '../../../../../src/llm/qwen3_next/Qwen3-Coder-Next.stir?raw';
+
+Pass token IDs in batch-major order and the current cache lengths to the
+entry listed for your checkpoint. Start with an empty cache for prefill.
+Carry the entry’s updated state snapshots into the next call and advance
+each cache length by the number of new tokens. Read the vocabulary logits
+for each input position.
+
+<Code code={example} lang="stir" title="Qwen3-Coder-Next.stir" />
+
+Blocks alternate by the configured schedule between grouped-query attention and gated delta updates. The delta blocks retain convolution and recurrent state. The attention blocks retain key and value snapshots. Each block applies the routed and shared experts.

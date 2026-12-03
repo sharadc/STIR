@@ -1,0 +1,33 @@
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from llm.qwen3_5.ops import unit_norm, fc, qwen3_5_moe;
+from llm.qwen3_5.qwen3_5_decoder import qwen3_5_block;
+from ops import packed_delta;
+from torch.shape_ops import unflatten, flatten;
+
+module qwen_next_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, ROPE_DIM, KH, VH, KD,
+    VD, KERNEL, CHUNK, VOCAB, MAX_T, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, DECODE, CACHED,
+    static PLAN>(in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=ROPE_DIM>();
+    tables = rope_tables<Q=Q, D=ROPE_DIM>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = qwen3_5_block<
+            FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+            ROPE_DIM=ROPE_DIM, KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T,
+            DECODE=DECODE, CACHED=CACHED, ATTENTION=CFG.attention>(
+            past=past, rope=tables.rope, x=((i == 0) ? rows.y : layers[(i - 1)].block.y));
+        IF ((CFG.attention == 0)) {
+            replace block.linear_attention with packed_delta<
+                KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, DECODE=DECODE,
+                CACHED=CACHED>;
+        }
+        replace block.ffn with qwen3_5_moe<
+            MOE_DIM=MOE_DIM, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+    }
+    final_norm = unit_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}

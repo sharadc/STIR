@@ -1,0 +1,69 @@
+from llm.qwen3_5.ops import fc, delta_convolution, chunk_delta, recurrent_delta, gated_norm;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import sigmoid, exp, neg, softplus;
+from torch.shape_ops import unflatten, flatten, split, cat, repeat_interleave;
+
+module unpack_projections<B, Q, KH, VH, KD, VD>(
+    in qkvz[B, Q, 2 * KH * KD + 2 * VH * VD], in ba[B, Q, 2 * VH],
+    out query[B, Q, KH, KD], out key[B, Q, KH, KD], out value[B, Q, VH, VD],
+    out z[B, Q, VH, VD], out b[B, Q, VH], out a[B, Q, VH]) {
+    grouped = unflatten<AXIS=2, FACTOR=KH>(x=qkvz);
+    queries = split<AXIS=3, FIRST=KD>(x=grouped.y, first=query);
+    keys = split<AXIS=3, FIRST=KD>(x=queries.second, first=key);
+    values = split<AXIS=3, FIRST=exact_div(VH, KH) * VD>(x=keys.second);
+    value_rows = flatten<AXIS=2>(x=values.first);
+    z_rows = flatten<AXIS=2>(x=values.second);
+    value_heads = unflatten<AXIS=2, FACTOR=VH>(x=value_rows.y, y=value);
+    z_heads = unflatten<AXIS=2, FACTOR=VH>(x=z_rows.y, y=z);
+    grouped_ba = unflatten<AXIS=2, FACTOR=KH>(x=ba);
+    parts = split<AXIS=3, FIRST=exact_div(VH, KH)>(x=grouped_ba.y);
+    b_values = flatten<AXIS=2>(x=parts.first, y=b);
+    a_values = flatten<AXIS=2>(x=parts.second, y=a);
+}
+
+module packed_delta<B, Q, D, KH, VH, KD, VD, KERNEL, DECODE, CACHED, CHUNK>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    const A_log[VH];
+    const dt_bias[VH];
+    state recurrent_cache[B, VH, KD, VD];
+    qkvz_projection = fc<OUTPUT_DIM=2 * KH * KD + 2 * VH * VD>(x=x);
+    ba_projection = fc<OUTPUT_DIM=2 * VH>(x=x);
+    ordered = unpack_projections<KH=KH, VH=VH, KD=KD, VD=VD>(
+        qkvz=qkvz_projection.y, ba=ba_projection.y);
+    q_rows = flatten<AXIS=2>(x=ordered.query);
+    k_rows = flatten<AXIS=2>(x=ordered.key);
+    v_rows = flatten<AXIS=2>(x=ordered.value);
+    qk = cat<AXIS=2>(a=q_rows.y, b=k_rows.y);
+    qkv = cat<AXIS=2>(a=qk.y, b=v_rows.y);
+    convolution = delta_convolution<KERNEL=KERNEL, DECODE=DECODE, CACHED=CACHED>(x=qkv.y);
+    first = split<AXIS=2, FIRST=KH * KD>(x=convolution.y);
+    rest = split<AXIS=2, FIRST=KH * KD>(x=first.second);
+    q_heads = unflatten<AXIS=2, FACTOR=KH>(x=first.first);
+    k_heads = unflatten<AXIS=2, FACTOR=KH>(x=rest.first);
+    v_heads = unflatten<AXIS=2, FACTOR=VH>(x=rest.second);
+    queries = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=q_heads.y);
+    keys = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=k_heads.y);
+    beta = sigmoid(x=ordered.b);
+    A_exp = exp(x=A_log);
+    negative_A = neg(x=A_exp.y);
+    shifted_a = add(a=ordered.a, b=dt_bias);
+    smooth_a = softplus(x=shifted_a.y);
+    g = mul(a=negative_A.y, b=smooth_a.y);
+    core = chunk_delta<CACHED=CACHED, CHUNK=CHUNK>(
+        query=queries.y, key=keys.y, value=v_heads.y, g=g.y, beta=beta.y, previous=recurrent_cache,
+        new_state=next(recurrent_cache));
+    IF (Q == 1) {
+        IF (CACHED > 0) {
+            replace core with recurrent_delta;
+        }
+    }
+    core_rows = flatten<AXIS=0>(x=core.y);
+    core_flat = flatten<AXIS=0>(x=core_rows.y);
+    z_rows = flatten<AXIS=0>(x=ordered.z);
+    z_flat = flatten<AXIS=0>(x=z_rows.y);
+    norm = gated_norm(x=core_flat.y, gate=z_flat.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=norm.y);
+    tokens = unflatten<AXIS=1, FACTOR=Q>(x=batches.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
