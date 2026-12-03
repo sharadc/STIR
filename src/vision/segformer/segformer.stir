@@ -1,0 +1,29 @@
+from segformer_ops import segformer_stage, segformer_readout, convolution_extent;
+from vision.resnet.resnet_ops import resnet_conv;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.shape_ops import cat;
+
+module segformer_segmentation<B, C, H, W, DECODER, CLASSES, static PLAN>(
+    in pixels[B, C, H, W], out logits[B, CLASSES,
+        convolution_extent(H, PLAN[0].patch, PLAN[0].stride),
+        convolution_extent(W, PLAN[0].patch, PLAN[0].stride)]) {
+    FOR stages[i in 0:len(PLAN)] {
+        stage = segformer_stage<
+            D=PLAN[i].width, FFN=PLAN[i].ffn, HEADS=PLAN[i].heads, DEPTH=PLAN[i].depth,
+            SR=PLAN[i].sr, PATCH=PLAN[i].patch, STRIDE=PLAN[i].stride>(
+            x=i == 0 ? pixels : stages[i - 1].stage.y);
+        readout = segformer_readout<
+            OUTPUT=DECODER, OH=convolution_extent(H, PLAN[0].patch, PLAN[0].stride),
+            OW=convolution_extent(W, PLAN[0].patch, PLAN[0].stride)>(
+            x=stage.y);
+        IF (i == 0) {
+            packed = readout.y;
+        }
+        else {
+            prepend = cat<AXIS=1>(a=readout.y, b=stages[i - 1].packed, y=packed);
+        }
+    }
+    fuse = resnet_conv<OUTPUT=DECODER, KERNEL=1, STRIDE=1, ACT=1>(x=stages[len(PLAN) - 1].packed);
+    classifier = spatial_conv<OUTPUT=CLASSES, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(
+        x=fuse.y, y=logits);
+}

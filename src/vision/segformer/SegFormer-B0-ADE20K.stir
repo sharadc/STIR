@@ -1,0 +1,11 @@
+from segformer import segformer_segmentation;
+
+module segformer_b0<B, H, W>(in pixels[B, 3, H, W], out logits) {
+    model = segformer_segmentation<
+        DECODER=256, CLASSES=150,
+        PLAN=[{width: 32, ffn: 128, heads: 1, depth: 2, sr: 8, patch: 7, stride: 4}, {width: 64,
+            ffn: 256, heads: 2, depth: 2, sr: 4, patch: 3, stride: 2}, {width: 160, ffn: 640,
+            heads: 5, depth: 2, sr: 2, patch: 3, stride: 2}, {width: 256, ffn: 1024, heads: 8,
+            depth: 2, sr: 1, patch: 3, stride: 2}]>(
+        pixels=pixels, logits=logits);
+}

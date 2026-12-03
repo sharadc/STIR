@@ -1,0 +1,115 @@
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.depth_primitives import bilinear2d;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import softmax, linear;
+from torch.unary_ops import gelu;
+from torch.shape_ops import flatten, unflatten, swap_axis;
+from torch.linalg_ops import matmul;
+
+bundle affine_parameters<OUTPUT, INPUT> {
+    weight[OUTPUT, INPUT];
+    bias[OUTPUT];
+}
+
+
+paramfn convolution_extent(N, K, S) = floor_div(N + 2 * floor_div(K, 2) - K, S) + 1;
+
+module segformer_attention<B, D, HEIGHT, WIDTH, HEADS, SR>(
+    in x[B, HEIGHT * WIDTH, D], out y[B, HEIGHT * WIDTH, D]) {
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    IF (SR > 1) {
+        channel_rows = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+        image = unflatten<AXIS=2, FACTOR=HEIGHT>(x=channel_rows.y);
+        reduction = spatial_conv<OUTPUT=D, KERNEL=SR, STRIDE=SR, PADDING=0, GROUPS=1>(x=image.y);
+        flat_reduction = flatten<AXIS=2>(x=reduction.y);
+        reduced_rows = swap_axis<AXIS0=1, AXIS1=2>(x=flat_reduction.y);
+        reduction_norm = vision_norm(x=reduced_rows.y, y=source);
+    }
+    else {
+        source = x;
+    }
+    key = biased_fc<OUTPUT=D>(x=source);
+    value = biased_fc<OUTPUT=D>(x=source);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = mul(a=product.y, b=scale);
+    probabilities = softmax<AXIS=3>(x=scaled.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module segformer_mlp<B, D, HEIGHT, WIDTH, FFN>(in x[B, HEIGHT * WIDTH, D],
+    out y[B, HEIGHT * WIDTH, D]) {
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=up.y);
+    image = unflatten<AXIS=2, FACTOR=HEIGHT>(x=channels.y);
+    depthwise = spatial_conv<OUTPUT=FFN, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=FFN>(x=image.y);
+    flattened = flatten<AXIS=2>(x=depthwise.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=flattened.y);
+    activation = gelu<APPROXIMATE=0>(x=rows.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y, y=y);
+}
+
+module segformer_block<B, D, HEIGHT, WIDTH, FFN, HEADS, SR>(in x[B, HEIGHT * WIDTH, D],
+    out y[B, HEIGHT * WIDTH, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = segformer_attention<HEIGHT=HEIGHT, WIDTH=WIDTH, HEADS=HEADS, SR=SR>(
+        x=attention_norm.y);
+    residual = add(a=attention.y, b=x);
+    mlp_norm = vision_norm(x=residual.y);
+    mlp = segformer_mlp<HEIGHT=HEIGHT, WIDTH=WIDTH, FFN=FFN>(x=mlp_norm.y);
+    output = add(a=mlp.y, b=residual.y, y=y);
+}
+
+module segformer_stage<B, C, H, W, D, FFN, HEADS, DEPTH, SR, PATCH, STRIDE>(
+    in x[B, C, H, W], out y[B, D, convolution_extent(H, PATCH, STRIDE),
+        convolution_extent(W, PATCH, STRIDE)]) {
+    patches = spatial_conv<
+        OUTPUT=D, KERNEL=PATCH, STRIDE=STRIDE, PADDING=floor_div(PATCH, 2), GROUPS=1>(
+        x=x);
+    patch_flatten = flatten<AXIS=2>(x=patches.y);
+    patch_rows = swap_axis<AXIS0=1, AXIS1=2>(x=patch_flatten.y);
+    patch_norm = vision_norm(x=patch_rows.y);
+    FOR layers[j in 0:DEPTH] {
+        block = segformer_block<
+            HEIGHT=convolution_extent(H, PATCH, STRIDE), WIDTH=convolution_extent(W, PATCH, STRIDE),
+            FFN=FFN, HEADS=HEADS, SR=SR>(
+            x=j == 0 ? patch_norm.y : layers[j - 1].block.y);
+    }
+    final_norm = vision_norm(x=layers[DEPTH - 1].block.y);
+    channel_rows = swap_axis<AXIS0=1, AXIS1=2>(x=final_norm.y);
+    grid = unflatten<AXIS=2, FACTOR=convolution_extent(H, PATCH, STRIDE)>(x=channel_rows.y, y=y);
+}
+
+module segformer_readout_projection<B, T, INPUT, OUTPUT>(in x[B, T, INPUT],
+    out y[B, T, OUTPUT]) {
+    const parameters: affine_parameters<OUTPUT, INPUT>;
+
+    IF (T == 1 ? 1 : INPUT == 1) {
+        projected = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+    }
+    else {
+        product = linear(x=x, weight=parameters.weight);
+        biased = add(a=product.y, b=parameters.bias, y=y);
+    }
+}
+
+module segformer_readout<B, C, H, W, OUTPUT, OH, OW>(in x[B, C, H, W],
+    out y[B, OUTPUT, OH, OW]) {
+    flattened = flatten<AXIS=2>(x=x);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=flattened.y);
+    projection = segformer_readout_projection<OUTPUT=OUTPUT>(x=rows.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=projection.y);
+    grid = unflatten<AXIS=2, FACTOR=H>(x=channels.y);
+    resized = bilinear2d<ALIGN_CORNERS=0, OH=OH, OW=OW>(x=grid.y, y=y);
+}
