@@ -1,0 +1,67 @@
+from torch.cnn_primitives import conv2d, adaptive_avg_pool2d;
+from vision.resnet.resnet_ops import inference_batch_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import relu, sigmoid;
+
+paramfn se_channels(C) = floor_div(C, 4) +
+    (C % 4 > 2 ? 1 : (C % 4 == 2 ? floor_div(C, 4) % 2 : 0));
+
+module regnet_conv<B, C, H, W, OUTPUT, KERNEL, STRIDE, GROUPS, ACT>(
+    in x[B, C, H, W], out y) {
+    const weight[OUTPUT, exact_div(C, GROUPS), KERNEL, KERNEL];
+    convolution = conv2d<
+        SH=STRIDE, SW=STRIDE, PH=floor_div(KERNEL, 2), PW=floor_div(KERNEL, 2), DH=1, DW=1,
+        GROUPS=GROUPS>(
+        x=x, weight=weight);
+    normalization = inference_batch_norm(x=convolution.y);
+    IF (ACT > 0) {
+        activation = relu(x=normalization.y, y=y);
+    }
+    else {
+        y = normalization.y;
+    }
+}
+
+module regnet_excitation<B, C, H, W, SQUEEZED>(in x[B, C, H, W], out y[B, C, H, W]) {
+    pooled = adaptive_avg_pool2d<OH=1, OW=1>(x=x);
+    squeeze = spatial_conv<OUTPUT=SQUEEZED, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=pooled.y);
+    activation = relu(x=squeeze.y);
+    expand = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=activation.y);
+    gate = sigmoid(x=expand.y);
+    gated = mul(a=x, b=gate.y, y=y);
+}
+
+module regnet_block<B, C, H, W, OUTPUT, STRIDE, GROUP_WIDTH, SE>(in x[B, C, H, W], out y) {
+    first = regnet_conv<OUTPUT=OUTPUT, KERNEL=1, STRIDE=1, GROUPS=1, ACT=1>(x=x);
+    second = regnet_conv<
+        OUTPUT=OUTPUT, KERNEL=3, STRIDE=STRIDE,
+        GROUPS=(OUTPUT < GROUP_WIDTH ? 1 : floor_div(OUTPUT, GROUP_WIDTH)), ACT=1>(
+        x=first.y);
+    IF (SE > 0) {
+        excitation = regnet_excitation<SQUEEZED=se_channels(C)>(x=second.y, y=branch);
+    }
+    else {
+        branch = second.y;
+    }
+    third = regnet_conv<OUTPUT=OUTPUT, KERNEL=1, STRIDE=1, GROUPS=1, ACT=0>(x=branch);
+    IF (C == OUTPUT ? STRIDE != 1 : 1) {
+        shortcut = regnet_conv<OUTPUT=OUTPUT, KERNEL=1, STRIDE=STRIDE, GROUPS=1, ACT=0>(
+            x=x, y=residual);
+    }
+    else {
+        residual = x;
+    }
+    combined = add(a=third.y, b=residual);
+    activation = relu(x=combined.y, y=y);
+}
+
+module regnet_stage<B, C, H, W, OUTPUT, DEPTH, STRIDE, GROUP_WIDTH, SE>(
+    in x[B, C, H, W], out y) {
+    FOR layers[j in 0:DEPTH] {
+        block = regnet_block<
+            OUTPUT=OUTPUT, STRIDE=(j == 0 ? STRIDE : 1), GROUP_WIDTH=GROUP_WIDTH, SE=SE>(
+            x=j == 0 ? x : layers[j - 1].block.y);
+    }
+    y = layers[DEPTH - 1].block.y;
+}

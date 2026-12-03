@@ -1,0 +1,20 @@
+from regnet_ops import regnet_conv, regnet_stage;
+from torch.cnn_primitives import adaptive_avg_pool2d;
+from vision.resnet.resnet_ops import resnet_projection;
+from torch.shape_ops import flatten;
+
+module regnet_classifier<B, C, H, W, EMBED, CLASSES, GROUP_WIDTH, SE, static PLAN>(
+    in pixels[B, C, H, W], out logits[B, CLASSES], out features) {
+    embedder = regnet_conv<OUTPUT=EMBED, KERNEL=3, STRIDE=2, GROUPS=1, ACT=1>(x=pixels);
+    FOR stages[i in 0:len(PLAN)] {
+        stage = regnet_stage<
+            OUTPUT=PLAN[i].width, DEPTH=PLAN[i].depth, STRIDE=PLAN[i].stride,
+            GROUP_WIDTH=GROUP_WIDTH, SE=SE>(
+            x=i == 0 ? embedder.y : stages[i - 1].stage.y);
+    }
+    features = stages[len(PLAN) - 1].stage.y;
+    pooler = adaptive_avg_pool2d<OH=1, OW=1>(x=features);
+    flatten_width = flatten<AXIS=1>(x=pooler.y);
+    flatten_height = flatten<AXIS=1>(x=flatten_width.y);
+    classifier = resnet_projection<OUTPUT=CLASSES>(x=flatten_height.y, y=logits);
+}
