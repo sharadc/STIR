@@ -1,0 +1,400 @@
+from llm.bert.bert_ops import padding_keys;
+from torch.nn_ops import embedding, softmax, linear, rms_norm;
+from torch.binary_ops import add, sub, mul, div, pow, gt, lt, minimum, bitwise_and;
+from torch.unary_ops import abs, neg, log, tanh, gelu;
+from torch.creation_ops import arange, full_like;
+from torch.reduction_ops import all;
+from torch.selection_ops import where;
+from torch.shape_ops import unsqueeze, swap_axis, unflatten, flatten, cat, expand, select;
+from torch.linalg_ops import matmul;
+from torch.tensor_primitives import to_index;
+
+bundle attention_cache<B, H, K, HD> {
+    keys[B, H, K, HD];
+    values[B, H, K, HD];
+}
+
+bundle layer_cache<L, B, H, K, HD> {
+    keys[L, B, H, K, HD];
+    values[L, B, H, K, HD];
+}
+
+module fc<B, Q, INPUT, OUTPUT>(in x[B, Q, INPUT], out y[B, Q, OUTPUT]) {
+    const weight[OUTPUT, INPUT];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module t5_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module t5_embedding<B, T, VOCAB, D>(in ids[B, T], out y[B, T, D]) {
+    const weight[VOCAB, D];
+    lookup = embedding(indices=ids, weight=weight, y=y);
+}
+
+module t5_head_projection<B, T, D, H, HD>(in x[B, T, D], out y[B, H, T, HD]) {
+    const weight[H * HD, D];
+    projection = linear(x=x, weight=weight);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=projection.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y, y=y);
+}
+
+module relative_buckets<Q, static BIDIRECTIONAL, BUCKETS>(
+    in extent length[], in relative[Q, length], out y[Q, length]) {
+    const logarithmic_denominator[];
+    IF (BIDIRECTIONAL) {
+        positive = gt(a=relative, b=0);
+        indicator = to_index(x=positive.y);
+        upper_half = mul(a=indicator.y, b=exact_div(BUCKETS, 2));
+        offset = add(a=upper_half.y, b=0);
+        absolute = abs(x=relative, y=distance);
+    }
+    else {
+        zeros = full_like(x=relative, value=0);
+        past_only = minimum(a=relative, b=zeros.y);
+        absolute = neg(x=past_only.y, y=distance);
+    }
+    small = lt(a=distance, b=exact_div(BUCKETS, 2 *(BIDIRECTIONAL + 1)));
+    ratio = div(a=distance, b=exact_div(BUCKETS, 2 *(BIDIRECTIONAL + 1)));
+    logarithm = log(x=ratio.y);
+    fraction = div(a=logarithm.y, b=logarithmic_denominator);
+    scaled = mul(a=fraction.y, b=exact_div(BUCKETS, 2 *(BIDIRECTIONAL + 1)));
+    truncated = to_index(x=scaled.y);
+    large = add(a=truncated.y, b=exact_div(BUCKETS, 2 *(BIDIRECTIONAL + 1)));
+    maximum = full_like(x=large.y, value=exact_div(BUCKETS, BIDIRECTIONAL + 1) - 1);
+    limited = minimum(a=large.y, b=maximum.y);
+    selected = where(condition=small.y, a=distance, b=limited.y);
+    IF (BIDIRECTIONAL) {
+        combined = add(a=offset.y, b=selected.y, y=y);
+    }
+    else {
+        combined = add(a=selected.y, b=0, y=y);
+    }
+}
+
+module relative_bias<Q, H, static BIDIRECTIONAL, BUCKETS>(
+    in extent past[], in extent length[], out y[1, H, Q, length]) {
+    const weight[BUCKETS, H];
+    query_positions = arange<N=Q>();
+    query_column = unsqueeze<AXIS=1>(x=query_positions.y);
+    shifted = add(a=query_column.y, b=past);
+    key_positions = arange<N=length>();
+    key_row = unsqueeze<AXIS=0>(x=key_positions.y);
+    relative = sub(a=key_row.y, b=shifted.y);
+    buckets = relative_buckets<BIDIRECTIONAL=BIDIRECTIONAL, BUCKETS=BUCKETS>(
+        length=length, relative=relative.y);
+    lookup = embedding(indices=buckets.y, weight=weight);
+    head_first = swap_axis<AXIS0=0, AXIS1=2>(x=lookup.y);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=head_first.y);
+    batch = unsqueeze<AXIS=0>(x=ordered.y, y=y);
+}
+
+module zero_bias<H, Q, K>(out y[1, H, Q, K]) {
+    positions = arange<N=K>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    queries = expand<AXIS=0, SIZE=Q>(x=row.y);
+    head = unsqueeze<AXIS=0>(x=queries.y);
+    heads = expand<AXIS=0, SIZE=H>(x=head.y);
+    batch = unsqueeze<AXIS=0>(x=heads.y);
+    filled = full_like(x=batch.y, value=0, y=y);
+}
+
+module padding_scores<B, H, Q, K>(
+    in x[B, H, Q, K], in mask[B, K], out y[B, H, Q, K]) {
+    const zero[];
+    const negative[];
+    flat_mask = flatten<AXIS=0>(x=mask);
+    all_valid = all<AXIS=0, KEEPDIM=0>(x=flat_mask.y);
+    if (all_valid.y) {
+        y = x;
+    }
+    else {
+        padding = padding_keys(mask=mask);
+        queries = arange<N=Q>();
+        query_row = unsqueeze<AXIS=0>(x=queries.y);
+        query_head = unsqueeze<AXIS=0>(x=query_row.y);
+        query_column = unsqueeze<AXIS=3>(x=query_head.y);
+        full = full_like(x=query_column.y, value=1);
+        allowed = bitwise_and(a=full.y, b=padding.y);
+        bias = where(condition=allowed.y, a=zero, b=negative);
+        masked = add(a=x, b=bias.y, y=y);
+    }
+}
+
+module t5_products<B, Q, K, D, H, HD>(
+    in x[B, Q, D],
+    in source[B, K, D],
+    out scores[B, H, Q, K],
+    out cache: attention_cache<B, H, K, HD>
+) {
+    const scale[];
+    query = t5_head_projection<H=H, HD=HD>(x=x);
+    key = t5_head_projection<H=H, HD=HD>(x=source, y=cache.keys);
+    value = t5_head_projection<H=H, HD=HD>(x=source, y=cache.values);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=cache.keys);
+    product = matmul(a=query.y, b=kt.y);
+    scaled = mul(a=product.y, b=scale, y=scores);
+}
+
+module t5_attention_output<B, Q, D, H, HD>(
+    in extent length[], in scores[B, H, Q, length], in values[B, H, length, HD], out y[B, Q, D]) {
+    probabilities = softmax<AXIS=3>(x=scores);
+    attended = matmul(a=probabilities.y, b=values);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module t5_context_attention<B, Q, K, D, H, HD>(
+    in x[B, Q, D],
+    in source[B, K, D],
+    in position_bias[1, H, Q, K],
+    in mask[B, K],
+    out y[B, Q, D],
+    out cache: attention_cache<B, H, K, HD>
+) {
+    products = t5_products<H=H, HD=HD>(x=x, source=source, cache=cache);
+    positioned = add(a=products.scores, b=position_bias);
+    masked = padding_scores(x=positioned.y, mask=mask);
+    result = t5_attention_output<D=D>(length=K, scores=masked.y, values=cache.values, y=y);
+}
+
+module t5_causal_attention<B, Q, D, H, HD>(
+    in x[B, Q, D],
+    in position_bias[1, H, Q, Q],
+    in bias[B, 1, Q, Q],
+    out y[B, Q, D],
+    out cache: attention_cache<B, H, Q, HD>
+) {
+    products = t5_products<H=H, HD=HD>(x=x, source=x, cache=cache);
+    positioned = add(a=products.scores, b=position_bias);
+    masked = add(a=positioned.y, b=bias);
+    result = t5_attention_output<D=D>(length=Q, scores=masked.y, values=cache.values, y=y);
+}
+
+module t5_gelu_new<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const half[];
+    const one[];
+    const cube[];
+    const cubic_weight[];
+    const input_scale[];
+    half_x = mul(a=half, b=x);
+    cubic = pow(a=x, b=cube);
+    weighted = mul(a=cubic_weight, b=cubic.y);
+    total = add(a=x, b=weighted.y);
+    scaled = mul(a=input_scale, b=total.y);
+    activation = tanh(x=scaled.y);
+    shifted = add(a=one, b=activation.y);
+    output = mul(a=half_x.y, b=shifted.y, y=y);
+}
+
+module t5_mlp<B, Q, D, FFN, static APPROXIMATE>(in x[B, Q, D], out y[B, Q, D]) {
+    gate = fc<OUTPUT=FFN>(x=x);
+    up = fc<OUTPUT=FFN>(x=x);
+    IF (APPROXIMATE) {
+        activated = t5_gelu_new(x=gate.y, y=activation);
+    }
+    else {
+        exact = gelu<APPROXIMATE=0>(x=gate.y, y=activation);
+    }
+    gated = mul(a=activation, b=up.y);
+    down = fc<OUTPUT=D>(x=gated.y, y=y);
+}
+
+module t5_encoder_block<B, E, D, FFN, H, HD, static APPROXIMATE>(
+    in x[B, E, D], in position_bias[1, H, E, E], in mask[B, E], out y[B, E, D]) {
+    attention_norm = t5_norm(x=x);
+    attention = t5_context_attention<H=H, HD=HD>(
+        x=attention_norm.y, source=attention_norm.y, position_bias=position_bias, mask=mask);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = t5_norm(x=residual.y);
+    mlp = t5_mlp<FFN=FFN, APPROXIMATE=APPROXIMATE>(x=mlp_norm.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module t5_encoder<B, E, D, FFN, H, HD, L, BUCKETS, static APPROXIMATE>(
+    in x[B, E, D], in mask[B, E], out y[B, E, D]) {
+    positions = relative_bias<Q=E, H=H, BIDIRECTIONAL=1, BUCKETS=BUCKETS>(past=0, length=E);
+    FOR layers[i in 0:L] {
+        block = t5_encoder_block<FFN=FFN, H=H, HD=HD, APPROXIMATE=APPROXIMATE>(
+            x=i == 0 ? x : layers[i - 1].block.y, position_bias=positions.y, mask=mask);
+    }
+    final_norm = t5_norm(x=layers[L - 1].block.y, y=y);
+}
+
+module t5_decoder_block<B, Q, E, D, FFN, H, HD, static APPROXIMATE>(
+    in x[B, Q, D],
+    in encoded[B, E, D],
+    in position_bias[1, H, Q, Q],
+    in cross_bias[1, H, Q, E],
+    in bias[B, 1, Q, Q],
+    in mask[B, E],
+    out y[B, Q, D],
+    out cache: attention_cache<B, H, Q, HD>,
+    out cross_cache: attention_cache<B, H, E, HD>
+) {
+    attention_norm = t5_norm(x=x);
+    attention = t5_causal_attention<H=H, HD=HD>(
+        x=attention_norm.y, position_bias=position_bias, bias=bias, cache=cache);
+    residual = add(a=x, b=attention.y);
+    cross_norm = t5_norm(x=residual.y);
+    cross = t5_context_attention<H=H, HD=HD>(
+        x=cross_norm.y, source=encoded, position_bias=cross_bias, mask=mask, cache=cross_cache);
+    cross_residual = add(a=residual.y, b=cross.y);
+    mlp_norm = t5_norm(x=cross_residual.y);
+    mlp = t5_mlp<FFN=FFN, APPROXIMATE=APPROXIMATE>(x=mlp_norm.y);
+    output = add(a=cross_residual.y, b=mlp.y, y=y);
+}
+
+module t5_decoder<B, Q, E, D, FFN, H, HD, L, BUCKETS, static APPROXIMATE>(
+    in x[B, Q, D],
+    in encoded[B, E, D],
+    in bias[B, 1, Q, Q],
+    in mask[B, E],
+    out y[B, Q, D],
+    out cache: layer_cache<L, B, H, Q, HD>,
+    out cross_cache: layer_cache<L, B, H, E, HD>
+) {
+    positions = relative_bias<Q=Q, H=H, BIDIRECTIONAL=0, BUCKETS=BUCKETS>(past=0, length=Q);
+    cross_positions = zero_bias<H=H, Q=Q, K=E>();
+    FOR layers[i in 0:L] {
+        block = t5_decoder_block<FFN=FFN, H=H, HD=HD, APPROXIMATE=APPROXIMATE>(
+            x=i == 0 ? x : layers[i - 1].block.y, encoded=encoded, position_bias=positions.y,
+            cross_bias=cross_positions.y, bias=bias, mask=mask);
+        key_row = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value_row = unsqueeze<AXIS=0>(x=block.cache.values);
+        cross_key_row = unsqueeze<AXIS=0>(x=block.cross_cache.keys);
+        cross_value_row = unsqueeze<AXIS=0>(x=block.cross_cache.values);
+        IF (i == 0) {
+            packed_keys = key_row.y;
+            packed_values = value_row.y;
+            packed_cross_keys = cross_key_row.y;
+            packed_cross_values = cross_value_row.y;
+        }
+        else {
+            append_keys = cat<AXIS=0>(a=layers[i - 1].packed_keys, b=key_row.y, y=packed_keys);
+            append_values = cat<AXIS=0>(
+                a=layers[i - 1].packed_values, b=value_row.y, y=packed_values);
+            append_cross_keys = cat<AXIS=0>(
+                a=layers[i - 1].packed_cross_keys, b=cross_key_row.y, y=packed_cross_keys);
+            append_cross_values = cat<AXIS=0>(
+                a=layers[i - 1].packed_cross_values, b=cross_value_row.y, y=packed_cross_values);
+        }
+    }
+    final_norm = t5_norm(x=layers[L - 1].block.y, y=y);
+    cache.keys = layers[L - 1].packed_keys;
+    cache.values = layers[L - 1].packed_values;
+    cross_cache.keys = layers[L - 1].packed_cross_keys;
+    cross_cache.values = layers[L - 1].packed_cross_values;
+}
+
+module t5_cached_self_attention<B, Q, D, H, HD>(
+    in extent past[],
+    in x[B, Q, D],
+    in position_bias[1, H, Q, (past + Q)],
+    in bias[B, 1, Q, (past + Q)],
+    in past_cache: attention_cache<B, H, past, HD>,
+    out y[B, Q, D],
+    out cache: attention_cache<B, H, (past + Q), HD>
+) {
+    const scale[];
+    extent total = add(a=past, b=Q);
+    query = t5_head_projection<H=H, HD=HD>(x=x);
+    key = t5_head_projection<H=H, HD=HD>(x=x);
+    value = t5_head_projection<H=H, HD=HD>(x=x);
+    append_keys = cat<AXIS=2>(a=past_cache.keys, b=key.y, y=cache.keys);
+    append_values = cat<AXIS=2>(a=past_cache.values, b=value.y, y=cache.values);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=cache.keys);
+    product = matmul(a=query.y, b=kt.y);
+    scaled = mul(a=product.y, b=scale);
+    positioned = add(a=scaled.y, b=position_bias);
+    masked = add(a=positioned.y, b=bias);
+    result = t5_attention_output<D=D>(length=total.y, scores=masked.y, values=cache.values, y=y);
+}
+
+module t5_reused_context_attention<B, Q, E, D, H, HD>(
+    in x[B, Q, D],
+    in position_bias[1, H, Q, E],
+    in mask[B, E],
+    in context_cache: attention_cache<B, H, E, HD>,
+    out y[B, Q, D]
+) {
+    const scale[];
+    query = t5_head_projection<H=H, HD=HD>(x=x);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=context_cache.keys);
+    product = matmul(a=query.y, b=kt.y);
+    scaled = mul(a=product.y, b=scale);
+    positioned = add(a=scaled.y, b=position_bias);
+    masked = padding_scores(x=positioned.y, mask=mask);
+    result = t5_attention_output<D=D>(length=E, scores=masked.y, values=context_cache.values, y=y);
+}
+
+module t5_cached_block<B, Q, E, D, FFN, H, HD, static APPROXIMATE>(
+    in extent past[],
+    in x[B, Q, D],
+    in position_bias[1, H, Q, (past + Q)],
+    in cross_bias[1, H, Q, E],
+    in bias[B, 1, Q, (past + Q)],
+    in mask[B, E],
+    in past_cache: attention_cache<B, H, past, HD>,
+    in context_cache: attention_cache<B, H, E, HD>,
+    out y[B, Q, D],
+    out cache: attention_cache<B, H, (past + Q), HD>
+) {
+    attention_norm = t5_norm(x=x);
+    attention = t5_cached_self_attention<H=H, HD=HD>(
+        past=past, x=attention_norm.y, position_bias=position_bias, bias=bias,
+        past_cache=past_cache, cache=cache);
+    residual = add(a=x, b=attention.y);
+    cross_norm = t5_norm(x=residual.y);
+    cross = t5_reused_context_attention<H=H, HD=HD>(
+        x=cross_norm.y, position_bias=cross_bias, mask=mask, context_cache=context_cache);
+    cross_residual = add(a=residual.y, b=cross.y);
+    mlp_norm = t5_norm(x=cross_residual.y);
+    mlp = t5_mlp<FFN=FFN, APPROXIMATE=APPROXIMATE>(x=mlp_norm.y);
+    output = add(a=cross_residual.y, b=mlp.y, y=y);
+}
+
+module t5_cached_decoder<B, Q, E, D, FFN, H, HD, L, BUCKETS, static APPROXIMATE>(
+    in extent past[],
+    in x[B, Q, D],
+    in bias[B, 1, Q, (past + Q)],
+    in mask[B, E],
+    in past_cache: layer_cache<L, B, H, past, HD>,
+    in context_cache: layer_cache<L, B, H, E, HD>,
+    out y[B, Q, D],
+    out cache: layer_cache<L, B, H, (past + Q), HD>
+) {
+    extent total = add(a=past, b=Q);
+    positions = relative_bias<Q=Q, H=H, BIDIRECTIONAL=0, BUCKETS=BUCKETS>(
+        past=past, length=total.y);
+    cross_positions = zero_bias<H=H, Q=Q, K=E>();
+    FOR layers[i in 0:L] {
+        entry_keys = select<AXIS=0, INDEX=i>(x=past_cache.keys);
+        entry_values = select<AXIS=0, INDEX=i>(x=past_cache.values);
+        context_keys = select<AXIS=0, INDEX=i>(x=context_cache.keys);
+        context_values = select<AXIS=0, INDEX=i>(x=context_cache.values);
+        block = t5_cached_block<FFN=FFN, H=H, HD=HD, APPROXIMATE=APPROXIMATE>(
+            past=past, x=i == 0 ? x : layers[i - 1].block.y, position_bias=positions.y,
+            cross_bias=cross_positions.y, bias=bias, mask=mask, past_cache.keys=entry_keys.y,
+            past_cache.values=entry_values.y, context_cache.keys=context_keys.y,
+            context_cache.values=context_values.y);
+        key_row = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value_row = unsqueeze<AXIS=0>(x=block.cache.values);
+        IF (i == 0) {
+            packed_keys = key_row.y;
+            packed_values = value_row.y;
+        }
+        else {
+            append_keys = cat<AXIS=0>(a=layers[i - 1].packed_keys, b=key_row.y, y=packed_keys);
+            append_values = cat<AXIS=0>(
+                a=layers[i - 1].packed_values, b=value_row.y, y=packed_values);
+        }
+    }
+    final_norm = t5_norm(x=layers[L - 1].block.y, y=y);
+    cache.keys = layers[L - 1].packed_keys;
+    cache.values = layers[L - 1].packed_values;
+}

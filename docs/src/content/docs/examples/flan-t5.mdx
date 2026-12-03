@@ -1,0 +1,27 @@
+---
+title: Flan-T5 Small
+description: Text-to-text inference with Google Flan-T5 Small.
+---
+
+`flan_t5_small` takes encoder token IDs `[B, E]`, a Boolean encoder mask
+`[B, E]`, and decoder prefix IDs `[B, Q]`. The decoder bias has shape
+`[B, 1, Q, Q]` and permits each query to attend to itself and earlier tokens.
+Use token ID `0` as the first decoder token. Set allowed bias entries to zero
+and blocked entries to the minimum BF16 value.
+
+The prefill entry returns logits `[B, Q, 32128]`, encoder states
+`[B, E, 512]`, and separate self-attention and cross-attention key/value
+pairs. Each cache tensor has shape `[8, B, 6, S, 64]`. The self-attention cache
+uses the decoder prefix length for `S`. The cross-attention cache uses the
+encoder length for `S`.
+
+`flan_t5_small_decode` takes a cache with `past` decoder tokens and `Q` new
+decoder IDs. Its bias has shape `[B, 1, Q, past + Q]`. For query row `i`,
+allow key columns through `past + i`. The decoder appends `Q` self-attention
+entries and returns the cross-attention cache for reuse. Pass the returned
+caches and the updated decoder length into the following call.
+
+The model uses relative-position buckets, eight encoder and eight decoder
+layers, and the native shared embedding and logits weight. The BF16
+comparison preserves FP32 accumulation in RMS normalization and FP32
+feed-forward output weights.
