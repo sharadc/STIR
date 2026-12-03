@@ -1,0 +1,163 @@
+from v4_ops import fc, norm, main_frequencies, compress_frequencies, hyper_connection, stream_mix;
+from v4_ops import hyper_head, attention, moe, rope_tables;
+from llm.llama.ops import embedding;
+from torch.binary_ops import add;
+from torch.creation_ops import arange, full_like;
+from torch.shape_ops import unflatten, unsqueeze, expand, flatten;
+from torch.binary_ops import mul as extent_mul;
+
+bundle rope_tensors<B, Q, HEAD_DIM> {
+    cosine[B, Q, HEAD_DIM];
+    sine[B, Q, HEAD_DIM];
+}
+
+bundle rope_tensors_2<B, size, HEAD_DIM> {
+    cosine[B, size, HEAD_DIM];
+    sine[B, size, HEAD_DIM];
+}
+
+
+module deepseek_v4_decoder<B, Q, D, MOE_DIM, HEADS, HEAD_DIM, QUERY_RANK, ROPE_DIM, EXPERTS, TOP_K,
+    VOCAB, MAX_T, WINDOW, INDEX_HEADS, INDEX_DIM, INDEX_TOP_K, OUTPUT_GROUPS, OUTPUT_RANK, HC,
+    ITERATIONS, DECODE, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    one_stream = unsqueeze<AXIS=2>(x=rows.y);
+    streams = expand<AXIS=2, SIZE=HC>(x=one_stream.y);
+    extent count = full_like(x=past, value=Q);
+    offsets = arange(lengths=count.y);
+    past_column = unsqueeze<AXIS=1>(x=past);
+    positions = add(a=offsets.y, b=past_column.y);
+    compress_frequencies = compress_frequencies<D=ROPE_DIM>();
+    IF (contains(PLAN, kind=0)) {
+        main_frequencies = main_frequencies<D=ROPE_DIM>();
+        main_table = rope_tables<D=ROPE_DIM, COMPRESS=0>(
+            count=count.y, positions=positions.y, inv_freq=main_frequencies.inv_freq);
+    }
+    compress_table = rope_tables<D=ROPE_DIM, COMPRESS=1>(
+        count=count.y, positions=positions.y, inv_freq=compress_frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = deepseek_v4_block<
+            B=B, Q=Q, D=D, HC=HC, MOE_DIM=MOE_DIM, HEADS=HEADS, HEAD_DIM=HEAD_DIM, QUERY_RANK=QUERY_RANK,
+            ROPE_DIM=ROPE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, VOCAB=VOCAB, HASH=CFG.hash,
+            WINDOW=WINDOW, KIND=CFG.kind, RATE=((CFG.kind == 0) ? 1 : CFG.rate),
+            INDEX_HEADS=INDEX_HEADS, INDEX_DIM=INDEX_DIM, INDEX_TOP_K=INDEX_TOP_K,
+            OUTPUT_GROUPS=OUTPUT_GROUPS, OUTPUT_RANK=OUTPUT_RANK, ITERATIONS=ITERATIONS,
+            DECODE=DECODE, MAX_T=MAX_T>(
+            past=past, count=count.y, positions=positions.y, token_ids=token_ids,
+            x=((i == 0) ? streams.y : layers[(i - 1)].block.y),
+            inv_freq=((CFG.kind == 0) ? main_frequencies.inv_freq : compress_frequencies.inv_freq),
+            rope=((CFG.kind == 0) ? main_table.rope : compress_table.rope));
+    }
+    head = hyper_head(x=layers[LAYERS - 1].block.y);
+    final_norm = norm(x=head.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    flat_logits = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module deepseek_v4_block<B, Q, D, HC, MOE_DIM, HEADS, HEAD_DIM, QUERY_RANK, ROPE_DIM,
+    EXPERTS, TOP_K, VOCAB, HASH, WINDOW, KIND, RATE, INDEX_HEADS, INDEX_DIM, INDEX_TOP_K,
+    OUTPUT_GROUPS, OUTPUT_RANK, ITERATIONS, DECODE, MAX_T>(
+    in extent past[B],
+    in extent count[B],
+    in positions[B, Q],
+    in token_ids[(B * Q)],
+    in x[B, Q, HC, D],
+    in inv_freq[exact_div(ROPE_DIM, 2)],
+    in rope: rope_tensors<B, Q, exact_div(ROPE_DIM, 2)>,
+    out y[B, Q, HC, D]
+) {
+    attn_hc = hyper_connection<ITERATIONS=ITERATIONS>(x=x);
+    attention_norm = norm(x=attn_hc.collapsed);
+    attention = attention<
+        HEADS=HEADS, HEAD_DIM=HEAD_DIM, QUERY_RANK=QUERY_RANK, ROPE_DIM=ROPE_DIM, WINDOW=WINDOW,
+        KIND=KIND, RATE=RATE, INDEX_HEADS=INDEX_HEADS, INDEX_DIM=INDEX_DIM, INDEX_TOP_K=INDEX_TOP_K,
+        OUTPUT_GROUPS=OUTPUT_GROUPS, OUTPUT_RANK=OUTPUT_RANK, DECODE=DECODE, MAX_T=MAX_T>(
+        past=past, count=count, x=attention_norm.y, positions=positions, inv_freq=inv_freq,
+        rope=rope);
+    after_attention = stream_mix(x=x, branch=attention.y, post=attn_hc.post, comb=attn_hc.comb);
+    ffn_hc = hyper_connection<ITERATIONS=ITERATIONS>(x=after_attention.y);
+    ffn_norm = norm(x=ffn_hc.collapsed);
+    ffn = moe<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, VOCAB=VOCAB, HASH=HASH>(
+        x=ffn_norm.y, token_ids=token_ids);
+    after_ffn = stream_mix(
+        x=after_attention.y, branch=ffn.y, post=ffn_hc.post, comb=ffn_hc.comb, y=y);
+}
+
+module deepseek_v4_decoder<B, D, MOE_DIM, HEADS, HEAD_DIM, QUERY_RANK, ROPE_DIM, EXPERTS, TOP_K,
+    VOCAB, MAX_T, WINDOW, INDEX_HEADS, INDEX_DIM, INDEX_TOP_K, OUTPUT_GROUPS, OUTPUT_RANK, HC,
+    ITERATIONS, DECODE, static PLAN>(in extent size[], in extent prefix[], in extent past[B],
+    in token_ids[(B * size)],
+    out logits) {
+    static LAYERS = len(PLAN);
+    extent extent_value_0 = extent_mul(a=B, b=size);
+    embedded = embedding<ROWS=VOCAB, D=D>(size=extent_value_0.y, indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    one_stream = unsqueeze<AXIS=2>(x=rows.y);
+    streams = expand<AXIS=2, SIZE=HC>(x=one_stream.y);
+    extent count = full_like(x=past, value=size);
+    offsets = arange(lengths=count.y);
+    past_column = unsqueeze<AXIS=1>(x=past);
+    positions = add(a=offsets.y, b=past_column.y);
+    compress_frequencies = compress_frequencies<D=ROPE_DIM>();
+    IF (contains(PLAN, kind=0)) {
+        main_frequencies = main_frequencies<D=ROPE_DIM>();
+        main_table = rope_tables<D=ROPE_DIM, COMPRESS=0>(
+            count=count.y, positions=positions.y, inv_freq=main_frequencies.inv_freq);
+    }
+    compress_table = rope_tables<D=ROPE_DIM, COMPRESS=1>(
+        count=count.y, positions=positions.y, inv_freq=compress_frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = deepseek_v4_block<
+            B=B, D=D, HC=HC, MOE_DIM=MOE_DIM, HEADS=HEADS, HEAD_DIM=HEAD_DIM, QUERY_RANK=QUERY_RANK,
+            ROPE_DIM=ROPE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, VOCAB=VOCAB, HASH=CFG.hash,
+            WINDOW=WINDOW, KIND=CFG.kind, RATE=((CFG.kind == 0) ? 1 : CFG.rate),
+            INDEX_HEADS=INDEX_HEADS, INDEX_DIM=INDEX_DIM, INDEX_TOP_K=INDEX_TOP_K,
+            OUTPUT_GROUPS=OUTPUT_GROUPS, OUTPUT_RANK=OUTPUT_RANK, ITERATIONS=ITERATIONS,
+            DECODE=DECODE, MAX_T=MAX_T>(
+            size=size, prefix=prefix, past=past, count=count.y, positions=positions.y,
+            token_ids=token_ids, x=((i == 0) ? streams.y : layers[(i - 1)].block.y),
+            inv_freq=((CFG.kind == 0) ? main_frequencies.inv_freq : compress_frequencies.inv_freq),
+            rope=((CFG.kind == 0) ? main_table.rope : compress_table.rope));
+    }
+    head = hyper_head(size=size, x=layers[(LAYERS - 1)].block.y);
+    final_norm = norm(size=size, x=head.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(size=size, x=final_norm.y);
+    flat_logits = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module deepseek_v4_block<B, D, HC, MOE_DIM, HEADS, HEAD_DIM, QUERY_RANK, ROPE_DIM, EXPERTS, TOP_K,
+    VOCAB, HASH, WINDOW, KIND, RATE, INDEX_HEADS, INDEX_DIM, INDEX_TOP_K, OUTPUT_GROUPS,
+    OUTPUT_RANK, ITERATIONS, DECODE, MAX_T>(
+    in extent size[],
+    in extent prefix[],
+    in extent past[B],
+    in extent count[B],
+    in positions[B, size],
+    in token_ids[(B * size)],
+    in x[B, size, HC, D],
+    in inv_freq[exact_div(ROPE_DIM, 2)],
+    in rope: rope_tensors_2<B, size, exact_div(ROPE_DIM, 2)>,
+    out y[B, size, HC, D]
+) {
+    attn_hc = hyper_connection<ITERATIONS=ITERATIONS>(size=size, x=x);
+    attention_norm = norm(size=size, x=attn_hc.collapsed);
+    attention = attention<
+        HEADS=HEADS, HEAD_DIM=HEAD_DIM, QUERY_RANK=QUERY_RANK, ROPE_DIM=ROPE_DIM, WINDOW=WINDOW,
+        KIND=KIND, RATE=RATE, INDEX_HEADS=INDEX_HEADS, INDEX_DIM=INDEX_DIM, INDEX_TOP_K=INDEX_TOP_K,
+        OUTPUT_GROUPS=OUTPUT_GROUPS, OUTPUT_RANK=OUTPUT_RANK, DECODE=DECODE, MAX_T=MAX_T>(
+        size=size, prefix=prefix, past=past, count=count, x=attention_norm.y, positions=positions,
+        inv_freq=inv_freq, rope=rope);
+    after_attention = stream_mix(
+        size=size, x=x, branch=attention.y, post=attn_hc.post, comb=attn_hc.comb);
+    ffn_hc = hyper_connection<ITERATIONS=ITERATIONS>(size=size, x=after_attention.y);
+    ffn_norm = norm(size=size, x=ffn_hc.collapsed);
+    ffn = moe<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, VOCAB=VOCAB, HASH=HASH>(
+        size=size, x=ffn_norm.y, token_ids=token_ids);
+    after_ffn = stream_mix(
+        size=size, x=after_attention.y, branch=ffn.y, post=ffn_hc.post, comb=ffn_hc.comb, y=y);
+}
