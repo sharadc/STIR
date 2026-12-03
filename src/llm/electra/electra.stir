@@ -1,0 +1,44 @@
+from llm.bert.bert_ops import bert_embeddings, bert_padding, bert_block, bert_linear, bert_norm;
+from torch.unary_ops import gelu;
+from torch.shape_ops import squeeze;
+
+module electra_encoder<B, Q, VOCAB, POSITIONS, TYPES, EMBED, D, FFN, HEADS, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q], out y[B, Q, D]
+) {
+    embeddings = bert_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=EMBED>(
+        ids=ids, positions=positions, types=types);
+    IF (EMBED == D) {
+        hidden = embeddings.y;
+    }
+    else {
+        projection = bert_linear<OUTPUT=D>(x=embeddings.y, y=hidden);
+    }
+    padding = bert_padding(mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = bert_block<FFN=FFN, HEADS=HEADS>(x=i == 0 ? hidden : layers[i - 1].block.y,
+            bias=padding.bias, all_valid=padding.all_valid);
+    }
+    y = layers[LAYERS - 1].block.y;
+}
+
+module electra_discriminator<B, Q, VOCAB, POSITIONS, TYPES, EMBED, D, FFN, HEADS, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q], out logits[B, Q]
+) {
+    encoder = electra_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, EMBED=EMBED,
+        D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(ids=ids, positions=positions, types=types, mask=mask);
+    dense = bert_linear<OUTPUT=D>(x=encoder.y);
+    activated = gelu<APPROXIMATE=0>(x=dense.y);
+    prediction = bert_linear<OUTPUT=1>(x=activated.y);
+    squeezed = squeeze<AXIS=2>(x=prediction.y, y=logits);
+}
+
+module electra_generator<B, Q, VOCAB, POSITIONS, TYPES, EMBED, D, FFN, HEADS, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q], out logits[B, Q, VOCAB]
+) {
+    encoder = electra_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, EMBED=EMBED,
+        D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(ids=ids, positions=positions, types=types, mask=mask);
+    dense = bert_linear<OUTPUT=EMBED>(x=encoder.y);
+    activated = gelu<APPROXIMATE=0>(x=dense.y);
+    normalization = bert_norm(x=activated.y);
+    vocabulary = bert_linear<OUTPUT=VOCAB>(x=normalization.y, y=logits);
+}

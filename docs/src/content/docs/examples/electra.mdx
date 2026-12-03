@@ -1,0 +1,26 @@
+---
+title: ELECTRA
+description: Google ELECTRA discriminators and masked-token generators.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import discriminator from '../../../../../src/llm/electra/ELECTRA-Small-Discriminator.stir?raw';
+import generator from '../../../../../src/llm/electra/ELECTRA-Small-Generator.stir?raw';
+
+Supply token IDs, learned position indices, segment IDs, and a Boolean key mask
+as `[B, Q]` tensors. The encoder attends bidirectionally across valid tokens.
+The entry projects the embedding width to the encoder width when they differ.
+
+## Replaced-token detection
+
+The discriminator returns one logit per input token. Apply a sigmoid to get
+the model's score for the token having been replaced.
+
+<Code code={discriminator} lang="stir" title="ELECTRA-Small-Discriminator.stir" />
+
+## Masked-token prediction
+
+The generator returns one vocabulary logit vector per input token. Its
+vocabulary projection shares the word embedding weights.
+
+<Code code={generator} lang="stir" title="ELECTRA-Small-Generator.stir" />
