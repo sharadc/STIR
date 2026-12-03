@@ -1,0 +1,12 @@
+primitive module group_norm<static GROUPS, B, CPG, T>(in x[B, GROUPS * CPG, T],
+    in weight[GROUPS * CPG], in bias[GROUPS * CPG], in epsilon[],
+    out y[B, GROUPS * CPG, T]);
+
+primitive module weight_norm<static AXIS, A0, A1, A2>(in v[A0, A1, A2],
+    in g[AXIS == 0 ? A0 : 1, AXIS == 1 ? A1 : 1, AXIS == 2 ? A2 : 1],
+    out y[A0, A1, A2]);
+
+generic primitive module flip<static AXIS>(in x&, out y&x.dim);
+
+primitive module index_put2d<B, T, N>(in x[B, T], in rows[N], in columns[N],
+    in value[], out y[B, T]);

@@ -1,0 +1,23 @@
+from encodec import encodec_audio;
+
+module encodec_24khz<B, T>(in waveform[B, 1, T], in mask[B, 1, T],
+    out codes[1, B, 2, floor_div(T + 319, 320)], out reconstructed[B, 1, T]) {
+    model = encodec_audio<
+        ENTRIES=1024, QUANTIZERS=2,
+        ENCODER=[{kind: 0, channels: 32, kernel: 7, stride: 1, dilation: 1}, {kind: 1, kernel: 3,
+            dilation: 1, compress: 2}, {kind: 2}, {kind: 0, channels: 64, kernel: 4, stride: 2,
+            dilation: 1}, {kind: 1, kernel: 3, dilation: 1, compress: 2}, {kind: 2}, {kind: 0,
+            channels: 128, kernel: 8, stride: 4, dilation: 1}, {kind: 1, kernel: 3, dilation: 1,
+            compress: 2}, {kind: 2}, {kind: 0, channels: 256, kernel: 10, stride: 5, dilation: 1},
+            {kind: 1, kernel: 3, dilation: 1, compress: 2}, {kind: 2}, {kind: 0, channels: 512,
+            kernel: 16, stride: 8, dilation: 1}, {kind: 3, layers: 2}, {kind: 2}, {kind: 0,
+            channels: 128, kernel: 7, stride: 1, dilation: 1}],
+        DECODER=[{kind: 0, channels: 512, kernel: 7, stride: 1, dilation: 1}, {kind: 3, layers: 2},
+            {kind: 2}, {kind: 4, channels: 256, stride: 8}, {kind: 1, kernel: 3, dilation: 1,
+            compress: 2}, {kind: 2}, {kind: 4, channels: 128, stride: 5}, {kind: 1, kernel: 3,
+            dilation: 1, compress: 2}, {kind: 2}, {kind: 4, channels: 64, stride: 4}, {kind: 1,
+            kernel: 3, dilation: 1, compress: 2}, {kind: 2}, {kind: 4, channels: 32, stride: 2},
+            {kind: 1, kernel: 3, dilation: 1, compress: 2}, {kind: 2}, {kind: 0, channels: 1,
+            kernel: 7, stride: 1, dilation: 1}]>(
+        waveform=waveform, mask=mask, codes=codes, reconstructed=reconstructed);
+}

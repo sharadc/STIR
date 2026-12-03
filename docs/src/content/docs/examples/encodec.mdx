@@ -1,0 +1,22 @@
+---
+title: EnCodec 24 kHz
+description: Encode and reconstruct a mono waveform with the EnCodec tensor program.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/audio/encodec/EnCodec-24kHz.stir?raw';
+
+The `encodec_24khz` entry takes one mono waveform batch at 24 kHz and a Boolean
+sample mask, both with shape `[B, 1, T]`. It uses the 1.5 kbps configuration
+with two codebooks and returns the integer codes and reconstructed samples.
+
+<Code code={source} lang="stir" title="EnCodec-24kHz.stir" />
+
+With one 641-sample input, the encoder produces three code frames. The code
+tensor has shape `[1, 1, 2, 3]`, and the reconstruction has shape `[1, 1, 641]`.
+The leading code axis holds the single encoded chunk.
+
+The encoder applies causal convolutions and LSTM blocks before the residual
+quantizer. The decoder reconstructs the selected code vectors and trims the
+waveform to the input length. Reduced BF16 checks compare the code indices
+exactly and check the waveform values at their recorded tolerance.

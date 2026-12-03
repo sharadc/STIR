@@ -1,0 +1,13 @@
+from codec_ops import codec_sequence, codec_quantizer;
+from torch.binary_ops import mul;
+from torch.shape_ops import unsqueeze, slice;
+
+module encodec_audio<static ENCODER, static DECODER, B, C, T, ENTRIES, QUANTIZERS>(
+    in waveform[B, C, T], in mask[B, C, T], out codes, out reconstructed[B, C, T]) {
+    masked = mul(a=mask, b=waveform);
+    encoder = codec_sequence<PLAN=ENCODER>(x=masked.y);
+    quantizer = codec_quantizer<ENTRIES=ENTRIES, QUANTIZERS=QUANTIZERS>(x=encoder.y);
+    frames = unsqueeze<AXIS=0>(x=quantizer.codes, y=codes);
+    decoder = codec_sequence<PLAN=DECODER>(x=quantizer.quantized);
+    trim = slice<AXIS=2, START=0, STOP=T, STEP=1>(x=decoder.y, y=reconstructed);
+}
