@@ -22,6 +22,18 @@ The Llama 3.1 8B entry point was checked against the native model with reduced,
 synthetic inputs and weights in BF16. The cases used BF16 cache and covered
 prefill, decode, chunked decode, and cache handoff.
 
+## Llama 2 text variants
+
+The Llama 2 base and chat checkpoints in Transformers format share a decoder
+entry point at each size. They return 32,000 vocabulary logits per token and
+use a 4,096-token cache capacity with default RoPE at a base of 10,000.
+
+| Model | Layers | Hidden width | Feed-forward width | Query/KV heads | Head width |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 7B | 32 | 4,096 | 11,008 | 32/32 | 128 |
+| 13B | 40 | 5,120 | 13,824 | 40/40 | 128 |
+| 70B | 80 | 8,192 | 28,672 | 64/8 | 128 |
+
 ## Llama 3 text variants
 
 The base and Instruct IDs in each row share an entry point. Each model has its own
