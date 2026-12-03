@@ -1,0 +1,53 @@
+from llm.nemotron.nemotron_decoder import nemotron_decoder;
+
+module nemotron3_nano_4b<B, Q, CACHED>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    static DECODER_PLAN = [
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 1, heads: 40, kv_heads: 8, head_dim: 128, max_t: 262144},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 1, heads: 40, kv_heads: 8, head_dim: 128, max_t: 262144},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 1, heads: 40, kv_heads: 8, head_dim: 128, max_t: 262144},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 0},
+        {kind: 1, heads: 40, kv_heads: 8, head_dim: 128, max_t: 262144},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 0},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544},
+        {kind: 0},
+        {kind: 4, ffn_dim: 12544}
+    ];
+    decoder = nemotron_decoder<
+        D=3136, VOCAB=131072, MH=96, MP=80, GROUPS=8, STATE_DIM=128, KERNEL=4, CHUNK=256,
+        CACHED=CACHED, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
