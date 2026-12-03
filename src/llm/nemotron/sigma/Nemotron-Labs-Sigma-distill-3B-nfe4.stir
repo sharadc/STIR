@@ -1,0 +1,19 @@
+from sigma_decoder import sigma_prefill, sigma_sample;
+
+module nemotron_labs_sigma_prefill<B, Q>(in extent past[], in token_ids[B, Q],
+    out hidden[B, Q, 3072]) {
+    model = sigma_prefill<
+        D=3072, F=9216, H=32, KV=8, HD=128, VOCAB=131072, LAYERS=26, MAX_T=4096,
+        ORIGINAL_MAX=16384>(
+        past=past, token_ids=token_ids, hidden=hidden);
+}
+
+module nemotron_labs_sigma_nfe4<B, COMMIT>(in extent past[],
+    in initial_noise[B, 32, 16], in transition_noise[4, B, 32, 16],
+    out token_ids[B, 32], out final_logits[B, 32, 131072]) {
+    model = sigma_sample<
+        D=3072, F=9216, H=32, KV=8, HD=128, VOCAB=131072, LAYERS=26, E=16, NFE=4, MAX_T=4096,
+        ORIGINAL_MAX=16384, COMMIT=COMMIT>(
+        past=past, initial_noise=initial_noise, transition_noise=transition_noise,
+        token_ids=token_ids, final_logits=final_logits);
+}

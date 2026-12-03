@@ -1,0 +1,107 @@
+from llm.deepseek.ops import yarn_rope_frequencies;
+from sigma_backbone import sigma_cache, sigma_weights, sigma_positions, sigma_layer;
+from sigma_diffusion import sigma_schedule, time_frequencies, sigma_embedding_matrix,
+    sigma_features,
+    sigma_self_condition, sigma_time_condition, sigma_posterior, sigma_fresh_x0;
+from torch.binary_ops import add;
+from torch.nn_ops import embedding, rms_norm;
+from torch.reduction_ops import argmax;
+from torch.shape_ops import select;
+
+module sigma_prefill<B, Q, D, F, H, KV, HD, VOCAB, LAYERS, MAX_T, ORIGINAL_MAX>(
+    in extent past[], in token_ids[B, Q], out hidden[B, Q, D]) {
+    const token_embedding[VOCAB, D];
+    const final_norm[D];
+    const epsilon[];
+    extent total = add(a=past, b=Q);
+    prompt = embedding(indices=token_ids, weight=token_embedding);
+    frequencies = yarn_rope_frequencies<D=HD>();
+    positions = sigma_positions<B=B, Q=Q, HD=HD, ORIGINAL_MAX=ORIGINAL_MAX>(
+        past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        const weights: sigma_weights<D, F, H, KV, HD>;
+        state cache: sigma_cache<B, KV, past, MAX_T, HD>;
+        block = sigma_layer<D=D, F=F, H=H, KV=KV, HD=HD, MAX_T=MAX_T, CAUSAL=1>(
+            past=past, total=total.y, x=((i == 0) ? prompt.y : layers[i - 1].block.y),
+            rope=positions.rope, query_scale=positions.query_scale, weights=weights, cache=cache,
+            updated=next(cache));
+    }
+    norm = rms_norm(x=layers[LAYERS - 1].block.y, weight=final_norm, epsilon=epsilon, y=hidden);
+}
+
+module sigma_sample<B, Q, D, F, H, KV, HD, VOCAB, LAYERS, E, NFE, MAX_T, ORIGINAL_MAX, COMMIT>(
+    in extent past[], in initial_noise[B, Q, E], in transition_noise[NFE, B, Q, E],
+    out token_ids[B, Q], out final_logits[B, Q, VOCAB]) {
+    const final_norm[D];
+    const epsilon[];
+    const gamma_bounds[2];
+    const spherical_embeddings[VOCAB, E];
+    const noisy_projection[D, E];
+    const self_projection[D, E];
+    const time_projection[D, 64];
+    const diffusion_projection[VOCAB, D];
+    extent total = add(a=past, b=Q);
+    frequencies = yarn_rope_frequencies<D=HD>();
+    positions = sigma_positions<B=B, Q=Q, HD=HD, ORIGINAL_MAX=ORIGINAL_MAX>(
+        past=past, inv_freq=frequencies.inv_freq);
+    schedule = sigma_schedule<NFE=NFE>(bounds=gamma_bounds);
+    time = time_frequencies<FREQ=32>();
+    normalized_embeddings = sigma_embedding_matrix(matrix=spherical_embeddings);
+
+    FOR steps[t in 0:NFE + 1] {
+        gamma = select<AXIS=0, INDEX=t>(x=schedule.gamma);
+        IF (t == 0) {
+            z = initial_noise;
+        }
+        else {
+            noise = select<AXIS=0, INDEX=t - 1>(x=transition_noise);
+            renoise = sigma_fresh_x0(gamma=gamma.y, x0=steps[t - 1].posterior.x0, noise=noise.y);
+            z = renoise.z;
+        }
+        features = sigma_features(z=z, gamma=gamma.y, weight=noisy_projection);
+        IF (t == 0) {
+            with_self_conditioning = features.h;
+        }
+        else {
+            self_conditioning = sigma_self_condition(
+                x0=steps[t - 1].posterior.x0, weight=self_projection);
+            self_residual = add(a=features.h, b=self_conditioning.y, y=with_self_conditioning);
+        }
+        time_conditioning = sigma_time_condition(
+            gamma=features.token_gamma, frequencies=time.y, weight=time_projection);
+        condition = add(a=with_self_conditioning, b=time_conditioning.y);
+        hidden = rms_norm(
+            x=layers[LAYERS - 1].passes[t].block.y, weight=final_norm, epsilon=epsilon);
+        posterior = sigma_posterior(
+            hidden=hidden.y, z=z, prior_scale=features.prior_scale,
+            embedding=normalized_embeddings.y, weight=diffusion_projection);
+    }
+    final_logits = steps[NFE].posterior.logits;
+    selected = argmax<AXIS=2, KEEPDIM=0>(x=final_logits, y=token_ids);
+    IF (COMMIT) {
+        const token_embedding[VOCAB, D];
+        accepted = embedding(indices=token_ids, weight=token_embedding);
+    }
+
+    FOR layers[i in 0:LAYERS] {
+        const weights: sigma_weights<D, F, H, KV, HD>;
+        state cache: sigma_cache<B, KV, past, MAX_T, HD>;
+        FOR passes[t in 0:NFE + 1] {
+            block = sigma_layer<D=D, F=F, H=H, KV=KV, HD=HD, MAX_T=MAX_T, CAUSAL=0>(
+                past=past, total=total.y,
+                x=((i == 0) ? steps[t].condition.y : layers[i - 1].passes[t].block.y),
+                rope=positions.rope, query_scale=positions.query_scale, weights=weights,
+                cache=cache);
+        }
+        IF (COMMIT) {
+            clean = sigma_layer<D=D, F=F, H=H, KV=KV, HD=HD, MAX_T=MAX_T, CAUSAL=1>(
+                past=past, total=total.y, x=((i == 0) ? accepted.y : layers[i - 1].clean.y),
+                rope=positions.rope, query_scale=positions.query_scale, weights=weights,
+                cache=cache, updated=next(cache));
+        }
+    }
+    IF (COMMIT) {
+        committed_hidden = rms_norm(
+            x=layers[LAYERS - 1].clean.y, weight=final_norm, epsilon=epsilon);
+    }
+}

@@ -1,0 +1,37 @@
+---
+title: NVIDIA Nemotron Labs Sigma
+description: Build a clean prefix and sample one 32-token block with the distilled continuous diffusion model.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/nemotron/sigma/Nemotron-Labs-Sigma-distill-3B-nfe4.stir?raw';
+
+Nemotron Labs Sigma 3B nfe4 uses a shared 26-layer Transformer for causal
+clean-token encoding and continuous block denoising. The denoiser reads
+the full clean prefix while its 32 current tokens attend to each other.
+The continuous token embeddings have 16 dimensions.
+[NVIDIA model card](https://huggingface.co/nvidia/Nemotron-Labs-Sigma-distill-3B-nfe4)
+
+Use `nemotron_labs_sigma_prefill` with token IDs, an empty cache and a prefix
+length of zero to encode the prompt. Then pass the resulting key and value
+snapshots and absolute prefix length to `nemotron_labs_sigma_nfe4`.
+
+For each block, provide an initial Gaussian noise tensor and four additional
+noise tensors for the transitions. The sampler uses a log-SNR grid over
+the learned endpoints. It starts without self-conditioning and then uses
+each step’s raw conditional embedding estimate for the next step. Four
+fresh-noise updates precede the fifth denoiser call, which returns final
+logits and greedy token IDs.
+
+Set `COMMIT=1` if another block follows. The entry causally re-encodes the
+selected IDs and advances the clean prefix by 32. Set `COMMIT=0` for the
+last block to keep the existing cache. Supply equal-length, unpadded batch
+rows with at most 4,096 positions including the current prompt or block.
+
+For a seven-token prompt, start sampling with `past=7`. Commit the first
+block, then pass its cache and `past=39` into the final block. The BF16
+review compares this flow with the publisher's sampler using synthetic
+weights. It checks both batch sizes one and two. The noise and schedule use
+FP64, and the final logits use FP32.
+
+<Code code={model} lang="stir" title="Nemotron-Labs-Sigma-distill-3B-nfe4.stir" />

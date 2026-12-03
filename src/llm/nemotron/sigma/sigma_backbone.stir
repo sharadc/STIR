@@ -1,0 +1,132 @@
+from llm.llama.ops import apply_rope;
+from torch.binary_ops import add, div, mul, le;
+from torch.creation_ops import arange, full_like;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, rms_norm, safe_softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, slice, swap_axis, unflatten,
+    unsqueeze;
+from torch.unary_ops import cos, sin, floor, log, silu;
+
+bundle sigma_rope<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle sigma_cache<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+bundle sigma_weights<D, F, H, KV, HD> {
+    attention_norm[D];
+    q[H * HD, D];
+    k[KV * HD, D];
+    v[KV * HD, D];
+    o[D, H * HD];
+    ffn_norm[D];
+    gate[F, D];
+    up[F, D];
+    down[D, F];
+}
+
+module sigma_positions<B, Q, HD, ORIGINAL_MAX>(in extent past[],
+    in inv_freq[exact_div(HD, 2)], out rope: sigma_rope<B, Q, HD>,
+    out query_scale[1, 1, Q, 1]) {
+    const attention_scaling[];
+    const llama4_beta[];
+    indices = arange<N=Q>();
+    absolute = add(a=past, b=indices.y);
+    rows = unsqueeze<AXIS=0>(x=absolute.y);
+    batch = expand<AXIS=0, SIZE=B>(x=rows.y);
+    time = unsqueeze<AXIS=1>(x=batch.y);
+    raw_freq = unsqueeze<AXIS=0>(x=inv_freq);
+    column = unsqueeze<AXIS=2>(x=raw_freq.y);
+    freqs = expand<AXIS=0, SIZE=B>(x=column.y);
+    outer = matmul(a=freqs.y, b=time.y);
+    angles = swap_axis<AXIS0=1, AXIS1=2>(x=outer.y);
+    doubled = cat<AXIS=2>(a=angles.y, b=angles.y);
+    cosines = cos(x=doubled.y);
+    sines = sin(x=doubled.y);
+    cosine = mul(a=cosines.y, b=attention_scaling, y=rope.cosine);
+    sine = mul(a=sines.y, b=attention_scaling, y=rope.sine);
+    regions = div(a=absolute.y, b=ORIGINAL_MAX);
+    region_index = floor(x=regions.y);
+    one_based = add(a=1, b=region_index.y);
+    logs = log(x=one_based.y);
+    excess = mul(a=llama4_beta, b=logs.y);
+    scales = add(a=1, b=excess.y);
+    one_batch = unsqueeze<AXIS=0>(x=scales.y);
+    one_head = unsqueeze<AXIS=1>(x=one_batch.y);
+    rank_four = unsqueeze<AXIS=3>(x=one_head.y, y=query_scale);
+}
+
+module sigma_attention<B, Q, D, F, H, KV, HD, MAX_T, CAUSAL>(
+    in extent past[], in extent total[], in x[B, Q, D], in rope: sigma_rope<B, Q, HD>,
+    in query_scale[1, 1, Q, 1], in weights: sigma_weights<D, F, H, KV, HD>,
+    in cache: sigma_cache<B, KV, past, MAX_T, HD>,
+    out updated: sigma_cache<B, KV, total, MAX_T, HD>, out y[B, Q, D]) {
+    const sdpa_sqrt_scale[];
+    query_projection = linear(x=x, weight=weights.q);
+    key_projection = linear(x=x, weight=weights.k);
+    value_projection = linear(x=x, weight=weights.v);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=query_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=key_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=value_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    query_rotary = apply_rope(x=q.y, rope=rope);
+    key_rotary = apply_rope(x=k.y, rope=rope);
+    query_position_scale = mul(a=query_rotary.y, b=query_scale);
+    keys = cat<AXIS=2>(a=cache.keys, b=key_rotary.y, y=updated.keys);
+    values = cat<AXIS=2>(a=cache.values, b=v.y, y=updated.values);
+    gqa_k = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=updated.keys);
+    gqa_v = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=updated.values);
+    scaled_query = mul(a=query_position_scale.y, b=sdpa_sqrt_scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=gqa_k.y);
+    scaled_key = mul(a=columns.y, b=sdpa_sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_key.y);
+    const zero[];
+    IF (CAUSAL) {
+        blocked = log(x=zero);
+        query_ids = arange<N=Q>();
+        query_absolute = add(a=past, b=query_ids.y);
+        key_ids = arange<N=total>();
+        allowed = le(a=key_ids.y, b=query_column.y);
+        query_column = unsqueeze<AXIS=1>(x=query_absolute.y);
+        bias = where(condition=allowed.y, a=zero, b=blocked.y);
+        biased = add(a=scores.y, b=bias.y, y=attention_scores);
+    }
+    else {
+        // All prefix and block tokens are valid in the unpadded sampler.
+        head_template = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=scores.y);
+        zero_bias = full_like(x=head_template.y, value=zero);
+        biased = add(a=scores.y, b=zero_bias.y, y=attention_scores);
+    }
+    probabilities = safe_softmax<AXIS=3>(x=attention_scores);
+    mixed = matmul(a=probabilities.y, b=gqa_v.y);
+    sequence_major = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    context = flatten<AXIS=2>(x=sequence_major.y);
+    projection = linear(x=context.y, weight=weights.o, y=y);
+}
+
+module sigma_layer<B, Q, D, F, H, KV, HD, MAX_T, CAUSAL>(
+    in extent past[], in extent total[], in x[B, Q, D], in rope: sigma_rope<B, Q, HD>,
+    in query_scale[1, 1, Q, 1], in weights: sigma_weights<D, F, H, KV, HD>,
+    in cache: sigma_cache<B, KV, past, MAX_T, HD>,
+    out updated: sigma_cache<B, KV, total, MAX_T, HD>, out y[B, Q, D]) {
+    const epsilon[];
+    before_attention = rms_norm(x=x, weight=weights.attention_norm, epsilon=epsilon);
+    attention = sigma_attention<D=D, F=F, H=H, KV=KV, HD=HD, MAX_T=MAX_T, CAUSAL=CAUSAL>(
+        past=past, total=total, x=before_attention.y, rope=rope, query_scale=query_scale,
+        weights=weights, cache=cache, updated=updated);
+    attention_residual = add(a=x, b=attention.y);
+    before_ffn = rms_norm(x=attention_residual.y, weight=weights.ffn_norm, epsilon=epsilon);
+    gate = linear(x=before_ffn.y, weight=weights.gate);
+    up = linear(x=before_ffn.y, weight=weights.up);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    down = linear(x=product.y, weight=weights.down);
+    residual = add(a=attention_residual.y, b=down.y, y=y);
+}

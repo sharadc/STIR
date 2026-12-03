@@ -1,0 +1,103 @@
+from torch.binary_ops import add, sub, mul, div, lt;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import norm;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, select, swap_axis, unsqueeze;
+from torch.unary_ops import exp, neg, sigmoid, sqrt, sin, cos;
+
+// Anchor both ends so each half of the grid uses its nearest endpoint.
+module endpoint_grid<POINTS>(in first[], in last[], out values[POINTS]) {
+    indices = arange<N=POINTS>();
+    span = sub(a=last, b=first);
+    step = div(a=span.y, b=POINTS - 1);
+    from_first = mul(a=indices.y, b=step.y);
+    forward = add(a=first, b=from_first.y);
+    remaining = sub(a=POINTS - 1, b=indices.y);
+    from_last = mul(a=remaining.y, b=step.y);
+    backward = sub(a=last, b=from_last.y);
+    first_half = lt(a=indices.y, b=floor_div(POINTS + 1, 2));
+    grid = where(condition=first_half.y, a=forward.y, b=backward.y, y=values);
+}
+
+module sigma_schedule<NFE>(in bounds[2], out gamma[NFE + 1]) {
+    noisy = select<AXIS=0, INDEX=1>(x=bounds);
+    clean = select<AXIS=0, INDEX=0>(x=bounds);
+    grid = endpoint_grid<POINTS=NFE + 1>(first=noisy.y, last=clean.y, values=gamma);
+}
+
+module time_frequencies<FREQ>(out y[FREQ]) {
+    const minimum[];
+    const maximum[];
+    grid = endpoint_grid<POINTS=FREQ>(first=minimum, last=maximum);
+    frequencies = exp(x=grid.values, y=y);
+}
+
+module sigma_embedding_matrix<VOCAB, E>(in matrix[VOCAB, E], out y[VOCAB, E]) {
+    const epsilon[];
+    length = norm<AXIS=1, KEEPDIM=1>(x=matrix);
+    denominator = add(a=length.y, b=epsilon);
+    spherical = div(a=matrix, b=denominator.y, y=y);
+}
+
+module sigma_features<B, Q, E, D>(in z[B, Q, E], in gamma[], in weight[D, E],
+    out h[B, Q, D], out token_gamma[B, Q], out prior_scale[B, Q, 1]) {
+    scalar = unsqueeze<AXIS=0>(x=gamma);
+    query = expand<AXIS=0, SIZE=Q>(x=scalar.y);
+    row = unsqueeze<AXIS=0>(x=query.y);
+    expanded = expand<AXIS=0, SIZE=B>(x=row.y, y=token_gamma);
+    negative = neg(x=token_gamma);
+    alpha_squared = sigmoid(x=negative.y);
+    sigma_squared = sigmoid(x=token_gamma);
+    embedding_variance = div(a=alpha_squared.y, b=E);
+    total_variance = add(a=embedding_variance.y, b=sigma_squared.y);
+    correction = sqrt(x=total_variance.y);
+    columns = unsqueeze<AXIS=2>(x=correction.y);
+    x = div(a=z, b=columns.y);
+    project = linear(x=x.y, weight=weight, y=h);
+    alpha = sqrt(x=alpha_squared.y);
+    weight_for_prior = div(a=alpha.y, b=sigma_squared.y);
+    prior = unsqueeze<AXIS=2>(x=weight_for_prior.y, y=prior_scale);
+}
+
+module sigma_self_condition<B, Q, E, D>(in x0[B, Q, E], in weight[D, E],
+    out y[B, Q, D]) {
+    const sqrt_embed_dim[];
+    scaled = mul(a=x0, b=sqrt_embed_dim);
+    projection = linear(x=scaled.y, weight=weight, y=y);
+}
+
+module sigma_time_condition<B, Q, D, FREQ>(in gamma[B, Q], in frequencies[FREQ],
+    in weight[D, FREQ * 2], out y[B, Q, D]) {
+    time = unsqueeze<AXIS=2>(x=gamma);
+    angles = mul(a=frequencies, b=time.y);
+    sine = sin(x=angles.y);
+    cosine = cos(x=angles.y);
+    encoded = cat<AXIS=2>(a=sine.y, b=cosine.y);
+    projected = linear(x=encoded.y, weight=weight, y=y);
+}
+
+module sigma_posterior<B, Q, D, E, VOCAB>(in hidden[B, Q, D], in z[B, Q, E],
+    in prior_scale[B, Q, 1], in embedding[VOCAB, E], in weight[VOCAB, D],
+    out logits[B, Q, VOCAB], out x0[B, Q, E]) {
+    diffusion_head = linear(x=hidden, weight=weight);
+    scale_noise = mul(a=prior_scale, b=z);
+    transposed = swap_axis<AXIS0=0, AXIS1=1>(x=embedding);
+    prior = matmul(a=scale_noise.y, b=transposed.y);
+    corrected = add(a=diffusion_head.y, b=prior.y, y=logits);
+    probability = softmax<AXIS=2>(x=logits);
+    expectation = matmul(a=probability.y, b=embedding, y=x0);
+}
+
+module sigma_fresh_x0<B, Q, E>(in gamma[], in x0[B, Q, E], in noise[B, Q, E],
+    out z[B, Q, E]) {
+    negative = neg(x=gamma);
+    alpha_squared = sigmoid(x=negative.y);
+    sigma_squared = sigmoid(x=gamma);
+    alpha = sqrt(x=alpha_squared.y);
+    sigma = sqrt(x=sigma_squared.y);
+    clean = mul(a=alpha.y, b=x0);
+    fresh = mul(a=sigma.y, b=noise);
+    updated = add(a=clean.y, b=fresh.y, y=z);
+}
