@@ -1,0 +1,45 @@
+from clip_text_ops import clip_text, clip_projection, clip_unit_norm, clip_similarity;
+from clip_vision import clip_vision;
+from vision.convnext.convnext_ops import channel_vector_norm;
+from torch.shape_ops import select;
+
+bundle image_result_tensors<I, PROJECTION, T, VD> {
+    embeddings[I, PROJECTION];
+    hidden[I, T, VD];
+    projected[I, PROJECTION];
+}
+
+bundle text_result_tensors<T, PROJECTION, Q, D> {
+    embeddings[T, PROJECTION];
+    hidden[T, Q, D];
+    projected[T, PROJECTION];
+}
+
+
+module clip_contrastive<T, I, Q, C, IMAGE, PATCH, VD, VFFN, VH, VL,
+    VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, EOS, PROJECTION>(
+    in pixels[I, C, IMAGE, IMAGE],
+    in ids[T, Q],
+    in positions[T, Q],
+    in mask[T, Q],
+    out image_result: image_result_tensors<I, PROJECTION, ((exact_div(IMAGE,
+        PATCH) * exact_div(IMAGE, PATCH)) + 1), VD>,
+    out text_result: text_result_tensors<T, PROJECTION, Q, D>,
+    out image_logits[I, T],
+    out text_logits[T, I]
+) {
+    vision = clip_vision<D=VD, FFN=VFFN, HEADS=VH, PATCH=PATCH, L=VL, TAP=VL - 1>(pixels=pixels);
+    image_result.hidden = vision.y;
+    image_cls = select<AXIS=1, INDEX=0>(x=vision.y);
+    image_norm = channel_vector_norm(x=image_cls.y);
+    image_projection = clip_projection<OUTPUT=PROJECTION>(x=image_norm.y, y=image_result.projected);
+    image_unit = clip_unit_norm(x=image_projection.y, y=image_result.embeddings);
+    text = clip_text<
+        VOCAB=VOCAB, POSITIONS=POSITIONS, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS, EOS=EOS>(
+        ids=ids, positions=positions, mask=mask, encoded=text_result.hidden);
+    text_projection = clip_projection<OUTPUT=PROJECTION>(x=text.y, y=text_result.projected);
+    text_unit = clip_unit_norm(x=text_projection.y, y=text_result.embeddings);
+    similarity = clip_similarity(
+        text=text_result.embeddings, image=image_result.embeddings, text_logits=text_logits,
+        image_logits=image_logits);
+}

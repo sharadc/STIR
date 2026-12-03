@@ -1,0 +1,61 @@
+from vision.common.transformer_ops import vision_norm, biased_fc, vision_mlp;
+from vision.common.attention_ops import vision_attention;
+from torch.cnn_primitives import conv2d;
+from torch.nn_ops import embedding;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import sigmoid;
+from torch.shape_ops import flatten, swap_axis, unsqueeze, expand, cat;
+
+module position_embedding<N, D>(out y[1, N, D]) {
+    const weight[N, D];
+    const position_ids[1, N];
+    lookup = embedding(indices=position_ids, weight=weight, y=y);
+}
+
+module clip_embeddings<B, C, H, W, D, PATCH>(in pixels[B, C, H, W], out y) {
+    const weight[D, C, PATCH, PATCH];
+    const class_embedding[D];
+    patches = conv2d<SH=PATCH, SW=PATCH, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(x=pixels, weight=weight);
+    sequence = flatten<AXIS=2>(x=patches.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=sequence.y);
+    class_row = unsqueeze<AXIS=0>(x=class_embedding);
+    class_batch = unsqueeze<AXIS=0>(x=class_row.y);
+    class_tokens = expand<AXIS=0, SIZE=B>(x=class_batch.y);
+    combined = cat<AXIS=1>(a=class_tokens.y, b=rows.y);
+    positions = position_embedding<N=exact_div(H, PATCH) * exact_div(W, PATCH) + 1, D=D>();
+    embedded = add(a=combined.y, b=positions.y, y=y);
+}
+
+module quick_gelu<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const coefficient[];
+    scaled = mul(a=coefficient, b=x);
+    gate = sigmoid(x=scaled.y);
+    activated = mul(a=x, b=gate.y, y=y);
+}
+
+module clip_mlp<B, T, D, FFN>(in x[B, T, D], out y[B, T, D]) {
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    activation = quick_gelu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y, y=y);
+}
+
+module vision_block<B, T, D, FFN, HEADS, APPROXIMATE>(in x[B, T, D], out y[B, T, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = vision_attention<HEADS=HEADS>(x=attention_norm.y);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=APPROXIMATE>(x=mlp_norm.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module clip_vision<B, C, H, W, D, FFN, HEADS, PATCH, L, static TAP>(
+    in pixels[B, C, H, W], out y) {
+    embeddings = clip_embeddings<D=D, PATCH=PATCH>(pixels=pixels);
+    pre_layrnorm = vision_norm(x=embeddings.y);
+    FOR layers[i in 0:L] {
+        block = vision_block<FFN=FFN, HEADS=HEADS, APPROXIMATE=0>(
+            x=i == 0 ? pre_layrnorm.y : layers[i - 1].block.y);
+        replace block.mlp with clip_mlp<FFN=FFN>;
+    }
+    y = layers[TAP].block.y;
+}

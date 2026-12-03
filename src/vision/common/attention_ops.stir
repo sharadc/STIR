@@ -1,0 +1,30 @@
+from vision.common.transformer_ops import biased_fc;
+from torch.shape_ops import unflatten, swap_axis, flatten;
+from torch.binary_ops import mul;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+
+module attention_scale<B, HEADS, T, HD>(in x[B, HEADS, T, T], out y[B, HEADS, T, T]) {
+    const scale[];
+    scaled = mul(a=x, b=scale, y=y);
+}
+
+module vision_attention<B, T, D, HEADS>(in x[B, T, D], out y[B, T, D]) {
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    scores = matmul(a=q.y, b=kt.y);
+    scaled = attention_scale<HD=exact_div(D, HEADS)>(x=scores.y);
+    probabilities = softmax<AXIS=3>(x=scaled.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}

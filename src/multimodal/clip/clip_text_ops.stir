@@ -1,0 +1,120 @@
+from clip_vision import clip_mlp;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from llm.bert.bert_ops import padding_keys;
+from torch.tensor_primitives import to_index;
+from torch.vision_primitives import index2d;
+from torch.nn_ops import embedding, softmax, linear;
+from torch.binary_ops import add, mul, div, pow, le, eq, bitwise_and;
+from torch.unary_ops import exp;
+from torch.reduction_ops import argmax, sum;
+from torch.creation_ops import arange;
+from torch.selection_ops import where;
+from torch.shape_ops import unsqueeze, unflatten, flatten, swap_axis;
+from torch.linalg_ops import matmul;
+
+module clip_text_embeddings<B, Q, VOCAB, POSITIONS, D>(in ids[B, Q], in positions[B, Q],
+    out y[B, Q, D]) {
+    const tokens[VOCAB, D];
+    const position_weight[POSITIONS, D];
+    token = embedding(indices=ids, weight=tokens);
+    position = embedding(indices=positions, weight=position_weight);
+    combined = add(a=token.y, b=position.y, y=y);
+}
+
+module clip_causal_bias<B, Q>(in mask[B, Q], out y[B, 1, Q, Q]) {
+    const zero[];
+    const negative[];
+    positions = arange<N=Q>();
+    query = unsqueeze<AXIS=1>(x=positions.y);
+    key = unsqueeze<AXIS=0>(x=positions.y);
+    causal = le(a=key.y, b=query.y);
+    head = unsqueeze<AXIS=0>(x=causal.y);
+    batch = unsqueeze<AXIS=0>(x=head.y);
+    keys = padding_keys(mask=mask);
+    allowed = bitwise_and(a=batch.y, b=keys.y);
+    additive = where(condition=allowed.y, a=zero, b=negative, y=y);
+}
+
+module clip_masked_attention<B, Q, D, HEADS>(in x[B, Q, D], in bias[B, 1, Q, Q],
+    out y[B, Q, D]) {
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    scores = matmul(a=q.y, b=kt.y);
+    scaled = mul(a=scores.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module clip_text_block<B, Q, D, FFN, HEADS>(in x[B, Q, D], in bias[B, 1, Q, Q],
+    out y[B, Q, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = clip_masked_attention<HEADS=HEADS>(x=attention_norm.y, bias=bias);
+    attention_residual = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=attention_residual.y);
+    mlp = clip_mlp<FFN=FFN>(x=mlp_norm.y);
+    residual = add(a=attention_residual.y, b=mlp.y, y=y);
+}
+
+module clip_text_pool<B, Q, D, EOS>(in x[B, Q, D], in ids[B, Q], out y[B, D]) {
+    integers = to_index(x=ids);
+    IF (EOS == 2) {
+        last = argmax<AXIS=1, KEEPDIM=0>(x=integers.y, y=positions);
+    }
+    else {
+        const end_token[];
+        matches = eq(a=integers.y, b=end_token);
+        indicators = to_index(x=matches.y);
+        first = argmax<AXIS=1, KEEPDIM=0>(x=indicators.y, y=positions);
+    }
+    batches = arange<N=B>();
+    pooled = index2d(x=x, rows=batches.y, columns=positions, y=y);
+}
+
+module clip_text<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, EOS>(in ids[B, Q],
+    in positions[B, Q], in mask[B, Q], out y[B, D], out encoded[B, Q, D]) {
+    embeddings = clip_text_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, D=D>(
+        ids=ids, positions=positions);
+    bias = clip_causal_bias(mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = clip_text_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, bias=bias.y);
+    }
+    normalization = vision_norm(x=layers[LAYERS - 1].block.y, y=encoded);
+    pool = clip_text_pool<EOS=EOS>(x=encoded, ids=ids, y=y);
+}
+
+module clip_projection<B, INPUT, OUTPUT>(in x[B, INPUT], out y[B, OUTPUT]) {
+    const weight[OUTPUT, INPUT];
+    projected = linear(x=x, weight=weight, y=y);
+}
+
+module clip_unit_norm<B, D>(in x[B, D], out y[B, D]) {
+    const half[];
+    squared = pow(a=x, b=2);
+    total = sum<AXIS=1, KEEPDIM=1>(x=squared.y);
+    length = pow(a=total.y, b=half);
+    normalized = div(a=x, b=length.y, y=y);
+}
+
+module clip_similarity<T, I, D>(in text[T, D], in image[I, D], out text_logits[T, I],
+    out image_logits[I, T]) {
+    const logit_scale[];
+    transposed_image = swap_axis<AXIS0=0, AXIS1=1>(x=image);
+    similarity = matmul(a=text, b=transposed_image.y);
+    scale = exp(x=logit_scale);
+    scaled = mul(a=similarity.y, b=scale.y, y=text_logits);
+    transpose = swap_axis<AXIS0=0, AXIS1=1>(x=text_logits, y=image_logits);
+}
