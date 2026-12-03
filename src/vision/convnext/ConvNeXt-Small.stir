@@ -1,0 +1,10 @@
+from convnext import convnext_classifier;
+
+module convnext_small<B, H, W>(in pixels[B, 3, H, W], out logits[B, 1000]) {
+    model = convnext_classifier<
+        PATCH=4, CLASSES=1000, SCALE=1,
+        PLAN=[{width: 96, depth: 3},
+            {width: 192, depth: 3},
+            {width: 384, depth: 27},
+            {width: 768, depth: 3}]>(pixels=pixels, logits=logits);
+}

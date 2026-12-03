@@ -1,18 +1,40 @@
 ---
 title: ConvNeXt image classifiers
-description: ConvNeXt-Tiny and ConvNeXt V2 inference in STIR.
+description: ConvNeXt and ConvNeXt V2 image classification in STIR.
 ---
 
-The entry points take preprocessed pixels in `[B, 3, H, W]` order and return
-1,000 class logits for each image. ConvNeXt V2 also returns the last
-spatial feature map before pooling.
+import { Code } from '@astrojs/starlight/components';
+import base from '../../../../../src/vision/convnext/ConvNeXt-Base.stir?raw';
+
+The entry points take preprocessed pixels in `[B, 3, H, W]` order. They return
+`logits` with one row per image and one column per class. ConvNeXt V2 also
+returns the last spatial feature map before pooling.
 
 The models share a patch stem, depthwise convolution, channel normalization,
-and a projection head. ConvNeXt-Tiny applies a learned channel scale in each
-residual block. ConvNeXt V2 composes global response normalization across
-the spatial axes in place of layer scale.
+and a projection head. ConvNeXt V1 applies a learned channel scale in each
+residual block. ConvNeXt V2 uses global response normalization across the
+spatial axes.
+
+## ConvNeXt V1 variants
+
+| Variant | Stage widths | Blocks per stage | 1,000-class image sizes | 21,841-class image sizes |
+| --- | --- | --- | --- | --- |
+| Tiny | 96, 192, 384, 768 | 3, 3, 9, 3 | 224 | |
+| Small | 96, 192, 384, 768 | 3, 3, 27, 3 | 224 | |
+| Base | 128, 256, 512, 1024 | 3, 3, 27, 3 | 224, 384 | 224 |
+| Large | 192, 384, 768, 1536 | 3, 3, 27, 3 | 224, 384 | 224 |
+| XLarge | 256, 512, 1024, 2048 | 3, 3, 27, 3 | 224, 384 | 224 |
+
+The 22K classifiers return `[B, 21841]` logits. The 22K-1K fine-tuned
+classifiers return `[B, 1000]` logits. The 224- and 384-pixel configurations
+with the same stage widths, stage depths, and classifier width use the same
+STIR entry. Set `H` and `W` to the preprocessed image dimensions.
+
+<Code code={base} lang="stir" title="ConvNeXt-Base.stir" />
 
 ## ConvNeXt V2 variants
+
+Every listed V2 classifier returns `[B, 1000]` logits.
 
 | Variant | Stage widths | Blocks per stage |
 | --- | --- | --- |
@@ -31,6 +53,5 @@ Square inputs of 224, 384, and 512 pixels yield 7 × 7, 12 × 12, and
 `H` and `W`.
 
 Snapshot IDs with identical mirrored model configurations share one STIR
-entry. Use the preprocessing size associated with each snapshot. The BF16
-workflow compares shared architecture paths using local configurations and
-synthetic weights.
+entry. The BF16 workflow compares the architectures using local configurations
+and synthetic weights.
