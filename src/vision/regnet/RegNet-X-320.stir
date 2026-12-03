@@ -1,0 +1,9 @@
+from regnet import regnet_classifier;
+
+module regnet_x_320<B, H, W>(in pixels[B, 3, H, W], out logits[B, 1000], out features) {
+    model = regnet_classifier<
+        EMBED=32, CLASSES=1000, GROUP_WIDTH=168, SE=0,
+        PLAN=[{width: 336, depth: 2, stride: 2}, {width: 672, depth: 7, stride: 2}, {width: 1344,
+            depth: 13, stride: 2}, {width: 2520, depth: 1, stride: 2}]>(
+        pixels=pixels, logits=logits, features=features);
+}
