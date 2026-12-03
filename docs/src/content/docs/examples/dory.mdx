@@ -1,0 +1,40 @@
+---
+title: Nemotron Labs Dory 1.0 4B
+description: Run Dory's two-pass text decoder and carry each attention call's KV state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/dory/Dory1.0-4B-BF16.stir?raw';
+
+Dory runs eight input pairs, repeats its twenty recurrent pairs twice,
+and finishes with eight output pairs. Each pair contains an attention
+block and an MLP. The two passes reuse the recurrent pair weights.
+Each of the 56 attention calls carries its own KV state.
+[Dory model card](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16)
+
+| Section | Pair weight indices | Attention call indices |
+| --- | --- | --- |
+| Input | 0–7 | 0–7 |
+| Recurrent pass 1 | 8–27 | 8–27 |
+| Recurrent pass 2 | 8–27 | 28–47 |
+| Output | 28–35 | 48–55 |
+
+## Prefill and continue
+
+Use `dory1_0_4b<B, Q>` with token IDs in `[B, Q]` and the number of prior
+tokens per row in `past[B]`. The output is `[B, Q, 131072]` logits.
+For a three-token prefix, use `B=1`, `Q=3`, `past=[0]`, and empty KV
+states. Pass the returned states into the next call with `Q=1` and
+`past=[3]`.
+
+Every fourth pair uses full attention and retains all prior KV up to the
+262,144-token context capacity. Sliding attention keeps up to 1,023 prior
+tokens and attends over the new tokens within a 1,024-token window.
+The absolute prefix length gives each call its rotary positions after
+sliding-window eviction.
+
+The synthetic BF16 review covers prefill, decode, and chunk continuation,
+including a produced-cache sequence that crosses the sliding window.
+The source uses two passes and per-pass KV state.
+
+<Code code={model} lang="stir" title="Dory1.0-4B-BF16.stir" />

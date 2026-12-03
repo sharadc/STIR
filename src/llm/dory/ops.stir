@@ -1,0 +1,212 @@
+from llm.llama.ops import apply_rope;
+from torch.binary_ops import add, sub, mul, pow, le, gt, bitwise_and;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import abs, rsqrt, sigmoid, silu;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle dory_cache<B, KV, T, CAPACITY, HD> {
+    keys[B, KV, (T:CAPACITY), HD];
+    values[B, KV, (T:CAPACITY), HD];
+}
+
+bundle attention_weights<D, H, KV, HD> {
+    q_proj[H * HD, D];
+    k_proj[KV * HD, D];
+    v_proj[KV * HD, D];
+    o_proj[D, H * HD];
+    gate_proj[H * HD, D];
+    sqk[H * HD];
+    s_gate[H * HD];
+}
+
+bundle mlp_weights<D, F> {
+    gate_proj[F, D];
+    up_proj[F, D];
+    down_proj[D, F];
+    suv_gate[F];
+    suv_up[F];
+}
+
+bundle pair_weights<D, F, H, KV, HD> {
+    self_attn: attention_weights<D, H, KV, HD>;
+    mlp: mlp_weights<D, F>;
+    lambda_1[D];
+    lambda_2[D];
+}
+
+bundle dory_scalars {
+    epsilon[];
+    qk_scale[];
+    gate_scale[];
+    attention_scale[];
+    mlp_scale[];
+    lambda_scale[];
+}
+
+module dory_parameters<D, F, H, KV, HD>(out weights: pair_weights<D, F, H, KV, HD>) {
+    const parameters: pair_weights<D, F, H, KV, HD>;
+    weights = parameters;
+}
+
+module l2_norm<B, Q, D>(in x[B, Q, D], in epsilon[], out y[B, Q, D]) {
+    squared = pow(a=x, b=2);
+    sum_squares = sum<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=sum_squares.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module l2_norm<B, Q, H, HD>(in x[B, Q, H, HD], in epsilon[], out y[B, Q, H, HD]) {
+    squared = pow(a=x, b=2);
+    sum_squares = sum<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=sum_squares.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module causal_bias<B, Q, LOCAL, WINDOW>(in extent past[B], in extent total[B],
+    out bias[B, 1, Q, jagged(total)]) {
+    const zero[];
+    const minimum[];
+    query_indices = arange<N=Q>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    query_row = unsqueeze<AXIS=0>(x=query_indices.y);
+    positions = add(a=past_column.y, b=query_row.y);
+    queries = unsqueeze<AXIS=2>(x=positions.y);
+    key_indices = arange(lengths=total);
+    keys = unsqueeze<AXIS=1>(x=key_indices.y);
+    causal = le(a=keys.y, b=queries.y);
+    IF (LOCAL == 1) {
+        lower_bound = sub(a=queries.y, b=WINDOW);
+        in_window = gt(a=keys.y, b=lower_bound.y);
+        visible = bitwise_and(a=causal.y, b=in_window.y, y=allowed);
+    }
+    else {
+        allowed = causal.y;
+    }
+    masked = where(condition=allowed, a=zero, b=minimum);
+    heads = unsqueeze<AXIS=1>(x=masked.y, y=bias);
+}
+
+module repeat_kv<B, KV, HD, REPEATS>(in extent total[B], in x[B, KV, jagged(total), HD],
+    out y[B, KV * REPEATS, jagged(total), HD]) {
+    IF (REPEATS == 1) {
+        y = x;
+    }
+    else {
+        groups = unsqueeze<AXIS=2>(x=x);
+        broadcast = expand<AXIS=2, SIZE=REPEATS>(x=groups.y);
+        merged = flatten<AXIS=1>(x=broadcast.y, y=y);
+    }
+}
+
+module dory_attention<B, Q, D, H, KV, HD, LOCAL, CAPACITY>(in extent past[B], in extent total[B],
+    in extent keep[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, jagged(total)], in weights: attention_weights<D, H, KV, HD>,
+    in scalars: dory_scalars, out y[B, Q, D]) {
+    state cache: dory_cache<B, KV, jagged(past), CAPACITY, HD>;
+
+    query = linear(x=x, weight=weights.q_proj);
+    key = linear(x=x, weight=weights.k_proj);
+    value = linear(x=x, weight=weights.v_proj);
+    gate = linear(x=x, weight=weights.gate_proj);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    keys = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    values = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    normalized_q = l2_norm(x=queries.y, epsilon=scalars.epsilon);
+    normalized_k = l2_norm(x=keys.y, epsilon=scalars.epsilon);
+    q_heads = swap_axis<AXIS0=1, AXIS1=2>(x=normalized_q.y);
+    k_heads = swap_axis<AXIS0=1, AXIS1=2>(x=normalized_k.y);
+    v_heads = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+    rotated_q = apply_rope(x=q_heads.y, rope=rope);
+    rotated_k = apply_rope(x=k_heads.y, rope=rope);
+    q_scale = mul(a=weights.sqk, b=scalars.qk_scale);
+    scale_heads = unflatten<AXIS=0, FACTOR=H>(x=q_scale.y);
+    scale_per_head = unsqueeze<AXIS=1>(x=scale_heads.y);
+    squared_q_scale = pow(a=scale_per_head.y, b=2);
+    scaled_query = mul(a=rotated_q.y, b=squared_q_scale.y);
+
+    append_k = cat<AXIS=2>(a=cache.keys, b=rotated_k.y);
+    append_v = cat<AXIS=2>(a=cache.values, b=v_heads.y);
+    IF (LOCAL == 1) {
+        extent start = sub(a=total, b=keep);
+        retain_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total), STEP=1>(
+            x=append_k.y, y=next(cache.keys));
+        retain_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total), STEP=1>(
+            x=append_v.y, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = append_k.y;
+        next(cache.values) = append_v.y;
+    }
+    grouped_k = repeat_kv<REPEATS=exact_div(H, KV)>(total=total, x=append_k.y);
+    grouped_v = repeat_kv<REPEATS=exact_div(H, KV)>(total=total, x=append_v.y);
+    transposed_k = swap_axis<AXIS0=2, AXIS1=3>(x=grouped_k.y);
+    scores = matmul(a=scaled_query.y, b=transposed_k.y);
+    scaled_scores = mul(a=scores.y, b=scalars.attention_scale);
+    masked = add(a=scaled_scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=grouped_v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    joined = flatten<AXIS=2>(x=tokens.y);
+    gate_scale = mul(a=weights.s_gate, b=scalars.gate_scale);
+    squared_gate_scale = pow(a=gate_scale.y, b=2);
+    scaled_gate = mul(a=gate.y, b=squared_gate_scale.y);
+    gated = sigmoid(x=scaled_gate.y);
+    output = mul(a=joined.y, b=gated.y);
+    normalized = l2_norm(x=output.y, epsilon=scalars.epsilon);
+    projected = linear(x=normalized.y, weight=weights.o_proj, y=y);
+}
+
+module dory_mlp<B, Q, D, F>(in x[B, Q, D], in weights: mlp_weights<D, F>,
+    in scale[], in epsilon[], out y[B, Q, D]) {
+    gate = linear(x=x, weight=weights.gate_proj);
+    up = linear(x=x, weight=weights.up_proj);
+    gate_scale = mul(a=weights.suv_gate, b=scale);
+    up_scale = mul(a=weights.suv_up, b=scale);
+    scaled_gate = mul(a=gate.y, b=gate_scale.y);
+    scaled_up = mul(a=up.y, b=up_scale.y);
+    activated = silu(x=scaled_gate.y);
+    gated = mul(a=activated.y, b=scaled_up.y);
+    normalized = l2_norm(x=gated.y, epsilon=epsilon);
+    down = linear(x=normalized.y, weight=weights.down_proj, y=y);
+}
+
+module interpolate_residual<B, Q, D>(in x[B, Q, D], in update[B, Q, D],
+    in learned_rate[D], in scale[], out y[B, Q, D]) {
+    scaled_rate = mul(a=learned_rate, b=scale);
+    rate = abs(x=scaled_rate.y);
+    difference = sub(a=update, b=x);
+    scaled = mul(a=rate.y, b=difference.y);
+    combined = add(a=x, b=scaled.y, y=y);
+}
+
+module dory_pair<B, Q, D, F, H, KV, HD, LOCAL, CAPACITY>(in extent past[B], in extent total[B],
+    in extent keep[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, jagged(total)], in weights: pair_weights<D, F, H, KV, HD>,
+    in scalars: dory_scalars, out y[B, Q, D]) {
+    attention_input = l2_norm(x=x, epsilon=scalars.epsilon);
+    attention = dory_attention<LOCAL=LOCAL, CAPACITY=CAPACITY>(
+        past=past, total=total, keep=keep, x=attention_input.y, rope=rope, bias=bias,
+        weights=weights.self_attn, scalars=scalars);
+    attention_update = l2_norm(x=attention.y, epsilon=scalars.epsilon);
+    attention_mix = interpolate_residual(
+        x=attention_input.y, update=attention_update.y, learned_rate=weights.lambda_1,
+        scale=scalars.lambda_scale);
+    mlp_input = l2_norm(x=attention_mix.y, epsilon=scalars.epsilon);
+    mlp = dory_mlp(
+        x=mlp_input.y, weights=weights.mlp, scale=scalars.mlp_scale, epsilon=scalars.epsilon);
+    mlp_update = l2_norm(x=mlp.y, epsilon=scalars.epsilon);
+    mlp_mix = interpolate_residual(
+        x=mlp_input.y, update=mlp_update.y, learned_rate=weights.lambda_2,
+        scale=scalars.lambda_scale, y=y);
+}

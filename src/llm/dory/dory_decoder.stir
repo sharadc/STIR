@@ -1,0 +1,66 @@
+from llm.llama.ops import rope_tables;
+from ops import causal_bias, dory_pair, dory_parameters, dory_scalars, l2_norm;
+from torch.binary_ops import add, minimum, mul;
+from torch.nn_ops import embedding, linear;
+
+module dory_decoder<B, Q, D, F, H, KV, HD, VOCAB, INPUT, RECURRENT, LOOPS, WINDOW, MAX_T,
+    static LOCAL_PLAN>(in extent past[B], in input_ids[B, Q], out logits[B, Q, VOCAB]) {
+    static LAYERS = len(LOCAL_PLAN);
+    static CALLS = LAYERS + (LOOPS - 1) * RECURRENT;
+    static OUTPUT_START = INPUT + LOOPS * RECURRENT;
+
+    const embedding_weight[VOCAB, D];
+    const output_weight[VOCAB, D];
+    const logit_scale[VOCAB];
+    const logit_scale_factor[];
+    const local_inv_freq[exact_div(HD, 2)];
+    const full_inv_freq[exact_div(HD, 2)];
+    const scalars: dory_scalars;
+
+    embedded = embedding(indices=input_ids, weight=embedding_weight);
+    local_rope = rope_tables<Q=Q, D=HD>(past=past, inv_freq=local_inv_freq);
+    full_rope = rope_tables<Q=Q, D=HD>(past=past, inv_freq=full_inv_freq);
+
+    extent local_past = minimum(a=past, b=WINDOW - 1);
+    extent local_total = add(a=local_past.y, b=Q);
+    extent local_keep = minimum(a=local_total.y, b=WINDOW - 1);
+    extent full_total = add(a=past, b=Q);
+    local_bias = causal_bias<Q=Q, LOCAL=1, WINDOW=WINDOW>(past=local_past.y, total=local_total.y);
+    full_bias = causal_bias<Q=Q, LOCAL=0, WINDOW=WINDOW>(past=past, total=full_total.y);
+
+    // Each unique pair owns its weights. Each call owns its own attention state.
+    FOR resources[i in 0:LAYERS] {
+        pair = dory_parameters<D=D, F=F, H=H, KV=KV, HD=HD>();
+    }
+
+    FOR calls[i in 0:CALLS] {
+        static LAYER = (i < INPUT) ? i : ((i < OUTPUT_START) ?
+            INPUT + (i - INPUT) % RECURRENT : i - (LOOPS - 1) * RECURRENT);
+        static LAYOUT = LOCAL_PLAN[LAYER];
+        static LOCAL = LAYOUT.local;
+        static LOOP_START = (i < INPUT) ? 0 : ((i < OUTPUT_START) ?
+            (((i - INPUT) % RECURRENT) == 0) : 0);
+
+        previous = (i == 0) ? embedded.y : calls[i - 1].pair.y;
+        IF (LOOP_START == 1) {
+            normalized = l2_norm(x=previous, epsilon=scalars.epsilon);
+            injected = add(a=normalized.y, b=anchor.y, y=pair_input);
+        }
+        else {
+            pair_input = previous;
+        }
+        pair = dory_pair<LOCAL=LOCAL, CAPACITY=((LOCAL == 1) ? WINDOW - 1 : MAX_T)>(
+            past=((LOCAL == 1) ? local_past.y : past),
+            total=((LOCAL == 1) ? local_total.y : full_total.y),
+            keep=((LOCAL == 1) ? local_keep.y : full_total.y), x=pair_input,
+            weights=resources[LAYER].pair.weights, scalars=scalars,
+            rope=((LOCAL == 1) ? local_rope.rope : full_rope.rope),
+            bias=((LOCAL == 1) ? local_bias.bias : full_bias.bias));
+    }
+
+    anchor = l2_norm(x=calls[INPUT - 1].pair.y, epsilon=scalars.epsilon);
+    normalized = l2_norm(x=calls[CALLS - 1].pair.y, epsilon=scalars.epsilon);
+    scores = linear(x=normalized.y, weight=output_weight);
+    scale = mul(a=logit_scale, b=logit_scale_factor);
+    scaled_logits = mul(a=scores.y, b=scale.y, y=logits);
+}

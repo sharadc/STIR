@@ -1,0 +1,46 @@
+from dory_decoder import dory_decoder;
+
+module dory1_0_4b<B, Q>(in extent past[B], in input_ids[B, Q], out logits[B, Q, 131072]) {
+    static LOCAL_PLAN = [
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0}
+    ];
+    decoder = dory_decoder<
+        D=2560, F=7168, H=16, KV=4, HD=256, VOCAB=131072, INPUT=8, RECURRENT=20, LOOPS=2,
+        WINDOW=1024, MAX_T=262144, LOCAL_PLAN=LOCAL_PLAN>(
+        past=past, input_ids=input_ids, logits=logits);
+}
