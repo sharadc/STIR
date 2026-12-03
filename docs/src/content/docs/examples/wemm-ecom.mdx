@@ -1,0 +1,24 @@
+---
+title: Tencent WeMM Ecom
+description: Run the WeMM Ecom vision and text checkpoints with their shared Qwen3.5 inference entries.
+---
+
+Tencent's WeMM Ecom models use the Qwen3.5 vision tower and the corresponding
+text-decoder geometry. Choose the entry prefix that matches your checkpoint.
+
+| Checkpoint size | STIR entry prefix |
+| --- | --- |
+| 0.8B | `qwen35_08b` |
+| 2B | `qwen35_2b` |
+| 4B | `qwen35_4b` |
+| 9B | `qwen35_9b` |
+
+Use the selected prefix with `_image_prefill`, `_video_prefill`, or
+`_mixed_prefill` to process a prompt. Bundle the patch data with the
+matching grid and rotary positions. Use `_continue` for text-only
+prefill or a cached continuation. Keep the updated attention and DeltaNet
+snapshots together and advance the prefix length on every continuation.
+[Qwen3.5 multimodal inputs](../qwen3-5-multimodal/)
+
+The BF16 review exercises each checkpoint's main vision and text forward
+using its own mirrored configuration.
