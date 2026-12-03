@@ -1,0 +1,31 @@
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, sub, mul, gt, minimum;
+from torch.unary_ops import softplus, expm1;
+from torch.selection_ops import where;
+
+module xielu<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const alpha_p[1];
+    const alpha_n[1];
+    const beta[];
+    const epsilon[];
+    positive_scale = softplus(x=alpha_p);
+    negative_scale = softplus(x=alpha_n);
+    negative_slope = add(a=beta, b=negative_scale.y);
+    positive_linear = mul(a=positive_scale.y, b=x);
+    positive_square = mul(a=positive_linear.y, b=x);
+    linear = mul(a=beta, b=x);
+    positive = add(a=positive_square.y, b=linear.y);
+    bounded = minimum(a=x, b=epsilon);
+    exponential = expm1(x=bounded.y);
+    difference = sub(a=exponential.y, b=x);
+    negative_nonlinear = mul(a=difference.y, b=negative_slope.y);
+    negative = add(a=negative_nonlinear.y, b=linear.y);
+    condition = gt(a=x, b=0);
+    selected = where(condition=condition.y, a=positive.y, b=negative.y, y=y);
+}
+
+module xielu_ffn<B, Q, D, FFN_DIM>(in x[B, Q, D], out y[B, Q, D]) {
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    activation = xielu(x=up.y);
+    down = fc<OUTPUT_DIM=D>(x=activation.y, y=y);
+}

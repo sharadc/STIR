@@ -1,0 +1,17 @@
+---
+title: Apertus text decoders
+description: Grouped-query attention and xIELU feed-forward layers in Apertus.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import example from '../../../../../src/llm/apertus/Apertus-v1.1-1.5B-Instruct.stir?raw';
+
+Pass token IDs in batch-major order and the current cache lengths to the
+entry listed for your checkpoint. Start with an empty cache for prefill.
+Carry the entry’s updated state snapshots into the next call and advance
+each cache length by the number of new tokens. Read the vocabulary logits
+for each input position.
+
+<Code code={example} lang="stir" title="Apertus-v1.1-1.5B-Instruct.stir" />
+
+The decoder applies learned query and key normalization, default rotary positions, and the xIELU feed-forward activation. It appends each layer’s rotated keys and projected values to the cache during prefill and continuation.
