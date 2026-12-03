@@ -1,0 +1,26 @@
+from torch.binary_ops import add, gt;
+from torch.creation_ops import arange;
+from torch.nn_ops import linear;
+from torch.selection_ops import where;
+from torch.shape_ops import unsqueeze;
+
+module causal_bias<B, Q>(in extent past[B], out y) {
+    const zero[];
+    const minimum[];
+    extent total = add(a=past, b=Q);
+    keys = arange(lengths=total.y);
+    queries = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=queries.y);
+    prefix = unsqueeze<AXIS=1>(x=past);
+    positions = add(a=prefix.y, b=row.y);
+    limits = unsqueeze<AXIS=2>(x=positions.y);
+    columns = unsqueeze<AXIS=1>(x=keys.y);
+    future = gt(a=columns.y, b=limits.y);
+    selected = where(condition=future.y, a=minimum, b=zero);
+    heads = unsqueeze<AXIS=1>(x=selected.y, y=y);
+}
+
+module fc<B, Q, INPUT_DIM, OUTPUT_DIM>(in x[B, Q, INPUT_DIM], out y[B, Q, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}

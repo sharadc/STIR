@@ -1,0 +1,23 @@
+---
+title: Youtu-LLM-2B
+description: Read the low-rank attention and persistent latent state in Youtu-LLM-2B.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/youtu/Youtu-LLM-2B.stir?raw';
+
+Youtu-LLM-2B has 32 dense blocks with multi-head latent attention. The
+query projection uses a low-rank intermediate. The key-value projection
+produces a normalized latent and a rotary key.
+
+<Code code={source} lang="stir" title="Youtu-LLM-2B.stir" />
+
+Every attention layer keeps its latent and rotated key as two persistent
+state tensors. The current token appends to both through `next()`.
+Attention expands the cached latent into per-head keys and values for
+prefill, one-token decode and cached chunks.
+
+The vocabulary head shares the token embedding parameter. The decoder
+returns one vocabulary logit row for each token in `token_ids[B * Q]`.
+
+Find the entry point in the [public model catalog](../../models/).

@@ -1,0 +1,43 @@
+from llm.llama.ops import embedding, fc, rms_norm, rope_tables, default_rope_frequencies;
+from llm.llama.llama_decoder import llama_ffn;
+from llm.youtu.support.ops import causal_bias;
+from ops import youtu_attention;
+from torch.binary_ops import add;
+
+bundle rope_tensors<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+
+module youtu_decoder<B, Q, D, FFN_DIM, LAYERS, VOCAB, H, LATENT, QRANK, NOPE, R, V,
+    MAX_T>(in extent past[B], in token_ids[B * Q], out logits) {
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    frequencies = default_rope_frequencies<D=R>();
+    tables = rope_tables<Q=Q, D=R>(past=past, inv_freq=frequencies.inv_freq);
+    bias = causal_bias<Q=Q>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = youtu_block<
+            H=H, LATENT=LATENT, QRANK=QRANK, NOPE=NOPE, V=V, FFN_DIM=FFN_DIM, MAX_T=MAX_T>(
+            past=past, rope=tables.rope, bias=bias.y,
+            x=((i == 0) ? embedded.y : layers[(i - 1)].block.y));
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module youtu_block<B, Q, D, H, LATENT, QRANK, NOPE, R, V, FFN_DIM, MAX_T>(
+    in extent past[B],
+    in x[(B * Q), D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out y[(B * Q), D]
+) {
+    attention_norm = rms_norm(x=x);
+    attention = youtu_attention<H=H, LATENT=LATENT, QRANK=QRANK, NOPE=NOPE, V=V, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = rms_norm(x=residual.y);
+    ffn = llama_ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    result = add(a=residual.y, b=ffn.y, y=y);
+}
