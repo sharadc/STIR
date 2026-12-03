@@ -1,13 +1,32 @@
 ---
-title: Swin Tiny image classifier
-description: Shifted-window image classification with Microsoft Swin Tiny.
+title: Swin image classifiers
+description: Shifted-window image classification with Microsoft Swin.
 ---
 
-The `swin_tiny` entry takes preprocessed pixels in `[B, 3, H, W]` order
-and returns 1,000 class logits. The source configuration uses 224 × 224
-inputs, four stages, 4 × 4 patches, and 7 × 7 attention windows.
+import { Code } from '@astrojs/starlight/components';
+import base from '../../../../../src/vision/swin/Swin-Base-Window12-384.stir?raw';
+
+The entry points take preprocessed pixels in `[B, 3, H, W]` order and return
+`logits` with one row per image. All variants use 4 × 4 patches and four
+stages. Each stage uses its configured number of attention heads.
+
+| Variant | Stage depths | Attention heads per stage | Window and image sizes |
+| --- | --- | --- | --- |
+| Tiny | 2, 2, 6, 2 | 3, 6, 12, 24 | 7 × 7 at 224 pixels |
+| Small | 2, 2, 18, 2 | 3, 6, 12, 24 | 7 × 7 at 224 pixels |
+| Base | 2, 2, 18, 2 | 4, 8, 16, 32 | 7 × 7 at 224 pixels or 12 × 12 at 384 pixels |
+| Large | 2, 2, 18, 2 | 6, 12, 24, 48 | 7 × 7 at 224 pixels or 12 × 12 at 384 pixels |
+
+The Base and Large models each provide 1,000-class and 21,841-class entries
+for both window sizes. The `-in22k` model IDs use the 21,841-class head.
 
 Alternating blocks shift the windows. They use learned relative position
 bias and mask attention across the edges introduced by a cyclic shift.
-Patch merging reduces spatial resolution between stages. The classifier
-normalizes and pools the final stage before projecting to the class logits.
+Patch merging reduces spatial resolution between stages and pads odd token
+grids before combining neighboring patches. The classifier normalizes and
+pools the final stage before projecting to the class logits.
+
+Set `H` and `W` to the preprocessed image dimensions. For parity with native
+inference, each axis of the last stage must contain at least one full window.
+
+<Code code={base} lang="stir" title="Swin-Base-Window12-384.stir" />

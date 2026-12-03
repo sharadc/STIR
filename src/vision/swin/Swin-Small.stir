@@ -1,0 +1,10 @@
+from swin import swin_classifier;
+
+module swin_small<B, H, W>(in pixels[B, 3, H, W], out logits[B, 1000]) {
+    model = swin_classifier<
+        PATCH=4, D=96, WINDOW=7, CLASSES=1000,
+        PLAN=[{ffn: 384, heads: 3, depth: 2},
+            {ffn: 768, heads: 6, depth: 2},
+            {ffn: 1536, heads: 12, depth: 18},
+            {ffn: 3072, heads: 24, depth: 2}]>(pixels=pixels, logits=logits);
+}
