@@ -1,0 +1,29 @@
+paramfn pool_extent(N, K, S, P, D, CEIL) = CEIL > 0 ?
+    minimum(floor_div(N + 2 * P - D * (K - 1) - 1 + S - 1, S) + 1,
+        floor_div(N + P + S - 1, S)) : floor_div(N + 2 * P - D * (K - 1) - 1, S) + 1;
+
+primitive module conv2d<static SH, static SW, static PH, static PW, static DH, static DW,
+    static GROUPS, B, CI, COG, H, W, KH, KW>(
+    in x[B, CI, H, W], in weight[GROUPS * COG, exact_div(CI, GROUPS), KH, KW],
+    out y[B, GROUPS * COG, floor_div(H + 2 * PH - DH * (KH - 1) - 1, SH) + 1,
+        floor_div(W + 2 * PW - DW * (KW - 1) - 1, SW) + 1]);
+
+primitive module conv2d<static SH, static SW, static PH, static PW, static DH, static DW,
+    static GROUPS, B, CI, COG, H, W, KH, KW>(
+    in x[B, CI, H, W], in weight[GROUPS * COG, exact_div(CI, GROUPS), KH, KW],
+    in bias[GROUPS * COG],
+    out y[B, GROUPS * COG, floor_div(H + 2 * PH - DH * (KH - 1) - 1, SH) + 1,
+        floor_div(W + 2 * PW - DW * (KW - 1) - 1, SW) + 1]);
+
+primitive module batch_norm<B, C, H, W>(in x[B, C, H, W], in weight[C], in bias[C],
+    in running_mean[C], in running_var[C], in epsilon[], out y[B, C, H, W]);
+
+primitive module batch_norm<B, C, H, W>(in x[B, C, H, W], in weight[C], in bias[C],
+    in running_mean[C], in running_var[C], in epsilon[], in momentum[], out y[B, C, H, W]);
+
+primitive module max_pool2d<static KH, static KW, static SH, static SW, static PH, static PW,
+    static DH, static DW, static CEIL, B, C, H, W>(in x[B, C, H, W],
+    out y[B, C, pool_extent(H, KH, SH, PH, DH, CEIL), pool_extent(W, KW, SW, PW, DW, CEIL)]);
+
+primitive module adaptive_avg_pool2d<static OH, static OW, B, C, H, W>(
+    in x[B, C, H, W], out y[B, C, OH, OW]);

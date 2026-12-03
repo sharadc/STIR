@@ -24,3 +24,4 @@ Use the language reference when writing a contract or composing a model.
 
 - Follow a loop carry through a runtime branch and a structural replacement. [Runtime regions](./examples/runtime-regions/)
 - Read a decoder entry point and trace its shapes and cache declarations. [Llama decoder family](./examples/llama/)
+- Follow an image through convolution, residual stages, and a classification head. [ResNet-18](./examples/resnet/)

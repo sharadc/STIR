@@ -1,0 +1,39 @@
+from torch.dimensions import bcast;
+primitive module conv2d<static SH, static SW, static PH, static PW, B, CI, CO, H, W, KH, KW>(
+    in x[B, CI, H, W], in weight[CO, CI, KH, KW], in bias[CO],
+    out y[B, CO, floor_div(H + 2 * PH - KH, SH) + 1,
+        floor_div(W + 2 * PW - KW, SW) + 1]);
+
+primitive module conv2d<static SH, static SW, static PH, static PW, B, CI, CO, H, W, KH, KW>(
+    in x[B, CI, H, W], in weight[CO, CI, KH, KW],
+    out y[B, CO, floor_div(H + 2 * PH - KH, SH) + 1,
+        floor_div(W + 2 * PW - KW, SW) + 1]);
+
+generic primitive module masked_scatter(in x&, in mask&, in source&, out y&x.dim);
+
+generic primitive module index2d<A0, A1>(
+    in x[A0, A1], in rows&, in columns&, out y&bcast(rows.dim, columns.dim));
+
+primitive module index2d<A0, A1, D, N>(
+    in x[A0, A1, D], in rows[N], in columns[N], out y[N, D]);
+
+primitive module conv3d<B, CI, T, H, W, CO, KT, KH, KW>(
+    in x[B, CI, T, H, W], in weight[CO, CI, KT, KH, KW], in bias[CO],
+    out y[B, CO, floor_div(T - KT, KT) + 1, floor_div(H - KH, KH) + 1,
+        floor_div(W - KW, KW) + 1]);
+
+primitive module masked_rows<B, Q, D, N>(in x[B, Q, D], in mask[B, Q], out y[N, D]);
+
+primitive module masked_update<B, Q, D, N>(
+    in x[B, Q, D], in mask[B, Q], in values[N, D], out y[B, Q, D]);
+
+primitive module interpolate2d<OH, OW, static MODE, B, C, H, W>(
+    in x[B, C, H, W], out y[B, C, OH, OW]);
+
+generic primitive module bucketize<static RIGHT, N>(
+    in x&, in boundaries[N], out y&x.dim);
+
+generic primitive module clamp_max(in x&, in maximum[], out y&x.dim);
+
+primitive module avg_pool2d<static KH, static KW, B, C, H, W>(in x[B, C, H, W],
+    out y[B, C, floor_div(H - KH, KH) + 1, floor_div(W - KW, KW) + 1]);

@@ -1,0 +1,78 @@
+from cnn_primitives import conv2d, batch_norm as torch_batch_norm;
+from torch.binary_ops import add;
+from torch.unary_ops import relu;
+
+bundle affine_parameters<C> {
+    weight[C];
+    bias[C];
+}
+
+bundle running_tensors<C> {
+    mean[C];
+    variance[C];
+}
+
+
+module inference_batch_norm<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const parameters: affine_parameters<C>;
+
+    const running: running_tensors<C>;
+
+    const epsilon[];
+    normalized = torch_batch_norm(
+        x=x, weight=parameters.weight, bias=parameters.bias, running_mean=running.mean,
+        running_var=running.variance, epsilon=epsilon, y=y);
+}
+
+module resnet_conv<B, C, H, W, OUTPUT, KERNEL, STRIDE, ACT>(in x[B, C, H, W], out y) {
+    const weight[OUTPUT, C, KERNEL, KERNEL];
+    convolution = conv2d<
+        SH=STRIDE, SW=STRIDE, PH=floor_div(KERNEL, 2), PW=floor_div(KERNEL, 2), DH=1, DW=1,
+        GROUPS=1>(
+        x=x, weight=weight);
+    normalization = inference_batch_norm(x=convolution.y);
+    IF (ACT > 0) {
+        activation = relu(x=normalization.y, y=y);
+    }
+    else {
+        y = normalization.y;
+    }
+}
+
+module resnet_block<B, C, H, W, OUTPUT, STRIDE, KIND, FIRST_DOWNSAMPLE>(
+    in x[B, C, H, W], out y) {
+    IF (KIND == 0) {
+        first = resnet_conv<OUTPUT=OUTPUT, KERNEL=3, STRIDE=STRIDE, ACT=1>(x=x);
+        second = resnet_conv<OUTPUT=OUTPUT, KERNEL=3, STRIDE=1, ACT=0>(x=first.y, y=main);
+    }
+    else {
+        first = resnet_conv<
+            OUTPUT=exact_div(OUTPUT, 4), KERNEL=1, STRIDE=(FIRST_DOWNSAMPLE > 0 ? STRIDE : 1),
+            ACT=1>(
+            x=x);
+        second = resnet_conv<
+            OUTPUT=exact_div(OUTPUT, 4), KERNEL=3, STRIDE=(FIRST_DOWNSAMPLE > 0 ? 1 : STRIDE),
+            ACT=1>(
+            x=first.y);
+        third = resnet_conv<OUTPUT=OUTPUT, KERNEL=1, STRIDE=1, ACT=0>(x=second.y, y=main);
+    }
+    IF (C == OUTPUT ? STRIDE != 1 : 1) {
+        shortcut = resnet_conv<OUTPUT=OUTPUT, KERNEL=1, STRIDE=STRIDE, ACT=0>(x=x, y=residual);
+    }
+    else {
+        residual = x;
+    }
+    combined = add(a=main, b=residual);
+    activation = relu(x=combined.y, y=y);
+}
+
+module resnet_stage<B, C, H, W, OUTPUT, DEPTH, STRIDE, KIND, FIRST_DOWNSAMPLE>(
+    in x[B, C, H, W], out y) {
+    FOR layers[j in 0:DEPTH] {
+        block = resnet_block<
+            OUTPUT=OUTPUT, STRIDE=(j == 0 ? STRIDE : 1), KIND=KIND,
+            FIRST_DOWNSAMPLE=FIRST_DOWNSAMPLE>(
+            x=j == 0 ? x : layers[j - 1].block.y);
+    }
+    y = layers[DEPTH - 1].block.y;
+}

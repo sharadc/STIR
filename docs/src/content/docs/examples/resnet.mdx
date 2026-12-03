@@ -1,0 +1,29 @@
+---
+title: ResNet-18 classifier
+description: Follow the ResNet-18 entry point from channel-first images to class logits.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import resnet from '../../../../../src/vision/ResNet-18.stir?raw';
+
+The `resnet_18` entry point accepts preprocessed channel-first images of shape
+`[B, 3, H, W]` and returns logits of shape `[B, 1000]`. Supply the batch size
+and image dimensions at elaboration. For a single 224-by-224 image, use
+`B=1, H=224, W=224` to produce `[1, 1000]` logits.
+
+<Code code={resnet} lang="stir" title="ResNet-18.stir" />
+
+## Follow the image through the model
+
+The stem applies convolution and max pooling. The stage plan requests two
+basic residual blocks per stage, with widths 64, 128, 256, and 512. Stages
+after the first downsample with a stride of two. Adaptive average pooling
+reduces the final spatial dimensions to one value per channel. The
+classification head projects that vector to the 1,000 class logits.
+
+A backend supplies convolution and classifier weights, the batch
+normalization parameters and running statistics, and the primitive
+implementations. Reduced CPU checks used synthetic weights and square and
+rectangular image inputs in BF16.
+
+[ResNet-18 source](https://github.com/sharadc/STIR/blob/main/src/vision/ResNet-18.stir)

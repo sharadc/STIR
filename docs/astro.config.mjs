@@ -39,6 +39,7 @@ export default defineConfig({
           items: [
             { slug: 'examples/runtime-regions' },
             { slug: 'examples/llama' },
+            { slug: 'examples/resnet' },
           ],
         },
       ],
