@@ -1,0 +1,15 @@
+---
+title: Tencent Hy-MT3 text decoders
+description: The dense and mixture-of-experts decoders in Tencent's Hy-MT3 translation family.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import example from '../../../../../src/llm/hunyuan/dense/Hy-MT2-1.8B.stir?raw';
+
+Hy-MT3 uses the same STIR decoder entries as Hy-MT2. Select the Hy-MT3 checkpoint for its trained weights.
+
+Pass token IDs in batch-major order and provide one cache length per batch element. Start with `past=[0]` for a single empty-cache prompt. Carry the updated key and value state into the next call, and add the prompt length to `past` before decoding. The entry returns vocabulary logits at each new position.
+
+<Code code={example} lang="stir" title="Hy-MT2-1.8B.stir" />
+
+The 1.8B and 7B checkpoints use dense feed-forward layers and learned query and key normalization after rotary positions. The 30B-A3B checkpoint has a dense first block. Each later block selects eight of 128 routed experts and also runs one shared expert. The configured context capacity is 262,144 tokens for each model. Tokenization and translation prompts are supplied by the caller. [Tencent Hy-MT3 release](https://huggingface.co/tencent/Hy-MT3-30B-A3B)
