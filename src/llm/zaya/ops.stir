@@ -1,0 +1,260 @@
+from llm.llama.ops import fc, rms_norm, qk_scores;
+from llm.qwen3_5.ops import fc as batched_fc, partial_rope;
+from llm.lfm2.moe.ops import packed_experts;
+from torch.nn_ops import linear, conv1d, softmax;
+from torch.binary_ops import add, mul, eq;
+from torch.unary_ops import clamp_min, gelu, reciprocal;
+from torch.reduction_ops import mean, norm;
+from torch.creation_ops import full_like;
+from torch.selection_ops import topk, gather, where;
+from torch.shape_ops import flatten, unflatten, swap_axis, split, unsqueeze, slice, select;
+from torch.shape_ops import cat, pad, repeat_interleave;
+from torch.linalg_ops import matmul;
+
+bundle affine_parameters<OUTPUT_DIM, D> {
+    weight[OUTPUT_DIM, D];
+    bias[OUTPUT_DIM];
+}
+
+bundle affine_parameters_2<C, HEAD_DIM, KERNEL> {
+    weight[C, HEAD_DIM, KERNEL];
+    bias[C];
+}
+
+bundle rope_tensors<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+bundle routing_tensors<T, TOP_K> {
+    weights[T, TOP_K];
+    indices[T, TOP_K];
+}
+
+
+module input_affine<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const bias[D];
+    const scale[D];
+    shifted = add(a=x, b=bias);
+    weighted = mul(a=shifted.y, b=scale, y=y);
+}
+
+module residual_scale<B, Q, D>(in x[B, Q, D], in residual[B, Q, D], out y[B, Q, D]) {
+    const hidden_bias[D];
+    const hidden_scale[D];
+    const residual_bias[D];
+    const residual_scale[D];
+    shifted_hidden = add(a=x, b=hidden_bias);
+    scaled_hidden = mul(a=shifted_hidden.y, b=hidden_scale);
+    shifted_residual = add(a=residual, b=residual_bias);
+    scaled_residual = mul(a=shifted_residual.y, b=residual_scale);
+    result = add(a=scaled_hidden.y, b=scaled_residual.y, y=y);
+}
+
+module biased_fc<N, D, OUTPUT_DIM>(in x[N, D], out y[N, OUTPUT_DIM]) {
+    const parameters: affine_parameters<OUTPUT_DIM, D>;
+
+    projection = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module biased_fc<B, Q, D, OUTPUT_DIM>(in x[B, Q, D], out y[B, Q, OUTPUT_DIM]) {
+    const parameters: affine_parameters<OUTPUT_DIM, D>;
+
+    projection = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module cca_convolution<B, C, T, KERNEL, GROUPS>(in x[B, C, T],
+    out y[B, C, T - KERNEL + 1]) {
+    const parameters: affine_parameters_2<C, exact_div(C, GROUPS), KERNEL>;
+
+    filtered = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=GROUPS>(
+        x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module cca_projection<B, Q, D, H, KV, HD, TIME0, TIME1, CACHED>(in x[B, Q, D],
+    out query[B, Q, H, HD], out key[B, Q, KV, HD], out value[B, Q, KV, HD]) {
+    const half[];
+    state conv_cache[B, (H + KV) * HD, TIME0 + TIME1 - 2];
+    state delayed_cache[B, exact_div(KV * HD, 2)];
+    q_projection = batched_fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = batched_fc<OUTPUT_DIM=KV * HD>(x=x);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    keys = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    head_keys = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    repeated_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=head_keys.y);
+    key_residual = swap_axis<AXIS0=1, AXIS1=2>(x=repeated_keys.y);
+    combined_residual = add(a=queries.y, b=key_residual.y);
+    query_residual = mul(a=combined_residual.y, b=half);
+    groups = unflatten<AXIS=2, FACTOR=KV>(x=query_residual.y);
+    compressed_residual = mean<AXIS=3, KEEPDIM=0>(x=groups.y);
+    joined = cat<AXIS=2>(a=q_projection.y, b=k_projection.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=joined.y);
+    IF (CACHED > 0) {
+        history = cat<AXIS=2>(a=conv_cache, b=channels.y);
+    }
+    else {
+        const zero[];
+        history = pad<AXIS=2, LEFT=TIME0 + TIME1 - 2, RIGHT=0>(x=channels.y, value=zero);
+    }
+    remembered = slice<AXIS=2, START=Q, STOP=Q + TIME0 + TIME1 - 2, STEP=1>(
+        x=history.y, y=next(conv_cache));
+    depthwise = cca_convolution<KERNEL=TIME0, GROUPS=(H + KV) * HD>(x=history.y);
+    grouped = cca_convolution<KERNEL=TIME1, GROUPS=H + KV>(x=depthwise.y);
+    filtered = swap_axis<AXIS0=1, AXIS1=2>(x=grouped.y);
+    parts = split<AXIS=2, FIRST=H * HD>(x=filtered.y);
+    conv_queries = unflatten<AXIS=2, FACTOR=H>(x=parts.first);
+    conv_keys = unflatten<AXIS=2, FACTOR=KV>(x=parts.second);
+    q_result = add(a=conv_queries.y, b=query_residual.y, y=query);
+    k_result = add(a=conv_keys.y, b=compressed_residual.y, y=key);
+    current_projection = batched_fc<OUTPUT_DIM=exact_div(KV * HD, 2)>(x=x);
+    delayed_projection = batched_fc<OUTPUT_DIM=exact_div(KV * HD, 2)>(x=x);
+    IF (CACHED > 0) {
+        previous_value = unsqueeze<AXIS=1>(x=delayed_cache, y=prefix);
+    }
+    else {
+        first = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=x);
+        blank = full_like(x=first.y, value=zero);
+        initial = linear(x=blank.y, weight=delayed_projection.weight, y=prefix);
+    }
+    previous_values = slice<AXIS=1, START=0, STOP=Q - 1, STEP=1>(x=delayed_projection.y);
+    shifted = cat<AXIS=1>(a=prefix, b=previous_values.y);
+    remembered_value = select<AXIS=1, INDEX=Q - 1>(x=delayed_projection.y, y=next(delayed_cache));
+    combined_value = cat<AXIS=2>(a=current_projection.y, b=shifted.y);
+    values = unflatten<AXIS=2, FACTOR=KV>(x=combined_value.y, y=value);
+}
+
+module head_l2<B, Q, H, D>(in x[B, Q, H, D], out y[B, Q, H, D]) {
+    const epsilon[];
+    const scale[];
+    magnitude = norm<AXIS=3, KEEPDIM=1>(x=x);
+    safe = clamp_min(x=magnitude.y, minimum=epsilon);
+    inverse = reciprocal(x=safe.y);
+    ratio = mul(a=inverse.y, b=scale);
+    normalized = mul(a=x, b=ratio.y, y=y);
+}
+
+module qk_norm<B, Q, H, KV, D>(in query[B, Q, H, D], in key[B, Q, KV, D],
+    out q[B, Q, H, D], out k[B, Q, KV, D]) {
+    const temperature[KV];
+    query_norm = head_l2(x=query, y=q);
+    key_norm = head_l2(x=key);
+    row = unsqueeze<AXIS=0>(x=temperature);
+    batch = unsqueeze<AXIS=0>(x=row.y);
+    column = unsqueeze<AXIS=3>(x=batch.y);
+    scaled_key = mul(a=key_norm.y, b=column.y, y=k);
+}
+
+module zaya_attention<B, Q, D, H, KV, HD, R, TIME0, TIME1, MAX_T, CACHED>(
+    in extent past[B],
+    in x[(B * Q), D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out y[(B * Q), D]
+) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, KV, jagged(past), MAX_T, HD>;
+
+    rows = unflatten<AXIS=0, FACTOR=B>(x=x);
+    qkv = cca_projection<H=H, KV=KV, HD=HD, TIME0=TIME0, TIME1=TIME1, CACHED=CACHED>(x=rows.y);
+    normalized = qk_norm(query=qkv.query, key=qkv.key);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.q);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.k);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=qkv.value);
+    q_rotary = partial_rope(x=queries.y, rope=rope);
+    k_rotary = partial_rope(x=keys.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=values.y, y=next(cache.values));
+    expanded_k = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.keys));
+    expanded_v = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.values));
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=expanded_k.y);
+    masked = add(a=scores.scores, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=expanded_v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    flat = flatten<AXIS=0>(x=merged.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=flat.y, y=y);
+}
+
+module router_mlp<B, Q, R, EXPERTS>(in x[B, Q, R], out logits[B, Q, EXPERTS + 1]) {
+    flat = flatten<AXIS=0>(x=x);
+    normalized = rms_norm(x=flat.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=normalized.y);
+    fc1 = biased_fc<OUTPUT_DIM=R>(x=tokens.y);
+    activated1 = gelu<APPROXIMATE=0>(x=fc1.y);
+    fc2 = biased_fc<OUTPUT_DIM=R>(x=activated1.y);
+    activated2 = gelu<APPROXIMATE=0>(x=fc2.y);
+    out_projection = batched_fc<OUTPUT_DIM=EXPERTS + 1>(x=activated2.y, y=logits);
+}
+
+module router_head<B, Q, R, EXPERTS, TOP_K>(
+    in x[B, Q, R],
+    out logits[(B * Q), (EXPERTS + 1)],
+    out routing: routing_tensors<(B * Q), TOP_K>
+) {
+    const balancing_bias[EXPERTS + 1];
+    const zero_weight[];
+    const zero_index[];
+    mlp = router_mlp<EXPERTS=EXPERTS>(x=x);
+    flat_logits = flatten<AXIS=0>(x=mlp.logits, y=logits);
+    probabilities = softmax<AXIS=2>(x=mlp.logits);
+    choices = add(a=probabilities.y, b=balancing_bias);
+    chosen = topk<AXIS=2, K=TOP_K, SORTED=1>(x=choices.y);
+    selected = gather<AXIS=2>(x=probabilities.y, indices=chosen.indices);
+    skip = eq(a=chosen.indices, b=EXPERTS);
+    masked_weights = where(condition=skip.y, a=zero_weight, b=selected.y);
+    masked_indices = where(condition=skip.y, a=zero_index, b=chosen.indices);
+    flat_weights = flatten<AXIS=0>(x=masked_weights.y, y=routing.weights);
+    flat_indices = flatten<AXIS=0>(x=masked_indices.y, y=routing.indices);
+}
+
+module first_router<B, Q, D, ROUTER, EXPERTS, TOP_K>(
+    in x[B, Q, D],
+    out logits[(B * Q), (EXPERTS + 1)],
+    out routing: routing_tensors<(B * Q), TOP_K>,
+    out router_hidden[B, Q, ROUTER]
+) {
+    projection = biased_fc<OUTPUT_DIM=ROUTER>(x=x, y=router_hidden);
+    head = router_head<EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=router_hidden, logits=logits, routing=routing);
+}
+
+module zaya_router<B, Q, D, ROUTER, EXPERTS, TOP_K>(
+    in x[B, Q, D],
+    in previous[B, Q, ROUTER],
+    out logits[(B * Q), (EXPERTS + 1)],
+    out routing: routing_tensors<(B * Q), TOP_K>,
+    out router_hidden[B, Q, ROUTER]
+) {
+    const previous_scale[ROUTER];
+    projection = biased_fc<OUTPUT_DIM=ROUTER>(x=x);
+    scaled_previous = mul(a=previous, b=previous_scale);
+    combined = add(a=projection.y, b=scaled_previous.y, y=router_hidden);
+    head = router_head<EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=router_hidden, logits=logits, routing=routing);
+}
+
+module first_moe<B, Q, D, ROUTER, FFN, EXPERTS, TOP_K>(in x[B, Q, D], out y[B, Q, D],
+    out router_hidden[B, Q, ROUTER]) {
+    router = first_router<ROUTER=ROUTER, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=x, router_hidden=router_hidden);
+    flat = flatten<AXIS=0>(x=x);
+    experts = packed_experts<FFN_DIM=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=flat.y, routing=router.routing);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=experts.y, y=y);
+}
+
+module recurrent_moe<B, Q, D, ROUTER, FFN, EXPERTS, TOP_K>(in x[B, Q, D],
+    in previous[B, Q, ROUTER], out y[B, Q, D], out router_hidden[B, Q, ROUTER]) {
+    router = zaya_router<ROUTER=ROUTER, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=x, previous=previous, router_hidden=router_hidden);
+    flat = flatten<AXIS=0>(x=x);
+    experts = packed_experts<FFN_DIM=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=flat.y, routing=router.routing);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=experts.y, y=y);
+}

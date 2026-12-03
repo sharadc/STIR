@@ -1,0 +1,103 @@
+from llm.llama.ops import embedding, fc, rms_norm, default_rope_frequencies, rope_tables;
+from llm.youtu.support.ops import causal_bias;
+from ops import input_affine, residual_scale, zaya_attention, first_moe, recurrent_moe;
+from torch.shape_ops import unflatten, flatten;
+from torch.nn_ops import rms_norm as torch_rms_norm;
+
+bundle rope_tensors<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+
+module zaya_decoder<B, Q, D, VOCAB, H, KV, HD, R, ROUTER, FFN, EXPERTS, TOP_K, TIME0, TIME1, MAX_T,
+    CACHED, static PLAN>(in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    input_transform = input_affine(x=tokens.y);
+    frequencies = default_rope_frequencies<D=R>();
+    tables = rope_tables<Q=Q, D=R>(past=past, inv_freq=frequencies.inv_freq);
+    bias = causal_bias<Q=Q>(past=past);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        IF (CFG.first) {
+            block = first_block<
+                H=H, KV=KV, HD=HD, ROUTER=ROUTER, FFN=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K,
+                TIME0=TIME0, TIME1=TIME1, MAX_T=MAX_T, CACHED=CACHED>(
+                past=past, x=input_transform.y, rope=tables.rope, bias=bias.y);
+        }
+        else {
+            block = zaya_block<
+                H=H, KV=KV, HD=HD, ROUTER=ROUTER, FFN=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K,
+                TIME0=TIME0, TIME1=TIME1, MAX_T=MAX_T, CACHED=CACHED>(
+                past=past, x=layers[(i - 1)].block.y, previous=layers[(i - 1)].block.router_hidden,
+                rope=tables.rope, bias=bias.y);
+        }
+    }
+    final_input = flatten<AXIS=0>(x=layers[LAYERS - 1].block.y);
+    final_norm = rms_norm(x=final_input.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module first_block<B, Q, D, H, KV, HD, R, ROUTER, FFN, EXPERTS, TOP_K, TIME0,
+    TIME1, MAX_T, CACHED>(
+    in extent past[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out y[B, Q, D],
+    out router_hidden[B, Q, ROUTER]
+) {
+    branch = attention_branch<
+        H=H, KV=KV, HD=HD, TIME0=TIME0, TIME1=TIME1, MAX_T=MAX_T, CACHED=CACHED>(
+        past=past, x=x, rope=rope, bias=bias);
+    ffn_tokens = unflatten<AXIS=0, FACTOR=B>(x=branch.normalized);
+    ffn = first_moe<ROUTER=ROUTER, FFN=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=ffn_tokens.y, router_hidden=router_hidden);
+    post_mlp = residual_scale(x=ffn.y, residual=branch.after_attention, y=y);
+}
+
+module zaya_block<B, Q, D, H, KV, HD, R, ROUTER, FFN, EXPERTS, TOP_K, TIME0,
+    TIME1, MAX_T, CACHED>(
+    in extent past[B],
+    in x[B, Q, D],
+    in previous[B, Q, ROUTER],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out y[B, Q, D],
+    out router_hidden[B, Q, ROUTER]
+) {
+    branch = attention_branch<
+        H=H, KV=KV, HD=HD, TIME0=TIME0, TIME1=TIME1, MAX_T=MAX_T, CACHED=CACHED>(
+        past=past, x=x, rope=rope, bias=bias);
+    ffn_tokens = unflatten<AXIS=0, FACTOR=B>(x=branch.normalized);
+    ffn = recurrent_moe<ROUTER=ROUTER, FFN=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=ffn_tokens.y, previous=previous, router_hidden=router_hidden);
+    post_mlp = residual_scale(x=ffn.y, residual=branch.after_attention, y=y);
+}
+
+module attention_rms_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = torch_rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module attention_branch<B, Q, D, H, KV, HD, R, TIME0, TIME1, MAX_T, CACHED>(
+    in extent past[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out after_attention[B, Q, D],
+    out normalized[(B * Q), D]
+) {
+    attention_norm = attention_rms_norm(x=x);
+    attention_input = flatten<AXIS=0>(x=attention_norm.y);
+    attention = zaya_attention<
+        H=H, KV=KV, HD=HD, TIME0=TIME0, TIME1=TIME1, MAX_T=MAX_T, CACHED=CACHED>(
+        past=past, x=attention_input.y, rope=rope, bias=bias);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=attention.y);
+    post_attention = residual_scale(x=tokens.y, residual=x, y=after_attention);
+    ffn_input = flatten<AXIS=0>(x=after_attention);
+    ffn_norm = rms_norm(x=ffn_input.y, y=normalized);
+}
