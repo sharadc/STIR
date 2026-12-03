@@ -1,0 +1,27 @@
+---
+title: Qwen2 and Qwen2.5 text decoders
+description: Run Qwen2 text prefill and cached generation with STIR.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import example from '../../../../../src/llm/qwen2/Qwen2-0.5B.stir?raw';
+
+Pass token IDs in batch-major order as `token_ids[B * Q]` and the current
+length of each cache row as `past[B]`. The entry returns logits of shape
+`[B * Q, VOCAB]` and writes the next key and value snapshots for every layer.
+Set `past` to zero for prefill. Carry each next snapshot into the next call
+and set `past` to the number of cached tokens.
+
+<Code code={example} lang="stir" title="Qwen2-0.5B.stir" />
+
+## Attention and cache layout
+
+Each layer applies learned biases to the query, key, and value projections.
+Default rotary positions apply to the query and key after projection.
+The cache stores keys and values at the configured number of KV heads.
+The attention step repeats these heads to serve the query groups. It uses
+causal attention across the visible prefix.
+
+Use the entry listed for your exact checkpoint. Some releases share dimensions
+and a source entry. Each different mirrored config has its own review.
+The models use native BF16 learned resources and BF16 cache for verification.
