@@ -1,0 +1,20 @@
+from llm.granite.hy3_decoder import hy3_attention;
+from llm.granite.ops import norm;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+module hy3_block<B, Q, D, FFN_DIM, H, KV, HD, MAX_T>(in extent past[B], in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    attention_norm = norm(x=x);
+    attention = hy3_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = norm(x=attention_residual.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}

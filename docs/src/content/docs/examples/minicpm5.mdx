@@ -1,0 +1,25 @@
+---
+title: MiniCPM5 dense decoders
+description: Read the native Llama attention geometry used in MiniCPM5.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/minicpm/MiniCPM5-1B.stir?raw';
+
+The MiniCPM5 text forward uses full grouped-query attention and sequential
+pre-normalized SwiGLU blocks. Each wrapper sets the residual width,
+attention geometry and vocabulary independently.
+
+<Code code={source} lang="stir" title="MiniCPM5-1B.stir" />
+
+| Model | Residual width | Attention width | Query heads | KV heads | Blocks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MiniCPM5-1B | 1,536 | 2,048 | 16 | 2 | 24 |
+| MiniCPM5-2B | 2,048 | 2,048 | 16 | 2 | 42 |
+
+Both models use 128 features per attention head. The 1B wrapper therefore
+expands its attention projections beyond its residual width. Each layer
+appends keys and values through `next()` for prompt prefill, decode and
+cached chunks.
+
+Find each model entry and source in the [public model catalog](../../models/).
