@@ -1,0 +1,32 @@
+from efficientnet import efficientnet_classifier;
+
+module efficientnet_b2<B, H, W>(in pixels[B, 3, H, W], out logits[B, 1000], out features) {
+    model = efficientnet_classifier<
+        STEM=32, HIDDEN=1408, CLASSES=1000, MAX_POOL=0,
+        PLAN=[
+            {width: 16, expand: 1, squeeze: 8, kernel: 3, stride: 1, adjust: 1, skip: 0},
+            {width: 16, expand: 1, squeeze: 4, kernel: 3, stride: 1, adjust: 1, skip: 1},
+            {width: 24, expand: 6, squeeze: 4, kernel: 3, stride: 2, adjust: 1, skip: 0},
+            {width: 24, expand: 6, squeeze: 6, kernel: 3, stride: 1, adjust: 1, skip: 1},
+            {width: 24, expand: 6, squeeze: 6, kernel: 3, stride: 1, adjust: 1, skip: 1},
+            {width: 48, expand: 6, squeeze: 6, kernel: 5, stride: 2, adjust: 0, skip: 0},
+            {width: 48, expand: 6, squeeze: 12, kernel: 5, stride: 1, adjust: 1, skip: 1},
+            {width: 48, expand: 6, squeeze: 12, kernel: 5, stride: 1, adjust: 1, skip: 1},
+            {width: 88, expand: 6, squeeze: 12, kernel: 3, stride: 2, adjust: 0, skip: 0},
+            {width: 88, expand: 6, squeeze: 22, kernel: 3, stride: 1, adjust: 1, skip: 1},
+            {width: 88, expand: 6, squeeze: 22, kernel: 3, stride: 1, adjust: 1, skip: 1},
+            {width: 88, expand: 6, squeeze: 22, kernel: 3, stride: 1, adjust: 1, skip: 1},
+            {width: 120, expand: 6, squeeze: 22, kernel: 5, stride: 1, adjust: 1, skip: 0},
+            {width: 120, expand: 6, squeeze: 30, kernel: 5, stride: 1, adjust: 1, skip: 1},
+            {width: 120, expand: 6, squeeze: 30, kernel: 5, stride: 1, adjust: 1, skip: 1},
+            {width: 120, expand: 6, squeeze: 30, kernel: 5, stride: 1, adjust: 1, skip: 1},
+            {width: 208, expand: 6, squeeze: 30, kernel: 5, stride: 2, adjust: 0, skip: 0},
+            {width: 208, expand: 6, squeeze: 52, kernel: 5, stride: 1, adjust: 1, skip: 1},
+            {width: 208, expand: 6, squeeze: 52, kernel: 5, stride: 1, adjust: 1, skip: 1},
+            {width: 208, expand: 6, squeeze: 52, kernel: 5, stride: 1, adjust: 1, skip: 1},
+            {width: 208, expand: 6, squeeze: 52, kernel: 5, stride: 1, adjust: 1, skip: 1},
+            {width: 352, expand: 6, squeeze: 52, kernel: 3, stride: 1, adjust: 1, skip: 0},
+            {width: 352, expand: 6, squeeze: 88, kernel: 3, stride: 1, adjust: 1, skip: 1}
+        ]>(
+        pixels=pixels, logits=logits, features=features);
+}

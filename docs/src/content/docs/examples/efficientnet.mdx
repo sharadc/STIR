@@ -1,13 +1,22 @@
 ---
 title: EfficientNet image classifiers
-description: EfficientNet B0 and B3 inference in STIR.
+description: EfficientNet B0 through B7 inference in STIR.
 ---
 
-Both entry points take preprocessed pixels in `[B, 3, H, W]` order and
+The entry points take preprocessed pixels in `[B, 3, H, W]` order and
 return 1,000 class logits per image. They also expose the final block
-features before the top convolution. EfficientNet B0 returns features
-of shape `[B, 320, 7, 7]` at 224 × 224 and B3 returns
-`[B, 384, 10, 10]` at 300 × 300.
+features before the top convolution.
+
+| Model | Described input | Final features |
+| --- | --- | --- |
+| B0 | 224 × 224 | `[B, 320, 7, 7]` |
+| B1 | 240 × 240 | `[B, 320, 8, 8]` |
+| B2 | 260 × 260 | `[B, 352, 9, 9]` |
+| B3 | 300 × 300 | `[B, 384, 10, 10]` |
+| B4 | 380 × 380 | `[B, 448, 12, 12]` |
+| B5 | 456 × 456 | `[B, 512, 15, 15]` |
+| B6 | 528 × 528 | `[B, 576, 17, 17]` |
+| B7 | 600 × 600 | `[B, 640, 19, 19]` |
 
 The models share mobile inverted bottleneck blocks with explicit
 padding, depthwise convolution, and squeeze and excitation. Their
