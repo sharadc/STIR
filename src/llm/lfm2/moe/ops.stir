@@ -1,0 +1,63 @@
+from torch.nn_ops import linear;
+from torch.binary_ops import add, mul, div;
+from torch.unary_ops import silu, sigmoid;
+from torch.reduction_ops import sum;
+from torch.selection_ops import topk, gather, index_select;
+from torch.shape_ops import flatten, unflatten, repeat_interleave, unsqueeze, chunk, squeeze;
+from torch.linalg_ops import bmm;
+
+bundle routing_tensors<T, TOP_K> {
+    weights[T, TOP_K];
+    indices[T, TOP_K];
+}
+
+bundle routing_tensors_2<N, TOP_K> {
+    indices[N, TOP_K];
+    weights[N, TOP_K];
+}
+
+module sigmoid_router<B, Q, D, EXPERTS, TOP_K>(
+    in x[B, Q, D],
+    in bias[EXPERTS],
+    out logits[(B * Q), EXPERTS],
+    out routing: routing_tensors<(B * Q), TOP_K>
+) {
+    const epsilon[];
+    const scale[];
+    const weight[EXPERTS, D];
+    flat = flatten<AXIS=0>(x=x);
+    projection = linear(x=flat.y, weight=weight, y=logits);
+    scores = sigmoid(x=logits);
+    corrected = add(a=scores.y, b=bias);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(x=corrected.y, indices=routing.indices);
+    original = gather<AXIS=1>(x=scores.y, indices=routing.indices);
+    denominator = sum<AXIS=1, KEEPDIM=1>(x=original.y);
+    safe = add(a=denominator.y, b=epsilon);
+    normalized = div(a=original.y, b=safe.y);
+    scaled = mul(a=normalized.y, b=scale, y=routing.weights);
+}
+
+module expert_fc<N, D, EXPERTS, OUTPUT_DIM>(in x[N, D], in indices[N], out y[N, OUTPUT_DIM])
+{
+    const weight[EXPERTS, OUTPUT_DIM, D];
+    selected = index_select<AXIS=0>(x=weight, indices=indices);
+    columns = unsqueeze<AXIS=2>(x=x);
+    projection = bmm(a=selected.y, b=columns.y);
+    merged = squeeze<AXIS=2>(x=projection.y, y=y);
+}
+
+module packed_experts<N, D, FFN_DIM, EXPERTS, TOP_K>(in x[N, D], in routing: routing_tensors_2<N,
+    TOP_K>, out y[N, D]) {
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    ids = flatten<AXIS=0>(x=routing.indices);
+    gate_up = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * FFN_DIM>(x=repeated.y, indices=ids.y);
+    parts = chunk<AXIS=1>(x=gate_up.y);
+    activated = silu(x=parts.left);
+    product = mul(a=activated.y, b=parts.right);
+    down = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=product.y, indices=ids.y);
+    flat_weights = flatten<AXIS=0>(x=routing.weights);
+    column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down.y, b=column.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=choices.y, y=y);
+}

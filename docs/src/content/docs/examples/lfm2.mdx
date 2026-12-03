@@ -1,6 +1,6 @@
 ---
-title: LFM2.5 decoder
-description: Explore the layer schedule and cache interface in Liquid AI's LFM2.5-1.2B-Instruct.
+title: LFM2.5 decoders
+description: Explore the layer schedule and cache interface in Liquid AI's LFM2.5 models.
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -26,5 +26,20 @@ in `token_ids[B * Q]`.
 
 A cached single-token step uses incremental convolution. Prompt prefill
 and cached chunks use sequence convolution.
+
+## Routed feed-forward layers
+
+The mixture-of-experts entries use the same convolution and attention cache
+interface. The first two feed-forward blocks are dense. Each later block
+selects four experts per token.
+
+| Model | Layers | Experts per routed block | Experts selected per token |
+| --- | ---: | ---: | ---: |
+| LFM2.5-8B-A1B | 24 | 32 | 4 |
+| LFM2.5-24B-A2B | 40 | 64 | 4 |
+
+An expert-balancing bias changes which experts are selected. The model
+normalizes their original sigmoid scores and uses the result to combine the
+expert outputs. The BF16 checks include both prefill and cached calls.
 
 Find the model entry and source in the [public model catalog](../../models/).

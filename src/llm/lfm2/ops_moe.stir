@@ -1,0 +1,11 @@
+from llm.lfm2.moe.ops import sigmoid_router, packed_experts;
+from torch.shape_ops import flatten, unflatten;
+
+module sparse_moe<B, Q, D, MOE_DIM, EXPERTS, TOP_K>(in x[B, Q, D], out y[B, Q, D]) {
+    const expert_bias[EXPERTS];
+    router = sigmoid_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=x, bias=expert_bias);
+    rows = flatten<AXIS=0>(x=x);
+    experts = packed_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=experts.y, y=y);
+}

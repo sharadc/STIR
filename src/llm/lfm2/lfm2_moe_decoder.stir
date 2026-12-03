@@ -1,0 +1,28 @@
+from lfm2_decoder import lfm2_block;
+from ops import fc, norm;
+from ops_moe import sparse_moe;
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from torch.shape_ops import unflatten, flatten;
+
+module lfm2_moe_decoder<B, Q, D, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, QUERY_HEADS, KV_HEADS, HEAD_DIM,
+    VOCAB, KERNEL, MAX_T, DECODE, CACHED, static PLAN>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=HEAD_DIM>();
+    tables = rope_tables<Q=Q, D=HEAD_DIM>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = lfm2_block<
+            FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+            KERNEL=KERNEL, MAX_T=MAX_T, DECODE=DECODE, CACHED=CACHED, ATTENTION=CFG.attention>(
+            past=past, rope=tables.rope, x=((i == 0) ? rows.y : layers[(i - 1)].block.y));
+        IF (CFG.sparse_ffn) {
+            replace block.ffn with sparse_moe<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+        }
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
