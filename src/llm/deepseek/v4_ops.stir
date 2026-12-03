@@ -917,9 +917,10 @@ module csa_compressor<B, D, QUERY_RANK, HEAD_DIM, ROPE_DIM, RATE, INDEX_HEADS, I
     extent total = add(a=past, b=size);
     extent entries = floor_divide(a=total.y, b=RATE);
     valid = ge(a=indexer.indices, b=0);
-    entries_column = unsqueeze<AXIS=1>(x=entries.y);
-    entries_rank = unsqueeze<AXIS=2>(x=entries_column.y);
-    safe = where(condition=valid.y, a=indexer.indices, b=entries_rank.y);
+    // The uniform prefix and query width give every row the same fallback slot.
+    extent shared_total = add(a=prefix, b=size);
+    extent shared_entries = floor_divide(a=shared_total.y, b=RATE);
+    safe = where(condition=valid.y, a=indexer.indices, b=shared_entries.y);
     slot_ids = arange(lengths=entries.y);
     padded_slots = pad<AXIS=1, LEFT=0, RIGHT=1>(x=slot_ids.y, value=zero);
     one_query = unsqueeze<AXIS=1>(x=padded_slots.y);

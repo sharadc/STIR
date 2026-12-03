@@ -1,37 +1,48 @@
 ---
 title: DeepSeek V4 text decoder
-description: Run DeepSeek V4 Flash with sliding attention, compressed history, and explicit cache state.
+description: Run DeepSeek V4 Flash and Pro with compressed attention and explicit cache state.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import flash from '../../../../../src/llm/deepseek/DeepSeek-V4-Flash.stir?raw';
+import pro from '../../../../../src/llm/deepseek/DeepSeek-V4-Pro.stir?raw';
 
-DeepSeek V4 Flash has 43 blocks and uses four residual streams with
-manifold-constrained hyper-connections. Each attention block shares its key
-and value projection. The layer plan selects sliding-window attention,
-compressed sparse attention with an indexer, or heavily compressed attention.
-The first three blocks route by token ID. Later blocks use a learned router.
-[DeepSeek V4 Flash model card](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash)
+DeepSeek V4 uses four residual streams with manifold-constrained
+hyper-connections. Each attention block shares its key and value projection.
+The layer plan selects sliding-window attention, compressed sparse attention
+with an indexer, or heavily compressed attention. The first three blocks route
+by token ID. Later blocks use a learned router. Each token selects six routed
+experts.
 
-Flash 0731 uses the same STIR entry and passed an independent BF16 review.
-[DeepSeek V4 Flash 0731 model card](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731)
+| Model | Blocks | Routed experts per block | Entry |
+| --- | ---: | ---: | --- |
+| [V4 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) and [Flash 0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | 43 | 256 | `deepseek_v4_flash` |
+| [V4 Pro](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro) | 61 | 384 | `deepseek_v4_pro` |
 
 ## Pass the prefix and cache
 
 Set `DECODE=0` for prefill or a cached chunk. For one-token continuation,
-set `Q=1` and `DECODE=1`. Flatten token IDs in batch-major order and pass
-the prefix length of every row in `past[B]`. The entry returns one
-129,280-element logit row per input token.
+set `DECODE=1` and pass one token per row. Flatten token IDs in batch-major
+order. The entry returns one 129,280-element logit row per input token.
+
+Flash takes the query width as specialization parameter `Q` and one prefix
+length per row in `past[B]`. Pro takes `queries[]` and `past[]` as scalar
+runtime extents shared by the batch. Pass a zero prefix and empty state for
+prefill. Advance the prefix by the consumed query width at each handoff.
 
 Each attention block keeps up to 127 prior local tokens. A compressor keeps
 projected keys and gates for unfinished windows and a history of completed
 windows. Compressed sparse layers also keep overlap and indexer state.
 After a three-token prefill, the next token completes the first four-token
-sparse window. Carry all the returned snapshots into that call and advance
-`past` by the consumed token count.
+sparse window. In Pro's heavily compressed layers, the first window completes
+after 128 tokens. Carry all returned snapshots into the next call.
 
-The BF16 review compares the text decoder with synthetic weights. It checks
-logits and cache snapshots across prefill, one-token decode, and cached
-chunks. Speculative prediction and checkpoint loading use separate paths.
+## Verified inference scope
+
+Each checkpoint has an independent BF16 review against the native text decoder
+with synthetic weights. The checks cover logits and cache snapshots through
+prefill, one-token decode, and cached chunks. Speculative prediction and
+checkpoint loading use separate paths.
 
 <Code code={flash} lang="stir" title="DeepSeek-V4-Flash.stir" />
+<Code code={pro} lang="stir" title="DeepSeek-V4-Pro.stir" />
