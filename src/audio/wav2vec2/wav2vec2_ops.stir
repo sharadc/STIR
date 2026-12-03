@@ -1,0 +1,72 @@
+from torch.audio_primitives import group_norm, weight_norm;
+from vision.common.transformer_ops import vision_norm, vision_mlp;
+from vision.common.attention_ops import vision_attention;
+from torch.nn_ops import conv1d;
+from torch.binary_ops import add;
+from torch.unary_ops import gelu;
+from torch.shape_ops import swap_axis, slice;
+
+bundle affine_parameters<C> {
+    weight[C];
+    bias[C];
+}
+
+
+module waveform_convolution<B, INPUT, T, OUTPUT, KERNEL, STRIDE>(in x[B, INPUT, T], out y) {
+    const weight[OUTPUT, INPUT, KERNEL];
+    convolution = conv1d<STRIDE=STRIDE, PADDING=0, DILATION=1, GROUPS=1>(x=x, weight=weight, y=y);
+}
+
+module waveform_group_norm<B, C, T>(in x[B, C, T], out y[B, C, T]) {
+    const parameters: affine_parameters<C>;
+
+    const epsilon[];
+    normalization = group_norm<GROUPS=C>(
+        x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon, y=y);
+}
+
+module waveform_feature_layer<B, INPUT, T, OUTPUT, KERNEL, STRIDE, NORM>(
+    in x[B, INPUT, T], out y) {
+    convolution = waveform_convolution<OUTPUT=OUTPUT, KERNEL=KERNEL, STRIDE=STRIDE>(x=x);
+    IF (NORM == 1) {
+        normalization = waveform_group_norm(x=convolution.y, y=normalized);
+    }
+    else {
+        IF (NORM == 2) {
+            time_rows = swap_axis<AXIS0=1, AXIS1=2>(x=convolution.y);
+            normalization = vision_norm(x=time_rows.y);
+            channel_rows = swap_axis<AXIS0=1, AXIS1=2>(x=normalization.y, y=normalized);
+        }
+        else {
+            normalized = convolution.y;
+        }
+    }
+    activation = gelu<APPROXIMATE=0>(x=normalized, y=y);
+}
+
+module waveform_positions<B, T, D, KERNEL, GROUPS>(in x[B, T, D], out y[B, T, D]) {
+    const v[D, exact_div(D, GROUPS), KERNEL];
+    const g[1, 1, KERNEL];
+    const bias[D];
+    normalized_weight = weight_norm<AXIS=2>(v=v, g=g);
+    channel_rows = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    convolution = conv1d<STRIDE=1, PADDING=floor_div(KERNEL, 2), DILATION=1, GROUPS=GROUPS>(
+        x=channel_rows.y, weight=normalized_weight.y, bias=bias);
+    IF (KERNEL % 2 == 0) {
+        cropped = slice<AXIS=2, START=0, STOP=T, STEP=1>(x=convolution.y, y=positioned);
+    }
+    else {
+        positioned = convolution.y;
+    }
+    activation = gelu<APPROXIMATE=0>(x=positioned);
+    time_rows = swap_axis<AXIS0=1, AXIS1=2>(x=activation.y, y=y);
+}
+
+module waveform_encoder_block<B, T, D, FFN, H>(in x[B, T, D], out y[B, T, D]) {
+    attention = vision_attention<HEADS=H>(x=x);
+    attention_residual = add(a=x, b=attention.y);
+    attention_norm = vision_norm(x=attention_residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=attention_norm.y);
+    mlp_residual = add(a=attention_norm.y, b=mlp.y);
+    final_norm = vision_norm(x=mlp_residual.y, y=y);
+}

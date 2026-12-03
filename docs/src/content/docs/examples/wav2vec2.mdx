@@ -1,0 +1,15 @@
+---
+title: Wav2Vec2 Base 960h
+description: Meta Wav2Vec2 waveform inference and CTC logits.
+---
+
+Both entries accept a preprocessed 16 kHz waveform of shape `[B, T]`
+and return 32 CTC logits per feature frame. A waveform of 16,000 samples
+produces `[B, 49, 32]` logits. Use `wav2vec2_base_960h` for the
+unmasked forward and `wav2vec2_base_960h_padded` with a sample mask
+of shape `[B, T]` for padded batches. The mask has ones over valid samples
+followed by zeros over trailing padding.
+
+The convolutional feature extractor reduces the sample rate before
+positional convolution and bidirectional attention. With a sample mask,
+the encoder zeros padded features and builds the matching attention mask.

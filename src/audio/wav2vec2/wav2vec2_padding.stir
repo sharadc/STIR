@@ -1,0 +1,86 @@
+from torch.audio_primitives import flip, index_put2d;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from llm.bert.bert_ops import padding_keys;
+from torch.tensor_primitives import to_mask;
+from torch.binary_ops import add, sub, floor_divide, mul, bitwise_and;
+from torch.unary_ops import bitwise_not;
+from torch.nn_ops import softmax;
+from torch.creation_ops import arange, full_like;
+from torch.reduction_ops import cumsum, all;
+from torch.selection_ops import where;
+from torch.shape_ops import select, unsqueeze, expand, repeat, flatten, unflatten, swap_axis;
+from torch.linalg_ops import matmul;
+
+module waveform_padding<B, T, F, D, static PLAN>(in mask[B, T], in x[B, F, D],
+    out y[B, F, D], out bias[B, 1, F, F], out all_valid[]) {
+    const zero[];
+    const negative[];
+    cumulative = cumsum<AXIS=1>(x=mask);
+    input_lengths = select<AXIS=1, INDEX=T - 1>(x=cumulative.y);
+    FOR lengths[i in 0:len(PLAN)] {
+        remaining = sub(a=i == 0 ? input_lengths.y : lengths[i - 1].advanced.y, b=PLAN[i].kernel);
+        windows = floor_divide(a=remaining.y, b=PLAN[i].stride);
+        advanced = add(a=windows.y, b=1);
+    }
+    final_indices = sub(a=lengths[len(PLAN) - 1].advanced.y, b=1);
+    batches = arange<N=B>();
+    positions = arange<N=F>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    rectangle = expand<AXIS=0, SIZE=B>(x=row.y);
+    zeros = full_like(x=rectangle.y, value=0);
+    ends = index_put2d(x=zeros.y, rows=batches.y, columns=final_indices.y, value=1);
+    reverse = flip<AXIS=1>(x=ends.y);
+    accumulated = cumsum<AXIS=1>(x=reverse.y);
+    prefix = flip<AXIS=1>(x=accumulated.y);
+    valid = to_mask(x=prefix.y);
+    flat_mask = flatten<AXIS=0>(x=valid.y);
+    complete = all<AXIS=0, KEEPDIM=0>(x=flat_mask.y, y=all_valid);
+    channel = unsqueeze<AXIS=2>(x=valid.y);
+    channel_mask = repeat<REPEATS=(1, 1, D)>(x=channel.y);
+    missing = bitwise_not(x=channel_mask.y);
+    zeroed = where(condition=missing.y, a=zero, b=x, y=y);
+    padding = padding_keys(mask=valid.y);
+    query_head = unsqueeze<AXIS=0>(x=row.y);
+    query_column = unsqueeze<AXIS=3>(x=query_head.y);
+    full = full_like(x=query_column.y, value=1);
+    allowed = bitwise_and(a=full.y, b=padding.y);
+    additive = where(condition=allowed.y, a=zero, b=negative, y=bias);
+}
+
+module waveform_padded_attention<B, T, D, H>(in x[B, T, D], in bias[B, 1, T, T],
+    in all_valid[], out y[B, T, D]) {
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = mul(a=product.y, b=scale);
+    if (all_valid) {
+        scores = scaled.y;
+    }
+    else {
+        masked = add(a=scaled.y, b=bias, y=scores);
+    }
+    probabilities = softmax<AXIS=3>(x=scores);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module waveform_padded_block<B, T, D, FFN, H>(in x[B, T, D], in bias[B, 1, T, T],
+    in all_valid[], out y[B, T, D]) {
+    attention = waveform_padded_attention<H=H>(x=x, bias=bias, all_valid=all_valid);
+    residual = add(a=x, b=attention.y);
+    attention_norm = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=attention_norm.y);
+    mlp_residual = add(a=attention_norm.y, b=mlp.y);
+    final_norm = vision_norm(x=mlp_residual.y, y=y);
+}

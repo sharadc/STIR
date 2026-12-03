@@ -1,0 +1,28 @@
+from wav2vec2_ops import waveform_feature_layer, waveform_positions;
+from wav2vec2_padding import waveform_padding, waveform_padded_block;
+from vision.common.transformer_ops import vision_norm, biased_fc;
+from torch.shape_ops import unsqueeze, swap_axis;
+from torch.binary_ops import add;
+
+module wav2vec2_padded_ctc<B, T, D, FFN, H, L, VOCAB, POSITION_KERNEL, GROUPS, static PLAN>(
+    in waveform[B, T], in mask[B, T], out logits) {
+    channels = unsqueeze<AXIS=1>(x=waveform);
+    FOR features[i in 0:len(PLAN)] {
+        layer = waveform_feature_layer<
+            OUTPUT=PLAN[i].width, KERNEL=PLAN[i].kernel, STRIDE=PLAN[i].stride, NORM=PLAN[i].norm>(
+            x=i == 0 ? channels.y : features[i - 1].layer.y);
+    }
+    extracted = swap_axis<AXIS0=1, AXIS1=2>(x=features[len(PLAN) - 1].layer.y);
+    feature_norm = vision_norm(x=extracted.y);
+    projection = biased_fc<OUTPUT=D>(x=feature_norm.y);
+    padding = waveform_padding<PLAN=PLAN>(mask=mask, x=projection.y);
+    positions = waveform_positions<KERNEL=POSITION_KERNEL, GROUPS=GROUPS>(x=padding.y);
+    positioned = add(a=padding.y, b=positions.y);
+    encoder_norm = vision_norm(x=positioned.y);
+    FOR layers[i in 0:L] {
+        block = waveform_padded_block<FFN=FFN, H=H>(
+            x=i == 0 ? encoder_norm.y : layers[i - 1].block.y, bias=padding.bias,
+            all_valid=padding.all_valid);
+    }
+    classifier = biased_fc<OUTPUT=VOCAB>(x=layers[L - 1].block.y, y=logits);
+}
