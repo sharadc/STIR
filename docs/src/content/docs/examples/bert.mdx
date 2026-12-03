@@ -1,19 +1,39 @@
 ---
-title: BERT Tiny
-description: Bidirectional BERT with masked-token and next-sentence prediction in STIR.
+title: Compact BERT and MultiBERTs
+description: Run the bidirectional BERT encoder with masked-token and next-sentence prediction.
 ---
 
-BERT Tiny takes token IDs, position IDs, segment IDs, and a Boolean
-padding mask, each with shape `[B, Q]`. Its two-layer encoder returns
-masked-token logits of shape `[B, Q, 30522]` and next-sentence logits of
-shape `[B, 2]`.
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/bert/BERT-Compact.stir?raw';
+
+The BERT pretraining entries take token IDs, position IDs, segment IDs, and a
+Boolean padding mask, each with shape `[B, Q]`. They return masked-token logits
+of shape `[B, Q, 30522]` and next-sentence logits of shape `[B, 2]`.
+The caller tokenizes the input and supplies position and segment IDs. Set the
+mask to `true` for positions that remain visible to attention.
+
+## Choose a model shape
+
+The compact model name gives the number of encoder layers (`L`), residual
+width (`H`), and attention heads (`A`). For `google/bert_uncased_L-4_H-256_A-4`,
+instantiate `bert_compact` with `LAYERS=4`, `D=256`, and `HEADS=4`. The
+feed-forward layer has width `4 * D`. BERT Tiny provides a separate entry
+with its two-layer, 128-wide configuration already selected.
+
+<Code code={source} lang="stir" title="BERT-Compact.stir" />
+
+MultiBERTs uses `LAYERS=12`, `D=768`, and `HEADS=12` for each published seed.
+The training checkpoints share these model dimensions and use different
+learned parameters.
+
+## Read the outputs
 
 The word embedding and masked-token decoder share the vocabulary table.
-The masked-token head projects every encoded position. The next-sentence
-head pools the first token and projects it to two logits. The model interface
-expects tokenization and position generation from the caller.
+The masked-token head projects every encoded position. The next-sentence head
+pools the first token and projects it to two logits.
 
-The BF16 comparisons use the local Google configuration and synthetic
-weights. The native reference is `BertForPreTraining`. The reduced cases
-exercise padding, independent position rows, segment IDs, single-token
-inputs, and repeated encoder blocks.
+The BF16 comparisons compare both heads with `BertForPreTraining` using the
+local configurations and synthetic weights. The reduced cases exercise padding,
+independent position rows, segment IDs, single-token inputs, and repeated
+encoder blocks. See the [public model catalog](../../models/) for model IDs
+and entry points.
