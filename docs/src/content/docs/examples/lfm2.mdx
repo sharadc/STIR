@@ -1,0 +1,30 @@
+---
+title: LFM2.5 decoder
+description: Explore the layer schedule and cache interface in Liquid AI's LFM2.5-1.2B-Instruct.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/lfm2/LFM2.5-1.2B-Instruct.stir?raw';
+
+LFM2.5 interleaves short causal convolutions and grouped-query attention.
+The entry point declares the layer schedule and exposes the batch size,
+query count, and execution phase. Each attention block appends KV state
+along the token dimension. Each convolution retains a fixed three-token
+state window.
+
+<Code code={source} lang="stir" title="LFM2.5-1.2B-Instruct.stir" />
+
+The runtime provides the cached length of each sequence through
+`past[B]`. The entry produces one vocabulary logit row for each token
+in `token_ids[B * Q]`.
+
+| Invocation | `Q` | `DECODE` | `CACHED` | `past` for `B=2` |
+| --- | ---: | ---: | ---: | --- |
+| Prompt prefill | 3 | 0 | 0 | `[0, 0]` |
+| Incremental decode | 1 | 1 | 1 | `[3, 5]` |
+| Cached chunk | 3 | 0 | 1 | `[3, 5]` |
+
+A cached single-token step uses incremental convolution. Prompt prefill
+and cached chunks use sequence convolution.
+
+Find the model entry and source in the [public model catalog](../../models/).

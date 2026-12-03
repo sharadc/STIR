@@ -1,0 +1,27 @@
+from lfm2_decoder import lfm2_decoder;
+
+module lfm2_5_1_2b<B, Q, DECODE, CACHED>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, 65536]) {
+    static DECODER_PLAN = [
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0}
+    ];
+    decoder = lfm2_decoder<
+        B=B, Q=Q, D=2048, FFN_DIM=8192, QUERY_HEADS=32, KV_HEADS=8, HEAD_DIM=64, VOCAB=65536,
+        KERNEL=3, MAX_T=128000, DECODE=DECODE, CACHED=CACHED, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

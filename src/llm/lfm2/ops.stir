@@ -1,0 +1,128 @@
+from torch.nn_ops import linear, rms_norm, conv1d, softmax;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import silu;
+from torch.shape_ops import split, swap_axis, cat, slice, pad, unflatten, flatten;
+from torch.shape_ops import repeat_interleave;
+from torch.linalg_ops import matmul;
+from llm.llama.ops import apply_rope, qk_scores, causal_mask;
+
+bundle rope_tensors<B, Q, HEAD_DIM> {
+    cosine[B, Q, HEAD_DIM];
+    sine[B, Q, HEAD_DIM];
+}
+
+bundle cache_tensors<B, KV_HEADS, T, MAX_T, HEAD_DIM> {
+    keys[B, KV_HEADS, (T:MAX_T), HEAD_DIM];
+    values[B, KV_HEADS, (T:MAX_T), HEAD_DIM];
+}
+
+
+module fc<B, Q, INPUT_DIM, OUTPUT_DIM>(in x[B, Q, INPUT_DIM], out y[B, Q, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module head_norm<B, Q, H, D>(in x[B, Q, H, D], out y[B, Q, H, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module ffn<B, Q, D, FFN_DIM>(in x[B, Q, D], out y[B, Q, D]) {
+    gate = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    down = fc<OUTPUT_DIM=D>(x=product.y, y=y);
+}
+
+module conv_prefill<B, C, M, Q, KERNEL>(in x[B, C, M], in weight[C, 1, KERNEL],
+    out y[B, C, Q]) {
+    filtered = conv1d<STRIDE=1, PADDING=KERNEL - 1, DILATION=1, GROUPS=C>(x=x, weight=weight);
+    current = slice<AXIS=2, START=M - Q, STOP=M, STEP=1>(x=filtered.y, y=y);
+}
+
+module conv_decode<B, C, KERNEL>(in x[B, C, KERNEL + 1], in weight[C, 1, KERNEL],
+    out y[B, C, 1]) {
+    filtered = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=C>(x=x, weight=weight);
+    current = slice<AXIS=2, START=1, STOP=2, STEP=1>(x=filtered.y, y=y);
+}
+
+module short_conv<B, Q, D, KERNEL, DECODE, CACHED>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D, 1, KERNEL];
+    state conv_cache[B, D, KERNEL];
+    input_projection = fc<OUTPUT_DIM=3 * D>(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=input_projection.y);
+    first = split<AXIS=1, FIRST=D>(x=channels.y);
+    remaining = split<AXIS=1, FIRST=D>(x=first.second);
+    gated_input = mul(a=first.first, b=remaining.second);
+    IF (CACHED > 0) {
+        joined = cat<AXIS=2>(a=conv_cache, b=gated_input.y, y=window);
+        save = slice<AXIS=2, START=Q, STOP=KERNEL + Q, STEP=1>(x=joined.y, y=next(conv_cache));
+    }
+    else {
+        IF (Q < KERNEL) {
+            const zero[];
+            padded = pad<AXIS=2, LEFT=KERNEL - Q, RIGHT=0>(x=gated_input.y, value=zero, y=window);
+            next(conv_cache) = padded.y;
+        }
+        else {
+            window = gated_input.y;
+            save = slice<AXIS=2, START=Q - KERNEL, STOP=Q, STEP=1>(
+                x=gated_input.y, y=next(conv_cache));
+        }
+    }
+    filter = conv_prefill<Q=Q>(x=window, weight=weight);
+    IF (Q == 1) {
+        IF (CACHED > 0) {
+            replace filter with conv_decode;
+        }
+    }
+    output_gate = mul(a=remaining.first, b=filter.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=output_gate.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=tokens.y, y=y);
+}
+
+module attention<B, Q, D, QUERY_HEADS, KV_HEADS, HEAD_DIM, MAX_T>(in extent past[B], in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HEAD_DIM>, out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, KV_HEADS, jagged(past), MAX_T, HEAD_DIM>;
+
+    q_projection = fc<OUTPUT_DIM=QUERY_HEADS * HEAD_DIM>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV_HEADS * HEAD_DIM>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV_HEADS * HEAD_DIM>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=v_projection.y);
+    q_norm = head_norm(x=q_heads.y);
+    k_norm = head_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = apply_rope(x=q.y, rope=rope);
+    k_rotary = apply_rope(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(
+        x=next(cache.values));
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module conv_prefill<B, C, KERNEL>(in extent size[], in extent size1[], in x[B, C, size],
+    in weight[C, 1, KERNEL], out y[B, C, size1]) {
+    filtered = conv1d<STRIDE=1, PADDING=(KERNEL - 1), DILATION=1, GROUPS=C>(x=x, weight=weight);
+    current = slice<AXIS=2, START=(size - size1), STOP=size, STEP=1>(x=filtered.y, y=y);
+}
