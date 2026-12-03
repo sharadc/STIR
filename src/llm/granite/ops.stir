@@ -1,0 +1,33 @@
+from torch.nn_ops import rms_norm;
+from torch.binary_ops import mul, div;
+
+module embedding_scale<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const scale[];
+    scaled = mul(a=x, b=scale, y=y);
+}
+
+module residual_scale<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const scale[];
+    scaled = mul(a=x, b=scale, y=y);
+}
+
+module logits_scale<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const scale[];
+    scaled = div(a=x, b=scale, y=y);
+}
+
+module identity_head<B, H, Q, D>(in x[B, H, Q, D], out y[B, H, Q, D]) {
+    y = x;
+}
+
+module norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module norm<B, H, Q, D>(in x[B, H, Q, D], out y[B, H, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}

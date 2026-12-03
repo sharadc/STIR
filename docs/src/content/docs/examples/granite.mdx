@@ -1,0 +1,26 @@
+---
+title: Granite 4.1 and 4.2
+description: Read the dense Granite decoder and its four scaling points.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/granite/Granite-4.1-3B-Base.stir?raw';
+
+Granite 4.1 and 4.2 use 40 dense blocks with grouped-query attention and
+SwiGLU. Each attention layer appends keys and values through `next()`.
+The `past[B]` extent gives the cached length of each sequence.
+
+<Code code={source} lang="stir" title="Granite-4.1-3B-Base.stir" />
+
+## Model geometry
+
+| Model | Residual width | Feed-forward width | Query heads | KV heads | Vocabulary weights |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Granite 4.1 3B Base | 2,560 | 8,192 | 40 | 8 | Shared |
+| Granite 4.2 8B | 4,096 | 12,800 | 32 | 8 | Separate |
+
+The binding supplies independent multipliers for embeddings, attention
+scores and the residual branches. The decoder divides the final logits
+by the configured logit scale.
+
+Find the entries and source files in the [public model catalog](../../models/).
