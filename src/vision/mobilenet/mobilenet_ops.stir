@@ -1,0 +1,139 @@
+from torch.mobile_primitives import hardtanh;
+from torch.cnn_primitives import conv2d, batch_norm;
+from torch.shape_ops import pad;
+from torch.binary_ops import add;
+from torch.unary_ops import relu;
+
+bundle affine_parameters<C> {
+    weight[C];
+    bias[C];
+}
+
+bundle running_tensors<C> {
+    mean[C];
+    variance[C];
+}
+
+
+paramfn same_padding(N, K, S) = K > (N % S == 0 ? S : N % S) ?
+    K - (N % S == 0 ? S : N % S) : 0;
+
+module mobile_relu6<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const minimum[];
+    const maximum[];
+    activation = hardtanh(x=x, minimum=minimum, maximum=maximum, y=y);
+}
+
+module mobile_batch_norm<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const parameters: affine_parameters<C>;
+
+    const running: running_tensors<C>;
+
+    const epsilon[];
+    const momentum[];
+    normalized = batch_norm(
+        x=x, weight=parameters.weight, bias=parameters.bias, running_mean=running.mean,
+        running_var=running.variance, epsilon=epsilon, momentum=momentum, y=y);
+}
+
+module mobile_conv<B, C, H, W, OUTPUT, KERNEL, STRIDE, DILATION, GROUPS, TF, NORM, ACT, BIAS>(
+    in x[B, C, H, W], out y) {
+    const weight[OUTPUT, exact_div(C, GROUPS), KERNEL, KERNEL];
+    IF (TF > 0) {
+        const zero[];
+        static LEFT = floor_div(same_padding(W, KERNEL, STRIDE), 2) * DILATION;
+        static RIGHT = (same_padding(W, KERNEL, STRIDE) -
+            floor_div(same_padding(W, KERNEL, STRIDE), 2)) * DILATION;
+        static TOP = floor_div(same_padding(H, KERNEL, STRIDE), 2) * DILATION;
+        static BOTTOM = (same_padding(H, KERNEL, STRIDE) -
+            floor_div(same_padding(H, KERNEL, STRIDE), 2)) * DILATION;
+        horizontal = pad<AXIS=3, LEFT=LEFT, RIGHT=RIGHT>(x=x, value=zero);
+        vertical = pad<AXIS=2, LEFT=TOP, RIGHT=BOTTOM>(x=horizontal.y, value=zero, y=source);
+    }
+    else {
+        source = x;
+    }
+    static PADDING = TF > 0 ? 0 : floor_div(KERNEL - 1, 2) * DILATION;
+    IF (BIAS > 0) {
+        const bias[OUTPUT];
+        convolution = conv2d<
+            SH=STRIDE, SW=STRIDE, PH=PADDING, PW=PADDING, DH=DILATION, DW=DILATION, GROUPS=GROUPS>(
+            x=source, weight=weight, bias=bias, y=convolved);
+    }
+    else {
+        convolution = conv2d<
+            SH=STRIDE, SW=STRIDE, PH=PADDING, PW=PADDING, DH=DILATION, DW=DILATION, GROUPS=GROUPS>(
+            x=source, weight=weight, y=convolved);
+    }
+    IF (NORM > 0) {
+        normalization = mobile_batch_norm(x=convolved, y=normalized);
+    }
+    else {
+        normalized = convolved;
+    }
+    IF (ACT == 2) {
+        activation = mobile_relu6(x=normalized, y=y);
+    }
+    else {
+        IF (ACT == 1) {
+            activation = relu(x=normalized, y=y);
+        }
+        else {
+            y = normalized;
+        }
+    }
+}
+
+module mobile_stem<B, C, H, W, EXPANDED, OUTPUT, TF, EXTRA>(in x[B, C, H, W], out y) {
+    first = mobile_conv<
+        OUTPUT=EXPANDED, KERNEL=3, STRIDE=2, DILATION=1, GROUPS=1, TF=TF, NORM=1, ACT=2, BIAS=0>(
+        x=x);
+    IF (EXTRA > 0) {
+        expansion = mobile_conv<
+            OUTPUT=EXPANDED, KERNEL=1, STRIDE=1, DILATION=1, GROUPS=1, TF=TF, NORM=1, ACT=2,
+            BIAS=0>(
+            x=first.y, y=expanded);
+    }
+    else {
+        expanded = first.y;
+    }
+    depthwise = mobile_conv<
+        OUTPUT=EXPANDED, KERNEL=3, STRIDE=1, DILATION=1, GROUPS=EXPANDED, TF=TF, NORM=1, ACT=2,
+        BIAS=0>(
+        x=expanded);
+    reduction = mobile_conv<
+        OUTPUT=OUTPUT, KERNEL=1, STRIDE=1, DILATION=1, GROUPS=1, TF=TF, NORM=1, ACT=0, BIAS=0>(
+        x=depthwise.y, y=y);
+}
+
+module mobile_block<B, C, H, W, EXPANDED, OUTPUT, STRIDE, DILATION, TF>(
+    in x[B, C, H, W], out y) {
+    expansion = mobile_conv<
+        OUTPUT=EXPANDED, KERNEL=1, STRIDE=1, DILATION=1, GROUPS=1, TF=TF, NORM=1, ACT=2, BIAS=0>(
+        x=x);
+    depthwise = mobile_conv<
+        OUTPUT=EXPANDED, KERNEL=3, STRIDE=STRIDE, DILATION=DILATION, GROUPS=EXPANDED, TF=TF, NORM=1,
+        ACT=2, BIAS=0>(
+        x=expansion.y);
+    reduction = mobile_conv<
+        OUTPUT=OUTPUT, KERNEL=1, STRIDE=1, DILATION=1, GROUPS=1, TF=TF, NORM=1, ACT=0, BIAS=0>(
+        x=depthwise.y);
+    IF (C == OUTPUT ? STRIDE == 1 : 0) {
+        residual = add(a=x, b=reduction.y, y=y);
+    }
+    else {
+        y = reduction.y;
+    }
+}
+
+module mobile_backbone<B, C, H, W, STEM, STEM_OUTPUT, TF, EXTRA, static PLAN>(
+    in pixels[B, C, H, W], out y) {
+    stem = mobile_stem<EXPANDED=STEM, OUTPUT=STEM_OUTPUT, TF=TF, EXTRA=EXTRA>(x=pixels);
+    FOR layers[i in 0:len(PLAN)] {
+        block = mobile_block<
+            EXPANDED=PLAN[i].expanded, OUTPUT=PLAN[i].width, STRIDE=PLAN[i].stride,
+            DILATION=PLAN[i].dilation, TF=TF>(
+            x=i == 0 ? stem.y : layers[i - 1].block.y);
+    }
+    y = layers[len(PLAN) - 1].block.y;
+}

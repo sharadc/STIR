@@ -1,0 +1,15 @@
+---
+title: MobileNet V2 image models
+description: MobileNet V2 classification and DeepLabV3 segmentation in STIR.
+---
+
+Both entry points take preprocessed pixels in `[B, 3, H, W]` order.
+MobileNet V2 0.35 returns 1001 class logits and the final inverted-residual
+features. DeepLabV3 MobileNet V2 returns 21 classes at the native feature
+resolution plus the backbone features. For 513 × 513 inputs, segmentation
+logits have shape `[B, 21, 65, 65]`.
+
+The models share the MobileNet V2 backbone with explicit padding,
+expansion, depthwise convolution, inference batch normalization, and
+ReLU6. The segmentation entry point uses atrous convolutions and combines
+a resized pooled branch with local features before the dense classifier.

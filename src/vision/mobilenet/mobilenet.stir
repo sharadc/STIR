@@ -1,0 +1,44 @@
+from mobilenet_ops import mobile_backbone, mobile_conv;
+from torch.cnn_primitives import adaptive_avg_pool2d;
+from torch.depth_primitives import bilinear2d;
+from vision.resnet.resnet_ops import resnet_projection;
+from torch.shape_ops import cat, flatten;
+
+module mobile_deeplab<B, C, H, W, CLASSES, TF>(in x[B, C, H, W], out logits[B, CLASSES, H, W]) {
+    pooled = adaptive_avg_pool2d<OH=1, OW=1>(x=x);
+    pool_projection = mobile_conv<
+        OUTPUT=256, KERNEL=1, STRIDE=1, DILATION=1, GROUPS=1, TF=TF, NORM=1, ACT=1, BIAS=0>(
+        x=pooled.y);
+    resized = bilinear2d<ALIGN_CORNERS=1, OH=H, OW=W>(x=pool_projection.y);
+    local = mobile_conv<
+        OUTPUT=256, KERNEL=1, STRIDE=1, DILATION=1, GROUPS=1, TF=TF, NORM=1, ACT=1, BIAS=0>(
+        x=x);
+    combined = cat<AXIS=1>(a=resized.y, b=local.y);
+    projection = mobile_conv<
+        OUTPUT=256, KERNEL=1, STRIDE=1, DILATION=1, GROUPS=1, TF=TF, NORM=1, ACT=1, BIAS=0>(
+        x=combined.y);
+    classifier = mobile_conv<
+        OUTPUT=CLASSES, KERNEL=1, STRIDE=1, DILATION=1, GROUPS=1, TF=TF, NORM=0, ACT=0, BIAS=1>(
+        x=projection.y, y=logits);
+}
+
+module mobilenet_segmentation<B, C, H, W, STEM, STEM_OUTPUT, CLASSES, TF, EXTRA, static PLAN>(
+    in pixels[B, C, H, W], out logits, out features) {
+    backbone = mobile_backbone<STEM=STEM, STEM_OUTPUT=STEM_OUTPUT, TF=TF, EXTRA=EXTRA, PLAN=PLAN>(
+        pixels=pixels, y=features);
+    head = mobile_deeplab<CLASSES=CLASSES, TF=TF>(x=features, logits=logits);
+}
+
+module mobilenet_classifier<B, C, H, W, STEM, STEM_OUTPUT, FINAL, CLASSES, TF, EXTRA, static PLAN>(
+    in pixels[B, C, H, W], out logits[B, CLASSES], out features) {
+    backbone = mobile_backbone<STEM=STEM, STEM_OUTPUT=STEM_OUTPUT, TF=TF, EXTRA=EXTRA, PLAN=PLAN>(
+        pixels=pixels);
+    projection = mobile_conv<
+        OUTPUT=FINAL, KERNEL=1, STRIDE=1, DILATION=1, GROUPS=1, TF=TF, NORM=1, ACT=2, BIAS=0>(
+        x=backbone.y);
+    pooled = adaptive_avg_pool2d<OH=1, OW=1>(x=projection.y);
+    width = flatten<AXIS=1>(x=pooled.y);
+    channels = flatten<AXIS=1>(x=width.y);
+    classifier = resnet_projection<OUTPUT=CLASSES>(x=channels.y, y=logits);
+    features = backbone.y;
+}
