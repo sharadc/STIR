@@ -1,0 +1,38 @@
+// Microsoft Aion 1.0 Instruct 2.3B
+from aion_decoder import aion_decoder;
+
+module aion_1_0_instruct_2_3b<B,Q>(in extent past[B],in token_ids[B*Q],out logits[B*Q,200029]) {
+static PLAN = [
+    {local: 1},
+    {local: 1},
+    {local: 0},
+    {local: 0},
+    {local: 0},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 0},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 0},
+    {local: 1},
+    {local: 0},
+    {local: 0},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 1},
+    {local: 1}
+];
+decoder = aion_decoder<
+    D=2048, FFN_DIM=8192, H=24, KV=8, HD=128, VOCAB=200029, WINDOW=2048, MAX_T=32768, PLAN=PLAN>(
+    past=past, token_ids=token_ids, logits=logits);
+}

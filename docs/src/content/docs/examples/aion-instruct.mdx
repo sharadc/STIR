@@ -1,0 +1,20 @@
+---
+title: Microsoft Aion Instruct
+description: Run Aion 1.0 Instruct 2.3B with full and sliding attention and continue from cached tokens.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/aion/Aion-1.0-Instruct-2.3B.stir?raw';
+
+Use `aion_1_0_instruct_2_3b<B, Q>` for an unpadded token batch. For each call, supply the batch-major token IDs as `token_ids[B * Q]` and the number of tokens already consumed in each row as `past[B]`. The entry returns `logits[B * Q, 200029]` and advances the layer caches.
+[Microsoft model card](https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B)
+
+Aion uses 24 query heads and eight key/value heads. RMS normalization runs independently on each head. All query heads share one learned scale vector, and all key heads share a separate vector. With 128 features per head, the query projection produces 3,072 features from a 2,048-feature residual stream. The input embedding and logits projection share a weight.
+
+## Continue with the layer cache
+
+The 28-layer plan selects sliding attention for 21 layers and full attention for seven. Each sliding layer retains up to 2,047 previous tokens for its 2,048-token attention window. Full-attention layers retain the entire prefix up to the 32,768-token context limit. Sliding layers use default rotary frequencies, and full-attention layers use YaRN.
+
+For prefill, set `past[B]` to zero and supply empty key/value caches. On continuation, use the cache tensors returned by the previous call and advance `past[B]` by the input length. Both attention modes calculate rotary positions from the absolute token count. For example, a three-token chunk starting at `past=2048` returns a local tail of 2,047 tokens and a full-attention history of 2,051 tokens.
+
+<Code code={model} lang="stir" title="Aion-1.0-Instruct-2.3B.stir" />
