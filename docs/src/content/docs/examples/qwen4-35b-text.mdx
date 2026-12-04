@@ -7,6 +7,7 @@ import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/qwen4/Qwen4-35B-A3B.stir?raw';
 import vision from '../../../../../src/multimodal/qwen4/Qwen4-35B-A3B-Vision.stir?raw';
 import media from '../../../../../src/multimodal/qwen4/Qwen4-35B-A3B-Media.stir?raw';
+import mtpInput from '../../../../../src/llm/qwen4/Qwen4-35B-A3B-MTP-Input.stir?raw';
 
 The `qwen4_35b_a3b_text` entry takes `B` as a structural parameter and
 `queries` and `past` as runtime extents. Supply `B × queries` token IDs
@@ -97,3 +98,23 @@ replacement order and verified that both streams share the same
 vision parameters. The native reference rejects mismatched counts.
 
 <Code code={media} lang="stir" title="Qwen4-35B-A3B-Media.stir" />
+
+## Prepare multi-token predictor inputs
+
+`qwen4_35b_a3b_mtp_input<T>` takes `T` prepared token embeddings of width
+`2048` and the backbone's four residual streams flattened into
+`hidden[T, 8192]`. It applies unit-offset RMS normalization in FP32
+across the token embedding and across the entire flattened hidden row
+separately, then casts both back to BF16 for projection.
+
+The entry returns `projected_embeddings[T, 2048]` and
+`projected_hidden[T, 8192]`. The hidden projection applies one shared
+`2048 × 2048` weight to each of the four streams. These tensors feed
+the predictor's draft layer.
+
+Synthetic BF16 CPU checks matched a source-derived execution of the
+pinned vLLM input stage for one and three tokens. The full-size metadata
+audit matched all four checkpoint tensors used by this projection.
+[Pinned vLLM predictor](https://github.com/vllm-project/vllm/blob/c1c04896c1aa7db80c5c6d6872fdcedfa1b3a7f2/vllm/models/qwen4_exp/nvidia/mtp.py), [Pinned RMS kernel](https://github.com/vllm-project/vllm/blob/c1c04896c1aa7db80c5c6d6872fdcedfa1b3a7f2/vllm/kernels/triton/fused_pre_fc_norms.py)
+
+<Code code={mtpInput} lang="stir" title="Qwen4-35B-A3B-MTP-Input.stir" />

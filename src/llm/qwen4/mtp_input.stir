@@ -1,0 +1,30 @@
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, div, mul;
+from torch.reduction_ops import sum;
+from torch.shape_ops import flatten, unflatten;
+from torch.unary_ops import rsqrt;
+
+module qwen4_mtp_rms<T, D>(in x[T, D], out y[T, D]) {
+    const weight[D];
+    const epsilon[];
+    const width[];
+    const one[];
+    squared = mul(a=x, b=x);
+    population = sum<AXIS=1, KEEPDIM=1>(x=squared.y);
+    variance = div(a=population.y, b=width);
+    stabilized = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=stabilized.y);
+    normalized = mul(a=x, b=inverse.y);
+    scale = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=scale.y, y=y);
+}
+
+module qwen4_mtp_input<T, D, HC>(in token_embeddings[T, D], in hidden[T, HC * D],
+    out projected_embeddings[T, D], out projected_hidden[T, HC * D]) {
+    embedding_norm = qwen4_mtp_rms(x=token_embeddings);
+    hidden_norm = qwen4_mtp_rms(x=hidden);
+    embedding_projection = fc<OUTPUT_DIM=D>(x=embedding_norm.y, y=projected_embeddings);
+    streams = unflatten<AXIS=1, FACTOR=HC>(x=hidden_norm.y);
+    hidden_projection = fc<OUTPUT_DIM=D>(x=streams.y);
+    merged = flatten<AXIS=1>(x=hidden_projection.y, y=projected_hidden);
+}
