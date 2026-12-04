@@ -1,0 +1,38 @@
+// KRAFTON/Raon-1-mini
+// CACHED=0 starts an unpadded prefix. CACHED=1 continues the supplied cache.
+from raon_decoder import raon_decoder;
+
+static PLAN = [
+    {rda: 1, moe: 0, steer: 0},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 0, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 0, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 0, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 1},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 1},
+    {rda: 0, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 1},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 1},
+    {rda: 0, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 1},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 1, moe: 1, steer: 0},
+    {rda: 0, moe: 1, steer: 0},
+    {rda: 0, moe: 1, steer: 0}
+];
+
+module raon_1_mini<B, Q, CACHED>(in extent past[B], in ids[B, Q], out logits[B, Q, 259840]) {
+    model = raon_decoder<
+        D=2560, S=4, H=40, HD=128, RATE_RANK=128, KERNEL=4, NOPE=128,
+        EXTRA=64, VD=128, QR=576, KR=512, MAX_T=262144, DENSE=12032, MOE=1088,
+        SHARED=1088, EXPERTS=128, TOP_K=6, VOCAB=259840, CACHED=CACHED, PLAN=PLAN>(past=past, ids=ids, logits=logits);
+}

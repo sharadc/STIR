@@ -1,0 +1,72 @@
+from raon_attention import raon_rda, raon_mla;
+from raon_mhc import raon_mhc, raon_mix, mhc_basis;
+from raon_ops import raon_ffn, raon_moe;
+from llm.qwen3_5.ops import fc;
+from llm.lfm2.ops import norm;
+from torch.nn_ops import embedding;
+from torch.binary_ops import add, mul;
+from torch.reduction_ops import mean;
+from torch.shape_ops import unsqueeze, expand, flatten, unflatten;
+
+module raon_layer<B, Q, D, S, H, HD, RATE_RANK, KERNEL, NOPE, EXTRA, VD, QR, KR, MAX_T,
+    DENSE, MOE, SHARED, EXPERTS, TOP_K, RDA, ROUTED, STEER, CACHED>(
+    in extent past[B], in x[B, Q, S, D], in tables: mhc_basis<S>, out y[B, Q, S, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    attention_mhc = raon_mhc(x=rows.y, tables=tables);
+    attention_rows = unflatten<AXIS=0, FACTOR=B>(x=attention_mhc.branch);
+    attention_norm = norm(x=attention_rows.y);
+    IF (RDA) {
+        attention = raon_rda<H=H, HD=HD, DECAY_RANK=RATE_RANK, KERNEL=KERNEL, CACHED=CACHED>(
+            x=attention_norm.y, y=attended);
+    }
+    else {
+        attention = raon_mla<H=H, NOPE=NOPE, EXTRA=EXTRA, VD=VD, QR=QR, KR=KR, MAX_T=MAX_T>(
+            past=past, x=attention_norm.y, y=attended);
+    }
+    after_attention = flatten<AXIS=0>(x=attended);
+    mixed = raon_mix(x=rows.y, branch=after_attention.y, routes=attention_mhc.routes);
+    mlp_mhc = raon_mhc(x=mixed.y, tables=tables);
+    ffn_rows = unflatten<AXIS=0, FACTOR=B>(x=mlp_mhc.branch);
+    ffn_norm = norm(x=ffn_rows.y);
+    ffn_input = flatten<AXIS=0>(x=ffn_norm.y);
+    IF (ROUTED) {
+        projection = raon_moe<F=MOE, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+            x=ffn_input.y, y=feed_forward);
+    }
+    else {
+        projection = raon_ffn<F=DENSE>(x=ffn_input.y, y=feed_forward);
+    }
+    IF (STEER) {
+        const steering[D];
+        const effort_alpha[];
+        balanced = mul(a=effort_alpha, b=steering);
+        steered = add(a=feed_forward, b=balanced.y, y=branch);
+    }
+    else {
+        branch = feed_forward;
+    }
+    output = raon_mix(x=mixed.y, branch=branch, routes=mlp_mhc.routes);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=output.y, y=y);
+}
+
+module raon_decoder<B, Q, D, S, H, HD, RATE_RANK, KERNEL, NOPE, EXTRA, VD, QR, KR, MAX_T,
+    DENSE, MOE, SHARED, EXPERTS, TOP_K, VOCAB, CACHED, static PLAN>(
+    in extent past[B], in ids[B, Q], out logits[B, Q, VOCAB]) {
+    const embedding_weight[VOCAB, D];
+    const tables: mhc_basis<S>;
+    embedding_rows = embedding(indices=ids, weight=embedding_weight);
+    one_stream = unsqueeze<AXIS=2>(x=embedding_rows.y);
+    streams = expand<AXIS=2, SIZE=S>(x=one_stream.y);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = raon_layer<
+            H=H, HD=HD, RATE_RANK=RATE_RANK, KERNEL=KERNEL, NOPE=NOPE, EXTRA=EXTRA,
+            VD=VD, QR=QR, KR=KR, MAX_T=MAX_T, DENSE=DENSE, MOE=MOE, SHARED=SHARED,
+            EXPERTS=EXPERTS, TOP_K=TOP_K, RDA=CFG.rda, ROUTED=CFG.moe, STEER=CFG.steer,
+            CACHED=CACHED>(
+            past=past, x=(i == 0 ? streams.y : layers[i - 1].block.y), tables=tables);
+    }
+    averaged = mean<AXIS=2, KEEPDIM=0>(x=layers[len(PLAN) - 1].block.y);
+    final_norm = norm(x=averaged.y);
+    head = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}

@@ -1,0 +1,91 @@
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul, div;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear;
+from torch.reduction_ops import sum;
+from torch.selection_ops import topk, gather, index_select;
+from torch.shape_ops import unsqueeze, squeeze, unflatten, flatten, select, repeat_interleave;
+from torch.unary_ops import sigmoid, tanh, neg;
+
+module situ_glu<N, F>(in gate[N, F], in value[N, F], out y[N, F]) {
+    const gate_beta[];
+    const value_beta[];
+    gate_row = div(a=gate, b=gate_beta);
+    gate_clip = tanh(x=gate_row.y);
+    gate_curve = mul(a=gate_beta, b=gate_clip.y);
+    gate_saturation = sigmoid(x=gate);
+    gated = mul(a=gate_curve.y, b=gate_saturation.y);
+    value_row = div(a=value, b=value_beta);
+    value_clip = tanh(x=value_row.y);
+    value_curve = mul(a=value_beta, b=value_clip.y);
+    activated = mul(a=gated.y, b=value_curve.y, y=y);
+}
+
+module raon_ffn<N, D, F>(in x[N, D], out y[N, D]) {
+    gate = fc<OUTPUT_DIM=F>(x=x);
+    up = fc<OUTPUT_DIM=F>(x=x);
+    activation = situ_glu(gate=gate.y, value=up.y);
+    down = fc<OUTPUT_DIM=D>(x=activation.y, y=y);
+}
+
+module raon_expert_projection<N, IN, OUT, EXPERTS>(
+    in x[N, IN], in indices[N], out y[N, OUT]) {
+    const weight[EXPERTS, OUT, IN];
+    selected = index_select<AXIS=0>(x=weight, indices=indices);
+    column = unsqueeze<AXIS=2>(x=x);
+    projected = matmul(a=selected.y, b=column.y);
+    rows = squeeze<AXIS=2>(x=projected.y, y=y);
+}
+
+module raon_router<N, D, EXPERTS, TOP_K>(in x[N, D], out indices[N, TOP_K],
+    out weights[N, TOP_K]) {
+    const router_weight[EXPERTS, D];
+    const selection_bias[EXPERTS];
+    const epsilon[];
+    const scaling[];
+    logits = linear(x=x, weight=router_weight);
+    scores = sigmoid(x=logits.y);
+    corrected = add(a=scores.y, b=selection_bias);
+    chosen = topk<AXIS=1, K=TOP_K, SORTED=1>(x=corrected.y);
+    probability = gather<AXIS=1>(x=scores.y, indices=chosen.indices);
+    total = sum<AXIS=1, KEEPDIM=1>(x=probability.y);
+    shifted = add(a=total.y, b=epsilon);
+    normalized = div(a=probability.y, b=shifted.y);
+    scaled = mul(a=normalized.y, b=scaling);
+    // The publisher's CPU path visits active experts in ascending expert order.
+    negative = neg(x=chosen.indices);
+    order = topk<AXIS=1, K=TOP_K, SORTED=1>(x=negative.y);
+    route_ids = gather<AXIS=1>(x=chosen.indices, indices=order.indices, y=indices);
+    route_weights = gather<AXIS=1>(x=scaled.y, indices=order.indices, y=weights);
+}
+
+module raon_moe<N, D, F, SHARED, EXPERTS, TOP_K>(in x[N, D], out y[N, D]) {
+    router = raon_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=x);
+    expanded = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    indices = flatten<AXIS=0>(x=router.indices);
+    expert_gate = raon_expert_projection<OUT=F, EXPERTS=EXPERTS>(x=expanded.y, indices=indices.y);
+    expert_up = raon_expert_projection<OUT=F, EXPERTS=EXPERTS>(x=expanded.y, indices=indices.y);
+    activation = situ_glu(gate=expert_gate.y, value=expert_up.y);
+    expert_down = raon_expert_projection<OUT=D, EXPERTS=EXPERTS>(x=activation.y, indices=indices.y);
+    rows = unflatten<AXIS=0, FACTOR=N>(x=expert_down.y);
+    probability = unsqueeze<AXIS=2>(x=router.weights);
+    weighted = mul(a=rows.y, b=probability.y);
+    first = select<AXIS=1, INDEX=0>(x=weighted.y);
+    initial = full_like(x=first.y, value=0);
+    seeded = add(a=initial.y, b=first.y);
+    FOR choices[i in 1:TOP_K] {
+        part = select<AXIS=1, INDEX=i>(x=weighted.y);
+        reduced = add(a=(i == 1 ? seeded.y : choices[i - 1].reduced.y), b=part.y);
+    }
+    IF (TOP_K > 1) {
+        routed_value = choices[TOP_K - 1].reduced.y;
+    }
+    else {
+        routed_value = seeded.y;
+    }
+    routed = contiguous(x=routed_value);
+    shared = raon_ffn<F=SHARED>(x=x);
+    combined = add(a=routed.y, b=shared.y, y=y);
+}

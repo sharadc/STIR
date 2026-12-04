@@ -1,0 +1,23 @@
+---
+title: Raon-1 Mini
+description: Run ordinary text inference with four residual streams, routed experts, and two cache types.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/raon/Raon-1-mini.stir?raw';
+
+The `raon_1_mini<B, Q, CACHED>` entry takes unpadded token IDs `[B, Q]` and committed prefix lengths `past[B]`. It produces 259,840 BF16 logits per token. The input embedding and vocabulary projection use separate learned matrices. [Pinned KRAFTON release](https://huggingface.co/KRAFTON/Raon-1-mini/tree/0e4f53b9a81dd0fac2da1cf0967a8a960b9f7e25)
+
+## Follow the decoder
+
+The 25-layer model mixes four residual streams. Eighteen layers use recurrent delta attention and seven use gated multi-head latent attention without positional rotation. The first layer uses a dense SiTU-GLU block. Each later layer selects six of 128 routed experts and evaluates one shared expert. Routed contributions accumulate in FP32 in expert order before the result rounds to BF16.
+
+The text entry uses the publisher’s default `high` reasoning effort. At zero-based layers 12, 14, 16, 18, and 20 the decoder adds the learned steering vector at scale 0.05 in FP32 before rounding the branch output.
+
+## Carry the cache
+
+Use `CACHED=0` for prefill with an empty prefix. For a continuation, use `CACHED=1`, advance `past` to the number of committed tokens, and pass all 86 state tensors from the previous call. Each recurrent attention layer holds three BF16 convolution tails and an FP32 V-first recurrence. Each MLA layer keeps BF16 key and value rows with the retained prefix. The context limit is 262,144 tokens.
+
+The offline comparison uses the pinned publisher’s unpadded causal text path with synthetic BF16 weights. The released checkpoint includes MXFP8 routed weights and scale tensors. [Publisher tensor implementation](https://huggingface.co/KRAFTON/Raon-1-mini/blob/0e4f53b9a81dd0fac2da1cf0967a8a960b9f7e25/modeling_raon1_mini.py)
+
+<Code code={model} lang="stir" title="Raon-1-mini.stir" />
