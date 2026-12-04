@@ -14,7 +14,7 @@ export default defineConfig({
     starlight({
       title: 'STIR',
       description: 'Symbolic Transformer IR language guide and reference.',
-      routeMiddleware: './src/publicModelToc.ts',
+      routeMiddleware: './src/routeMiddleware.ts',
       expressiveCode: {
         shiki: { langs: [stirGrammar] },
       },
