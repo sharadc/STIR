@@ -1,10 +1,11 @@
 ---
-title: MiniMax M3 text decoder
+title: MiniMax M3 text decoders
 description: MiniMax M3's full and block-sparse attention layers with native BF16 cache state.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/minimax/MiniMax-M3.stir?raw';
+import flash from '../../../../../src/llm/minimax/MiniMax-M3.1-Flash.stir?raw';
 
 `minimax_m3` takes `B × Q` unpadded text token IDs in batch order and
 the shared committed prefix length. It returns vocabulary logits for all
@@ -36,3 +37,18 @@ chunked continuation, and independent attention and index cache handoff.
 The media encoder and speculative decoder have their own interfaces.
 
 <Code code={model} lang="stir" title="MiniMax-M3.stir" />
+
+
+## MiniMax M3.1 Flash
+
+`minimax_m3_1_flash` uses block-sparse attention in all 60 layers. Its
+first three layers keep their dense feed-forward blocks. The remaining
+57 layers use routed and shared experts. Its rotary base is 10,000,000.
+
+Reduced BF16 verification covers prefill, decode, cached chunks, and
+cache handoff with every attention and feed-forward variant exercised.
+This entry covers the language decoder with synthetic weights. The
+published release stores many weights in MXFP8.
+[MiniMax M3.1 Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash)
+
+<Code code={flash} lang="stir" title="MiniMax-M3.1-Flash.stir" />
