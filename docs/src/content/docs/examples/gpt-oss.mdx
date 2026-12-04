@@ -5,12 +5,18 @@ description: Run GPT-OSS text prefill and continuation with alternating local an
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/gpt_oss/GPT-OSS-120B.stir?raw';
+import small from '../../../../../src/llm/gpt_oss/GPT-OSS-20B.stir?raw';
 
-`gpt_oss_120b` takes `B × Q` text token IDs in batch order and the
+Both entries take `B × Q` text token IDs in batch order and the
 committed prefix lengths `past[B]`. It returns one 201,088-element logit
-row per input token. Its 36 layers alternate 128-token sliding attention
-with full causal attention. Each feed-forward block chooses four of
-128 experts and applies the gated activation with its clipping and biases.
+row per input token. Layers alternate 128-token sliding attention and
+full causal attention. Each feed-forward block selects four experts and
+uses the model's clipped gated activation with its learned biases.
+
+| Model | Layers | Experts per block | Entry |
+| --- | ---: | ---: | --- |
+| GPT-OSS 20B | 24 | 32 | `gpt_oss_20b` |
+| GPT-OSS 120B | 36 | 128 | `gpt_oss_120b` |
 
 ## Advance the cache
 
@@ -22,10 +28,11 @@ beyond the local window.
 
 ## Verification scope
 
-Archived reduced BF16 checks cover prefill, one-token decode, cached
+Reduced BF16 checks for both entries cover prefill, one-token decode, cached
 chunks, and six consecutive cache handoffs with synthetic weights. The
 published checkpoint uses MXFP4 expert weights. Quantized checkpoint
 execution is separate from this BF16 text composition.
-[GPT-OSS 120B release](https://huggingface.co/openai/gpt-oss-120b)
+[GPT-OSS 20B release](https://huggingface.co/openai/gpt-oss-20b), [GPT-OSS 120B release](https://huggingface.co/openai/gpt-oss-120b)
 
+<Code code={small} lang="stir" title="GPT-OSS-20B.stir" />
 <Code code={model} lang="stir" title="GPT-OSS-120B.stir" />
