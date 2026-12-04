@@ -1,0 +1,18 @@
+from minicpm5_dspark import minicpm5_dspark;
+
+// Target decoder layers 1, 7, 13, 19, and 25 supply the concatenated features.
+// Seven draft queries start at the anchor. The verifier sees the anchor and seven proposals.
+module minicpm5_15b_a2_5b_dspark<B, C>(
+    in extent committed_before[B], in target_features[B, C, 10240],
+    in proposal_embeddings[B, 7, 2048], in target_lm_head[130560, 2048],
+    in previous_tokens[B, 7], in confidence_temperatures[7],
+    out hidden[B, 7, 2048], out base_logits[B, 7, 130560],
+    out corrected_logits[B, 7, 130560], out confidence_raw[B, 7], out confidence[B, 7]) {
+    draft = minicpm5_dspark<D=2048, FFN=8192, FEATURES=5, H=32, KV=2, HD=128,
+        LAYERS=5, V=130560, R=256, MAX_T=524288>(
+        committed_before=committed_before, target_features=target_features,
+        proposal_embeddings=proposal_embeddings, target_lm_head=target_lm_head,
+        previous_tokens=previous_tokens, confidence_temperatures=confidence_temperatures,
+        hidden=hidden, base_logits=base_logits, corrected_logits=corrected_logits,
+        confidence_raw=confidence_raw, confidence=confidence);
+}

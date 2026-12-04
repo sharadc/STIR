@@ -1,0 +1,126 @@
+from llm.cohere_dense.ops import fc;
+from llm.ergo.ergo_dspark import dspark_cache, dspark_ffn, dspark_qk_norm, dspark_readout,
+    dspark_residual_norm, dspark_rms, dspark_rope, dspark_rope_tables, dspark_rotate;
+from llm.llama.ops import default_rope_frequencies;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, safe_softmax;
+from torch.shape_ops import cat, chunk, flatten, repeat_interleave, slice, swap_axis, unflatten;
+
+module minicpm5_dspark_full_attention<B, Q, H, KV, HD, MAX_T>(
+    in extent total[B], in query[B, H, Q, HD],
+    in key[B, KV, (jagged(total):MAX_T), HD], in value[B, KV, (jagged(total):MAX_T), HD],
+    out y[B, Q, H * HD]) {
+    const sdpa_sqrt_scale[];
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=key);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=value);
+    scaled_query = mul(a=query, b=sdpa_sqrt_scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scaled_keys = mul(a=columns.y, b=sdpa_sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_keys.y);
+    // Every proposal row can see all committed rows and all proposals in this block.
+    probabilities = safe_softmax<AXIS=3>(x=scores.y);
+    attended = matmul(a=probabilities.y, b=values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merge = flatten<AXIS=2>(x=rows.y, y=y);
+}
+
+module minicpm5_dspark_attention<B, C, Q, D, H, KV, HD, MAX_T>(
+    in extent past[B], in extent total[B], in x[B, Q, D], in context[B, C, D],
+    in context_rope: dspark_rope<B, C, HD>, in draft_rope: dspark_rope<B, Q, HD>,
+    out y[B, Q, D]) {
+    const q_weight[H * HD, D];
+    const k_weight[KV * HD, D];
+    const v_weight[KV * HD, D];
+    const q_norm_weight[HD];
+    const k_norm_weight[HD];
+    state committed: dspark_cache<B, KV, jagged(past), MAX_T, HD>;
+    kv_weight = cat<AXIS=0>(a=k_weight, b=v_weight);
+    qkv_weight = cat<AXIS=0>(a=q_weight, b=kv_weight.y);
+    qkv = linear(x=x, weight=qkv_weight.y);
+    query = slice<AXIS=2, START=0, STOP=H * HD, STEP=1>(x=qkv.y);
+    draft_k = slice<AXIS=2, START=H * HD, STOP=(H + KV) * HD, STEP=1>(x=qkv.y);
+    draft_v = slice<AXIS=2, START=(H + KV) * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=qkv.y);
+    q = dspark_qk_norm<H=H, HD=HD>(x=query.y, weight=q_norm_weight);
+    query_rows = dspark_rotate(x=q.y, rope=draft_rope);
+    rotated_query = swap_axis<AXIS0=1, AXIS1=2>(x=query_rows.y);
+    draft_keys = dspark_qk_norm<H=KV, HD=HD>(x=draft_k.y, weight=k_norm_weight);
+    draft_v_heads = unflatten<AXIS=2, FACTOR=KV>(x=draft_v.y);
+    draft_values = swap_axis<AXIS0=1, AXIS1=2>(x=draft_v_heads.y);
+    draft_rows = dspark_rotate(x=draft_keys.y, rope=draft_rope);
+    rotated_draft = swap_axis<AXIS0=1, AXIS1=2>(x=draft_rows.y);
+
+    IF (C > 0) {
+        context_weight = slice<AXIS=0, START=H * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=qkv_weight.y);
+        context_kv = linear(x=context, weight=context_weight.y);
+        context_parts = chunk<AXIS=2>(x=context_kv.y);
+        context_keys = dspark_qk_norm<H=KV, HD=HD>(x=context_parts.left, weight=k_norm_weight);
+        context_v_heads = unflatten<AXIS=2, FACTOR=KV>(x=context_parts.right);
+        context_values = swap_axis<AXIS0=1, AXIS1=2>(x=context_v_heads.y);
+        context_rows = dspark_rotate(x=context_keys.y, rope=context_rope);
+        rotated_context = swap_axis<AXIS0=1, AXIS1=2>(x=context_rows.y);
+        append_keys = cat<AXIS=2>(a=committed.keys, b=rotated_context.y, y=accepted_keys);
+        append_values = cat<AXIS=2>(a=committed.values, b=context_values.y, y=accepted_values);
+    }
+    else {
+        accepted_keys = committed.keys;
+        accepted_values = committed.values;
+    }
+
+    // Only committed target features are carried across calls.
+    next(committed.keys) = accepted_keys;
+    next(committed.values) = accepted_values;
+    attention_keys = cat<AXIS=2>(a=accepted_keys, b=rotated_draft.y);
+    attention_values = cat<AXIS=2>(a=accepted_values, b=draft_values.y);
+    attend = minicpm5_dspark_full_attention<MAX_T=MAX_T>(total=total, query=rotated_query.y,
+        key=attention_keys.y, value=attention_values.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=attend.y, y=y);
+}
+
+module minicpm5_dspark_block<B, C, Q, D, FFN, H, KV, HD, MAX_T, FIRST>(
+    in extent past[B], in extent total[B], in x[B, Q, D], in carried[B, Q, D], in context[B, C, D],
+    in context_rope: dspark_rope<B, C, HD>, in draft_rope: dspark_rope<B, Q, HD>,
+    out branch[B, Q, D], out residual[B, Q, D]) {
+    IF (FIRST) {
+        initial = dspark_rms(x=x);
+        normalized = initial.y;
+        before_attention = x;
+    }
+    else {
+        input_norm = dspark_residual_norm(branch=x, carried=carried);
+        normalized = input_norm.y;
+        before_attention = input_norm.residual;
+    }
+    attention = minicpm5_dspark_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(past=past, total=total,
+        x=normalized, context=context, context_rope=context_rope, draft_rope=draft_rope);
+    ffn_norm = dspark_residual_norm(branch=attention.y, carried=before_attention, residual=residual);
+    mlp = dspark_ffn<FFN=FFN>(x=ffn_norm.y, y=branch);
+}
+
+module minicpm5_dspark<B, C, Q, D, FFN, FEATURES, H, KV, HD, LAYERS, V, R, MAX_T>(
+    in extent committed_before[B], in target_features[B, (C:MAX_T), FEATURES * D],
+    in proposal_embeddings[B, Q, D], in target_lm_head[V, D], in previous_tokens[B, Q],
+    in confidence_temperatures[Q], out hidden[B, Q, D], out base_logits[B, Q, V],
+    out corrected_logits[B, Q, V], out confidence_raw[B, Q], out confidence[B, Q]) {
+    feature_projection = fc<OUTPUT_DIM=D>(x=target_features);
+    feature_norm = dspark_rms(x=feature_projection.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    context_rope = dspark_rope_tables<Q=C, HD=HD>(past=committed_before, inv_freq=frequencies.inv_freq);
+    extent proposal_start = add(a=committed_before, b=C);
+    draft_rope = dspark_rope_tables<Q=Q, HD=HD>(past=proposal_start.y, inv_freq=frequencies.inv_freq);
+    extent total = add(a=proposal_start.y, b=Q);
+    FOR layers[i in 0:LAYERS] {
+        block = minicpm5_dspark_block<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=MAX_T, FIRST=(i == 0)>(
+            past=committed_before, total=total.y,
+            x=(i == 0 ? proposal_embeddings : layers[i - 1].block.branch),
+            carried=(i == 0 ? proposal_embeddings : layers[i - 1].block.residual),
+            context=feature_norm.y, context_rope=context_rope.rope, draft_rope=draft_rope.rope);
+    }
+    final_sum = add(a=layers[LAYERS - 1].block.branch, b=layers[LAYERS - 1].block.residual);
+    final_norm = dspark_rms(x=final_sum.y, y=hidden);
+    head_transposed = swap_axis<AXIS0=0, AXIS1=1>(x=target_lm_head);
+    readout = matmul(a=hidden, b=head_transposed.y, y=base_logits);
+    heads = dspark_readout<R=R>(hidden=hidden, base_logits=base_logits, previous_tokens=previous_tokens,
+        confidence_temperatures=confidence_temperatures, corrected_logits=corrected_logits,
+        confidence_raw=confidence_raw, confidence=confidence);
+}

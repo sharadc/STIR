@@ -1,0 +1,50 @@
+---
+title: MiniCPM5-15B-A2.5B dSpark
+description: Score a seven-token draft block and carry committed target state across calls.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/minicpm/MiniCPM5-15B-A2.5B-DSpark.stir?raw';
+
+MiniCPM5 dSpark drafts proposals for MiniCPM5-15B-A2.5B. Each of its
+five layers has 32 query heads and two key/value heads. Each draft row
+attends to all committed tokens and all seven rows of its current block.
+[OpenBMB model card](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark/blob/085c6980b4773cfb99335368ea07603f66559505/README.md)
+
+## Prepare the inputs
+
+Call `minicpm5_15b_a2_5b_dspark<B, C>` with `C` newly committed target tokens
+per batch row. For each commit, concatenate the 2,048-wide target features
+captured after layers `1`, `7`, `13`, `19`, and `25`, counted from zero.
+Supply target embeddings for the anchor followed by six mask tokens with
+ID `5`, and pass the target's unsharded vocabulary head.
+
+The entry returns hidden states, base logits, Markov-corrected logits,
+FP32 confidence logits, and calibrated probabilities for seven draft rows.
+Use the anchor as the previous-token ID for the first row. Supply each
+preceding proposal ID for the remaining rows to score a chosen chain.
+Supply positive confidence temperatures. Ones give the default calibration.
+The caller handles sampling and target verification over eight tokens,
+including the anchor.
+
+## Carry the committed cache
+
+Start with empty keys and values. Pass the ten next-state tensors from
+each call to the next call. `committed_before[B]` counts the rows already
+present before adding the `C` new target rows. The cache keeps all committed
+rows. Each call needs room for those rows and the seven draft positions
+within the 524,288-position limit.
+
+| Call | `committed_before` | `C` | Rows retained |
+| --- | --- | ---: | ---: |
+| Start | `[0]` | 3 | 3 |
+| Append | `[3]` | 5 | 8 |
+| Append again | `[8]` | 2 | 10 |
+| Score with the same cache | `[10]` | 0 | 10 |
+
+The BF16 check compares the draft outputs and cache against the CPU math
+in the pinned SGLang implementation. Each step also checks that
+changing the last proposal embedding affects the anchor output while the
+committed cache retains the same values.
+
+<Code code={model} lang="stir" title="MiniCPM5-15B-A2.5B-DSpark.stir" />
