@@ -1,0 +1,13 @@
+---
+title: ERNIE 5.5 Flash Preview dual router
+description: Select ten logical experts per text token using the release's two FP32 routers.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import entry from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Preview-BF16-router.stir?raw';
+
+`ernie_55_flash_preview_bf16_router<N>` takes BF16 token activations `[N, 4096]`. It returns ten INT32 expert IDs and ten FP32 route weights per token. The two router matrices each have shape `[512, 4096]`. Pass the activations that also feed the routed latent projection and the shared expert. [Pinned ERNIE 5.5 Flash Preview BF16 release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-BF16/tree/33a9925b17506c5ff57accac2b31a6520c951c4e)
+
+The router sums the two FP32 sigmoid scores for each expert. The correction bias affects selection. The route weights come from the original selected scores, normalized with a denominator floor of `1e-20`, then multiplied by each expert's learned scale. The IDs use the publisher's unsorted Torch top-k order. The caller uses the returned logical IDs for expert dispatch. [Publisher routing implementation](https://github.com/baidu/vLLM-ERNIE/blob/ba322a5634f91d3e6f96ae711df72ddaf3c38b6e/src/vllm_ernie/models/ernie5_5/nvidia/moe.py)
+
+<Code code={entry} lang="stir" title="ERNIE-5.5-Flash-Preview-BF16-router.stir" />

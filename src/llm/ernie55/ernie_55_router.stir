@@ -1,0 +1,32 @@
+from torch.binary_ops import add, div, mul;
+from torch.nn_ops import linear;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, index_lookup, topk;
+from torch.shape_ops import cat, split;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import clamp_min, sigmoid;
+
+module ernie_55_router<N, D, EXPERTS, TOP>(in x[N, D], out weights[N, TOP], out ids[N, TOP]) {
+    const first_router[EXPERTS, D];
+    const second_router[EXPERTS, D];
+    const correction_bias[EXPERTS];
+    const expert_scale[EXPERTS];
+    const normalization_floor[];
+
+    // Pack the two full-width router matrices in checkpoint order.
+    packed = cat<AXIS=0>(a=first_router, b=second_router);
+    projections = linear(x=x, weight=packed.y);
+    halves = split<AXIS=1, FIRST=EXPERTS>(x=projections.y);
+    first = sigmoid(x=halves.first);
+    second = sigmoid(x=halves.second);
+    scores = add(a=first.y, b=second.y);
+    biased = add(a=scores.y, b=correction_bias);
+    selected = topk<AXIS=1, K=TOP, SORTED=0>(x=biased.y);
+    probabilities = gather<AXIS=1>(x=scores.y, indices=selected.indices);
+    total = sum<AXIS=1, KEEPDIM=1>(x=probabilities.y);
+    denominator = clamp_min(x=total.y, minimum=normalization_floor);
+    normalized = div(a=probabilities.y, b=denominator.y);
+    scales = index_lookup(x=expert_scale, indices=selected.indices);
+    output = mul(a=normalized.y, b=scales.y, y=weights);
+    indices = to_index(x=selected.indices, y=ids);
+}
