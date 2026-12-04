@@ -1,0 +1,38 @@
+---
+title: MiniMax M3 text decoder
+description: MiniMax M3's full and block-sparse attention layers with native BF16 cache state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/minimax/MiniMax-M3.stir?raw';
+
+`minimax_m3` takes `B × Q` unpadded text token IDs in batch order and
+the shared committed prefix length. It returns vocabulary logits for all
+input tokens and updates the attention cache.
+
+## Attention and routing
+
+| Layers | Attention | Feed-forward |
+| --- | --- | --- |
+| 0–2 | Full causal attention | Dense gated MLP |
+| 3–59 | Lightning Indexer block-sparse causal attention | 128 routed experts and one shared expert |
+
+The decoder uses a hidden width of 6,144, 64 query heads, four key/value
+heads, and a head width of 128. Rotary position embedding covers 64
+channels per head. The sparse layers select up to 16 blocks of 128
+tokens before applying causal attention. Each routed layer chooses four
+experts per token. [MiniMax M3 release](https://huggingface.co/MiniMaxAI/MiniMax-M3)
+
+## Carry the attention and index caches
+
+Start with empty states and a zero prefix length. After each call, carry
+forward the key and value tensors for all layers and the indexer keys
+for the sparse layers. All requests in a batch share the prefix length.
+For example, a call with `Q=5` and an empty cache produces the states
+for a one-token continuation at prefix length 5.
+
+The archived BF16 comparison covers prefill, single-token continuation,
+chunked continuation, and independent attention and index cache handoff.
+The media encoder and speculative decoder have their own interfaces.
+
+<Code code={model} lang="stir" title="MiniMax-M3.stir" />

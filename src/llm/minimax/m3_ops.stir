@@ -1,0 +1,216 @@
+from llm.llama.ops import fc;
+from llm.qwen3_5.ops import fc as batched_fc, partial_rope;
+from ops import norm;
+from ops import sigmoid_router;
+from llm.deepseek.ops import expert_fc;
+from torch.binary_ops import add, sub, mul, gt, lt, eq, le, floor_divide, maximum, minimum;
+from torch.binary_ops import bitwise_and;
+from torch.unary_ops import neg, clamp, sigmoid, bitwise_not;
+from torch.reduction_ops import amax, sum;
+from torch.creation_ops import arange, full_like;
+from torch.selection_ops import topk, scatter, where;
+from torch.shape_ops import unsqueeze, expand, swap_axis, unflatten, flatten, chunk;
+from torch.shape_ops import pad, cat, slice, repeat_interleave, reshape;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, ROTARY> {
+    cosine[B, Q, ROTARY];
+    sine[B, Q, ROTARY];
+}
+
+bundle routing_tensors<N, TOP_K> {
+    indices[N, TOP_K];
+    weights[N, TOP_K];
+}
+
+
+module attention_scores<B, H, Q, HD>(in extent total[], in x[B, H, Q, HD],
+    in k[B, H, total, HD], out y[B, H, Q, total]) {
+    const scale[];
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=x, b=transposed.y);
+    scaled = mul(a=product.y, b=scale, y=y);
+}
+
+module apply_bias<B, H, Q, MASK_HEADS>(in extent total[], in x[B, H, Q, total],
+    in bias[B, MASK_HEADS, Q, total], out y[B, H, Q, total]) {
+    masked = add(a=x, b=bias, y=y);
+}
+
+module causal_bias<B, Q>(in extent past[], in extent total[], out y[B, 1, Q, total]) {
+    const zero[];
+    const minimum[];
+    queries = arange<N=Q>();
+    positions = add(a=queries.y, b=past);
+    column = unsqueeze<AXIS=1>(x=positions.y);
+    batch = unsqueeze<AXIS=0>(x=column.y);
+    head = unsqueeze<AXIS=1>(x=batch.y);
+    rows = expand<AXIS=0, SIZE=B>(x=head.y);
+    keys = arange<N=total>();
+    causal = le(a=keys.y, b=rows.y);
+    selected = where(condition=causal.y, a=zero, b=minimum, y=y);
+}
+
+module block_indexer<B, Q, D, ROTARY, IH, ID, BLOCK, INDEX_TOPK, LOCAL_BLOCKS, MAX_T>(
+    in extent past[],
+    in extent total[],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, ROTARY>,
+    out indices[B, IH, Q, minimum(INDEX_TOPK, floor_div(((total + BLOCK) - 1), BLOCK))]
+) {
+    const negative_infinity[];
+    const positive_infinity[];
+    const integer_zero[];
+    const negative_one[];
+    state index_cache[B, 1, (past:MAX_T), ID];
+    q_projection = batched_fc<OUTPUT_DIM=IH * ID>(x=x);
+    k_projection = batched_fc<OUTPUT_DIM=ID>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=IH>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=1>(x=k_projection.y);
+    q_norm = norm(x=q_heads.y);
+    k_norm = norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    q_rotary = partial_rope(x=q.y, rope=rope);
+    k_rotary = partial_rope(x=k.y, rope=rope);
+    appended = cat<AXIS=2>(a=index_cache, b=k_rotary.y, y=next(index_cache));
+    key_layout = swap_axis<AXIS0=2, AXIS1=3>(x=next(index_cache));
+    scores = matmul(a=q_rotary.y, b=key_layout.y);
+    queries = arange<N=Q>();
+    positions = add(a=queries.y, b=past);
+    query_column = unsqueeze<AXIS=1>(x=positions.y);
+    query_batch = unsqueeze<AXIS=0>(x=query_column.y);
+    query_head = unsqueeze<AXIS=1>(x=query_batch.y);
+    query_rows = expand<AXIS=0, SIZE=B>(x=query_head.y);
+    keys = arange<N=total>();
+    future = gt(a=keys.y, b=query_rows.y);
+    causal_scores = where(condition=future.y, a=negative_infinity, b=scores.y);
+    padded = pad<AXIS=3, LEFT=0, RIGHT=floor_div(total + BLOCK - 1, BLOCK) * BLOCK - total>(
+        x=causal_scores.y, value=negative_infinity);
+    flat_heads = flatten<AXIS=0>(x=padded.y);
+    token_major = swap_axis<AXIS0=1, AXIS1=2>(x=flat_heads.y);
+    partitioned = reshape<BLOCK=BLOCK>(x=token_major.y);
+    query_major = swap_axis<AXIS0=2, AXIS1=3>(x=partitioned.y);
+    batch_rows = unflatten<AXIS=0, FACTOR=B>(x=query_major.y);
+    blocks = swap_axis<AXIS0=2, AXIS1=3>(x=batch_rows.y);
+    pooled = amax<AXIS=4, KEEPDIM=0>(x=blocks.y);
+    query_blocks = floor_divide(a=positions.y, b=BLOCK);
+    query_slots = unsqueeze<AXIS=1>(x=query_blocks.y);
+    local = arange<N=LOCAL_BLOCKS>();
+    local_positions = sub(a=query_slots.y, b=local.y);
+    clipped = maximum(a=local_positions.y, b=integer_zero);
+    local_batch = unsqueeze<AXIS=0>(x=clipped.y);
+    local_head = unsqueeze<AXIS=1>(x=local_batch.y);
+    local_rows = expand<AXIS=0, SIZE=B>(x=local_head.y);
+    local_heads = expand<AXIS=1, SIZE=IH>(x=local_rows.y);
+    boost_values = full_like(x=local_heads.y, value=positive_infinity);
+    boosted = scatter<AXIS=3>(x=pooled.y, indices=local_heads.y, values=boost_values.y);
+    selected = topk<AXIS=3, K=minimum(INDEX_TOPK, floor_div(total + BLOCK - 1, BLOCK)), SORTED=1>(
+        x=boosted.y);
+    empty = eq(a=selected.values, b=negative_infinity);
+    valid = where(condition=empty.y, a=negative_one, b=selected.indices, y=indices);
+}
+
+module block_mask<B, H, IH, Q, BLOCK, INDEX_TOPK>(in extent total[],
+    in indices[B, IH, Q, minimum(INDEX_TOPK, floor_div(total + BLOCK - 1, BLOCK))],
+    in bias[B, 1, Q, total], out y[B, H, Q, total]) {
+    const negative_infinity[];
+    const minimum[];
+    const zero[];
+    const integer_zero[];
+    extent block_slots = arange<N=floor_div(total + BLOCK - 1, BLOCK) + 1>();
+    extent discarded = amax<AXIS=0, KEEPDIM=0>(x=block_slots.y);
+    invalid = lt(a=indices, b=integer_zero);
+    safe = where(condition=invalid.y, a=discarded.y, b=indices);
+    prototype = full_like(x=block_slots.y, value=negative_infinity);
+    row = unsqueeze<AXIS=0>(x=prototype.y);
+    head = unsqueeze<AXIS=0>(x=row.y);
+    batch = unsqueeze<AXIS=0>(x=head.y);
+    batches = expand<AXIS=0, SIZE=B>(x=batch.y);
+    heads = expand<AXIS=1, SIZE=IH>(x=batches.y);
+    queries = expand<AXIS=2, SIZE=Q>(x=heads.y);
+    selected_values = full_like(x=safe.y, value=zero);
+    selected = scatter<AXIS=3>(x=queries.y, indices=safe.y, values=selected_values.y);
+    trimmed = slice<AXIS=3, START=0, STOP=floor_div(total + BLOCK - 1, BLOCK), STEP=1>(
+        x=selected.y);
+    keep = eq(a=trimmed.y, b=zero);
+    tokens = repeat_interleave<AXIS=3, REPEATS=BLOCK>(x=keep.y);
+    prefix = slice<AXIS=3, START=0, STOP=total, STEP=1>(x=tokens.y);
+    query_heads = repeat_interleave<AXIS=1, REPEATS=exact_div(H, IH)>(x=prefix.y);
+    causal = eq(a=bias, b=zero);
+    allowed = bitwise_and(a=query_heads.y, b=causal.y);
+    blocked = bitwise_not(x=allowed.y);
+    masked = where(condition=blocked.y, a=minimum, b=zero, y=y);
+}
+
+module oai_gate<N, FFN_DIM>(in x[N, 2 * FFN_DIM], out y[N, FFN_DIM]) {
+    const alpha[];
+    const limit[];
+    const one[];
+    parts = chunk<AXIS=1>(x=x);
+    gate = minimum(a=parts.left, b=limit);
+    negative_limit = neg(x=limit);
+    up = clamp(x=parts.right, minimum=negative_limit.y, maximum=limit);
+    scaled = mul(a=gate.y, b=alpha);
+    sigmoid_gate = sigmoid(x=scaled.y);
+    activated = mul(a=gate.y, b=sigmoid_gate.y);
+    offset_up = add(a=up.y, b=one);
+    product = mul(a=offset_up.y, b=activated.y, y=y);
+}
+
+module oai_gate<B, Q, FFN_DIM>(in x[B, Q, 2 * FFN_DIM], out y[B, Q, FFN_DIM]) {
+    const alpha[];
+    const limit[];
+    const one[];
+    parts = chunk<AXIS=2>(x=x);
+    gate = minimum(a=parts.left, b=limit);
+    negative_limit = neg(x=limit);
+    up = clamp(x=parts.right, minimum=negative_limit.y, maximum=limit);
+    scaled = mul(a=gate.y, b=alpha);
+    sigmoid_gate = sigmoid(x=scaled.y);
+    activated = mul(a=gate.y, b=sigmoid_gate.y);
+    offset_up = add(a=up.y, b=one);
+    product = mul(a=offset_up.y, b=activated.y, y=y);
+}
+
+module packed_ffn<N, D, FFN_DIM>(in x[N, D], out y[N, D]) {
+    gate_up = fc<OUTPUT_DIM=2 * FFN_DIM>(x=x);
+    activation = oai_gate<FFN_DIM=FFN_DIM>(x=gate_up.y);
+    down = fc<OUTPUT_DIM=D>(x=activation.y, y=y);
+}
+
+module packed_ffn<B, Q, D, FFN_DIM>(in x[B, Q, D], out y[B, Q, D]) {
+    gate_up = batched_fc<OUTPUT_DIM=2 * FFN_DIM>(x=x);
+    activation = oai_gate<FFN_DIM=FFN_DIM>(x=gate_up.y);
+    down = batched_fc<OUTPUT_DIM=D>(x=activation.y, y=y);
+}
+
+module dense_ffn<B, Q, D, FFN_DIM>(in x[B, Q, D], out y[B, Q, D]) {
+    core = packed_ffn<FFN_DIM=FFN_DIM>(x=x, y=y);
+}
+
+module packed_experts<N, D, FFN_DIM, EXPERTS, TOP_K>(in x[N, D], in routing: routing_tensors<N,
+    TOP_K>, out y[N, D]) {
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    ids = flatten<AXIS=0>(x=routing.indices);
+    gate_up = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * FFN_DIM>(x=repeated.y, indices=ids.y);
+    activation = oai_gate<FFN_DIM=FFN_DIM>(x=gate_up.y);
+    down = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=activation.y, indices=ids.y);
+    flat_weights = flatten<AXIS=0>(x=routing.weights);
+    column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down.y, b=column.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=choices.y, y=y);
+}
+
+module sparse_moe<B, Q, D, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K>(in x[B, Q, D], out y[B, Q, D]) {
+    const scale[];
+    flat = flatten<AXIS=0>(x=x);
+    shared_expert = packed_ffn<FFN_DIM=SHARED_DIM>(x=flat.y);
+    router = sigmoid_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=flat.y);
+    experts = packed_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=flat.y, routing=router.routing);
+    scaled = mul(a=experts.y, b=scale);
+    combined = add(a=scaled.y, b=shared_expert.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=combined.y, y=y);
+}

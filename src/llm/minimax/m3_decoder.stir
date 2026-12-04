@@ -1,0 +1,123 @@
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from llm.qwen3_5.ops import fc, partial_rope;
+from ops import norm;
+from m3_ops import dense_ffn, sparse_moe, causal_bias, attention_scores, block_indexer, block_mask;
+from m3_ops import apply_bias;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import ones_like;
+from torch.creation_ops import arange;
+from torch.shape_ops import unflatten, flatten, swap_axis, cat, repeat_interleave;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, ROTARY> {
+    cosine[B, Q, ROTARY];
+    sine[B, Q, ROTARY];
+}
+
+bundle cache_tensors<B, KV, past, MAX_T, HD> {
+    keys[B, KV, (past:MAX_T), HD];
+    values[B, KV, (past:MAX_T), HD];
+}
+
+
+module m3_decoder<B, Q, D, VOCAB, FFN_DIM, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, H, KV, HD, ROTARY,
+    IH, ID, BLOCK, INDEX_TOPK, LOCAL_BLOCKS, MAX_T, static PLAN>(
+    in extent past[], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    extent total = add(a=past, b=Q);
+    extent batch = arange<N=B>();
+    extent ones = ones_like(x=batch.y);
+    extent row_past = mul(a=ones.y, b=past);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=ROTARY>();
+    tables = rope_tables<Q=Q, D=ROTARY>(past=row_past.y, inv_freq=frequencies.inv_freq);
+    bias = causal_bias<B=B, Q=Q>(past=past, total=total.y);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = m3_block<
+            FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, IH=IH, ID=ID, BLOCK=BLOCK, INDEX_TOPK=INDEX_TOPK,
+            LOCAL_BLOCKS=LOCAL_BLOCKS, SPARSE=CFG.sparse, MAX_T=MAX_T>(
+            past=past, total=total.y, bias=bias.y, rope=tables.rope,
+            x=((i == 0) ? rows.y : layers[(i - 1)].block.y));
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+    FOR (i in 0:len(PLAN)) {
+        static CFG = PLAN[i];
+        IF (CFG.sparse) {
+            replace layers[i].block.ffn with sparse_moe<
+                MOE_DIM=MOE_DIM, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+        }
+    }
+}
+
+module m3_block<B, Q, D, FFN_DIM, H, KV, HD, ROTARY, IH, ID, BLOCK, INDEX_TOPK, LOCAL_BLOCKS,
+    SPARSE, MAX_T>(
+    in extent past[],
+    in extent total[],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, ROTARY>,
+    in bias[B, 1, Q, total],
+    out y[B, Q, D]
+) {
+    attention_norm = norm(x=x);
+    attention = m3_attention<
+        H=H, KV=KV, HD=HD, IH=IH, ID=ID, BLOCK=BLOCK, INDEX_TOPK=INDEX_TOPK,
+        LOCAL_BLOCKS=LOCAL_BLOCKS, SPARSE=SPARSE, MAX_T=MAX_T>(
+        past=past, total=total, x=attention_norm.y, rope=rope, bias=bias);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = norm(x=attention_residual.y);
+    ffn = dense_ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module m3_attention<B, Q, D, H, KV, HD, ROTARY, IH, ID, BLOCK, INDEX_TOPK, LOCAL_BLOCKS,
+    SPARSE, MAX_T>(
+    in extent past[],
+    in extent total[],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, ROTARY>,
+    in bias[B, 1, Q, total],
+    out y[B, Q, D]
+) {
+    state cache: cache_tensors<B, KV, past, MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = norm(x=q_heads.y);
+    k_norm = norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = partial_rope(x=q.y, rope=rope);
+    k_rotary = partial_rope(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.values));
+    scores = attention_scores(total=total, x=q_rotary.y, k=keys.y);
+    IF (SPARSE > 0) {
+        indexer = block_indexer<
+            IH=IH, ID=ID, BLOCK=BLOCK, INDEX_TOPK=INDEX_TOPK, LOCAL_BLOCKS=LOCAL_BLOCKS,
+            MAX_T=MAX_T>(
+            past=past, total=total, x=x, rope=rope);
+        selected = block_mask<H=H, BLOCK=BLOCK, INDEX_TOPK=INDEX_TOPK>(
+            total=total, indices=indexer.indices, bias=bias);
+        masked = apply_bias(total=total, x=scores.y, bias=selected.y);
+    }
+    else {
+        masked = apply_bias(total=total, x=scores.y, bias=bias);
+    }
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
