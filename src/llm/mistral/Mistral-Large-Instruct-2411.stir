@@ -1,0 +1,7 @@
+from llm.llama.llama_decoder import llama_gqa_decoder;
+
+module mistral_large_2411<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 32768]) {
+    model = llama_gqa_decoder<
+        D=12288, FFN_DIM=28672, QUERY_HEADS=96, KV_HEADS=8, LAYERS=88, VOCAB=32768, MAX_T=131072>(
+        past=past, token_ids=token_ids, logits=logits);
+}

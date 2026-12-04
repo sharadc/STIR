@@ -1,6 +1,6 @@
 ---
-title: Mistral 7B text decoders
-description: Full-attention Mistral 7B v0.2 and v0.3 prefill and cached generation.
+title: Mistral text decoders
+description: Full-attention text inference for Mistral 7B, Mistral Large, and Codestral.
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -18,3 +18,14 @@ Instruct entries share a 32,768-token vocabulary and one STIR entry.
 Each decoder has 32 layers, 32 query heads, eight KV heads, and a
 32,768-token cache capacity. These releases attend across the full
 eligible prefix using default rotary positions.
+
+## Mistral Large and Codestral
+
+| Model | Layers | Query / KV heads | Context tokens | Entry |
+| --- | ---: | ---: | ---: | --- |
+| Mistral Large Instruct 2411 | 88 | 96 / 8 | 131,072 | `mistral_large_2411` |
+| Codestral 22B v0.1 | 56 | 48 / 8 | 32,768 | `codestral_22b_v0_1` |
+
+Both entries use the same full causal attention composition, with an
+independent key and value state per layer. Each passed source-size
+resource checks and reduced BF16 prefill, decode, chunk, and cache handoff.
