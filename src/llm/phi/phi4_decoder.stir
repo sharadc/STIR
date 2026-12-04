@@ -1,0 +1,93 @@
+from llm.llama.llama_decoder import llama_decoder;
+from llm.llama.ops import fc, apply_rope, qk_scores, causal_mask;
+from llm.qwen3_5.ops import fc as token_fc;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import silu;
+from torch.shape_ops import cat, chunk, flatten, repeat_interleave, slice, swap_axis, unflatten;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, HEAD_DIM> {
+    cosine[B, Q, HEAD_DIM];
+    sine[B, Q, HEAD_DIM];
+}
+
+bundle cache_tensors<B, T, MAX_T, KV_HEADS, HEAD_DIM> {
+    keys[B, (T:MAX_T), KV_HEADS, HEAD_DIM];
+    values[B, (T:MAX_T), KV_HEADS, HEAD_DIM];
+}
+
+module phi4_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, LAYERS, VOCAB, MAX_T>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = llama_decoder<
+        D=D, FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:LAYERS) {
+        replace decoder.layers[i].block.attention with phi4_attention<
+            QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, MAX_T=MAX_T>;
+        replace decoder.layers[i].block.ffn with phi4_ffn<B=B, Q=Q, FFN_DIM=FFN_DIM>;
+    }
+}
+
+module phi4_ffn<B, Q, D, FFN_DIM>(in x[B * Q, D], out y[B * Q, D]) {
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=x);
+    gate_up = token_fc<OUTPUT_DIM=2 * FFN_DIM>(x=tokens.y);
+    parts = chunk<AXIS=2>(x=gate_up.y);
+    activated = silu(x=parts.left);
+    gated = mul(a=parts.right, b=activated.y);
+    projected = flatten<AXIS=0>(x=gated.y);
+    down = fc<OUTPUT_DIM=D>(x=projected.y, y=y);
+}
+
+module phi4_attention<B, Q, D, QUERY_HEADS, KV_HEADS, MAX_T>
+(
+    in extent past[B],
+    in rope: rope_tensors<B, Q, exact_div(D, QUERY_HEADS)>,
+    in x[(B * Q), D],
+    out y[(B * Q), D]
+)
+{
+    extent total = add(a=past, b=Q);
+
+    // Each layer keeps rotated keys and unrotated values.
+    state cache: cache_tensors<B, jagged(past), MAX_T, KV_HEADS, exact_div(D, QUERY_HEADS)>;
+
+
+    static HEAD_WIDTH = exact_div(D, QUERY_HEADS);
+    static KV_WIDTH = KV_HEADS * HEAD_WIDTH;
+    rows = unflatten<AXIS=0, FACTOR=B>(x=x);
+    qkv_projection = token_fc<OUTPUT_DIM=D + 2 * KV_WIDTH>(x=rows.y);
+    query = slice<AXIS=2, START=0, STOP=D, STEP=1>(x=qkv_projection.y);
+    key = slice<AXIS=2, START=D, STOP=D + KV_WIDTH, STEP=1>(x=qkv_projection.y);
+    value = slice<AXIS=2, START=D + KV_WIDTH, STOP=D + 2 * KV_WIDTH, STEP=1>(x=qkv_projection.y);
+
+    q_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=query.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=key.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=value.y);
+
+    q_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    q_rotary = apply_rope(x=q_head_first.y, rope=rope);
+    k_rotary = apply_rope(x=k_head_first.y, rope=rope);
+    cache_keys = swap_axis<AXIS0=1, AXIS1=2>(x=k_rotary.y);
+
+    append_keys = cat<AXIS=1>(a=cache.keys, b=cache_keys.y, y=next(cache.keys));
+    append_values = cat<AXIS=1>(a=cache.values, b=v_heads.y, y=next(cache.values));
+
+    // Include the current chunk and expand KV heads into query-head groups.
+    keys = repeat_interleave<AXIS=2, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=2, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(
+        x=next(cache.values));
+    head_first_keys = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    head_first_values = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=head_first_keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=head_first_values.y);
+
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged_heads = flatten<AXIS=2>(x=token_context.y);
+    merged = flatten<AXIS=0>(x=merged_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

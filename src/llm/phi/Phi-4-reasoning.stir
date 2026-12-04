@@ -1,0 +1,7 @@
+from phi4_decoder import phi4_decoder;
+
+module phi4_reasoning<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 100352]) {
+    model = phi4_decoder<
+        D=5120, FFN_DIM=17920, QUERY_HEADS=40, KV_HEADS=10, LAYERS=40, VOCAB=100352, MAX_T=32768>(
+        past=past, token_ids=token_ids, logits=logits);
+}

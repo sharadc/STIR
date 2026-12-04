@@ -1,0 +1,29 @@
+---
+title: Phi-4 text decoders
+description: Run Phi-4 and Phi-4-reasoning with packed attention and feed-forward projections.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import reasoning from '../../../../../src/llm/phi/Phi-4-reasoning.stir?raw';
+
+Phi-4 and Phi-4-reasoning use 40 decoder layers, 40 query heads, and
+10 KV heads. Each attention layer splits one packed query, key, and value
+projection. The feed-forward layer splits a packed gate and up projection
+before applying SwiGLU. Both entries return 100,352 logits per token.
+
+| Checkpoint | Context capacity | Rotary base | Entry |
+| --- | ---: | ---: | --- |
+| Phi-4 | 16,384 | 250,000 | `phi4` |
+| Phi-4-reasoning and reasoning-plus | 32,768 | 500,000 | `phi4_reasoning` |
+
+Pass `token_ids[B * Q]` in batch-major order and a cache length `past[B]`
+for each sequence. Start with zero lengths and empty BF16 key and value
+states. After each call, advance `past` by `Q` and pass the committed
+states into the next call.
+
+Both entries passed source-size resource checks and reduced BF16 prefill,
+decode, cached chunks, and cache handoff. Reasoning and reasoning-plus
+have the same structural configuration and each uses its own checkpoint
+weights with the shared entry.
+
+<Code code={reasoning} lang="stir" title="Phi-4-reasoning.stir" />
