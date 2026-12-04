@@ -1,0 +1,10 @@
+from lemon_decider import lemon_decider_text;
+
+// PADDED selects the left-padding path. Positions are absolute columns in the prompt.
+module lemon_decider_4b_preview<B, Q, PADDED>(in extent padding[B], in ids[B, Q],
+    in readout_index[B], in extent option_counts[B], out logits[B, 255]) {
+    model = lemon_decider_text<D=2560, FFN=9216, H=16, KV=4, HD=256, ROPE_DIM=64, KH=16, VH=32,
+        KD=128, VD=128, KERNEL=4, CHUNK=64, LAYERS=32, GROUP=4, MROPE_H=11, MROPE_W=10,
+        VOCAB=248320, OPTIONS=255, PADDED=PADDED>(padding=padding, ids=ids,
+        readout_index=readout_index, option_counts=option_counts, logits=logits);
+}

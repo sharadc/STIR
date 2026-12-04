@@ -1,0 +1,45 @@
+---
+title: LemonDecider 4B Preview
+description: Score decision options from a complete text prompt with the BF16 LemonDecider classifier.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/lemondecider/LemonDecider-4B-preview.stir?raw';
+
+`lemon_decider_4b_preview<B, Q, PADDED>` takes `B` complete text prompts of up
+to 8,192 tokens. It returns one vector of 255 FP32 option logits for each
+prompt. The checkpoint's dedicated readout scores the options directly from
+the selected hidden state. [Pinned LemonDecider release](https://huggingface.co/inclusionAI/LemonDecider-4B-preview/tree/bf2848bcf69eb63ff9eaa482434f476073f1b553)
+
+## Prepare a decision batch
+
+Pass token IDs as `ids[B, Q]`. Set `PADDED=1` for left-padded batches and put
+the number of leading padding tokens for each row in `padding[B]`. Use
+`PADDED=0` and zero padding extents for an unpadded batch.
+
+`readout_index[B]` gives one zero-based valid column per row. Set it to `Q - 1`
+to use the release's default final position. For each row, pass an option
+count from 1 to 255 in `option_counts[B]`. Slots at or beyond that count
+receive the release's `-1e9` masking value.
+
+For two five-token rows with `padding=[2, 0]`, use `readout_index=[4, 2]` to
+score the first row at its last token and the second at its third token. With
+`option_counts=[3, 6]`, three scores are usable on the first row and six on
+the second.
+
+## Complete-prompt attention
+
+The 32-layer Qwen3.5 backbone alternates three causal gated delta layers with
+one bidirectional attention layer. Late valid tokens can influence an earlier
+readout in the same prompt. Each call encodes the entire prompt and returns
+the unnormalized scores in the checkpoint's option order. [Publisher classifier implementation](https://huggingface.co/inclusionAI/LemonDecider-4B-preview/blob/bf2848bcf69eb63ff9eaa482434f476073f1b553/modeling_lemondecider.py)
+
+## BF16 verification
+
+Four reduced fixtures matched the publisher logits bit for bit with synthetic
+BF16 weights. They cover one token, two prompts with different amounts of left
+padding, explicit readout positions, and a 65-token prompt that crosses the
+64-token delta-attention chunk boundary. The full configuration audit matched
+all 427 text and readout tensors by checkpoint name and shape.
+
+<Code code={source} lang="stir" title="LemonDecider-4B-preview.stir" />

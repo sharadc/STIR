@@ -1,0 +1,120 @@
+from llm.qwen3_5.ops import ffn, rope_tensors_3, unit_norm;
+from multimodal.qwen3_5.qwen35_multimodal import multimodal_rope, qwen35_embeddings;
+from multimodal.singvl.singvl_decision import cold_prompt_delta, full_prompt_attention;
+from torch.binary_ops import add, ge, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, rms_norm, safe_softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, repeat_interleave, slice, swap_axis, unsqueeze;
+from torch.unary_ops import silu;
+from torch.vision_primitives import index2d;
+
+module lemon_left_padding_mask<B, Q>(in extent padding[B], out valid[B, Q]) {
+    tokens = arange<N=Q>();
+    first_valid = unsqueeze<AXIS=1>(x=padding);
+    keep = ge(a=tokens.y, b=first_valid.y, y=valid);
+}
+
+module lemon_left_prompt_scores<B, Q, H, KV, HD>(
+    in extent lengths[B], in q[B, H, Q, HD], in k[B, KV, Q, HD], in v[B, KV, Q, HD], out y[B, H, Q, HD]) {
+    const sqrt_scale[];
+    const zero[];
+    const blocked[];
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=k);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v);
+    scaled_query = mul(a=q, b=sqrt_scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scaled_key = mul(a=columns.y, b=sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_key.y);
+    key_mask = lemon_left_padding_mask<Q=Q>(padding=lengths);
+    no_head = unsqueeze<AXIS=1>(x=key_mask.valid);
+    no_query = unsqueeze<AXIS=2>(x=no_head.y);
+    bias = where(condition=no_query.y, a=zero, b=blocked);
+    biased = add(a=scores.y, b=bias.y);
+    probability = safe_softmax<AXIS=3>(x=biased.y);
+    context = matmul(a=probability.y, b=values.y, y=y);
+}
+
+module lemon_delta_norm<N, D>(in x[N, D], in gate[N, D], out y[N, D]) {
+    const weight[D];
+    const epsilon[];
+    // Materialize the chunk result before lifting it to the normalization datatype.
+    empty = slice<AXIS=0, START=0, STOP=0, STEP=1>(x=x);
+    joined = cat<AXIS=0>(a=x, b=empty.y);
+    normalized = rms_norm(x=joined.y, weight=weight, epsilon=epsilon);
+    activated = silu(x=gate);
+    gated = mul(a=normalized.y, b=activated.y, y=y);
+}
+
+module lemon_decider_block<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, FULL, PADDED>(in extent padding[B], in x[B, Q, D],
+    in rope: rope_tensors_3<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    attention_norm = unit_norm(x=x);
+    IF (FULL) {
+        mixer = full_prompt_attention<QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD,
+            ROPE_DIM=ROPE_DIM, KEY_MASKED=PADDED>(past=padding, x=attention_norm.y, rope=rope, y=mixed);
+        IF (PADDED) {
+            replace mixer.scores with lemon_left_prompt_scores;
+        }
+    }
+    else {
+        IF (PADDED) {
+            mask = lemon_left_padding_mask<Q=Q>(padding=padding);
+            keep = unsqueeze<AXIS=2>(x=mask.valid);
+            valid_input = mul(a=attention_norm.y, b=keep.y, y=linear_input);
+        }
+        else {
+            linear_input = attention_norm.y;
+        }
+        linear_attention = cold_prompt_delta<KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK>(
+            x=linear_input, y=mixed);
+        replace linear_attention.norm with lemon_delta_norm;
+    }
+    residual = add(a=x, b=mixed);
+    ffn_norm = unit_norm(x=residual.y);
+    mlp = ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    updated = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module lemon_option_readout<B, Q, D, OPTIONS>(in x[B, Q, D], in readout_index[B],
+    in extent option_counts[B], out logits[B, OPTIONS]) {
+    const weight[OPTIONS, D];
+    const masked_logit[];
+    rows = arange<N=B>();
+    selected = index2d(x=x, rows=rows.y, columns=readout_index);
+    scores = linear(x=selected.y, weight=weight);
+    option_index = arange<N=OPTIONS>();
+    counts = unsqueeze<AXIS=1>(x=option_counts);
+    invalid = ge(a=option_index.y, b=counts.y);
+    masked = where(condition=invalid.y, a=masked_logit, b=scores.y, y=logits);
+}
+
+module lemon_decider_decoder<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL,
+    CHUNK, LAYERS, GROUP, MROPE_H, MROPE_W, OPTIONS, PADDED>(in extent padding[B],
+    in x[B, Q, D], in positions[3, B, Q], in readout_index[B], in extent option_counts[B], out logits[B, OPTIONS]) {
+    tables = multimodal_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = lemon_decider_block<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH,
+            KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, FULL=((i + 1) % GROUP == 0 ? 1 : 0), PADDED=PADDED>(
+            padding=padding, x=i == 0 ? x : layers[i - 1].block.y, rope=tables.rope);
+    }
+    final_norm = unit_norm(x=layers[LAYERS - 1].block.y);
+    decisions = lemon_option_readout<OPTIONS=OPTIONS>(x=final_norm.y, readout_index=readout_index,
+        option_counts=option_counts, logits=logits);
+}
+
+module lemon_decider_text<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK,
+    LAYERS, GROUP, MROPE_H, MROPE_W, VOCAB, OPTIONS, PADDED>(in extent padding[B], in ids[B, Q],
+    in readout_index[B], in extent option_counts[B], out logits[B, OPTIONS]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    token_index = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=token_index.y);
+    batch = expand<AXIS=0, SIZE=B>(x=row.y);
+    plane = unsqueeze<AXIS=0>(x=batch.y);
+    coordinates = expand<AXIS=0, SIZE=3>(x=plane.y);
+    decoder = lemon_decider_decoder<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH,
+        KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, LAYERS=LAYERS, GROUP=GROUP, MROPE_H=MROPE_H,
+        MROPE_W=MROPE_W, OPTIONS=OPTIONS, PADDED=PADDED>(padding=padding, x=embedded.y,
+        positions=coordinates.y, readout_index=readout_index, option_counts=option_counts, logits=logits);
+}
