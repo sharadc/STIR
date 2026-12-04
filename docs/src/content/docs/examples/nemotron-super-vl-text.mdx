@@ -1,0 +1,29 @@
+---
+title: Nemotron 3.5 Super VL text decoder
+description: Run the Super VL language decoder with Mamba, latent experts, and attention state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/nemotron/NVIDIA-Nemotron-3.5-Super-VL.stir?raw';
+
+`nemotron3_5_super_vl_text` takes unpadded text token IDs in batch order.
+It returns one 131,072-element logit row for each token. The 88-layer
+schedule has 40 Mamba mixers, 40 latent mixture-of-experts layers,
+and eight attention layers. Each routed layer selects 22 of 512
+experts and adds its shared expert output.
+
+## Carry the attention and recurrent states
+
+Pass each sequence's committed prefix length in `past[B]`. Start a
+prompt with `CACHED=0` and empty states. Use `CACHED=1` for
+one-token and multi-token continuation. Carry the attention K/V,
+Mamba convolution histories, and FP32 recurrent matrices into
+the next call. The attention layers support up to 1,048,576 positions.
+
+The BF16 comparison constructs the publisher's text configuration in
+the stock native language decoder with seeded synthetic resources.
+It covers prefill, decode, chunked continuation, and two cache handoff
+sequences. Vision, audio, and speculative prediction have separate
+interfaces. [Nemotron 3.5 Super VL release](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16)
+
+<Code code={source} lang="stir" title="NVIDIA-Nemotron-3.5-Super-VL.stir" />
