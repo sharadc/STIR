@@ -1,0 +1,53 @@
+from gemma4_decoder import gemma4_decoder;
+
+module gemma4_e4b<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 262144]) {
+    static DECODER_PLAN = [
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 512, sliding: 0, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 512, sliding: 0, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 512, sliding: 0, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 512, sliding: 0, kv_source: -1, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 512, sliding: 0, kv_source: 23, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 512, sliding: 0, kv_source: 23, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 256, sliding: 1, kv_source: 22, ffn_dim: 10240},
+        {head_dim: 512, sliding: 0, kv_source: 23, ffn_dim: 10240}
+    ];
+    decoder = gemma4_decoder<
+        D=2560, QUERY_HEADS=8, KV_HEADS=2, LOCAL_DIM=256, GLOBAL_DIM=512, VOCAB=262144,
+        PLE_VOCAB=262144, PLE_DIM=256, WINDOW=512, MAX_T=131072, GLOBAL_ROTATED=128,
+        PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

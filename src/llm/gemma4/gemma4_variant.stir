@@ -1,0 +1,62 @@
+from ops import scaled_embedding, norm, own_attention, proportional_frequencies, softcap, fc;
+from variant_ops import alternative_attention, variant_tail;
+from llm.llama.ops import default_rope_frequencies, rope_tables;
+from torch.binary_ops import add, minimum;
+from torch.shape_ops import flatten, unflatten;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+module gemma4_variant<B, Q, D, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, MOE, QUERY_HEADS, LOCAL_DIM,
+    GLOBAL_DIM, GLOBAL_ROTATED, VOCAB, WINDOW, MAX_T, static PLAN>(in extent past[B],
+    in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = scaled_embedding<ROWS=VOCAB, D=D, SCALE_DIM=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    local_frequencies = default_rope_frequencies<D=LOCAL_DIM>();
+    global_frequencies = proportional_frequencies<D=GLOBAL_DIM, ROTATED=GLOBAL_ROTATED>();
+    local_tables = rope_tables<Q=Q, D=LOCAL_DIM>(past=past, inv_freq=local_frequencies.inv_freq);
+    global_tables = rope_tables<Q=Q, D=GLOBAL_DIM>(past=past, inv_freq=global_frequencies.inv_freq);
+    extent local_past = minimum(a=past, b=WINDOW - 1);
+    extent local_total = add(a=local_past.y, b=Q);
+    extent local_keep = minimum(a=local_total.y, b=WINDOW - 1);
+    extent global_total = add(a=past, b=Q);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = variant_block<
+            FFN_DIM=FFN_DIM, MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, MOE=MOE, H=QUERY_HEADS,
+            KV=CFG.kv_heads, HD=CFG.head_dim, WINDOW=WINDOW, SLIDING=CFG.sliding, MAX_T=MAX_T>(
+            past=((CFG.sliding == 0) ? past : local_past.y),
+            total=((CFG.sliding == 0) ? global_total.y : local_total.y),
+            keep=((CFG.sliding == 0) ? global_total.y : local_keep.y),
+            x=((i == 0) ? rows.y : layers[(i - 1)].block.y),
+            rope=((CFG.sliding == 0) ? global_tables.rope : local_tables.rope));
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    capped = softcap(x=output_projection.y);
+    result = flatten<AXIS=0>(x=capped.y, y=logits);
+}
+
+module variant_block<B, Q, D, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, MOE, H, KV, HD, WINDOW,
+    SLIDING, MAX_T>(
+    in extent past[B],
+    in extent total[B],
+    in extent keep[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>,
+    out y[B, Q, D]
+) {
+    attention_norm = norm(x=x);
+    attention = own_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, SLIDING=SLIDING, MAX_T=MAX_T>(
+        past=past, total=total, keep=keep, x=attention_norm.y, rope=rope);
+    IF (SLIDING == 0) {
+        replace attention with alternative_attention<H=H, KV=KV, MAX_T=MAX_T>;
+    }
+    post_attention_norm = norm(x=attention.y);
+    residual = add(a=x, b=post_attention_norm.y);
+    tail = variant_tail<FFN_DIM=FFN_DIM, MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, MOE=MOE>(
+        x=residual.y, y=y);
+}

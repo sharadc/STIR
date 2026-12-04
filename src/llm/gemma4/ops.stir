@@ -1,0 +1,291 @@
+from torch.nn_ops import linear, embedding, softmax;
+from torch.binary_ops import add, sub, mul, div, pow, le, gt, bitwise_and;
+from torch.unary_ops import neg, gelu, tanh;
+from torch.reduction_ops import mean;
+from torch.creation_ops import arange;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, unsqueeze, swap_axis, unflatten, flatten;
+from torch.shape_ops import repeat_interleave, slice;
+from torch.linalg_ops import matmul;
+from llm.llama.ops import qk_scores;
+
+bundle rope_tensors<B, Q, D> {
+    cosine[B, Q, D];
+    sine[B, Q, D];
+}
+
+bundle cache_tensors<B, KV, T, HD> {
+    keys[B, KV, T, HD];
+    values[B, KV, T, HD];
+}
+
+bundle rope_tensors_2<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle cache_group_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module fc<N, INPUT_DIM, OUTPUT_DIM>(in x[N, INPUT_DIM], out y[N, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module fc<B, Q, INPUT_DIM, OUTPUT_DIM>(in x[B, Q, INPUT_DIM], out y[B, Q, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module norm<N, D>(in x[N, D], out y[N, D]) {
+    const weight[D];
+    const epsilon[];
+    const two[];
+    const negative_half[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=1, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = pow(a=shifted.y, b=negative_half);
+    normalized = mul(a=x, b=inverse.y);
+    scaled = mul(a=normalized.y, b=weight, y=y);
+}
+
+module norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    const two[];
+    const negative_half[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = pow(a=shifted.y, b=negative_half);
+    normalized = mul(a=x, b=inverse.y);
+    scaled = mul(a=normalized.y, b=weight, y=y);
+}
+
+module norm<B, Q, H, D>(in x[B, Q, H, D], out y[B, Q, H, D]) {
+    const weight[D];
+    const epsilon[];
+    const two[];
+    const negative_half[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = pow(a=shifted.y, b=negative_half);
+    normalized = mul(a=x, b=inverse.y);
+    scaled = mul(a=normalized.y, b=weight, y=y);
+}
+
+module bare_norm<N, D>(in x[N, D], out y[N, D]) {
+    const epsilon[];
+    const two[];
+    const negative_half[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=1, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = pow(a=shifted.y, b=negative_half);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module bare_norm<B, Q, H, D>(in x[B, Q, H, D], out y[B, Q, H, D]) {
+    const epsilon[];
+    const two[];
+    const negative_half[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = pow(a=shifted.y, b=negative_half);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module scaled_embedding<N, ROWS, D, SCALE_DIM>(in indices[N], out y[N, D]) {
+    const weight[ROWS, D];
+    const scale[];
+    lookup = embedding(indices=indices, weight=weight);
+    scaled = mul(a=lookup.y, b=scale, y=y);
+}
+
+module ffn<B, Q, D, FFN_DIM>(in x[B, Q, D], out y[B, Q, D]) {
+    gate = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    activated = gelu<APPROXIMATE=1>(x=gate.y);
+    gated = mul(a=activated.y, b=up.y);
+    down = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module proportional_frequencies<D, ROTATED>(out inv_freq[exact_div(D, 2)]) {
+    const theta[];
+    const two[];
+    const one[];
+    const factor[];
+    indices = arange<N=exact_div(ROTATED, 2)>();
+    evens = mul(a=indices.y, b=two);
+    exponents = div(a=evens.y, b=D);
+    powers = pow(a=theta, b=exponents.y);
+    inverse = div(a=one, b=powers.y);
+    const zero[];
+    tail_indices = arange<N=exact_div(D - ROTATED, 2)>();
+    tail = mul(a=tail_indices.y, b=zero);
+    joined = cat(a=inverse.y, b=tail.y);
+    scaled = div(a=joined.y, b=factor, y=inv_freq);
+}
+
+module token_rope<B, Q, H, D>(in x[B, Q, H, D], in rope: rope_tensors<B, Q, D>, out y[B, Q, H, D]) {
+    c = unsqueeze<AXIS=2>(x=rope.cosine);
+    s = unsqueeze<AXIS=2>(x=rope.sine);
+    halves = chunk<AXIS=3>(x=x);
+    right = neg(x=halves.right);
+    rotated = cat<AXIS=3>(a=right.y, b=halves.left);
+    real = mul(a=x, b=c.y);
+    imaginary = mul(a=rotated.y, b=s.y);
+    combined = add(a=real.y, b=imaginary.y, y=y);
+}
+
+module attention_mask<B, Q, H, WINDOW, SLIDING>(in extent past[B], in extent total[B],
+    in x[B, H, Q, jagged(total)], out y[B, H, Q, jagged(total)]) {
+    const zero[];
+    const minimum[];
+    queries = arange<N=Q>();
+    p = unsqueeze<AXIS=1>(x=past);
+    q = unsqueeze<AXIS=0>(x=queries.y);
+    positions = add(a=p.y, b=q.y);
+    keys = arange(lengths=total);
+    row = unsqueeze<AXIS=2>(x=positions.y);
+    column = unsqueeze<AXIS=1>(x=keys.y);
+    causal = le(a=column.y, b=row.y);
+    IF (SLIDING > 0) {
+        start = sub(a=row.y, b=WINDOW);
+        in_window = gt(a=column.y, b=start.y);
+        visible = bitwise_and(a=causal.y, b=in_window.y, y=allowed);
+    }
+    else {
+        allowed = causal.y;
+    }
+    bias = where(condition=allowed, a=zero, b=minimum);
+    heads = unsqueeze<AXIS=1>(x=bias.y);
+    masked = add(a=x, b=heads.y, y=y);
+}
+
+module attention_core<B, Q, D, H, KV, HD, WINDOW, SLIDING>(
+    in extent past[B],
+    in extent total[B],
+    in q[B, H, Q, HD],
+    in cache: cache_tensors<B, KV, jagged(total), HD>,
+    out y[B, Q, D]
+) {
+    repeated_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=cache.keys);
+    repeated_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=cache.values);
+    scores = qk_scores(total=total, q=q, k=repeated_keys.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=SLIDING>(
+        past=past, total=total, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=repeated_values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module own_attention<B, Q, D, H, KV, HD, WINDOW, SLIDING, MAX_T>(
+    in extent past[B],
+    in extent total[B],
+    in extent keep[B],
+    in x[B, Q, D],
+    in rope: rope_tensors_2<B, Q, HD>,
+    out y[B, Q, D],
+    out cache: cache_tensors<B, KV, jagged(total), HD>
+) {
+    state cache_group: cache_group_tensors<B, KV, jagged(past), MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = norm(x=q_heads.y);
+    k_norm = norm(x=k_heads.y);
+    v_norm = bare_norm(x=v_heads.y);
+    q_rotary = token_rope(x=q_norm.y, rope=rope);
+    k_rotary = token_rope(x=k_norm.y, rope=rope);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_rotary.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_rotary.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_norm.y);
+    append_k = cat<AXIS=2>(a=cache_group.keys, b=k.y, y=cache.keys);
+    append_v = cat<AXIS=2>(a=cache_group.values, b=v.y, y=cache.values);
+    IF (SLIDING > 0) {
+        extent start = sub(a=total, b=keep);
+        save_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total), STEP=1>(
+            x=cache.keys, y=next(cache_group.keys));
+        save_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total), STEP=1>(
+            x=cache.values, y=next(cache_group.values));
+    }
+    else {
+        next(cache_group.keys) = cache.keys;
+        next(cache_group.values) = cache.values;
+    }
+    core = attention_core<D=D, WINDOW=WINDOW, SLIDING=SLIDING>(
+        past=past, total=total, q=q.y, cache=cache, y=y);
+}
+
+module shared_attention<B, Q, D, H, KV, HD, WINDOW, SLIDING>(
+    in extent past[B],
+    in extent total[B],
+    in x[B, Q, D],
+    in rope: rope_tensors_2<B, Q, HD>,
+    in cache: cache_tensors<B, KV, jagged(total), HD>,
+    out y[B, Q, D]
+) {
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    q_norm = norm(x=q_heads.y);
+    q_rotary = token_rope(x=q_norm.y, rope=rope);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_rotary.y);
+    core = attention_core<D=D, WINDOW=WINDOW, SLIDING=SLIDING>(
+        past=past, total=total, q=q.y, cache=cache, y=y);
+}
+
+module per_layer_inputs<B, Q, D, LAYERS, PLE_DIM, PLE_VOCAB>(in token_ids[B * Q],
+    in x[B, Q, D], out y[B, Q, LAYERS, PLE_DIM]) {
+    const projection_scale[];
+    const combine_scale[];
+    embedded = scaled_embedding<ROWS=PLE_VOCAB, D=LAYERS * PLE_DIM, SCALE_DIM=PLE_DIM>(
+        indices=token_ids);
+    token_rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    identity = unflatten<AXIS=2, FACTOR=LAYERS>(x=token_rows.y);
+    projection = fc<OUTPUT_DIM=LAYERS * PLE_DIM>(x=x);
+    scaled = mul(a=projection.y, b=projection_scale);
+    packed = unflatten<AXIS=2, FACTOR=LAYERS>(x=scaled.y);
+    projection_norm = norm(x=packed.y);
+    combined = add(a=projection_norm.y, b=identity.y);
+    result = mul(a=combined.y, b=combine_scale, y=y);
+}
+
+module block_tail<B, Q, D, FFN_DIM, PLE_DIM>(in x[B, Q, D], in ple[B, Q, PLE_DIM],
+    out y[B, Q, D]) {
+    const layer_scalar[1];
+    ffn_norm = norm(x=x);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    post_ffn_norm = norm(x=ffn.y);
+    residual = add(a=x, b=post_ffn_norm.y);
+    IF (PLE_DIM > 0) {
+        ple_gate = fc<OUTPUT_DIM=PLE_DIM>(x=residual.y);
+        activated = gelu<APPROXIMATE=1>(x=ple_gate.y);
+        gated = mul(a=activated.y, b=ple);
+        ple_projection = fc<OUTPUT_DIM=D>(x=gated.y);
+        post_ple_norm = norm(x=ple_projection.y);
+        enriched = add(a=residual.y, b=post_ple_norm.y, y=result);
+    }
+    else {
+        result = residual.y;
+    }
+    scaled = mul(a=result, b=layer_scalar, y=y);
+}
+
+module softcap<B, Q, VOCAB>(in x[B, Q, VOCAB], out y[B, Q, VOCAB]) {
+    const cap[];
+    scaled = div(a=x, b=cap);
+    bounded = tanh(x=scaled.y);
+    restored = mul(a=bounded.y, b=cap, y=y);
+}

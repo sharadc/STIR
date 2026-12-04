@@ -1,0 +1,126 @@
+from ops import norm, bare_norm, ffn, fc, token_rope, attention_core;
+from llm.deepseek.ops import expert_fc;
+from torch.nn_ops import softmax, embedding;
+from torch.unary_ops import gelu;
+from torch.binary_ops import add, mul, div;
+from torch.reduction_ops import sum;
+from torch.selection_ops import topk;
+from torch.shape_ops import flatten, unflatten, repeat_interleave, unsqueeze, chunk;
+from torch.shape_ops import swap_axis, cat;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle cache_tensors<B, KV, T, HD> {
+    keys[B, KV, T, HD];
+    values[B, KV, T, HD];
+}
+
+bundle cache_group_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+bundle routing_tensors_2<N, TOP_K> {
+    indices[N, TOP_K];
+    weights[N, TOP_K];
+}
+
+module alternative_attention<B, Q, D, H, KV, HD, MAX_T>(
+    in extent past[B],
+    in extent total[B],
+    in extent keep[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>,
+    out y[B, Q, D],
+    out cache: cache_tensors<B, KV, jagged(total), HD>
+) {
+    state cache_group: cache_group_tensors<B, KV, jagged(past), MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    q_norm = norm(x=q_heads.y);
+    k_norm = norm(x=k_heads.y);
+    v_norm = bare_norm(x=k_heads.y);
+    q_rotary = token_rope(x=q_norm.y, rope=rope);
+    k_rotary = token_rope(x=k_norm.y, rope=rope);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_rotary.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_rotary.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_norm.y);
+    append_k = cat<AXIS=2>(a=cache_group.keys, b=k.y, y=cache.keys);
+    append_v = cat<AXIS=2>(a=cache_group.values, b=v.y, y=cache.values);
+    next(cache_group.keys) = cache.keys;
+    next(cache_group.values) = cache.values;
+    core = attention_core<D=D, WINDOW=1, SLIDING=0>(
+        past=past, total=total, q=q.y, cache=cache, y=y);
+}
+
+module scaled_router<N, D, EXPERTS, TOP_K>(in x[N, D], out probabilities[N, EXPERTS],
+    out routing: routing_tensors<N, TOP_K>) {
+    const scale[D];
+    const per_expert_scale[EXPERTS];
+    const root_size[];
+    normalized = bare_norm(x=x);
+    scaled = mul(a=normalized.y, b=scale);
+    rescaled = mul(a=scaled.y, b=root_size);
+    projection = fc<OUTPUT_DIM=EXPERTS>(x=rescaled.y);
+    probabilities_op = softmax<AXIS=1>(x=projection.y, y=probabilities);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(x=probabilities, indices=routing.indices);
+    denominator = sum<AXIS=1, KEEPDIM=1>(x=selected.values);
+    normalized_weights = div(a=selected.values, b=denominator.y);
+    flat_ids = flatten<AXIS=0>(x=routing.indices);
+    scale_table = unsqueeze<AXIS=1>(x=per_expert_scale);
+    lookup = embedding(indices=flat_ids.y, weight=scale_table.y);
+    scales = flatten<AXIS=0>(x=lookup.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=scales.y);
+    weighted = mul(a=normalized_weights.y, b=choices.y, y=routing.weights);
+}
+
+module gelu_experts<N, D, FFN_DIM, EXPERTS, TOP_K>(in x[N, D], in routing: routing_tensors_2<N,
+    TOP_K>, out y[N, D]) {
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    ids = flatten<AXIS=0>(x=routing.indices);
+    gate_up = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * FFN_DIM>(x=repeated.y, indices=ids.y);
+    parts = chunk<AXIS=1>(x=gate_up.y);
+    activated = gelu<APPROXIMATE=1>(x=parts.left);
+    product = mul(a=activated.y, b=parts.right);
+    down = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=product.y, indices=ids.y);
+    flat_weights = flatten<AXIS=0>(x=routing.weights);
+    column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down.y, b=column.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=choices.y, y=y);
+}
+
+module variant_tail<B, Q, D, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, MOE>(in x[B, Q, D],
+    out y[B, Q, D]) {
+    const layer_scalar[1];
+    ffn_norm = norm(x=x);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    IF (MOE > 0) {
+        dense_norm = norm(x=ffn.y);
+        flat = flatten<AXIS=0>(x=x);
+        router = scaled_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=flat.y);
+        expert_norm = norm(x=flat.y);
+        experts = gelu_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+            x=expert_norm.y, routing=router.routing);
+        expert_rows = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+        post_expert_norm = norm(x=expert_rows.y);
+        combined = add(a=dense_norm.y, b=post_expert_norm.y, y=branches);
+    }
+    else {
+        branches = ffn.y;
+    }
+    post_ffn_norm = norm(x=branches);
+    residual = add(a=x, b=post_ffn_norm.y);
+    scaled = mul(a=residual.y, b=layer_scalar, y=y);
+}

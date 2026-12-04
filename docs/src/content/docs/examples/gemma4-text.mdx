@@ -1,0 +1,41 @@
+---
+title: Gemma 4 text decoders
+description: Run Gemma 4 E2B, E4B, and 26B-A4B text inference with persistent local and global KV state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import e2b from '../../../../../src/llm/gemma4/Gemma-4-E2B-it.stir?raw';
+import e4b from '../../../../../src/llm/gemma4/Gemma-4-E4B-it.stir?raw';
+import a4b from '../../../../../src/llm/gemma4/Gemma-4-26B-A4B-it.stir?raw';
+
+Pass `B × Q` flattened text token IDs and the committed prefix length
+`past[B]`. Each decoder returns one logit row per input token.
+
+## Select a text decoder
+
+| Model | Layers | Local attention window | Feed-forward and KV layout | Entry |
+| --- | ---: | ---: | --- | --- |
+| E2B | 35 | 512 | Per-layer inputs and shared KV in the final 20 layers | `gemma4_e2b` |
+| E4B | 42 | 512 | Per-layer inputs and shared KV in the final 18 layers | `gemma4_e4b` |
+| 26B-A4B | 30 | 1,024 | Dense FFN plus eight routed experts per token, with independent KV state per layer | `gemma4_26b_a4b` |
+
+The E2B and E4B decoders feed the last producing layer's local or global
+K/V into subsequent layers of the same type. The 26B-A4B decoder uses
+separate key and value projections in local layers and a shared projection
+with separate normalization in global layers.
+
+## Carry the cache
+
+Start with empty cache and `past=0`. Carry the next snapshot for every
+layer that owns state. Local layers retain at most the window length
+minus one prior tokens. Global layers retain the full prefix. Advance
+`past` by the processed query width after each call.
+
+For all three models, archived reduced BF16 comparisons cover text
+prefill, single-token decode, cached chunks, and continuous cache handoffs
+with synthetic weights. The released vision and audio interfaces are
+separate from these text entries. [Gemma 4 model family](https://huggingface.co/collections/google/gemma-4)
+
+<Code code={e2b} lang="stir" title="Gemma-4-E2B-it.stir" />
+<Code code={e4b} lang="stir" title="Gemma-4-E4B-it.stir" />
+<Code code={a4b} lang="stir" title="Gemma-4-26B-A4B-it.stir" />

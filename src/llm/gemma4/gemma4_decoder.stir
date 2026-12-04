@@ -1,0 +1,96 @@
+from ops import own_attention, shared_attention, norm, scaled_embedding, fc;
+from ops import block_tail, per_layer_inputs, proportional_frequencies, softcap;
+from llm.llama.ops import default_rope_frequencies, rope_tables;
+from torch.binary_ops import add, minimum;
+from torch.shape_ops import unflatten, flatten, select;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle cache_tensors<B, KV, T, HD> {
+    keys[B, KV, T, HD];
+    values[B, KV, T, HD];
+}
+
+module gemma4_decoder<B, Q, D, QUERY_HEADS, KV_HEADS, LOCAL_DIM, GLOBAL_DIM, GLOBAL_ROTATED, VOCAB,
+    PLE_VOCAB, PLE_DIM, WINDOW, MAX_T, static PLAN>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    static LAYERS = len(PLAN);
+    embedded = scaled_embedding<ROWS=VOCAB, D=D, SCALE_DIM=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    local_frequencies = default_rope_frequencies<D=LOCAL_DIM>();
+    global_frequencies = proportional_frequencies<D=GLOBAL_DIM, ROTATED=GLOBAL_ROTATED>();
+    local_tables = rope_tables<Q=Q, D=LOCAL_DIM>(past=past, inv_freq=local_frequencies.inv_freq);
+    global_tables = rope_tables<Q=Q, D=GLOBAL_DIM>(past=past, inv_freq=global_frequencies.inv_freq);
+    ple = per_layer_inputs<LAYERS=LAYERS, PLE_DIM=PLE_DIM, PLE_VOCAB=PLE_VOCAB>(
+        token_ids=token_ids, x=rows.y);
+    extent local_past = minimum(a=past, b=WINDOW - 1);
+    extent local_total = add(a=local_past.y, b=Q);
+    extent local_keep = minimum(a=local_total.y, b=WINDOW - 1);
+    extent global_total = add(a=past, b=Q);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        selected_ple = select<AXIS=2, INDEX=i>(x=ple.y);
+        IF (CFG.kv_source == -1) {
+            block = gemma_own_block<
+                FFN_DIM=CFG.ffn_dim, H=QUERY_HEADS, KV=KV_HEADS, HD=CFG.head_dim, WINDOW=WINDOW,
+                SLIDING=CFG.sliding, MAX_T=MAX_T>(
+                past=((CFG.sliding == 0) ? past : local_past.y),
+                total=((CFG.sliding == 0) ? global_total.y : local_total.y),
+                keep=((CFG.sliding == 0) ? global_total.y : local_keep.y),
+                x=((i == 0) ? rows.y : layers[(i - 1)].block.y), ple=selected_ple.y,
+                rope=((CFG.sliding == 0) ? global_tables.rope : local_tables.rope));
+        }
+        else {
+            block = gemma_shared_block<
+                FFN_DIM=CFG.ffn_dim, H=QUERY_HEADS, KV=KV_HEADS, HD=CFG.head_dim, WINDOW=WINDOW,
+                SLIDING=CFG.sliding>(
+                past=((CFG.sliding == 0) ? past : local_past.y),
+                total=((CFG.sliding == 0) ? global_total.y : local_total.y),
+                x=layers[(i - 1)].block.y, ple=selected_ple.y,
+                rope=((CFG.sliding == 0) ? global_tables.rope : local_tables.rope),
+                cache=layers[CFG.kv_source].block.cache);
+        }
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    capped = softcap(x=output_projection.y);
+    result = flatten<AXIS=0>(x=capped.y, y=logits);
+}
+
+module gemma_own_block<B, Q, D, FFN_DIM, PLE_DIM, H, KV, HD, WINDOW, SLIDING, MAX_T>(
+    in extent past[B],
+    in extent total[B],
+    in extent keep[B],
+    in x[B, Q, D],
+    in ple[B, Q, PLE_DIM],
+    in rope: rope_tensors<B, Q, HD>,
+    out y[B, Q, D],
+    out cache: cache_tensors<B, KV, jagged(total), HD>
+) {
+    attention_norm = norm(x=x);
+    attention = own_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, SLIDING=SLIDING, MAX_T=MAX_T>(
+        past=past, total=total, keep=keep, x=attention_norm.y, rope=rope, cache=cache);
+    post_attention_norm = norm(x=attention.y);
+    residual = add(a=x, b=post_attention_norm.y);
+    tail = block_tail<FFN_DIM=FFN_DIM>(x=residual.y, ple=ple, y=y);
+}
+
+module gemma_shared_block<B, Q, D, FFN_DIM, PLE_DIM, H, KV, HD, WINDOW, SLIDING>(
+    in extent past[B],
+    in extent total[B],
+    in x[B, Q, D],
+    in ple[B, Q, PLE_DIM],
+    in rope: rope_tensors<B, Q, HD>,
+    in cache: cache_tensors<B, KV, jagged(total), HD>,
+    out y[B, Q, D]
+) {
+    attention_norm = norm(x=x);
+    attention = shared_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, SLIDING=SLIDING>(
+        past=past, total=total, x=attention_norm.y, rope=rope, cache=cache);
+    post_attention_norm = norm(x=attention.y);
+    residual = add(a=x, b=post_attention_norm.y);
+    tail = block_tail<FFN_DIM=FFN_DIM>(x=residual.y, ple=ple, y=y);
+}
