@@ -1,0 +1,170 @@
+from llm.qwen3.drafts.ops import fc, norm;
+from llm.llama.ops import fc as row_projection;
+from raon_dflash2_ops import raon_dflash2_prepare, raon_dflash2_finish;
+from torch.binary_ops import add, bitwise_and, ge, lt, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, rms_norm, softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, flatten, repeat_interleave, select, slice, squeeze, swap_axis,
+    unflatten, unsqueeze;
+from torch.unary_ops import silu;
+
+bundle rotary_halves<B, N, HALF> {
+    cosine[B, N, HALF];
+    sine[B, N, HALF];
+}
+
+// vLLM normalizes the FP32 residual sum and carries a separately rounded copy.
+module raon_dflash2_add_norm<B, Q, D>(in x[B, Q, D], in residual[B, Q, D],
+    out y[B, Q, D], out residual_out[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    updated = add(a=x, b=residual);
+    residual_copy = unsqueeze<AXIS=0>(x=updated.y);
+    carry = squeeze<AXIS=0>(x=residual_copy.y, y=residual_out);
+    normalized = rms_norm(x=updated.y, weight=weight, epsilon=epsilon, y=y);
+}
+
+module raon_dflash2_rotate<B, N, H, HD>(in x[B, N, H, HD],
+    in rope: rotary_halves<B, N, exact_div(HD, 2)>, out y[B, N, H, HD]) {
+    halves = chunk<AXIS=3>(x=x);
+    cosine = unsqueeze<AXIS=2>(x=rope.cosine);
+    sine = unsqueeze<AXIS=2>(x=rope.sine);
+    first_cos = mul(a=halves.left, b=cosine.y);
+    second_sin = mul(a=halves.right, b=sine.y);
+    first = sub(a=first_cos.y, b=second_sin.y);
+    second_cos = mul(a=halves.right, b=cosine.y);
+    first_sin = mul(a=halves.left, b=sine.y);
+    second = add(a=second_cos.y, b=first_sin.y);
+    rotated = cat<AXIS=3>(a=first.y, b=second.y, y=y);
+}
+
+// Context and draft query rows are contiguous. The window includes at most
+// WINDOW - 1 positions on either side of each query.
+module raon_dflash2_visible<Q, C, WINDOW>(out visible[1, 1, Q, C + Q]) {
+    queries = arange<N=Q>();
+    keys = arange<N=C + Q>();
+    query_columns = unsqueeze<AXIS=1>(x=queries.y);
+    key_rows = unsqueeze<AXIS=0>(x=keys.y);
+    query_positions = add(a=query_columns.y, b=C);
+    offsets = sub(a=key_rows.y, b=query_positions.y);
+    after_start = ge(a=offsets.y, b=1 - WINDOW);
+    before_end = lt(a=offsets.y, b=WINDOW);
+    clipped = bitwise_and(a=after_start.y, b=before_end.y);
+    batch = unsqueeze<AXIS=0>(x=clipped.y);
+    head = unsqueeze<AXIS=0>(x=batch.y, y=visible);
+}
+
+module raon_dflash2_attention<B, Q, C, D, H, KV, HD>(
+    in x[B, Q, D], in context[B, C, D],
+    in rope: rotary_halves<B, C + Q, exact_div(HD, 2)>,
+    in visible[1, 1, Q, C + Q], out y[B, Q, D]) {
+    const qkv_weight[(H + 2 * KV) * HD, D];
+    const key_norm_weight[HD];
+    const key_norm_epsilon[];
+    const scale[];
+    const excluded[];
+
+    query_rows = flatten<AXIS=0>(x=x);
+    query_qkv = linear(x=query_rows.y, weight=qkv_weight);
+    query_q = slice<AXIS=1, START=0, STOP=H * HD, STEP=1>(x=query_qkv.y);
+    query_k = slice<AXIS=1, START=H * HD, STOP=(H + KV) * HD, STEP=1>(x=query_qkv.y);
+    query_v = slice<AXIS=1, START=(H + KV) * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=query_qkv.y);
+    q_rows = unflatten<AXIS=1, FACTOR=H>(x=query_q.y);
+    k_rows = unflatten<AXIS=1, FACTOR=KV>(x=query_k.y);
+    v_rows = unflatten<AXIS=1, FACTOR=KV>(x=query_v.y);
+    q_heads = unflatten<AXIS=0, FACTOR=B>(x=q_rows.y);
+    k_heads = unflatten<AXIS=0, FACTOR=B>(x=k_rows.y);
+    v_heads = unflatten<AXIS=0, FACTOR=B>(x=v_rows.y);
+    normalized_q = norm(x=q_heads.y);
+    normalized_k = rms_norm(x=k_heads.y, weight=key_norm_weight, epsilon=key_norm_epsilon);
+
+    context_kv_weight = slice<AXIS=0, START=H * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=qkv_weight);
+    context_kv = linear(x=context, weight=context_kv_weight.y);
+    context_sides = unflatten<AXIS=2, FACTOR=2>(x=context_kv.y);
+    context_heads = unflatten<AXIS=3, FACTOR=KV>(x=context_sides.y);
+    context_k_heads = select<AXIS=2, INDEX=0>(x=context_heads.y);
+    context_v_heads = select<AXIS=2, INDEX=1>(x=context_heads.y);
+    normalized_context_k = rms_norm(x=context_k_heads.y, weight=key_norm_weight, epsilon=key_norm_epsilon);
+
+    query_cos = slice<AXIS=1, START=C, STOP=C + Q, STEP=1>(x=rope.cosine);
+    query_sin = slice<AXIS=1, START=C, STOP=C + Q, STEP=1>(x=rope.sine);
+    context_cos = slice<AXIS=1, START=0, STOP=C, STEP=1>(x=rope.cosine);
+    context_sin = slice<AXIS=1, START=0, STOP=C, STEP=1>(x=rope.sine);
+    rotated_q = raon_dflash2_rotate(x=normalized_q.y, rope.cosine=query_cos.y, rope.sine=query_sin.y);
+    rotated_k = raon_dflash2_rotate(x=normalized_k.y, rope.cosine=query_cos.y, rope.sine=query_sin.y);
+    rotated_context = raon_dflash2_rotate(x=normalized_context_k.y,
+        rope.cosine=context_cos.y, rope.sine=context_sin.y);
+    keys = cat<AXIS=1>(a=rotated_context.y, b=rotated_k.y);
+    values = cat<AXIS=1>(a=context_v_heads.y, b=v_heads.y);
+    grouped_keys = repeat_interleave<AXIS=2, REPEATS=exact_div(H, KV)>(x=keys.y);
+    grouped_values = repeat_interleave<AXIS=2, REPEATS=exact_div(H, KV)>(x=values.y);
+    query_heads = swap_axis<AXIS0=1, AXIS1=2>(x=rotated_q.y);
+    key_heads = swap_axis<AXIS0=1, AXIS1=2>(x=grouped_keys.y);
+    k_columns = swap_axis<AXIS0=2, AXIS1=3>(x=key_heads.y);
+    value_heads = swap_axis<AXIS0=1, AXIS1=2>(x=grouped_values.y);
+    scaled_q = mul(a=query_heads.y, b=scale);
+    logits = matmul(a=scaled_q.y, b=k_columns.y);
+    visible_logits = where(condition=visible, a=logits.y, b=excluded);
+    probabilities = softmax<AXIS=3>(x=visible_logits.y);
+    attended = matmul(a=probabilities.y, b=value_heads.y);
+    token_order = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=token_order.y);
+    result_rows = flatten<AXIS=0>(x=merged.y);
+    output_projection = row_projection<OUTPUT_DIM=D>(x=result_rows.y);
+    result = unflatten<AXIS=0, FACTOR=B>(x=output_projection.y, y=y);
+}
+
+module raon_dflash2_ffn<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    packed = row_projection<OUTPUT_DIM=2 * FFN>(x=rows.y);
+    gate = slice<AXIS=1, START=0, STOP=FFN, STEP=1>(x=packed.y);
+    up = slice<AXIS=1, START=FFN, STOP=2 * FFN, STEP=1>(x=packed.y);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    down = row_projection<OUTPUT_DIM=D>(x=product.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=down.y, y=y);
+}
+
+module raon_dflash2_layer<B, Q, C, D, H, KV, HD, FFN, TAPS, GROUP_SIZE, FIRST>(
+    in x[B, Q, D], in residual[B, Q, D], in context[B, C, D],
+    in rope: rotary_halves<B, C + Q, exact_div(HD, 2)>, in visible[1, 1, Q, C + Q],
+    out y[B, Q, D], out residual_out[B, Q, D]) {
+    IF (FIRST) {
+        first_norm = norm(x=x);
+        attention_input = first_norm.y;
+        attention_residual = x;
+    } else {
+        input_norm = raon_dflash2_add_norm(x=x, residual=residual);
+        attention_input = input_norm.y;
+        attention_residual = input_norm.residual_out;
+    }
+    attention_prepare = raon_dflash2_prepare<TAPS=TAPS, GROUP_SIZE=GROUP_SIZE>(x=attention_input);
+    attention = raon_dflash2_attention<H=H, KV=KV, HD=HD>(
+        x=attention_prepare.prepared, context=context, visible=visible, rope=rope);
+    attention_finish = raon_dflash2_finish<GROUP_SIZE=GROUP_SIZE>(x=attention.y,
+        coefficients=attention_prepare.coefficients, base_kernel=attention_prepare.base_kernel);
+    post_attention = raon_dflash2_add_norm(x=attention_finish.y, residual=attention_residual,
+        residual_out=residual_out);
+    mlp_prepare = raon_dflash2_prepare<TAPS=TAPS, GROUP_SIZE=GROUP_SIZE>(x=post_attention.y);
+    mlp = raon_dflash2_ffn<FFN=FFN>(x=mlp_prepare.prepared);
+    mlp_finish = raon_dflash2_finish<GROUP_SIZE=GROUP_SIZE>(x=mlp.y,
+        coefficients=mlp_prepare.coefficients, base_kernel=mlp_prepare.base_kernel, y=y);
+}
+
+module raon_dflash2_backbone<B, Q, C, D, H, KV, HD, FFN, FEATURES, LAYERS, WINDOW, TAPS, GROUP_SIZE>(
+    in target_features[B, C, FEATURES], in query_embeddings[B, Q, D],
+    in rope: rotary_halves<B, C + Q, exact_div(HD, 2)>, out hidden[B, Q, D]) {
+    context_projection = fc<OUTPUT_DIM=D>(x=target_features);
+    context = norm(x=context_projection.y);
+    visibility = raon_dflash2_visible<Q=Q, C=C, WINDOW=WINDOW>();
+    FOR layers[i in 0:LAYERS] {
+        block = raon_dflash2_layer<H=H, KV=KV, HD=HD, FFN=FFN, TAPS=TAPS, GROUP_SIZE=GROUP_SIZE,
+            FIRST=(i == 0)>(rope=rope, context=context.y, visible=visibility.visible,
+            x=(i == 0 ? query_embeddings : layers[i - 1].block.y),
+            residual=(i == 0 ? query_embeddings : layers[i - 1].block.residual_out));
+    }
+    final_norm = raon_dflash2_add_norm(x=layers[LAYERS - 1].block.y,
+        residual=layers[LAYERS - 1].block.residual_out, y=hidden);
+}

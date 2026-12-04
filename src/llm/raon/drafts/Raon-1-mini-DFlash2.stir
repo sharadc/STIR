@@ -1,0 +1,26 @@
+from raon_dflash2_ops import raon_dflash2_convolution, raon_dflash2_selector;
+from raon_dflash2_backbone import raon_dflash2_backbone, rotary_halves;
+
+// One draft block over a contiguous accepted context and the target's
+// prepared bonus-token and mask-token embeddings.
+module raon_1_mini_dflash2_backbone<B, C>(
+    in target_features[B, C, 51200], in query_embeddings[B, 8, 2560],
+    in rope: rotary_halves<B, C + 8, 64>, out hidden[B, 8, 2560]) {
+    backbone = raon_dflash2_backbone<H=20, KV=5, HD=128, FFN=8192, LAYERS=5, WINDOW=2048,
+        TAPS=2, GROUP_SIZE=16>(
+        target_features=target_features, query_embeddings=query_embeddings, rope=rope, hidden=hidden);
+}
+
+module raon_1_mini_dflash2_convolution<B>(
+    in x[B, 8, 2560], in sublayer_output[B, 8, 2560], out prepared[B, 8, 2560],
+    out output[B, 8, 2560]) {
+    convolution = raon_dflash2_convolution<TAPS=2, GROUP_SIZE=16>(
+        x=x, sublayer_output=sublayer_output, prepared=prepared, output=output);
+}
+
+module raon_1_mini_dflash2_selector<B>(
+    in x[B, 7, 2560], in candidate_ids[B, 7, 16], in unary_logits[B, 7, 16],
+    in anchor_ids[B], out scores[B, 7, 16, 16]) {
+    selector = raon_dflash2_selector<VOCAB=259840, RANK=256>(
+        x=x, candidate_ids=candidate_ids, unary_logits=unary_logits, anchor_ids=anchor_ids, scores=scores);
+}

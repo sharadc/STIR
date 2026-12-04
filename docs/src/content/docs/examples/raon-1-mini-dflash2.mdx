@@ -1,0 +1,35 @@
+---
+title: Raon-1 Mini DFlash2
+description: Produce a target-conditioned draft block and score token transitions.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import components from '../../../../../src/llm/raon/drafts/Raon-1-mini-DFlash2.stir?raw';
+
+Raon-1 Mini DFlash2 proposes seven tokens for the Raon-1 Mini target. A draft block starts with the target's bonus token and adds seven copies of mask token ID `259839`. The target supplies the embedding table and vocabulary projection. [Pinned KRAFTON release](https://huggingface.co/KRAFTON/Raon-1-mini-dflash2/tree/c4e70b4b6c4aeeabeb00049c8fbe361d607d681b)
+
+## Run a draft block
+
+Call `raon_1_mini_dflash2_backbone<B, C>` with an unpadded, contiguous accepted context of `C` rows per request. Concatenate four 2,560-wide residual streams from each of the five configured target taps, in order, to form `target_features[B, C, 51200]`. The target tap IDs are 1, 6, 11, 16, and 21 in the draft configuration. The vLLM auxiliary-layer selector names the same taps 2, 7, 12, 17, and 22. Supply the bonus-token and mask-token embeddings as `query_embeddings[B, 8, 2560]`.
+
+Pass the BF16 cosine and sine halves for the absolute context and draft positions in `rope.cosine` and `rope.sine`. Each has shape `[B, C + 8, 64]` and uses the draft's default RoPE base of 10,000,000. Each query can see rows within 2,047 positions on either side. This includes the rest of the eight-row block, subject to the window. Pass the accepted context again on each call and use the last seven hidden rows for proposal scoring.
+
+The five-layer backbone has 20 query and five key/value heads, each 128 wide. It projects every context row from the supplied target features and uses the draft projection weights for both context and query keys and values. The caller supplies the accepted context suffix and runs the proposal sampling, target verification, and cache management. [Pinned vLLM attention and target feature projection](https://github.com/krafton-ai/vllm/blob/7dcdc8a35f1d76a03fa74af6c022ff6be0ef3bf0/vllm/model_executor/models/qwen3_dflash.py)
+
+## Filter a draft block
+
+Call `raon_1_mini_dflash2_convolution<B>` with the normalized sublayer input and the corresponding sublayer output, both shaped `[B, 8, 2560]`. Each token projects to coefficients for the input and output filters. The two-tap filters share a coefficient across each group of 16 channels. The first position of every block uses its current row only. Every other position can also use the preceding row of the same block.
+
+The five draft layers each use separate filter resources for attention and the MLP. In a decoder, call the input and output filters around the sublayer and carry the coefficients produced by the input filter to the output filter.
+
+## Score token transitions
+
+Call `raon_1_mini_dflash2_selector<B>` with the seven 2,560-wide draft hidden rows, an anchor token ID for each batch row, and 16 shortlisted IDs with FP32 unary logits at each position. The target vocabulary projection supplies the shortlists. The scorer projects each hidden row to rank 256 and combines it with the learned predecessor and successor codebooks.
+
+The FP32 result has shape `[B, 7, 16, 16]`. At the first position, each predecessor row uses the anchor token. At later positions, the predecessor axis enumerates the shortlist from the preceding position. The final axis enumerates successor candidates from the current shortlist. The caller uses these edge scores to sample a proposal path and pass it to the target for verification. [Pinned vLLM draft runner](https://github.com/krafton-ai/vllm/blob/7dcdc8a35f1d76a03fa74af6c022ff6be0ef3bf0/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py)
+
+The BF16 review compares both components with the pinned KRAFTON tensor methods on one- and two-request fixtures. Source-size checks cover the 20 learned convolution tensors and three selector tensors. The two-request convolution case tests that the first block's final row cannot affect the next block. The selector checks exercise anchor substitution and all predecessor-to-successor edges. [Pinned convolution and selector](https://github.com/krafton-ai/vllm/blob/7dcdc8a35f1d76a03fa74af6c022ff6be0ef3bf0/vllm/model_executor/models/qwen3_dflash2.py)
+
+The BF16 backbone review compares the stock decoder blocks and fused context projection with the prepared CPU attention path. It checks a short block and a 2,050-row accepted context that crosses the 2,048-token window. The released draft contributes 78 backbone tensors and three selector tensors.
+
+<Code code={components} lang="stir" title="Raon-1-mini-DFlash2.stir" />
