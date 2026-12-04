@@ -1,0 +1,38 @@
+---
+title: Kimi-K3 gated MLA attention
+description: Run Kimi-K3's gated multi-head latent attention with BF16 hidden states and expanded key and value caches.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/kimi/k3/Kimi-K3-gated-mla.stir?raw';
+
+`kimi_k3_gated_mla` runs the attention computation used in 24 layers
+of Kimi-K3. Pass prepared text activations `x[B, Q, 7168]` and a
+BF16 additive causal bias `bias[B, 1, Q, past + Q]`. The entry
+returns `y[B, Q, 7168]`. It includes the latent projections,
+the per-token sigmoid gate, and the final attention projection.
+[Kimi-K3 release](https://huggingface.co/moonshotai/Kimi-K3)
+[Kimi-K3 license](https://huggingface.co/moonshotai/Kimi-K3/blob/f831ab66814297da540d832a5235f8e904f29d06/LICENSE)
+
+## Carry the expanded cache
+
+Supply a scalar `past` shared by the batch. Start at zero with empty
+key and value states. Each step commits the complete expanded cache.
+
+| State | Shape |
+| --- | --- |
+| Key | `[B, 96, past, 192]` |
+| Value | `[B, 96, past, 128]` |
+
+The key's 64-channel suffix is shared across the 96 heads. The attention
+calculation uses both query and key suffixes directly from their
+projections. Advance `past` by `Q` after committing the next state.
+Each entry uses the model's 1,048,576-position capacity.
+
+The offline BF16 review covers attention outputs and both expanded
+cache tensors through prefill, one-token decode, and a continued
+chunk. The comparison uses synthetic attention parameters and the
+publisher's eager tensor method. The text decoder also includes
+Kimi Delta Attention, attention residuals, and MXFP4 routed experts.
+
+<Code code={source} lang="stir" title="Kimi-K3-gated-mla.stir" />

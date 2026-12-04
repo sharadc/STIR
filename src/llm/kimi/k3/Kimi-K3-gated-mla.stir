@@ -1,0 +1,70 @@
+from llm.deepseek.v4_ops import fc, norm;
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import cat, expand, flatten, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+bundle kimi_k3_mla_history<B, H, T, K, V> {
+    keys[B, H, T, K];
+    values[B, H, T, V];
+}
+
+bundle kimi_k3_mla_state<B, H, T, MAX_T, K, V> {
+    keys[B, H, (T:MAX_T), K];
+    values[B, H, (T:MAX_T), V];
+}
+
+module kimi_k3_mla_step<B, Q, D, H, QR, LR, NOPE, SUFFIX, V>(
+    in extent past[], in x[B, Q, D], in bias[B, 1, Q, past + Q],
+    in cache: kimi_k3_mla_history<B, H, past, NOPE + SUFFIX, V>,
+    out y[B, Q, D], out updated: kimi_k3_mla_history<B, H, past + Q, NOPE + SUFFIX, V>) {
+    const scale[];
+    query_down = fc<OUTPUT_DIM=QR>(x=x);
+    query_norm = norm(x=query_down.y);
+    query_up = fc<OUTPUT_DIM=H *(NOPE + SUFFIX)>(x=query_norm.y);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_up.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+
+    compressed = fc<OUTPUT_DIM=LR + SUFFIX>(x=x);
+    latent = split<AXIS=2, FIRST=LR>(x=compressed.y);
+    normalized_kv = norm(x=latent.first);
+    projected_kv = fc<OUTPUT_DIM=H *(NOPE + V)>(x=normalized_kv.y);
+    kv_heads = unflatten<AXIS=2, FACTOR=H>(x=projected_kv.y);
+    kv = swap_axis<AXIS0=1, AXIS1=2>(x=kv_heads.y);
+    projected = split<AXIS=3, FIRST=NOPE>(x=kv.y);
+    shared = unsqueeze<AXIS=1>(x=latent.second);
+    suffix = expand<AXIS=1, SIZE=H>(x=shared.y);
+    key = cat<AXIS=3>(a=projected.first, b=suffix.y);
+
+    append_keys = cat<AXIS=2>(a=cache.keys, b=key.y, y=updated.keys);
+    append_values = cat<AXIS=2>(a=cache.values, b=projected.second, y=updated.values);
+    transposed_keys = swap_axis<AXIS0=2, AXIS1=3>(x=updated.keys);
+    product = matmul(a=query.y, b=transposed_keys.y);
+    scaled = mul(a=product.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=updated.values);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    contiguous_tokens = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=contiguous_tokens.y);
+    gate_projection = fc<OUTPUT_DIM=H * V>(x=x);
+    gate = sigmoid(x=gate_projection.y);
+    gated = mul(a=merged.y, b=gate.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module kimi_k3_mla_session<B, Q, D, H, QR, LR, NOPE, SUFFIX, V, MAX_T>(
+    in extent past[], in x[B, Q, D], in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    state cache: kimi_k3_mla_state<B, H, past, MAX_T, NOPE + SUFFIX, V>;
+    attention = kimi_k3_mla_step<H=H, QR=QR, LR=LR, NOPE=NOPE, SUFFIX=SUFFIX, V=V>(
+        past=past, x=x, bias=bias, cache=cache, y=y, updated=next(cache));
+}
+
+module kimi_k3_gated_mla<B, Q>(
+    in extent past[], in x[B, Q, 7168], in bias[B, 1, Q, past + Q], out y[B, Q, 7168]) {
+    attention = kimi_k3_mla_session<
+        H=96, QR=1536, LR=512, NOPE=128, SUFFIX=64, V=128, MAX_T=1048576>(
+        past=past, x=x, bias=bias, y=y);
+}

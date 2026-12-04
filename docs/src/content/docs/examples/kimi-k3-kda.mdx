@@ -1,0 +1,35 @@
+---
+title: Kimi-K3 delta attention
+description: Run Kimi-K3's delta attention with BF16 activations and FP32 recurrent state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/kimi/k3/Kimi-K3-kda.stir?raw';
+
+`kimi_k3_kda` runs the recurrent attention used in 69 Kimi-K3 decoder
+layers. Supply unpadded BF16 activations `x[B, Q, 7168]`. The mixer
+returns `y[B, Q, 7168]` and commits three convolution histories plus
+one recurrent matrix. The full decoder also applies attention
+residuals and the final vocabulary projection.
+[Kimi-K3 release](https://huggingface.co/moonshotai/Kimi-K3)
+
+## Initialize and carry state
+
+Begin with four zero-filled states. Each subsequent call uses the
+four states committed by the preceding call.
+
+| State | Shape | Datatype |
+| --- | --- | --- |
+| Query convolution history | `[B, 12288, 4]` | BF16 |
+| Key convolution history | `[B, 12288, 4]` | BF16 |
+| Value convolution history | `[B, 12288, 4]` | BF16 |
+| Recurrent matrix | `[B, 96, 128, 128]` with value before key | FP32 |
+
+A one-token call uses the recurrent update. Wider calls use
+64-token chunks and carry the recurrence through the final partial
+chunk. The chunk path rounds normalized queries and keys to BF16
+before FP32 recurrence arithmetic. Single-token normalization stays
+in FP32. The learned sigmoid output gate acts after normalization
+and before the output projection.
+
+<Code code={source} lang="stir" title="Kimi-K3-kda.stir" />
