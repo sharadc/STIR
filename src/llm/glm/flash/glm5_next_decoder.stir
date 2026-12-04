@@ -1,0 +1,55 @@
+from llm.llama.ops import embedding;
+from llm.deepseek.v4_ops import hyper_connection, stream_mix, norm;
+from llm.glm.flash.ops import clamped_ffn, moe, kda_attention, indexed_attention;
+from llm.qwen3_5.ops import fc;
+from torch.shape_ops import unsqueeze, expand, unflatten, flatten;
+from torch.reduction_ops import mean;
+
+module glm5_next_decoder<B, Q, D, VOCAB, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, H, QR, LR, KD, VD, IH,
+    ID, POOL, INDEX_TOPK, LH, LD, KERNEL, CHUNK, HC, ITERATIONS, MAX_T, CACHED,
+    static PLAN>(in extent past[], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    stream = unsqueeze<AXIS=2>(x=tokens.y);
+    streams = expand<AXIS=2, SIZE=HC>(x=stream.y);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = flash_block<
+            FFN_DIM=FFN_DIM, MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, H=H, QR=QR, LR=LR,
+            KD=KD, VD=VD, IH=IH, ID=ID, POOL=POOL, INDEX_TOPK=INDEX_TOPK, LH=LH, LD=LD,
+            KERNEL=KERNEL, CHUNK=CHUNK, ITERATIONS=ITERATIONS, MAX_T=MAX_T, CACHED=CACHED,
+            INDEXED=CFG.indexed, SPARSE=CFG.sparse>(
+            past=past, x=i == 0 ? streams.y : layers[i - 1].block.y);
+    }
+    head = mean<AXIS=2, KEEPDIM=0>(x=layers[LAYERS - 1].block.y);
+    final_norm = norm(x=head.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module flash_block<B, Q, D, HC, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, H, QR, LR, KD, VD,
+    IH, ID, POOL, INDEX_TOPK, LH, LD, KERNEL, CHUNK, ITERATIONS, MAX_T, CACHED, INDEXED,
+    SPARSE>(in extent past[], in x[B, Q, HC, D], out y[B, Q, HC, D]) {
+    attn_hc = hyper_connection<ITERATIONS=ITERATIONS>(x=x);
+    attention_norm = norm(x=attn_hc.collapsed);
+    IF (INDEXED > 0) {
+        mixer = indexed_attention<
+            H=H, QR=QR, LR=LR, KD=KD, VD=VD, IH=IH, ID=ID, POOL=POOL, INDEX_TOPK=INDEX_TOPK,
+            MAX_T=MAX_T>(
+            past=past, x=attention_norm.y);
+    }
+    else {
+        mixer = kda_attention<LH=LH, LD=LD, KERNEL=KERNEL, CHUNK=CHUNK, CACHED=CACHED>(
+            x=attention_norm.y);
+    }
+    after_attention = stream_mix(x=x, branch=mixer.y, post=attn_hc.post, comb=attn_hc.comb);
+    ffn_hc = hyper_connection<ITERATIONS=ITERATIONS>(x=after_attention.y);
+    ffn_norm = norm(x=ffn_hc.collapsed);
+    ffn = clamped_ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    IF (SPARSE > 0) {
+        replace ffn with moe<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+    }
+    after_ffn = stream_mix(
+        x=after_attention.y, branch=ffn.y, post=ffn_hc.post, comb=ffn_hc.comb, y=y);
+}

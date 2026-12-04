@@ -1,0 +1,183 @@
+from llm.qwen3_5.ops import fc;
+from llm.glm.ops import key_layer_norm;
+from torch.nn_ops import linear, softmax;
+from torch.binary_ops import add, sub, mul, lt, le, ge, ne, bitwise_and, remainder;
+from torch.unary_ops import relu, clamp, bitwise_not, nan_to_num;
+from torch.reduction_ops import all, any, sum, argmax;
+from torch.creation_ops import arange, full_like;
+from torch.selection_ops import index, gather, topk, where, scatter_add;
+from torch.shape_ops import unsqueeze, squeeze, unflatten, flatten, reshape, expand;
+from torch.shape_ops import swap_axis, slice, select, cat, pad;
+from torch.linalg_ops import matmul;
+
+module pool_layout<B, ID, POOL>(in extent total[], in x[B, total, 2 * ID + 1], out y[B,
+    floor_div(total, POOL), ID],
+    out indices[B, floor_div(total, POOL), POOL], out valid[B, floor_div(total, POOL)]) {
+    const ape[POOL, ID];
+    const minimum[];
+    const negative_one[];
+    extent last = sub(a=total, b=1);
+    keys = slice<AXIS=2, START=0, STOP=ID, STEP=1>(x=x);
+    gates = slice<AXIS=2, START=ID, STOP=2 * ID, STEP=1>(x=x);
+    valid_keys = select<AXIS=2, INDEX=2 * ID>(x=x);
+    first_key = argmax<AXIS=1, KEEPDIM=0>(x=valid_keys.y);
+    offsets = arange<N=floor_div(total + POOL - 1, POOL) * POOL>();
+    column = unsqueeze<AXIS=1>(x=offsets.y);
+    row = unsqueeze<AXIS=0>(x=column.y);
+    pools = reshape<BLOCK=POOL>(x=row.y);
+    pool_offsets = squeeze<AXIS=3>(x=pools.y);
+    first_row = unsqueeze<AXIS=1>(x=first_key.y);
+    first_column = unsqueeze<AXIS=2>(x=first_row.y);
+    pool_indices = add(a=first_column.y, b=pool_offsets.y);
+    safe_indices = clamp(x=pool_indices.y, minimum=0, maximum=last.y);
+    batch_ids = arange<N=B>();
+    batch_rows = unsqueeze<AXIS=1>(x=batch_ids.y);
+    batch_columns = unsqueeze<AXIS=2>(x=batch_rows.y);
+    grouped_keys = index(x=keys.y, batch=batch_columns.y, indices=safe_indices.y);
+    grouped_gates = index(x=gates.y, batch=batch_columns.y, indices=safe_indices.y);
+    grouped_valid = index(x=valid_keys.y, batch=batch_columns.y, indices=safe_indices.y);
+    in_range = lt(a=pool_indices.y, b=total);
+    allowed = bitwise_and(a=grouped_valid.y, b=in_range.y);
+    pool_valid = all<AXIS=2, KEEPDIM=0>(x=allowed.y);
+    invalid = bitwise_not(x=allowed.y);
+    masked_indices = where(condition=invalid.y, a=negative_one, b=pool_indices.y);
+    logits = add(a=grouped_gates.y, b=ape);
+    invalid_column = unsqueeze<AXIS=3>(x=invalid.y);
+    masked_logits = where(condition=invalid_column.y, a=minimum, b=logits.y);
+    probabilities = softmax<AXIS=2>(x=masked_logits.y);
+    finite = nan_to_num(x=probabilities.y);
+    weighted = mul(a=finite.y, b=grouped_keys.y);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y);
+    keep = any<AXIS=0, KEEPDIM=0>(x=pool_valid.y);
+    selected = index<AXIS=1, N=floor_div(total, POOL)>(x=combined.y, mask=keep.y, y=y);
+    selected_indices = index<AXIS=1, N=floor_div(total, POOL)>(
+        x=masked_indices.y, mask=keep.y, y=indices);
+    selected_valid = index<AXIS=1, N=floor_div(total, POOL)>(x=pool_valid.y, mask=keep.y, y=valid);
+}
+
+module visible_tokens<B, Q>(in extent past[], in extent total[], in valid[B,total], out y[B, Q,
+    total]) {
+    queries = arange<N=Q>();
+    positions = add(a=queries.y, b=past);
+    query_rows = unsqueeze<AXIS=1>(x=positions.y);
+    keys = arange<N=total>();
+    causal = le(a=keys.y, b=query_rows.y);
+    prototype = unsqueeze<AXIS=0>(x=causal.y);
+    valid_rows = unsqueeze<AXIS=1>(x=valid);
+    result = bitwise_and(a=prototype.y, b=valid_rows.y, y=y);
+}
+
+module pooled_indexer<B, Q, D, QR, IH, ID, POOL, INDEX_TOPK, MAX_T>(in extent past[],
+    in extent total[], in x[B, Q, D], in q_residual[B, Q, QR],
+    out indices[B, Q, INDEX_TOPK + POOL - 1]) {
+    const compress_gate[ID, D];
+    const scale[];
+    const weights_scale[];
+    const minimum[];
+    const negative_one[];
+    const one[];
+    state index_keys[B, (past:MAX_T), ID];
+    state index_gates[B, (past:MAX_T), ID];
+    q_projection = fc<OUTPUT_DIM=IH * ID>(x=q_residual);
+    queries = unflatten<AXIS=2, FACTOR=IH>(x=q_projection.y);
+    k_projection = fc<OUTPUT_DIM=ID>(x=x);
+    k_norm = key_layer_norm(x=k_projection.y);
+    gate_scores = linear(x=x, weight=compress_gate);
+    past_fields = cat<AXIS=2>(a=index_keys, b=index_gates);
+    past_prototype = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=index_keys);
+    past_valid = full_like(x=past_prototype.y, value=one);
+    past_packet = cat<AXIS=2>(a=past_fields.y, b=past_valid.y);
+    current_fields = cat<AXIS=2>(a=k_norm.y, b=gate_scores.y);
+    current_prototype = select<AXIS=2, INDEX=0>(x=x);
+    current_valid = full_like(x=current_prototype.y, value=one);
+    current_column = unsqueeze<AXIS=2>(x=current_valid.y);
+    current_packet = cat<AXIS=2>(a=current_fields.y, b=current_column.y);
+    packed = cat<AXIS=1>(a=past_packet.y, b=current_packet.y);
+    append_keys = slice<AXIS=2, START=0, STOP=ID, STEP=1>(x=packed.y, y=next(index_keys));
+    append_gates = slice<AXIS=2, START=ID, STOP=2 * ID, STEP=1>(x=packed.y, y=next(index_gates));
+    valid_keys = select<AXIS=2, INDEX=2 * ID>(x=packed.y);
+    pools = pool_layout<ID=ID, POOL=POOL>(total=total, x=packed.y);
+    pool_columns = swap_axis<AXIS0=1, AXIS1=2>(x=pools.y);
+    key_columns = unsqueeze<AXIS=1>(x=pool_columns.y);
+    scores = matmul(a=queries.y, b=key_columns.y);
+    scaled = mul(a=scores.y, b=scale);
+    positive = relu(x=scaled.y);
+    weights_projection = fc<OUTPUT_DIM=IH>(x=x);
+    weights = mul(a=weights_projection.y, b=weights_scale);
+    weight_row = unsqueeze<AXIS=2>(x=weights.y);
+    product = matmul(a=weight_row.y, b=positive.y);
+    combined = squeeze<AXIS=2>(x=product.y);
+    visible = visible_tokens<Q=Q>(past=past, total=total, valid=valid_keys.y);
+    ends = select<AXIS=2, INDEX=POOL - 1>(x=pools.indices);
+    extent last = sub(a=total, b=1);
+    safe_ends = clamp(x=ends.y, minimum=0, maximum=last.y);
+    end_rows = unsqueeze<AXIS=1>(x=safe_ends.y);
+    end_columns = unsqueeze<AXIS=3>(x=end_rows.y);
+    end_queries = expand<AXIS=1, SIZE=Q>(x=end_columns.y);
+    end_indices = squeeze<AXIS=3>(x=end_queries.y);
+    pool_visible = gather<AXIS=2>(x=visible.y, indices=end_indices.y);
+    valid_rows = unsqueeze<AXIS=1>(x=pools.valid);
+    valid_candidates = bitwise_and(a=pool_visible.y, b=valid_rows.y);
+    invalid_candidates = bitwise_not(x=valid_candidates.y);
+    masked = where(condition=invalid_candidates.y, a=minimum, b=combined.y);
+    selected = topk<
+        AXIS=2, K=minimum(exact_div(INDEX_TOPK, POOL), floor_div(total, POOL)), SORTED=1>(
+        x=masked.y);
+    batch_ids = arange<N=B>();
+    batch_rows = unsqueeze<AXIS=1>(x=batch_ids.y);
+    batch_columns = unsqueeze<AXIS=2>(x=batch_rows.y);
+    selected_valid = gather<AXIS=2>(x=valid_candidates.y, indices=selected.indices);
+    selected_indices = index(x=pools.indices, batch=batch_columns.y, indices=selected.indices);
+    selected_tokens = flatten<AXIS=2>(x=selected_indices.y);
+    valid_column = unsqueeze<AXIS=3>(x=selected_valid.y);
+    valid_expanded = expand<AXIS=3, SIZE=POOL>(x=valid_column.y);
+    valid_tokens = flatten<AXIS=2>(x=valid_expanded.y);
+    invalid_tokens = bitwise_not(x=valid_tokens.y);
+    topk = where(condition=invalid_tokens.y, a=negative_one, b=selected_tokens.y);
+    visible_count = sum<AXIS=2, KEEPDIM=0>(x=visible.y);
+    tail_count = remainder(a=visible_count.y, b=POOL);
+    first_key = argmax<AXIS=1, KEEPDIM=0>(x=valid_keys.y);
+    first_row = unsqueeze<AXIS=1>(x=first_key.y);
+    relative_start = sub(a=visible_count.y, b=tail_count.y);
+    tail_start = add(a=first_row.y, b=relative_start.y);
+    tail_offsets = arange<N=POOL - 1>();
+    tail_row = unsqueeze<AXIS=2>(x=tail_start.y);
+    tail_indices = add(a=tail_row.y, b=tail_offsets.y);
+    count_column = unsqueeze<AXIS=2>(x=tail_count.y);
+    within_tail = lt(a=tail_offsets.y, b=count_column.y);
+    within_cache = lt(a=tail_indices.y, b=total);
+    tail_valid = bitwise_and(a=within_tail.y, b=within_cache.y);
+    safe_tail = clamp(x=tail_indices.y, minimum=0, maximum=last.y);
+    tail_visible = gather<AXIS=2>(x=visible.y, indices=safe_tail.y);
+    allowed_tail = bitwise_and(a=tail_valid.y, b=tail_visible.y);
+    invalid_tail = bitwise_not(x=allowed_tail.y);
+    tail = where(condition=invalid_tail.y, a=negative_one, b=tail_indices.y);
+    joined = cat<AXIS=2>(a=topk.y, b=tail.y);
+    padded = pad<
+        AXIS=2, LEFT=0,
+        RIGHT=INDEX_TOPK - minimum(exact_div(INDEX_TOPK, POOL), floor_div(total, POOL)) * POOL>(
+        x=joined.y, value=negative_one);
+    truncated = slice<AXIS=2, START=0, STOP=INDEX_TOPK + POOL - 1, STEP=1>(x=padded.y);
+    query_prototype = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=x);
+    valid_queries = full_like(x=query_prototype.y, value=one);
+    invalid_queries = bitwise_not(x=valid_queries.y);
+    result = where(condition=invalid_queries.y, a=negative_one, b=truncated.y, y=indices);
+}
+
+module selected_bias<B, Q, H, INDEX_TOPK, POOL>(in extent total[],
+    in indices[B, Q, INDEX_TOPK + POOL - 1], in x[B, H, Q, total], out y[B, 1, Q, total]) {
+    const integer_zero[];
+    const zero[];
+    const minimum[];
+    extent last = sub(a=total, b=1);
+    nonnegative = ge(a=indices, b=0);
+    within_cache = lt(a=indices, b=total);
+    valid = bitwise_and(a=nonnegative.y, b=within_cache.y);
+    safe = clamp(x=indices, minimum=0, maximum=last.y);
+    prototype = select<AXIS=1, INDEX=0>(x=x);
+    counts = full_like(x=prototype.y, value=integer_zero);
+    selected = scatter_add<AXIS=2>(x=counts.y, indices=safe.y, values=valid.y);
+    visible = ne(a=selected.y, b=integer_zero);
+    heads = unsqueeze<AXIS=1>(x=visible.y);
+    bias = where(condition=heads.y, a=zero, b=minimum, y=y);
+}

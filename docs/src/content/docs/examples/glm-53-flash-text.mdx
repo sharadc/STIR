@@ -1,0 +1,41 @@
+---
+title: GLM-5.3-Flash text decoder
+description: Prefill text and advance the Kimi Delta Attention and pooled sparse caches.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/glm/flash/GLM-5.3-Flash-BF16.stir?raw';
+
+This 45-layer text decoder implements the architecture used by
+GLM-5.3-Flash-BF16 and Sage-S2.1-Flash. It uses four residual streams. The first three
+layers combine Kimi Delta Attention (KDA) with dense feed-forward blocks.
+The later layers use routed experts and a shared expert. Every fourth
+layer uses pooled sparse attention over position-free latent keys.
+
+## Run text prefill and continuation
+
+`glm5_3_flash<B, Q, CACHED>` takes `token_ids[B * Q]` in row-major order
+and one uniform prefix length `past` for the batch. It returns logits
+with shape `[B * Q, 154880]` and 112 next-state tensors. Use unpadded rows
+of equal length in one call.
+
+| Call | `past` | `Q` | `CACHED` |
+| --- | ---: | ---: | ---: |
+| Prefill an eight-token prompt | 0 | 8 | 0 |
+| Continue by one token | 8 | 1 | 1 |
+| Continue with three tokens | 9 | 3 | 1 |
+
+Each call consumes the preceding call's state. A KDA layer keeps its
+convolution history in BF16 and recurrent matrix in FP32. The single-token
+cached provider advances the matrix directly. Prefill and longer chunks
+use the blocked recurrence. Each sparse layer retains latent keys, an
+empty rotary component, indexer keys, and compression gates. Complete
+pools compete for selection, and the visible tail is included directly.
+
+This entry covers text generation. Image and video processing and the
+optional multi-token prediction head have their own boundaries.
+
+Archived comparisons with seeded synthetic weights cover BF16 prefill,
+single-token decode, chunked decode, and cache handoff.
+
+<Code code={model} lang="stir" title="GLM-5.3-Flash-BF16.stir" />

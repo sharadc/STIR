@@ -1,0 +1,190 @@
+from llm.qwen3_5.ops import fc, delta_convolution;
+from llm.deepseek.ops import r1_router, expert_fc;
+from llm.deepseek.v4_ops import norm;
+from llm.glm.flash.kda_ops import chunk_kda, recurrent_kda;
+from llm.glm.flash.pooled_indexer import pooled_indexer, selected_bias;
+from torch.nn_ops import linear, rms_norm, softmax;
+from torch.creation_ops import full_like;
+from torch.binary_ops import add, mul, minimum;
+from torch.unary_ops import exp, sigmoid, clamp, silu;
+from torch.shape_ops import cat, unflatten, flatten, swap_axis, unsqueeze, slice, select;
+from torch.shape_ops import repeat_interleave, chunk;
+from torch.reduction_ops import sum;
+from torch.linalg_ops import matmul;
+
+bundle routing_tensors<N, TOP_K> {
+    indices[N, TOP_K];
+    weights[N, TOP_K];
+}
+
+bundle cache_tensors<B, past, MAX_T, LR> {
+    keys[B, 1, (past:MAX_T), LR];
+    values[B, 1, (past:MAX_T), 0];
+}
+
+bundle cache_tensors_2<B, H, total, KD, VD> {
+    keys[B, H, total, KD];
+    values[B, H, total, VD];
+}
+
+
+module clamped_ffn<B, Q, D, FFN_DIM>(in x[B, Q, D], out y[B, Q, D]) {
+    const limit[];
+    const negative_limit[];
+    gate = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    bounded_gate = minimum(a=gate.y, b=limit);
+    positive_gate = silu(x=bounded_gate.y);
+    bounded_up = clamp(x=up.y, minimum=negative_limit, maximum=limit);
+    product = mul(a=positive_gate.y, b=bounded_up.y);
+    down = fc<OUTPUT_DIM=D>(x=product.y, y=y);
+}
+
+module moe<B, Q, D, MOE_DIM, EXPERTS, TOP_K>(in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=1, TOP_GROUPS=1>(x=rows.y);
+    experts = clamped_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    shared_expert = clamped_ffn<FFN_DIM=MOE_DIM>(x=x);
+    routed = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+    combined = add(a=routed.y, b=shared_expert.y, y=y);
+}
+
+module clamped_experts<N, D, FFN_DIM, EXPERTS, TOP_K>(in x[N, D], in routing: routing_tensors<N,
+    TOP_K>, out y[N, D]) {
+    const limit[];
+    const negative_limit[];
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    ids = flatten<AXIS=0>(x=routing.indices);
+    gate_up = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * FFN_DIM>(x=repeated.y, indices=ids.y);
+    parts = chunk<AXIS=1>(x=gate_up.y);
+    bounded_gate = minimum(a=parts.left, b=limit);
+    activated = silu(x=bounded_gate.y);
+    bounded_up = clamp(x=parts.right, minimum=negative_limit, maximum=limit);
+    product = mul(a=activated.y, b=bounded_up.y);
+    down = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=product.y, indices=ids.y);
+    flat_weights = flatten<AXIS=0>(x=routing.weights);
+    column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down.y, b=column.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=choices.y, y=y);
+}
+
+module forget_gate<B, Q, D, LH, LD>(in x[B, Q, D], out y[B, Q, LH, LD]) {
+    const dt_bias[LH * LD];
+    const A_log[LH];
+    const lower_bound[];
+    a_projection = fc<OUTPUT_DIM=LD>(x=x);
+    b_projection = fc<OUTPUT_DIM=LH * LD>(x=a_projection.y);
+    biased = add(a=b_projection.y, b=dt_bias);
+    heads = unflatten<AXIS=2, FACTOR=LH>(x=biased.y);
+    a_exp = exp(x=A_log);
+    columns = unsqueeze<AXIS=1>(x=a_exp.y);
+    decayed = mul(a=heads.y, b=columns.y);
+    activated = sigmoid(x=decayed.y);
+    bounded = mul(a=activated.y, b=lower_bound, y=y);
+}
+
+module gated_norm<B, Q, H, D>(in x[B, Q, H, D], in gate[B, Q, H, D], out y[B, Q, H, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon);
+    activated = sigmoid(x=gate);
+    gated = mul(a=normalized.y, b=activated.y, y=y);
+}
+
+module kda_attention<B, Q, D, LH, LD, KERNEL, CHUNK, CACHED>(in x[B, Q, D], out y[B, Q, D]) {
+    state recurrent_cache[B, LH, LD, LD];
+    masked_input = mask_tokens(x=x);
+    q_projection = fc<OUTPUT_DIM=LH * LD>(x=masked_input.y);
+    k_projection = fc<OUTPUT_DIM=LH * LD>(x=masked_input.y);
+    v_projection = fc<OUTPUT_DIM=LH * LD>(x=masked_input.y);
+    qk = cat<AXIS=2>(a=q_projection.y, b=k_projection.y);
+    qkv = cat<AXIS=2>(a=qk.y, b=v_projection.y);
+    convolution = delta_convolution<KERNEL=KERNEL, DECODE=0, CACHED=CACHED>(x=qkv.y);
+    q_slice = slice<AXIS=2, START=0, STOP=LH * LD, STEP=1>(x=convolution.y);
+    k_slice = slice<AXIS=2, START=LH * LD, STOP=2 * LH * LD, STEP=1>(x=convolution.y);
+    v_slice = slice<AXIS=2, START=2 * LH * LD, STOP=3 * LH * LD, STEP=1>(x=convolution.y);
+    q = unflatten<AXIS=2, FACTOR=LH>(x=q_slice.y);
+    k = unflatten<AXIS=2, FACTOR=LH>(x=k_slice.y);
+    v = unflatten<AXIS=2, FACTOR=LH>(x=v_slice.y);
+    forget_gate = forget_gate<LH=LH, LD=LD>(x=masked_input.y);
+    beta_projection = fc<OUTPUT_DIM=LH>(x=masked_input.y);
+    beta = sigmoid(x=beta_projection.y);
+    core = chunk_kda<CHUNK=CHUNK, CACHED=CACHED>(
+        query=q.y, key=k.y, value=v.y, g=forget_gate.y, beta=beta.y, previous=recurrent_cache,
+        new_state=next(recurrent_cache));
+    IF (Q == 1) {
+        IF (CACHED > 0) {
+            replace core with recurrent_kda;
+        }
+    }
+    gate_a_projection = fc<OUTPUT_DIM=LD>(x=masked_input.y);
+    gate_b_projection = fc<OUTPUT_DIM=LH * LD>(x=gate_a_projection.y);
+    gate = unflatten<AXIS=2, FACTOR=LH>(x=gate_b_projection.y);
+    output_norm = gated_norm(x=core.y, gate=gate.y);
+    merged = flatten<AXIS=2>(x=output_norm.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module indexed_attention<B, Q, D, H, QR, LR, KD, VD, IH, ID, POOL, INDEX_TOPK, MAX_T>(
+    in extent past[], in x[B, Q, D], out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, past, MAX_T, LR>;
+
+    q_a_projection = fc<OUTPUT_DIM=QR>(x=x);
+    q_a_norm = norm(x=q_a_projection.y);
+    q_b_projection = fc<OUTPUT_DIM=H * KD>(x=q_a_norm.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_b_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    kv_a_projection = fc<OUTPUT_DIM=LR>(x=x);
+    kv_norm = norm(x=kv_a_projection.y);
+    k_latent = unsqueeze<AXIS=1>(x=kv_norm.y);
+    empty = slice<AXIS=2, START=LR, STOP=LR, STEP=1>(x=kv_a_projection.y);
+    empty_head = unsqueeze<AXIS=1>(x=empty.y);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_latent.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=empty_head.y, y=next(cache.values));
+    latent_rows = select<AXIS=1, INDEX=0>(x=next(cache.keys));
+    expanded = expand_kv<H=H, KD=KD, VD=VD>(total=total.y, latent=latent_rows.y);
+    indexer = pooled_indexer<IH=IH, ID=ID, POOL=POOL, INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
+        past=past, total=total.y, x=x, q_residual=q_a_norm.y);
+    scores = attention_scores(total=total.y, x=q.y, k=expanded.cache.keys);
+    bias = selected_bias<INDEX_TOPK=INDEX_TOPK, POOL=POOL>(
+        total=total.y, indices=indexer.indices, x=scores.y);
+    masked = add(a=scores.y, b=bias.y);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=expanded.cache.values);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module expand_kv<B, H, LR, KD, VD>(in extent total[], in latent[B, total, LR],
+    out cache: cache_tensors_2<B, H, total, KD, VD>) {
+    kv_b_projection = latent_projection<OUTPUT_DIM=H *(KD + VD)>(total=total, x=latent);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=kv_b_projection.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y);
+    k = slice<AXIS=3, START=0, STOP=KD, STEP=1>(x=transposed.y, y=cache.keys);
+    v = slice<AXIS=3, START=KD, STOP=(KD + VD), STEP=1>(x=transposed.y, y=cache.values);
+}
+
+module latent_projection<B, INPUT_DIM, OUTPUT_DIM>(in extent total[],
+    in x[B, total, INPUT_DIM], out y[B, total, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module attention_scores<B, H, Q, KD>(in extent total[], in x[B, H, Q, KD],
+    in k[B, H, total, KD], out y[B, H, Q, total]) {
+    const scale[];
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=x, b=columns.y);
+    scaled = mul(a=product.y, b=scale, y=y);
+}
+
+module mask_tokens<B,Q,D>(in x[B,Q,D],out y[B,Q,D]) {
+    const one[];
+    prototype = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=x);
+    visible = full_like(x=prototype.y, value=one);
+    masked = mul(a=x, b=visible.y, y=y);
+}

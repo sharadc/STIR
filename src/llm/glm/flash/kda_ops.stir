@@ -1,0 +1,179 @@
+from torch.binary_ops import add, sub, mul, div, gt, ge, eq;
+from torch.unary_ops import sqrt, exp, neg;
+from torch.reduction_ops import sum, cumsum;
+from torch.creation_ops import arange, full_like;
+from torch.selection_ops import where;
+from torch.shape_ops import swap_axis, pad, unsqueeze, unflatten, flatten;
+from torch.shape_ops import select, slice, slice_scatter, select_scatter;
+from torch.linalg_ops import matmul;
+
+module l2_norm<B, H, Q, D>(in x[B, H, Q, D], out y[B, H, Q, D]) {
+    const epsilon[];
+    squared = mul(a=x, b=x);
+    magnitude = sum<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=magnitude.y, b=epsilon);
+    root = sqrt(x=shifted.y);
+    normalized = div(a=x, b=root.y, y=y);
+}
+
+module kda_inverse_row<B, H, N, CHUNK, I>(in triangle[B, H, N, CHUNK, CHUNK],
+    out y[B, H, N, CHUNK, CHUNK]) {
+    row = select<AXIS=3, INDEX=I>(x=triangle);
+    prefix = slice<AXIS=3, START=0, STOP=I, STEP=1>(x=row.y);
+    top = slice<AXIS=3, START=0, STOP=I, STEP=1>(x=triangle);
+    submatrix = slice<AXIS=4, START=0, STOP=I, STEP=1>(x=top.y);
+    column = unsqueeze<AXIS=4>(x=prefix.y);
+    products = mul(a=column.y, b=submatrix.y);
+    correction = sum<AXIS=3, KEEPDIM=0>(x=products.y);
+    corrected = add(a=prefix.y, b=correction.y);
+    updated = slice_scatter<AXIS=3, START=0, STOP=I, STEP=1>(x=row.y, src=corrected.y);
+    write = select_scatter<AXIS=3, INDEX=I>(x=triangle, src=updated.y, y=y);
+}
+
+module chunk_kda<B, Q, H, D, CHUNK, CACHED>(in query[B, Q, H, D], in key[B, Q, H, D],
+    in value[B, Q, H, D], in g[B, Q, H, D], in beta[B, Q, H], in previous[B, H, D, D],
+    out y[B, Q, H, D], out new_state[B, H, D, D]) {
+    const zero[];
+    const one[];
+    const minimum[];
+    const scale[];
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value);
+    betas = swap_axis<AXIS0=1, AXIS1=2>(x=beta);
+    decays = swap_axis<AXIS0=1, AXIS1=2>(x=g);
+    q_norm = l2_norm(x=queries.y);
+    k_norm = l2_norm(x=keys.y);
+    q_padded = pad<AXIS=2, LEFT=0, RIGHT=(CHUNK - Q % CHUNK) % CHUNK>(x=q_norm.y, value=zero);
+    scaled_q = mul(a=q_padded.y, b=scale);
+    k_padded = pad<AXIS=2, LEFT=0, RIGHT=(CHUNK - Q % CHUNK) % CHUNK>(x=k_norm.y, value=zero);
+    v_padded = pad<AXIS=2, LEFT=0, RIGHT=(CHUNK - Q % CHUNK) % CHUNK>(x=values.y, value=zero);
+    b_padded = pad<AXIS=2, LEFT=0, RIGHT=(CHUNK - Q % CHUNK) % CHUNK>(x=betas.y, value=zero);
+    g_padded = pad<AXIS=2, LEFT=0, RIGHT=(CHUNK - Q % CHUNK) % CHUNK>(x=decays.y, value=zero);
+    beta_column = unsqueeze<AXIS=3>(x=b_padded.y);
+    v_beta = mul(a=v_padded.y, b=beta_column.y);
+    k_beta = mul(a=k_padded.y, b=beta_column.y);
+    q_chunks = unflatten<AXIS=2, FACTOR=floor_div(Q + CHUNK - 1, CHUNK)>(x=scaled_q.y);
+    k_chunks = unflatten<AXIS=2, FACTOR=floor_div(Q + CHUNK - 1, CHUNK)>(x=k_padded.y);
+    v_chunks = unflatten<AXIS=2, FACTOR=floor_div(Q + CHUNK - 1, CHUNK)>(x=v_beta.y);
+    kb_chunks = unflatten<AXIS=2, FACTOR=floor_div(Q + CHUNK - 1, CHUNK)>(x=k_beta.y);
+    g_chunks = unflatten<AXIS=2, FACTOR=floor_div(Q + CHUNK - 1, CHUNK)>(x=g_padded.y);
+    cumulative = cumsum<AXIS=3>(x=g_chunks.y);
+    decay_rows = unsqueeze<AXIS=4>(x=cumulative.y);
+    decay_columns = unsqueeze<AXIS=3>(x=cumulative.y);
+    differences = sub(a=decay_rows.y, b=decay_columns.y);
+    positions = arange<N=CHUNK>();
+    rows = unsqueeze<AXIS=1>(x=positions.y);
+    upper = gt(a=positions.y, b=rows.y);
+    diagonal_upper = ge(a=positions.y, b=rows.y);
+    upper_column = unsqueeze<AXIS=2>(x=upper.y);
+    masked_decay = where(condition=upper_column.y, a=minimum, b=differences.y);
+    pairwise = exp(x=masked_decay.y);
+    kb_rows = unsqueeze<AXIS=4>(x=kb_chunks.y);
+    k_columns = unsqueeze<AXIS=3>(x=k_chunks.y);
+    key_product = mul(a=kb_rows.y, b=k_columns.y);
+    decayed_product = mul(a=key_product.y, b=pairwise.y);
+    inner = sum<AXIS=5, KEEPDIM=0>(x=decayed_product.y);
+    masked_system = where(condition=diagonal_upper.y, a=zero, b=inner.y);
+    system = neg(x=masked_system.y);
+    FOR inverse_rows[i in 1:CHUNK] {
+        write = kda_inverse_row<I=i>(triangle=i == 1 ? system.y : inverse_rows[i - 1].write.y);
+    }
+    diagonal = eq(a=positions.y, b=rows.y);
+    identity = where(condition=diagonal.y, a=one, b=zero);
+    inverse = add(a=CHUNK > 1 ? inverse_rows[CHUNK - 1].write.y : system.y, b=identity.y);
+    new_values = matmul(a=inverse.y, b=v_chunks.y);
+    cumulative_exp = exp(x=cumulative.y);
+    decayed_keys = mul(a=kb_chunks.y, b=cumulative_exp.y);
+    k_cumulative = matmul(a=inverse.y, b=decayed_keys.y);
+    IF (CACHED > 0) {
+        initial = previous;
+    }
+    else {
+        empty = full_like(x=previous, value=zero, y=initial);
+    }
+    blank = full_like(x=new_values.y, value=zero);
+    FOR chunks[i in 0:floor_div(Q + CHUNK - 1, CHUNK)] {
+        q = select<AXIS=2, INDEX=i>(x=q_chunks.y);
+        k = select<AXIS=2, INDEX=i>(x=k_chunks.y);
+        v = select<AXIS=2, INDEX=i>(x=new_values.y);
+        chunk_g = select<AXIS=2, INDEX=i>(x=cumulative.y);
+        decay = select<AXIS=2, INDEX=i>(x=pairwise.y);
+        k_cum = select<AXIS=2, INDEX=i>(x=k_cumulative.y);
+        step = kda_chunk<CHUNK=CHUNK>(
+            state=i == 0 ? initial : chunks[i - 1].step.new_state, query=q.y, key=k.y, values=v.y,
+            g=chunk_g.y, decay=decay.y, k_cumulative=k_cum.y, upper=upper.y);
+        write = select_scatter<AXIS=2, INDEX=i>(
+            x=i == 0 ? blank.y : chunks[i - 1].write.y, src=step.y);
+    }
+    new_state = chunks[floor_div(Q + CHUNK - 1, CHUNK) - 1].step.new_state;
+    merged = flatten<AXIS=2>(x=chunks[floor_div(Q + CHUNK - 1, CHUNK) - 1].write.y);
+    trimmed = slice<AXIS=2, START=0, STOP=Q, STEP=1>(x=merged.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=trimmed.y, y=y);
+}
+
+module kda_chunk<B, H, D, CHUNK>(in state[B, H, D, D], in query[B, H, CHUNK, D],
+    in key[B, H, CHUNK, D], in values[B, H, CHUNK, D], in g[B, H, CHUNK, D],
+    in decay[B, H, CHUNK, CHUNK, D], in k_cumulative[B, H, CHUNK, D],
+    in upper[CHUNK, CHUNK], out y[B, H, CHUNK, D], out new_state[B, H, D, D]) {
+    const zero[];
+    cumulative_exp = exp(x=g);
+    decayed_query = mul(a=query, b=cumulative_exp.y);
+    inter_chunk = matmul(a=decayed_query.y, b=state);
+    query_rows = unsqueeze<AXIS=3>(x=query);
+    key_columns = unsqueeze<AXIS=2>(x=key);
+    product = mul(a=query_rows.y, b=key_columns.y);
+    decayed_product = mul(a=product.y, b=decay);
+    inner = sum<AXIS=4, KEEPDIM=0>(x=decayed_product.y);
+    attention = where(condition=upper, a=zero, b=inner.y);
+    memory = matmul(a=k_cumulative, b=state);
+    correction = sub(a=values, b=memory.y);
+    intra_chunk = matmul(a=attention.y, b=correction.y);
+    output = add(a=inter_chunk.y, b=intra_chunk.y, y=y);
+    last = select<AXIS=2, INDEX=CHUNK - 1>(x=g);
+    final_exp = exp(x=last.y);
+    state_decay = unsqueeze<AXIS=3>(x=final_exp.y);
+    decayed = mul(a=state, b=state_decay.y);
+    last_row = unsqueeze<AXIS=2>(x=last.y);
+    remaining = sub(a=last_row.y, b=g);
+    remaining_exp = exp(x=remaining.y);
+    decayed_keys = mul(a=key, b=remaining_exp.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=decayed_keys.y);
+    update = matmul(a=transposed.y, b=correction.y);
+    updated = add(a=decayed.y, b=update.y, y=new_state);
+}
+
+module recurrent_kda<B, Q, H, D>(in query[B, Q, H, D], in key[B, Q, H, D],
+    in value[B, Q, H, D], in g[B, Q, H, D], in beta[B, Q, H], in previous[B, H, D, D],
+    out y[B, 1, H, D], out new_state[B, H, D, D]) {
+    const scale[];
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value);
+    betas = swap_axis<AXIS0=1, AXIS1=2>(x=beta);
+    decays = swap_axis<AXIS0=1, AXIS1=2>(x=g);
+    q_norm = l2_norm(x=queries.y);
+    k_norm = l2_norm(x=keys.y);
+    scaled_query = mul(a=q_norm.y, b=scale);
+    q = select<AXIS=2, INDEX=0>(x=scaled_query.y);
+    k = select<AXIS=2, INDEX=0>(x=k_norm.y);
+    v = select<AXIS=2, INDEX=0>(x=values.y);
+    b = select<AXIS=2, INDEX=0>(x=betas.y);
+    decay = select<AXIS=2, INDEX=0>(x=decays.y);
+    g_column = unsqueeze<AXIS=3>(x=decay.y);
+    g_exp = exp(x=g_column.y);
+    decayed_state = mul(a=previous, b=g_exp.y);
+    k_column = unsqueeze<AXIS=3>(x=k.y);
+    memory_product = mul(a=decayed_state.y, b=k_column.y);
+    memory = sum<AXIS=2, KEEPDIM=0>(x=memory_product.y);
+    error = sub(a=v.y, b=memory.y);
+    beta_column = unsqueeze<AXIS=2>(x=b.y);
+    delta = mul(a=error.y, b=beta_column.y);
+    delta_row = unsqueeze<AXIS=2>(x=delta.y);
+    update = mul(a=k_column.y, b=delta_row.y);
+    updated = add(a=decayed_state.y, b=update.y, y=new_state);
+    q_column = unsqueeze<AXIS=3>(x=q.y);
+    read_product = mul(a=new_state, b=q_column.y);
+    read = sum<AXIS=2, KEEPDIM=0>(x=read_product.y);
+    tokens = unsqueeze<AXIS=1>(x=read.y, y=y);
+}
