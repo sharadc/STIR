@@ -1,0 +1,10 @@
+from multimodal.qwen.packed_vision import qwen_packed_vision;
+
+module qwen4_35b_a3b_vision<N>(in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    out encoded[N, 1152], out merged[exact_div(N, 4), 2048]) {
+    tower = qwen_packed_vision<
+        C=3, TP=2, PATCH=16, D=1152, FFN=4304, H=16, L=27, TABLE=2304, MERGE=2, OUTPUT=2048>(
+        segments=segments, boundaries=boundaries, pixels=pixels, positions=positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, encoded=encoded, merged=merged);
+}
