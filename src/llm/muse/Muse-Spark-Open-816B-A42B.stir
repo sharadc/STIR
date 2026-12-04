@@ -1,0 +1,79 @@
+from muse_decoder import muse_decoder, spark_block;
+from ops import spark_filter_tokens;
+
+module muse_spark_open<B,Q>(in extent past[B],in token_ids[B*Q],out logits) {
+ static DECODER_PLAN = [
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0},
+     {local: 1},
+     {local: 1},
+     {local: 1},
+     {local: 0}
+ ];
+    decoder = muse_decoder<
+        D=8192, FFN_DIM=16384, H=128, KV=16, HD=64, VOCAB=202048, WINDOW=2048, MAX_T=1048576,
+        PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+ replace decoder.filtered with spark_filter_tokens;
+ FOR (i in 0:62) {
+  replace decoder.layers[i].block with spark_block<
+      H=128, KV=16, HD=64, WINDOW=2048, MAX_T=1048576, MOE_HIDDEN=4096, MOE_DIM=4096, EXPERTS=256,
+      TOP_K=8, LOCAL=(i % 4 == 1 ? 0 : 1)>;
+ }
+}

@@ -1,0 +1,60 @@
+from llm.llama.ops import default_rope_frequencies, rope_tables;
+from llm.qwen3_5.ops import fc, ffn;
+from norm_ops import bare_norm, scale_norm, centered_norm, input_scaled_norm;
+from ops import filter_tokens, normalized_embedding, attention, residual_gate, latent_moe;
+from ops import scaled_logits;
+from torch.binary_ops import add;
+from torch.shape_ops import flatten;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+
+module muse_decoder<B, Q, D, FFN_DIM, H, KV, HD, VOCAB, WINDOW, MAX_T, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    filtered = filter_tokens(x=token_ids);
+    embedded = normalized_embedding<B=B, Q=Q, D=D, ROWS=VOCAB>(indices=filtered.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = glimmer_block<
+            FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, LOCAL=CFG.local, WINDOW=WINDOW, MAX_T=MAX_T>(
+            past=past, x=((i == 0) ? embedded.y : layers[(i - 1)].block.y), rope=tables.rope);
+    }
+    final_norm = scale_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    transformed = scaled_logits(x=output_projection.y);
+    result = flatten<AXIS=0>(x=transformed.y, y=logits);
+}
+
+module glimmer_block<B, Q, D, FFN_DIM, H, KV, HD, LOCAL, WINDOW, MAX_T>(in extent past[B], in x[B,
+    Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    attention_norm = centered_norm(x=x);
+    attention = attention<H=H, KV=KV, HD=HD, LOCAL=LOCAL, WINDOW=WINDOW, MAX_T=MAX_T, SPARK=0>(
+        past=past, x=attention_norm.y, rope=rope);
+    post_attention_norm = centered_norm(x=attention.y);
+    attention_residual = add(a=x, b=post_attention_norm.y);
+    ffn_norm = centered_norm(x=attention_residual.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    post_ffn_norm = centered_norm(x=ffn.y);
+    residual = add(a=attention_residual.y, b=post_ffn_norm.y, y=y);
+}
+
+module spark_block<B, Q, D, H, KV, HD, LOCAL, WINDOW, MAX_T, MOE_HIDDEN,
+    MOE_DIM, EXPERTS, TOP_K>(in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>,
+        out y[B, Q, D]) {
+    attention_norm = centered_norm(x=x);
+    attention = attention<H=H, KV=KV, HD=HD, LOCAL=LOCAL, WINDOW=WINDOW, MAX_T=MAX_T, SPARK=1>(
+        past=past, x=attention_norm.y, rope=rope);
+    post_attention_norm = bare_norm(x=attention.y);
+    attention_residual = residual_gate(x=x, branch=post_attention_norm.y);
+    ffn_norm = centered_norm(x=attention_residual.y);
+    ffn = latent_moe<MOE_HIDDEN=MOE_HIDDEN, MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=ffn_norm.y);
+    post_ffn_norm = input_scaled_norm(x=ffn.y);
+    residual = residual_gate(x=attention_residual.y, branch=post_ffn_norm.y, y=y);
+}

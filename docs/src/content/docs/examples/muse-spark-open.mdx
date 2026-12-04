@@ -1,0 +1,32 @@
+---
+title: Muse Spark Open text decoder
+description: Prefill and continue text with local RoPE, global attention, and latent experts.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/muse/Muse-Spark-Open-816B-A42B.stir?raw';
+
+The 62-layer text decoder uses 46 local-attention blocks and
+16 full-attention blocks. Counting from zero, indices congruent to 1
+modulo 4 use full attention without rotary embeddings. Local blocks use
+RoPE and a window of 2,048. Every block selects eight of 256 latent experts.
+
+## Prefill and continue
+
+`muse_spark_open<B, Q>` takes flattened `token_ids[B * Q]` and prefix
+lengths `past[B]`. It returns logits of shape `[B * Q, 202048]` and
+124 next-state tensors.
+
+Prefill three tokens with `past=[0]` and `Q=3`. Feed the resulting
+snapshots to a one-token call with `past=[3]`. From those snapshots,
+continue with a two-token chunk using `past=[4]` and `Q=2`.
+
+Local blocks retain up to 2,047 accepted rows per key and value
+snapshot. Full-attention blocks retain the full prefix. Use the
+absolute prefix length in each call, including after local cache eviction.
+
+Archived comparisons with seeded synthetic weights cover BF16 prefill,
+single-token continuation, chunked continuation, and cache handoff.
+This entry covers unpadded text generation.
+
+<Code code={model} lang="stir" title="Muse-Spark-Open-816B-A42B.stir" />

@@ -1,0 +1,94 @@
+from torch.binary_ops import add, mul, pow;
+from torch.unary_ops import rsqrt;
+from torch.reduction_ops import mean;
+
+module bare_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const epsilon[];
+    const two[];
+    const power[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = pow(a=shifted.y, b=power);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module bare_norm<B, Q, H, D>(in x[B, Q, H, D], out y[B, Q, H, D]) {
+    const epsilon[];
+    const two[];
+    const power[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = pow(a=shifted.y, b=power);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module scale_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    const two[];
+    const power[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = pow(a=shifted.y, b=power);
+    normalized = mul(a=x, b=inverse.y);
+    scaled = mul(a=normalized.y, b=weight, y=y);
+}
+
+module centered_norm<N, D>(in x[N, D], out y[N, D]) {
+    const weight[D];
+    const epsilon[];
+    const two[];
+    const one[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=1, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y);
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=offset_weight.y, y=y);
+}
+
+module centered_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    const two[];
+    const one[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y);
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=offset_weight.y, y=y);
+}
+
+module input_scaled_norm<N, D>(in x[N, D], out y[N, D]) {
+    const weight[D];
+    const epsilon[];
+    const two[];
+    const one[];
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=x, b=offset_weight.y);
+    squared = pow(a=scaled.y, b=two);
+    variance = mean<AXIS=1, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=scaled.y, b=inverse.y, y=y);
+}
+
+module input_scaled_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    const two[];
+    const one[];
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=x, b=offset_weight.y);
+    squared = pow(a=scaled.y, b=two);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=scaled.y, b=inverse.y, y=y);
+}
