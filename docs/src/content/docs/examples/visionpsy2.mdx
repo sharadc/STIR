@@ -1,0 +1,34 @@
+---
+title: VisionPsy2
+description: Run text, image, and video prefill with the VisionPsy2 checkpoints.
+---
+
+VisionPsy2 uses the Qwen3.5 text decoder and vision tower. Choose the
+entry point for your checkpoint and prepared input.
+
+| Input | VisionPsy2-490M | VisionPsy2-850M |
+| --- | --- | --- |
+| Text prefill or continuation | `visionpsy2_490m_continue` | `qwen35_08b_continue` |
+| Image prefill | `visionpsy2_490m_image_prefill` | `qwen35_08b_image_prefill` |
+| Video prefill | `visionpsy2_490m_video_prefill` | `qwen35_08b_video_prefill` |
+| Mixed image and video prefill | `visionpsy2_490m_mixed_prefill` | `qwen35_08b_mixed_prefill` |
+
+The 490M model has 16 text layers, a 1,828-wide feed-forward layer, and
+144,256 vocabulary entries. Its full-attention layers are at indices
+2, 6, 9, 12, 13, and 15, counting from zero. The 850M model has 24 text
+layers and 248,320 vocabulary entries. It shares the Qwen3.5-0.8B
+inference entry geometry and uses its own checkpoint resources.
+
+## Prepare and continue a prompt
+
+Use the checkpoint's processor to build token IDs, packed media tensors,
+and the three-channel position IDs. Image and video placeholders use
+IDs 144172 and 144173 for 490M, and 248056 and 248057 for 850M.
+The image and video paths bind a single shared vision tower.
+[Qwen3.5 multimodal input layout](../qwen3-5-multimodal/)
+
+For a fresh text prompt, set `past=[0]`, pass a zero `rope_delta[B, 1]`,
+and select `CACHED=0` on the continuation entry. After media prefill,
+pass the returned `rope_delta` and cache snapshots to the continuation
+entry with `CACHED=1`. Each token or chunk call returns snapshots for
+the next call.
