@@ -1,0 +1,38 @@
+---
+title: Qwen3.5 large MoE text decoders
+description: Run the Qwen3.5 122B A10B and 397B A17B text decoders in BF16.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model397b from '../../../../../src/llm/qwen3_5/Qwen3.5-397B-A17B.stir?raw';
+
+The Qwen3.5 122B A10B and 397B A17B text decoders run three Gated
+DeltaNet layers per full-attention layer. Each layer also has a shared
+expert and a bank of routed experts. [122B configuration](https://huggingface.co/Qwen/Qwen3.5-122B-A10B/blob/dc4d348443bc740c68e2d77492492c11606384d5/config.json), [397B configuration](https://huggingface.co/Qwen/Qwen3.5-397B-A17B/blob/8472618112abcbd45acbcdc58436aff4233c23f7/config.json)
+
+| Release | Decoder layers | Full-attention layers | Routed experts | Experts per token | STIR entry |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Qwen3.5 122B A10B | 48 | 12 | 256 | 8 | `qwen3_5_122b_a10b` |
+| Qwen3.5 397B A17B | 60 | 15 | 512 | 10 | `qwen3_5_397b_a17b` |
+
+## Continue a prompt
+
+Pass unpadded row-major token IDs and each row's prefix length in
+`past[B]`. Use `DECODE=0, CACHED=0` for the initial prompt. Carry the
+returned state into later calls and advance `past` by the query length.
+Use `DECODE=1, CACHED=1` for a single-token continuation or
+`DECODE=0, CACHED=1` for a multi-token continuation.
+
+For one five-token prompt, call with `Q=5, past=[0]`. The next token
+uses `Q=1, past=[5]`. DeltaNet keeps BF16 convolution buffers and FP32
+recurrent state. The attention layers keep BF16 keys and values.
+
+## BF16 verification
+
+Reduced Torch FX checks cover prefill, single-token decode, multi-token
+continuations, and state handoffs. The full-size metadata checks match
+831 learned text tensor names for 122B and 1,038 for 397B against the
+released checkpoint indexes. The numerical checks use synthetic BF16
+tensors. These entries cover text generation.
+
+<Code code={model397b} lang="stir" title="Qwen3.5-397B-A17B.stir" />
