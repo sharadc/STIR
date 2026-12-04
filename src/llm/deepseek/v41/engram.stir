@@ -1,0 +1,102 @@
+from torch.binary_ops import add, bitwise_or, bitwise_xor, copysign, eq, mul, pow, remainder;
+from torch.creation_ops import full_like;
+from torch.nn_ops import embedding, linear;
+from torch.reduction_ops import mean, sum;
+from torch.selection_ops import index_lookup, where;
+from torch.shape_ops import cat, flatten, select, slice, split, unflatten, unsqueeze;
+from torch.unary_ops import abs, clamp_min, rsqrt, sigmoid, sqrt;
+
+// Each sequence carries its own tokenizer-compressed history. Its initial entries are -1.
+module deepseek_v41_ngram_hashes<B, Q, V, L, N, H>(in token_ids[B, Q], out ids[B, Q, L, (N - 1) * H]) {
+    const token_map[V];
+    const pad_id[];
+    const multipliers[L, N];
+    const primes[L, N - 1, H];
+    const offsets[L, (N - 1) * H];
+    state past_tokens[B, N - 1];
+    current = index_lookup(x=token_map, indices=token_ids);
+    history = cat<AXIS=1>(a=past_tokens, b=current.y);
+    saved = slice<AXIS=1, START=Q, STOP=Q + N - 1, STEP=1>(x=history.y, y=next(past_tokens));
+    initial_blocked = full_like(x=current.y, value=0);
+    FOR windows[i in 0:N] {
+        shifted = slice<AXIS=1, START=N - 1 - i, STOP=N - 1 - i + Q, STEP=1>(x=history.y);
+        missing = eq(a=shifted.y, b=-1);
+        mask = bitwise_or(a=((i == 0) ? initial_blocked.y : windows[i - 1].mask.y), b=missing.y);
+        padding = full_like(x=shifted.y, value=pad_id);
+        visible = where(condition=mask.y, a=padding.y, b=shifted.y);
+        column = unsqueeze<AXIS=2>(x=visible.y);
+        IF (i == 0) {
+            tokens = column.y;
+        }
+        else {
+            joined = cat<AXIS=2>(a=windows[i - 1].tokens, b=column.y);
+            tokens = joined.y;
+        }
+    }
+    across_layers = unsqueeze<AXIS=2>(x=windows[N - 1].tokens);
+    products = mul(a=across_layers.y, b=multipliers);
+    first = select<AXIS=3, INDEX=0>(x=products.y);
+    FOR orders[i in 1:N] {
+        part = select<AXIS=3, INDEX=i>(x=products.y);
+        rolled = bitwise_xor(a=((i == 1) ? first.y : orders[i - 1].rolled.y), b=part.y);
+        bases = select<AXIS=1, INDEX=i - 1>(x=primes);
+        column = unsqueeze<AXIS=3>(x=rolled.y);
+        relative = remainder(a=column.y, b=bases.y);
+        IF (i == 1) {
+            buckets = relative.y;
+        }
+        else {
+            joined = cat<AXIS=3>(a=orders[i - 1].buckets, b=relative.y);
+            buckets = joined.y;
+        }
+    }
+    shifted_offsets = unsqueeze<AXIS=0>(x=offsets);
+    absolute = add(a=orders[N - 1].buckets, b=shifted_offsets.y, y=ids);
+}
+
+module deepseek_v41_engram_gate<B, Q, HC, D, COLS, HD>(
+    in x[B, Q, HC, D], in rows[B, Q, COLS, HD], out y[B, Q, HC, D]) {
+    const kv_weight[(HC + 1) * D, COLS * HD];
+    const q_weight[HC, D];
+    const k_weight[HC, D];
+    const epsilon[];
+    const scale[];
+    const minimum_match[];
+    embeddings = flatten<AXIS=2>(x=rows);
+    kv = linear(x=embeddings.y, weight=kv_weight);
+    split_kv = split<AXIS=2, FIRST=HC * D>(x=kv.y);
+    key = unflatten<AXIS=2, FACTOR=HC>(x=split_kv.first);
+    gain = mul(a=q_weight, b=k_weight);
+
+    hidden_sq = pow(a=x, b=2);
+    key_sq = pow(a=key.y, b=2);
+    hidden_mean = mean<AXIS=3, KEEPDIM=0>(x=hidden_sq.y);
+    key_mean = mean<AXIS=3, KEEPDIM=0>(x=key_sq.y);
+    hidden_offset = add(a=hidden_mean.y, b=epsilon);
+    key_offset = add(a=key_mean.y, b=epsilon);
+    hidden_rstd = rsqrt(x=hidden_offset.y);
+    key_rstd = rsqrt(x=key_offset.y);
+    normalizer = mul(a=hidden_rstd.y, b=key_rstd.y);
+
+    weighted = mul(a=x, b=gain.y);
+    paired = mul(a=weighted.y, b=key.y);
+    projected = sum<AXIS=3, KEEPDIM=0>(x=paired.y);
+    normalized = mul(a=projected.y, b=normalizer.y);
+    dot = mul(a=normalized.y, b=scale);
+    absolute = abs(x=dot.y);
+    bounded = clamp_min(x=absolute.y, minimum=minimum_match);
+    root = sqrt(x=bounded.y);
+    signed = copysign(a=root.y, b=dot.y);
+    activation = sigmoid(x=signed.y);
+    gate = unsqueeze<AXIS=3>(x=activation.y);
+    shared_value = unsqueeze<AXIS=2>(x=split_kv.second);
+    update = mul(a=gate.y, b=shared_value.y);
+    residual = add(a=x, b=update.y, y=y);
+}
+
+module deepseek_v41_engram<B, Q, HC, D, COLS, HD, ROWS>(
+    in x[B, Q, HC, D], in ids[B, Q, COLS], out y[B, Q, HC, D]) {
+    const table[ROWS, HD];
+    lookup = embedding(indices=ids, weight=table);
+    gate = deepseek_v41_engram_gate(x=x, rows=lookup.y, y=y);
+}

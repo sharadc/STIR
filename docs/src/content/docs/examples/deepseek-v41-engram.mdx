@@ -1,0 +1,38 @@
+---
+title: DeepSeek V4.1 Flash Engram memory
+description: Carry tokenizer-compressed history across calls and add Engram memory to the residual streams.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/deepseek/v41/engram.stir?raw';
+
+Layers 1 and 14, using zero-based numbering, read separate Engram
+tables. Each query token selects 24 rows per layer from hashes of
+its 2-, 3-, and 4-token suffixes. The rows have 256 channels each.
+The release assigns 384,006,168 rows to layer 1 and 384,016,682 to
+layer 14.
+
+## Hash the token history
+
+`deepseek_v41_ngram_hashes` maps token IDs through the compressed
+tokenizer vocabulary. The entry carries the last three compressed
+tokens for each sequence. Fill the initial history with `-1`, then
+pass the returned history into the next call. A hash reaching beyond
+the beginning uses the compressed padding ID for the missing positions.
+
+The model supplies per-layer multipliers, prime bucket sizes, and bucket
+offsets. The hashes stay in signed 64-bit integer arithmetic until the
+lookup. The reduced checks compare both the hashes and the next history
+exactly across a prefill and a continuation.
+
+## Update the residual streams
+
+`deepseek_v41_engram` looks up the selected rows, projects them to one
+key per residual stream and a shared value, and adds a gated update to
+each stream. The gate uses the signed square root of a normalized dot
+product. This calculation uses FP32 and returns BF16 residuals for
+BF16 input. The CPU comparison uses synthetic BF16 table rows and
+projection weights. The released tables use FP8 storage.
+[Pinned DeepSeek V4.1 Flash release](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/314113f8a7dadb388215396ba5fbee2c610a04d6)
+
+<Code code={source} lang="stir" title="engram.stir" />
