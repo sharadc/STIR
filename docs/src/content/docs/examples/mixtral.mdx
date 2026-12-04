@@ -1,0 +1,30 @@
+---
+title: Mixtral text decoders
+description: Use the Mixtral 8x7B and 8x22B entries for causal text inference.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/mistral/mixtral/Mixtral-8x7B-Instruct-v0.1.stir?raw';
+
+Both Mixtral entries use grouped-query attention with eight KV heads. Each
+feed-forward block routes each token to two of eight experts. The entries
+share the same decoder, with widths and context capacities set by the
+checkpoint configuration.
+
+| Model | Layers | Query heads | Vocabulary | Cache capacity | Entry |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Mixtral 8x7B Instruct v0.1 | 32 | 32 | 32,000 | 32,768 | `mixtral_8x7b` |
+| Mixtral 8x22B Instruct v0.1 | 56 | 48 | 32,768 | 65,536 | `mixtral_8x22b` |
+
+## Pass tokens and cache state
+
+Supply `token_ids[B * Q]` in batch-major order and the cached prefix length
+`past[B]` for each sequence. Start prefill with empty key and value states
+and `past=0`. Continue with the committed key and value states and increment
+`past` by `Q` for each sequence. Each new token returns one vocabulary row.
+
+Both entries passed source-size resource checks and reduced BF16 prefill,
+decode, cached chunks, and cache handoff. Use the checkpoint's tokenization
+and generation rules when calling the decoder.
+
+<Code code={source} lang="stir" title="Mixtral-8x7B-Instruct-v0.1.stir" />

@@ -1,0 +1,14 @@
+from llm.llama.llama_decoder import llama_decoder, llama_gqa_attention;
+from llm.qwen3_moe.ops import moe;
+
+module mixtral_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, LAYERS, VOCAB, MAX_T,
+    EXPERTS, TOP_K>(in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = llama_decoder<
+        D=D, FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:LAYERS) {
+        replace decoder.layers[i].block.attention with llama_gqa_attention<
+            QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, MAX_T=MAX_T>;
+        replace decoder.layers[i].block.ffn with moe<MOE_DIM=FFN_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+    }
+}

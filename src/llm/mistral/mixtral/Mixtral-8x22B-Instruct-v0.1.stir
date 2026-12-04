@@ -1,0 +1,8 @@
+from mixtral_decoder import mixtral_decoder;
+
+module mixtral_8x22b<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 32768]) {
+    model = mixtral_decoder<
+        D=6144, FFN_DIM=16384, QUERY_HEADS=48, KV_HEADS=8, LAYERS=56, VOCAB=32768, MAX_T=65536,
+        EXPERTS=8, TOP_K=2>(
+        past=past, token_ids=token_ids, logits=logits);
+}
