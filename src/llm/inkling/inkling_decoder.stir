@@ -1,0 +1,59 @@
+from inkling_attention import inkling_attention, inkling_short_conv;
+from inkling_moe import inkling_moe, inkling_dense;
+from llm.deepseek.ops import latent_norm;
+from llm.llama.ops import embedding;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, div;
+from torch.creation_ops import arange;
+from torch.shape_ops import flatten, slice, unflatten, unsqueeze;
+
+module inkling_decoder<B, Q, D, H, KV, LOCAL_KV, HD, RD, REL, W, K, MAX_T, FFN_DIM, EXPERT_WIDTH,
+    E, SHARED, TOP, VOCAB, OUTPUT_VOCAB, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, OUTPUT_VOCAB]) {
+    const logit_divisor[];
+    embedded = inkling_embedding<B=B, Q=Q, D=D, VOCAB=VOCAB>(token_ids=token_ids);
+    current = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=current.y);
+    prefix = unsqueeze<AXIS=1>(x=past);
+    positions = add(a=prefix.y, b=row.y);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = inkling_block<B=B, Q=Q, D=D, H=H, KV=(CFG.local ? LOCAL_KV : KV), HD=HD, RD=RD,
+            REL=(CFG.local ? W : REL), W=W, K=K, MAX_T=MAX_T, LOCAL=CFG.local, SPARSE=CFG.sparse,
+            FFN_DIM=FFN_DIM, EXPERT_WIDTH=EXPERT_WIDTH, E=E, SHARED=SHARED, TOP=TOP>(
+            past=past, positions=positions.y, x=((i == 0) ? embedded.y : layers[i - 1].block.y));
+    }
+    final_norm = latent_norm(x=layers[len(PLAN) - 1].block.y);
+    scaled = div(a=final_norm.y, b=logit_divisor);
+    projected = fc<OUTPUT_DIM=VOCAB>(x=scaled.y);
+    vocabulary = slice<AXIS=2, START=0, STOP=OUTPUT_VOCAB, STEP=1>(x=projected.y);
+    flat = flatten<AXIS=0>(x=vocabulary.y, y=logits);
+}
+
+module inkling_embedding<B, Q, D, VOCAB>(in token_ids[B * Q], out y[B, Q, D]) {
+    table = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=table.y);
+    norm = latent_norm(x=rows.y, y=y);
+}
+
+module inkling_block<B, Q, D, H, KV, HD, RD, REL, W, K, MAX_T, LOCAL, SPARSE, FFN_DIM, EXPERT_WIDTH,
+    E, SHARED, TOP>(in extent past[B], in positions[B, Q], in x[B, Q, D], out y[B, Q, D]) {
+    attention_norm = latent_norm(x=x);
+    attention = inkling_attention<H=H, KV=KV, HD=HD, RD=RD, REL=REL, W=W, K=K, MAX_T=MAX_T,
+        LOCAL=LOCAL>(past=past, x=attention_norm.y, positions=positions);
+    attn_sconv = inkling_short_conv<K=K>(x=attention.y);
+    after_attention = add(a=x, b=attn_sconv.y);
+    ffn_norm = latent_norm(x=after_attention.y);
+    rows = flatten<AXIS=0>(x=ffn_norm.y);
+    IF (SPARSE) {
+        sparse = inkling_moe<F=EXPERT_WIDTH, E=E, SHARED=SHARED, TOP=TOP>(x=rows.y);
+        ffn = sparse.y;
+    }
+    else {
+        dense = inkling_dense<F=FFN_DIM>(x=rows.y);
+        ffn = dense.y;
+    }
+    aligned = unflatten<AXIS=0, FACTOR=B>(x=ffn);
+    mlp_sconv = inkling_short_conv<K=K>(x=aligned.y);
+    result = add(a=after_attention.y, b=mlp_sconv.y, y=y);
+}

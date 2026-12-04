@@ -1,0 +1,74 @@
+from llm.llama.llama_decoder import llama_ffn;
+from llm.minimax.gated_experts import packed_experts;
+from torch.binary_ops import add, mul, sub;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear;
+from torch.reduction_ops import logsumexp, sum;
+from torch.selection_ops import gather, topk;
+from torch.shape_ops import cat, expand, slice, swap_axis, unsqueeze;
+from torch.unary_ops import exp, logsigmoid, sigmoid, silu;
+
+bundle routed_tokens<N, TOP> {
+    indices[N, TOP];
+    weights[N, TOP];
+}
+
+module inkling_router<N, D, E, SHARED, TOP>(in x[N, D], out selected: routed_tokens<N, TOP>,
+    out shared_weights[N, SHARED]) {
+    const weight[E + SHARED, D];
+    const correction_bias[E];
+    const route_scale[];
+    const global_scale[1];
+
+    projection = linear(x=x, weight=weight);
+    probabilities = sigmoid(x=projection.y);
+    routed_probabilities = slice<AXIS=1, START=0, STOP=E, STEP=1>(x=probabilities.y);
+    corrected = add(a=routed_probabilities.y, b=correction_bias);
+    choice = topk<AXIS=1, K=TOP, SORTED=0>(x=corrected.y, indices=selected.indices);
+
+    routed_logits = slice<AXIS=1, START=0, STOP=E, STEP=1>(x=projection.y);
+    shared_logits = slice<AXIS=1, START=E, STOP=E + SHARED, STEP=1>(x=projection.y);
+    top_logits = gather<AXIS=1>(x=routed_logits.y, indices=choice.indices);
+    all_logits = cat<AXIS=1>(a=top_logits.y, b=shared_logits.y);
+    log_probabilities = logsigmoid(x=all_logits.y);
+    offset = logsumexp<AXIS=1, KEEPDIM=1>(x=log_probabilities.y);
+    centered = sub(a=log_probabilities.y, b=offset.y);
+    normalized = exp(x=centered.y);
+    routed_scale = mul(a=normalized.y, b=route_scale);
+    scaled = mul(a=routed_scale.y, b=global_scale);
+    routed = slice<AXIS=1, START=0, STOP=TOP, STEP=1>(x=scaled.y, y=selected.weights);
+    shared = slice<AXIS=1, START=TOP, STOP=TOP + SHARED, STEP=1>(x=scaled.y, y=shared_weights);
+}
+
+module inkling_shared_experts<N, D, F, SHARED>(in x[N, D], in gammas[N, SHARED], out y[N, D]) {
+    const gate_weight[SHARED, F, D];
+    const up_weight[SHARED, F, D];
+    const down_weight[SHARED, D, F];
+    batch = unsqueeze<AXIS=0>(x=x);
+    repeated = expand<AXIS=0, SIZE=SHARED>(x=batch.y);
+    transposed_gammas = swap_axis<AXIS0=0, AXIS1=1>(x=gammas);
+    weights = unsqueeze<AXIS=2>(x=transposed_gammas.y);
+    gate_columns = swap_axis<AXIS0=1, AXIS1=2>(x=gate_weight);
+    up_columns = swap_axis<AXIS0=1, AXIS1=2>(x=up_weight);
+    down_columns = swap_axis<AXIS0=1, AXIS1=2>(x=down_weight);
+    gate = matmul(a=repeated.y, b=gate_columns.y);
+    up = matmul(a=repeated.y, b=up_columns.y);
+    activated = silu(x=gate.y);
+    hidden = mul(a=activated.y, b=up.y);
+    routed = mul(a=hidden.y, b=weights.y);
+    down = matmul(a=routed.y, b=down_columns.y);
+    merged = sum<AXIS=0, KEEPDIM=0>(x=down.y, y=y);
+}
+
+module inkling_moe<N, D, F, E, SHARED, TOP>(in x[N, D], out y[N, D]) {
+    router = inkling_router<E=E, SHARED=SHARED, TOP=TOP>(x=x);
+    routed = packed_experts<FFN_DIM=F, EXPERTS=E, TOP_K=TOP>(x=x, routing=router.selected);
+    shared = inkling_shared_experts<F=F, SHARED=SHARED>(x=x, gammas=router.shared_weights);
+    merged = add(a=routed.y, b=shared.y, y=y);
+}
+
+module inkling_dense<N, D, F>(in x[N, D], out y[N, D]) {
+    const global_scale[1];
+    ffn = llama_ffn<FFN_DIM=F>(x=x);
+    scaled = mul(a=ffn.y, b=global_scale, y=y);
+}

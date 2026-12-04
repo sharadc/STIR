@@ -1,0 +1,126 @@
+from llm.cohere_dense.ops import attention_mask;
+from llm.inkling2.inkling_attention import inkling_position_scale;
+from llm.llama.ops import qk_scores;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, bitwise_or, ge, lt, minimum, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import conv1d, rms_norm, softmax;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import clamp;
+
+module inkling_short_conv<B, Q, C, K>(in x[B, Q, C], out y[B, Q, C]) {
+    const weight[C, 1, K];
+    state conv_cache[B, C, K];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    history = cat<AXIS=2>(a=conv_cache, b=channels.y);
+    saved = slice<AXIS=2, START=Q, STOP=K + Q, STEP=1>(x=history.y, y=next(conv_cache));
+    convolved = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=C>(x=history.y, weight=weight);
+    current = slice<AXIS=2, START=1, STOP=Q + 1, STEP=1>(x=convolved.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=current.y);
+    unfiltered = swap_axis<AXIS0=1, AXIS1=2>(x=channels.y);
+    residual = add(a=rows.y, b=unfiltered.y, y=y);
+}
+
+module inkling_head_norm<B, Q, H, HD>(in x[B, Q, H, HD], out y[B, Q, H, HD]) {
+    const weight[HD];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module inkling_relative_logits<B, Q, H, RD, REL>(in x[B, Q, H, RD],
+    in extent visible[B], in extent total[B], out y[B, H, Q, jagged(total)]) {
+    const weight[RD, REL];
+    const zero[];
+    const min_distance[];
+    const upper_distance[];
+    const max_distance[];
+    mixed = matmul(a=x, b=weight);
+    per_head = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    current = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=current.y);
+    prefix = unsqueeze<AXIS=1>(x=visible);
+    q_positions = add(a=row.y, b=prefix.y);
+    k_positions = arange(lengths=total);
+    q_columns = unsqueeze<AXIS=2>(x=q_positions.y);
+    k_rows = unsqueeze<AXIS=1>(x=k_positions.y);
+    distances = sub(a=q_columns.y, b=k_rows.y);
+    invalid_before = lt(a=distances.y, b=min_distance);
+    invalid_after = ge(a=distances.y, b=upper_distance);
+    invalid = bitwise_or(a=invalid_before.y, b=invalid_after.y);
+    lags = clamp(x=distances.y, minimum=min_distance, maximum=max_distance);
+    for_heads = unsqueeze<AXIS=1>(x=lags.y);
+    duplicates = expand<AXIS=1, SIZE=H>(x=for_heads.y);
+    selected = gather<AXIS=3>(x=per_head.y, indices=duplicates.y);
+    ignored = unsqueeze<AXIS=1>(x=invalid.y);
+    masked = where(condition=ignored.y, a=zero, b=selected.y, y=y);
+}
+
+module inkling_attention<B, Q, D, H, KV, HD, RD, REL, W, K, MAX_T, LOCAL>(
+    in extent past[B], in x[B, Q, D], in positions[B, Q], out y[B, Q, D]) {
+    IF (LOCAL) {
+        extent prior = minimum(a=past, b=W - 1);
+        visible = prior.y;
+    }
+    else {
+        visible = past;
+    }
+    extent total = add(a=visible, b=Q);
+    state keys[B, KV, (jagged(visible):MAX_T), HD];
+    state values[B, KV, (jagged(visible):MAX_T), HD];
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    k_sconv = inkling_short_conv<K=K>(x=k_projection.y);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_sconv = inkling_short_conv<K=K>(x=v_projection.y);
+    r_projection = fc<OUTPUT_DIM=H * RD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_sconv.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_sconv.y);
+    r_heads = unflatten<AXIS=2, FACTOR=H>(x=r_projection.y);
+    q_norm = inkling_head_norm(x=q_heads.y);
+    k_norm = inkling_head_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    append_k = cat<AXIS=2>(a=keys, b=k.y);
+    append_v = cat<AXIS=2>(a=values, b=v.y);
+    IF (LOCAL) {
+        extent keep = minimum(a=total.y, b=W - 1);
+        extent start = sub(a=total.y, b=keep.y);
+        save_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_k.y, y=next(keys));
+        save_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_v.y, y=next(values));
+    }
+    else {
+        next(keys) = append_k.y;
+        next(values) = append_v.y;
+    }
+
+    relative = inkling_relative_logits<REL=REL>(x=r_heads.y, visible=visible, total=total.y);
+    IF (LOCAL) {
+        query = q.y;
+        bias = relative.y;
+    }
+    else {
+        temperature = inkling_position_scale(positions=positions);
+        head_factor = swap_axis<AXIS0=1, AXIS1=2>(x=temperature.y);
+        query_scaled = mul(a=q.y, b=head_factor.y);
+        bias_scaled = mul(a=relative.y, b=head_factor.y);
+        query = query_scaled.y;
+        bias = bias_scaled.y;
+    }
+    repeated_k = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    repeated_v = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    scores = qk_scores(total=total.y, q=query, k=repeated_k.y);
+    positioned = add(a=scores.scores, b=bias);
+    mask = attention_mask<WINDOW=W, SLIDING=LOCAL>(past=visible, total=total.y, x=positioned.y);
+    probabilities = softmax<AXIS=3>(x=mask.y);
+    context = matmul(a=probabilities.y, b=repeated_v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

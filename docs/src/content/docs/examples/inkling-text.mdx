@@ -1,0 +1,51 @@
+---
+title: Thinking Machines Inkling text decoder
+description: Run the original Inkling text decoder with grouped attention and four convolution histories per layer.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/inkling/Inkling-text.stir?raw';
+
+`inkling_text<B, Q>` accepts an unpadded batch of `B` token sequences
+with `Q` tokens each. Pass token IDs in `token_ids[B * Q]` and the
+number of previous tokens in `past[B]`. Each token produces 200,058
+logits from a projection with 201,024 rows. Each sequence can contain
+up to 1,048,576 positions across the prefix and the current query.
+
+## Layer schedule
+
+Of the 66 layers, 55 use a 512-token local window with 16 key/value
+heads. The remaining 11 use global attention with eight key/value heads
+and logarithmic query scaling above position 128,000. All layers use 64
+query heads, learned relative-position bias and RMS normalization of
+queries and keys.
+
+The first two layers use a dense feed-forward block. Each later layer
+combines the two shared experts with six selected from 256 routed
+experts. The routing calculation uses FP32.
+
+## Continue a prefix
+
+For the initial call, set each `past` entry to zero and pass empty KV
+histories and zero-filled convolution histories. For the next call, use
+the returned state and advance each `past` entry by `Q`. A three-token
+prefill uses `past=[0]` and `Q=3`. A one-token continuation then uses
+`past=[3]` and `Q=1`.
+
+Every layer has two BF16 KV histories and four FP32 convolution
+histories, for 396 state fields. The convolution histories track the
+key and value projections, the attention output and the feed-forward
+output. Each history keeps four positions. Local KV histories keep up
+to 511 preceding tokens. The global KV histories keep the full prefix.
+
+## Verification scope
+
+The full-size audit checks the text parameter names, shapes and types,
+and the cold and warm state layout. A reduced CPU fixture with
+synthetic weights checks BF16 prefill, one-token decode, cached chunks
+and state handoff across the local window and the scaling threshold.
+The entry covers token-only text inference. Image and audio encoding,
+draft prediction and checkpoint loading have separate execution paths.
+[Inkling model card](https://huggingface.co/thinkingmachines/Inkling)
+
+<Code code={source} lang="stir" title="Inkling-text.stir" />
