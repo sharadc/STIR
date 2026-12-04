@@ -1,0 +1,126 @@
+from llm.hunyuan.flash.attention import hy4_flash_mla_cache;
+from llm.hunyuan.flash.rope import hy4_flash_rope_tables, hy4_flash_text_rope;
+from llm.granite.ops import norm;
+from torch.binary_ops import add, mul, sub;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import layer_norm, linear;
+from torch.selection_ops import scatter, topk, where;
+from torch.shape_ops import cat, expand, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import relu;
+
+module hy4_base_text_rope<B, R>(in extent past[], in extent length[],
+    out tables: hy4_flash_rope_tables<B, length, R>) {
+    phased = hy4_flash_text_rope<B=B, R=R, STEP=1>(start=past, entries=length);
+    full_cosine = cat<AXIS=2>(a=phased.tables.cosine, b=phased.tables.cosine);
+    full_sine = cat<AXIS=2>(a=phased.tables.sine, b=phased.tables.sine);
+    cosine_bf16 = contiguous(x=full_cosine.y);
+    sine_bf16 = contiguous(x=full_sine.y);
+    cosine = slice<AXIS=2, START=0, STOP=exact_div(R, 2), STEP=1>(x=cosine_bf16.y, y=tables.cosine);
+    sine = slice<AXIS=2, START=0, STOP=exact_div(R, 2), STEP=1>(x=sine_bf16.y, y=tables.sine);
+}
+
+// The checkpoint pairs adjacent rotary channels and stores the rotated halves consecutively.
+module hy4_base_rotate<B, H, D, R, HEAD_FIRST>(in extent length[],
+    in x[B, (HEAD_FIRST ? H : length), (HEAD_FIRST ? length : H), D],
+    in rope: hy4_flash_rope_tables<B, length, R>,
+    out y[B, (HEAD_FIRST ? H : length), (HEAD_FIRST ? length : H), D]) {
+    static HEAD_AXIS = HEAD_FIRST ? 1 : 2;
+    parts = split<AXIS=3, FIRST=D - R>(x=x);
+    even = slice<AXIS=3, START=0, STOP=R, STEP=2>(x=parts.second);
+    odd = slice<AXIS=3, START=1, STOP=R, STEP=2>(x=parts.second);
+    cosine = unsqueeze<AXIS=HEAD_AXIS>(x=rope.cosine);
+    sine = unsqueeze<AXIS=HEAD_AXIS>(x=rope.sine);
+    even_cos = mul(a=even.y, b=cosine.y);
+    odd_sin = mul(a=odd.y, b=sine.y);
+    odd_cos = mul(a=odd.y, b=cosine.y);
+    even_sin = mul(a=even.y, b=sine.y);
+    first = sub(a=even_cos.y, b=odd_sin.y);
+    second = add(a=odd_cos.y, b=even_sin.y);
+    rotated = cat<AXIS=3>(a=first.y, b=second.y);
+    output = cat<AXIS=3>(a=parts.first, b=rotated.y, y=y);
+}
+
+module hy4_base_mla<B, Q, D, H, LR, QR, NOPE, R, V, MAX_T>(in extent past[],
+    in x[B, Q, D], in rope: hy4_flash_rope_tables<B, Q, R>, out query[B, H, Q, NOPE + R],
+    out key[B, H, past + Q, NOPE + R], out value[B, H, past + Q, V], out query_residual[B, Q, QR]) {
+    const query_a[QR, D];
+    const query_b[H * (NOPE + R), QR];
+    const key_value_a[LR + R, D];
+    const key_value_b[H * (NOPE + V), LR];
+    query_low = linear(x=x, weight=query_a);
+    query_norm = norm(x=query_low.y, y=query_residual);
+    query_full = linear(x=query_residual, weight=query_b);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_full.y);
+    head_first = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    query_rotated = hy4_base_rotate<B=B, H=H, D=NOPE + R, R=R, HEAD_FIRST=1>(
+        length=Q, x=head_first.y, rope=rope, y=query);
+
+    projected = linear(x=x, weight=key_value_a);
+    parts = split<AXIS=2, FIRST=LR>(x=projected.y);
+    latent_norm = norm(x=parts.first);
+    latent = unsqueeze<AXIS=1>(x=latent_norm.y);
+    rotary_head = unsqueeze<AXIS=1>(x=parts.second);
+    key_rotated = hy4_base_rotate<B=B, H=1, D=R, R=R, HEAD_FIRST=1>(
+        length=Q, x=rotary_head.y, rope=rope);
+    history = hy4_flash_mla_cache<SLIDING=0, WINDOW=1, MAX_T=MAX_T>(past=past,
+        latent=latent.y, rotary=key_rotated.y);
+    rows = squeeze<AXIS=1>(x=history.all_latent);
+    expanded = linear(x=rows.y, weight=key_value_b);
+    by_head = unflatten<AXIS=2, FACTOR=H>(x=expanded.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=by_head.y);
+    content = split<AXIS=3, FIRST=NOPE>(x=transposed.y, second=value);
+    positions = expand<AXIS=1, SIZE=H>(x=history.all_rotary);
+    full_key = cat<AXIS=3>(a=content.first, b=positions.y, y=key);
+}
+
+module hy4_base_indexer<B, Q, D, QR, R, IH, ID, TOP, MAX_T>(in extent past[],
+    in x[B, Q, D], in query_residual[B, Q, QR], in rope: hy4_flash_rope_tables<B, Q, R>,
+    in causal[B, 1, Q, past + Q], out indices[B, Q, minimum(past + Q, TOP)]) {
+    const query_weight[IH * ID, QR];
+    const token_weight[ID, D];
+    const norm_weight[ID];
+    const norm_bias[ID];
+    const norm_epsilon[];
+    const head_weight[IH, D];
+    const heads_scale[];
+    const features_scale[];
+    state token_keys[B, (past:MAX_T), ID];
+    projected = linear(x=query_residual, weight=query_weight);
+    queries = unflatten<AXIS=2, FACTOR=IH>(x=projected.y);
+    turned_query = hy4_base_rotate<B=B, H=IH, D=ID, R=R, HEAD_FIRST=0>(
+        length=Q, x=queries.y, rope=rope);
+    token = linear(x=x, weight=token_weight);
+    normalized = layer_norm(x=token.y, weight=norm_weight, bias=norm_bias, epsilon=norm_epsilon);
+    heads = unsqueeze<AXIS=2>(x=normalized.y);
+    turned_keys = hy4_base_rotate<B=B, H=1, D=ID, R=R, HEAD_FIRST=0>(
+        length=Q, x=heads.y, rope=rope);
+    current = squeeze<AXIS=2>(x=turned_keys.y);
+    history = cat<AXIS=1>(a=token_keys, b=current.y, y=next(token_keys));
+    key_rows = swap_axis<AXIS0=1, AXIS1=2>(x=history.y);
+    key_columns = unsqueeze<AXIS=1>(x=key_rows.y);
+    similarity = matmul(a=turned_query.y, b=key_columns.y);
+    positive = relu(x=similarity.y);
+    weights = linear(x=x, weight=head_weight);
+    scaled_heads = mul(a=weights.y, b=heads_scale);
+    scaled_features = mul(a=scaled_heads.y, b=features_scale);
+    columns = unsqueeze<AXIS=2>(x=scaled_features.y);
+    weighted = matmul(a=columns.y, b=positive.y);
+    scores = squeeze<AXIS=2>(x=weighted.y);
+    causal_rows = squeeze<AXIS=1>(x=causal);
+    eligible = add(a=scores.y, b=causal_rows.y);
+    chosen = topk<AXIS=2, K=minimum(past + Q, TOP), SORTED=1>(x=eligible.y);
+    ranked = contiguous(x=chosen.indices, y=indices);
+}
+
+module hy4_base_sparse_mask<B, Q, TOP>(in extent length[], in selected[B, Q, minimum(length, TOP)],
+    in causal[B, 1, Q, length], out bias[B, 1, Q, length]) {
+    const masked[];
+    rows = squeeze<AXIS=1>(x=causal);
+    missing = full_like(x=rows.y, value=1);
+    present = full_like(x=selected, value=0);
+    unselected = scatter<AXIS=2>(x=missing.y, indices=selected, values=present.y);
+    heads = unsqueeze<AXIS=1>(x=unselected.y);
+    combined = where(condition=heads.y, a=masked, b=causal, y=bias);
+}

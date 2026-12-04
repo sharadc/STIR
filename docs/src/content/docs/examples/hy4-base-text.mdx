@@ -1,0 +1,29 @@
+---
+title: Hy4 Base text decoder
+description: Run the Hy4 Base decoder with shared sparse token selection and compressed attention state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/hunyuan/base/Hy4-base-text.stir?raw';
+
+The `hy4_base_text<B, Q, LAST>` entry accepts unpadded token IDs `[B, Q]` and a uniform prefix length `past`. It returns FP32 logits for a 120,832-token vocabulary. Set `LAST=1` to project only the final query row. The text context supports up to 1,048,576 positions. [Pinned Tencent release](https://huggingface.co/tencent/Hy4-base/tree/675c0473ce606f8f8f1e9c079de1caa79eb1db40)
+
+## Follow the sparse attention schedule
+
+Each of the 78 layers uses gated multi-head latent attention with 64 query heads. Twenty-one layers compute a fresh top-k selection from their own indexer keys. The other layers reuse the most recent selection while computing attention with their own keys and values. Each query selects at most 2,048 token slots, with the causal mask applied during scoring and attention.
+
+The decoder keeps four residual streams. Its first feed-forward layer is dense. Each later layer chooses eight of 256 routed experts and combines their contributions with one shared expert.
+
+## Carry the compressed cache
+
+For a fresh sequence, set `past=0` and supply empty state. A three-token prefill followed by a one-token decode uses `Q=3` on the first call and `past=3, Q=1` on the next. Carry every updated tensor into the next call.
+
+| State | Shape after a call | Count |
+| --- | --- | ---: |
+| KV latent rows | `[B, 1, past + Q, 512]` | 78 |
+| Rotated key rows | `[B, 1, past + Q, 64]` | 78 |
+| Indexer keys | `[B, past + Q, 128]` | 21 |
+
+All 177 state tensors use BF16. The offline comparison exercises prefill, cached chunks, decode, and final-row projection against the native HYV4VL text implementation. [Transformers reference](https://github.com/huggingface/transformers/blob/100a003cfc8854ef2d743c259304ae05d4b97b1e/src/transformers/models/hy_v4_vl/modeling_hy_v4_vl.py)
+
+<Code code={model} lang="stir" title="Hy4-base-text.stir" />

@@ -1,0 +1,77 @@
+from attention import hy4_base_indexer, hy4_base_mla, hy4_base_sparse_mask, hy4_base_text_rope;
+from llm.deepseek.ops import r1_router;
+from llm.granite.ops import norm;
+from llm.hunyuan.flash.attention import hy4_flash_attention_bias, hy4_flash_attention_output;
+from llm.hunyuan.flash.experts import hy4_flash_ordered_experts;
+from llm.hunyuan.hy4_ops import hc_update, independent_hc, independent_head;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import expand, flatten, slice, unflatten, unsqueeze;
+
+module hy4_base_moe<B, Q, D, WIDTH, EXPERTS, TOP, SHARED>(in x[B, Q, D], out y[B, Q, D]) {
+    tokens = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP, GROUPS=1, TOP_GROUPS=1>(x=tokens.y);
+    experts = hy4_flash_ordered_experts<WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(
+        x=tokens.y, routing=router.routing);
+    routed = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+    shared = ffn<FFN_DIM=WIDTH * SHARED>(x=x);
+    combined = add(a=routed.y, b=shared.y, y=y);
+}
+
+module hy4_base_text_decoder<B, Q, D, HC, VOCAB, H, LR, QR, NOPE, R, V, IH, ID, INDEX_TOP,
+    MAX_T, DENSE_DIM, WIDTH, EXPERTS, EXPERT_TOP, SHARED, LAST, static PLAN>(in extent past[],
+    in token_ids[B, Q], out logits[B, (LAST ? 1 : Q), VOCAB]) {
+    const token_embedding[VOCAB, D];
+    const lm_head[VOCAB, D];
+    extent length = add(a=past, b=Q);
+    tokens = embedding(indices=token_ids, weight=token_embedding);
+    streams = unsqueeze<AXIS=2>(x=tokens.y);
+    copies = expand<AXIS=2, SIZE=HC>(x=streams.y);
+    first = contiguous(x=copies.y);
+    rope = hy4_base_text_rope<B=B, R=R>(past=past, length=Q);
+    causal = hy4_flash_attention_bias<B=B, Q=Q, WINDOW=1, SLIDING=0>(past=past);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        hidden = (i == 0) ? first.y : layers[i - 1].ffn_residual.y;
+        attention_hc = independent_hc(x=hidden);
+        attention_norm = norm(x=attention_hc.collapsed);
+        projected = hy4_base_mla<H=H, LR=LR, QR=QR, NOPE=NOPE, R=R, V=V, MAX_T=MAX_T>(
+            past=past, x=attention_norm.y, rope=rope.tables);
+        IF (CFG.index_source == -1) {
+            choose = hy4_base_indexer<IH=IH, ID=ID, R=R, TOP=INDEX_TOP, MAX_T=MAX_T>(past=past,
+                x=attention_norm.y, query_residual=projected.query_residual, rope=rope.tables, causal=causal.bias);
+            selection = choose.indices;
+        }
+        else {
+            selection = layers[CFG.index_source].selection;
+        }
+        mask = hy4_base_sparse_mask<B=B, Q=Q, TOP=INDEX_TOP>(
+            length=length.y, selected=selection, causal=causal.bias);
+        attention = hy4_flash_attention_output(entries=length.y, x=attention_norm.y, q=projected.query,
+            k=projected.key, v=projected.value, bias=mask.bias);
+        attention_residual = hc_update(x=hidden, branch=attention.y, post=attention_hc.post);
+        ffn_hc = independent_hc(x=attention_residual.y);
+        ffn_norm = norm(x=ffn_hc.collapsed);
+        IF (CFG.sparse_ffn) {
+            sparse = hy4_base_moe<WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=EXPERT_TOP, SHARED=SHARED>(x=ffn_norm.y);
+            branch = sparse.y;
+        }
+        else {
+            dense = ffn<FFN_DIM=DENSE_DIM>(x=ffn_norm.y);
+            branch = dense.y;
+        }
+        ffn_residual = hc_update(x=attention_residual.y, branch=branch, post=ffn_hc.post);
+    }
+    head = independent_head(x=layers[len(PLAN) - 1].ffn_residual.y);
+    last_norm = norm(x=head.y);
+    IF (LAST) {
+        selected = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=last_norm.y);
+        projection_input = selected.y;
+    }
+    else {
+        projection_input = last_norm.y;
+    }
+    output_projection = linear(x=projection_input, weight=lm_head, y=logits);
+}
