@@ -1,0 +1,174 @@
+// Qwen3.5 operators whose learned resources are supplied by a physical layer.
+from llm.qwen3_5.ops import delta_conv_prefill, delta_conv_decode, chunk_delta, recurrent_delta;
+from llm.qwen3_5.ops import partial_rope, rope_tensors_3, cache_tensors;
+from llm.llama.ops import qk_scores, causal_mask;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import linear, rms_norm, softmax;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import cat, chunk, flatten, pad, repeat_interleave, slice, split, swap_axis, unflatten;
+from torch.unary_ops import exp, neg, sigmoid, silu, softplus;
+
+bundle sense_full_weights<D, H, KV, HD> {
+    query[2 * H * HD, D];
+    key[KV * HD, D];
+    value[KV * HD, D];
+    q_norm[HD];
+    k_norm[HD];
+    output[D, H * HD];
+}
+
+bundle sense_delta_weights<D, KH, VH, KD, VD, KERNEL> {
+    qkv[2 * KH * KD + VH * VD, D];
+    conv[2 * KH * KD + VH * VD, 1, KERNEL];
+    z[VH * VD, D];
+    beta[VH, D];
+    alpha[VH, D];
+    decay[VH];
+    dt_bias[VH];
+    norm[VD];
+    output[D, VH * VD];
+}
+
+
+module sense_norm<B, Q, D>(in x[B, Q, D], in weight[D], out y[B, Q, D]) {
+    const epsilon[];
+    const one[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=offset_weight.y, y=y);
+}
+
+module sense_norm<B, Q, H, D>(in x[B, Q, H, D], in weight[D], out y[B, Q, H, D]) {
+    const epsilon[];
+    const one[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=offset_weight.y, y=y);
+}
+
+module sense_gated_norm<N, D>(in x[N, D], in gate[N, D], in weight[D], out y[N, D]) {
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon);
+    activated = silu(x=gate);
+    gated = mul(a=normalized.y, b=activated.y, y=y);
+}
+
+module sense_ffn<B, Q, D, FFN_DIM>(in x[B, Q, D], in gate_weight[FFN_DIM, D],
+    in up_weight[FFN_DIM, D], in down_weight[D, FFN_DIM], out y[B, Q, D]) {
+    gate = linear(x=x, weight=gate_weight);
+    up = linear(x=x, weight=up_weight);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    down = linear(x=product.y, weight=down_weight, y=y);
+}
+
+module sense_delta_convolution<B, Q, C, KERNEL, DECODE, CACHED>(in x[B, Q, C], in weight[C, 1, KERNEL], out y[B, Q, C]) {
+    state conv_cache[B, C, KERNEL];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    IF (CACHED > 0) {
+        joined = cat<AXIS=2>(a=conv_cache, b=channels.y, y=window);
+        save = slice<AXIS=2, START=Q, STOP=KERNEL + Q, STEP=1>(x=window, y=next(conv_cache));
+    }
+    else {
+        IF (Q < KERNEL) {
+            const zero[];
+            padded = pad<AXIS=2, LEFT=KERNEL - Q, RIGHT=0>(x=channels.y, value=zero, y=window);
+            next(conv_cache) = padded.y;
+        }
+        else {
+            window = channels.y;
+            save = slice<AXIS=2, START=Q - KERNEL, STOP=Q, STEP=1>(x=window, y=next(conv_cache));
+        }
+    }
+    filter = delta_conv_prefill<Q=Q>(x=window, weight=weight);
+    IF (Q == 1) {
+        IF (CACHED > 0) {
+            replace filter with delta_conv_decode;
+        }
+    }
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=filter.y, y=y);
+}
+
+module sense_gated_delta<B, Q, D, KH, VH, KD, VD, KERNEL, DECODE, CACHED, CHUNK>(
+    in x[B, Q, D], in weights: sense_delta_weights<D, KH, VH, KD, VD, KERNEL>, out y[B, Q, D]) {
+    state recurrent_cache[B, VH, KD, VD];
+    qkv_projection = linear(x=x, weight=weights.qkv);
+    convolution = sense_delta_convolution<KERNEL=KERNEL, DECODE=DECODE, CACHED=CACHED>(
+        x=qkv_projection.y, weight=weights.conv);
+    first = split<AXIS=2, FIRST=KH * KD>(x=convolution.y);
+    rest = split<AXIS=2, FIRST=KH * KD>(x=first.second);
+    q_heads = unflatten<AXIS=2, FACTOR=KH>(x=first.first);
+    k_heads = unflatten<AXIS=2, FACTOR=KH>(x=rest.first);
+    v_heads = unflatten<AXIS=2, FACTOR=VH>(x=rest.second);
+    IF (VH > KH) {
+        repeated_q = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=q_heads.y, y=queries);
+        repeated_k = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=k_heads.y, y=keys);
+    }
+    else {
+        queries = q_heads.y;
+        keys = k_heads.y;
+    }
+    z_projection = linear(x=x, weight=weights.z);
+    b_projection = linear(x=x, weight=weights.beta);
+    a_projection = linear(x=x, weight=weights.alpha);
+    beta = sigmoid(x=b_projection.y);
+    A_exp = exp(x=weights.decay);
+    negative_A = neg(x=A_exp.y);
+    shifted_a = add(a=a_projection.y, b=weights.dt_bias);
+    smooth_a = softplus(x=shifted_a.y);
+    g = mul(a=negative_A.y, b=smooth_a.y);
+    core = chunk_delta<CACHED=CACHED, CHUNK=CHUNK>(
+        query=queries, key=keys, value=v_heads.y, g=g.y, beta=beta.y, previous=recurrent_cache,
+        new_state=next(recurrent_cache));
+    IF (Q == 1) {
+        IF (CACHED > 0) {
+            replace core with recurrent_delta;
+        }
+    }
+    core_rows = flatten<AXIS=0>(x=core.y);
+    core_flat = flatten<AXIS=0>(x=core_rows.y);
+    z_heads = unflatten<AXIS=2, FACTOR=VH>(x=z_projection.y);
+    z_rows = flatten<AXIS=0>(x=z_heads.y);
+    z_flat = flatten<AXIS=0>(x=z_rows.y);
+    norm = sense_gated_norm(x=core_flat.y, gate=z_flat.y, weight=weights.norm);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=norm.y);
+    tokens = unflatten<AXIS=1, FACTOR=Q>(x=batches.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = linear(x=merged.y, weight=weights.output, y=y);
+}
+
+module sense_attention<B, Q, D, QUERY_HEADS, KV_HEADS, HEAD_DIM, ROPE_DIM, MAX_T>(in extent past[B],
+    in x[B, Q, D], in rope: rope_tensors_3<B, Q, ROPE_DIM>, in weights: sense_full_weights<D, QUERY_HEADS, KV_HEADS, HEAD_DIM>, out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, KV_HEADS, jagged(past), MAX_T, HEAD_DIM>;
+
+    q_projection = linear(x=x, weight=weights.query);
+    k_projection = linear(x=x, weight=weights.key);
+    v_projection = linear(x=x, weight=weights.value);
+    query_gate_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=q_projection.y);
+    query_gate = chunk<AXIS=3>(x=query_gate_heads.y);
+    gate = flatten<AXIS=2>(x=query_gate.right);
+    k_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=v_projection.y);
+    q_norm = sense_norm(x=query_gate.left, weight=weights.q_norm);
+    k_norm = sense_norm(x=k_heads.y, weight=weights.k_norm);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_full = partial_rope(x=q.y, rope=rope);
+    k_full = partial_rope(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_full.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(
+        x=next(cache.values));
+    scores = qk_scores(total=total.y, q=q_full.y, k=keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_sigmoid = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=gate_sigmoid.y);
+    output_projection = linear(x=gated.y, weight=weights.output, y=y);
+}

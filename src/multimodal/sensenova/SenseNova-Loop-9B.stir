@@ -1,0 +1,160 @@
+// sensenova/SenseNova-Loop-9B. Ordinary text and packed media inference at fixed two-pass depth.
+from sense_media import sense_text, sense_image_prefill, sense_video_prefill, sense_mixed_prefill, sense_continue;
+
+static LAYERS = [
+    {full: 0, mhc: 0, enter: 0, leave: 0},
+    {full: 0, mhc: 0, enter: 0, leave: 0},
+    {full: 0, mhc: 0, enter: 0, leave: 0},
+    {full: 1, mhc: 0, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 1, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 1, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 1, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 1, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 1, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 1, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 0, mhc: 1, enter: 0, leave: 0},
+    {full: 1, mhc: 1, enter: 0, leave: 1},
+    {full: 0, mhc: 0, enter: 0, leave: 0},
+    {full: 0, mhc: 0, enter: 0, leave: 0},
+    {full: 0, mhc: 0, enter: 0, leave: 0},
+    {full: 1, mhc: 0, enter: 0, leave: 0}
+];
+
+static VISITS = [
+    {physical: 0},
+    {physical: 1},
+    {physical: 2},
+    {physical: 3},
+    {physical: 4},
+    {physical: 5},
+    {physical: 6},
+    {physical: 7},
+    {physical: 8},
+    {physical: 9},
+    {physical: 10},
+    {physical: 11},
+    {physical: 12},
+    {physical: 13},
+    {physical: 14},
+    {physical: 15},
+    {physical: 16},
+    {physical: 17},
+    {physical: 18},
+    {physical: 19},
+    {physical: 20},
+    {physical: 21},
+    {physical: 22},
+    {physical: 23},
+    {physical: 24},
+    {physical: 25},
+    {physical: 26},
+    {physical: 27},
+    {physical: 4},
+    {physical: 5},
+    {physical: 6},
+    {physical: 7},
+    {physical: 8},
+    {physical: 9},
+    {physical: 10},
+    {physical: 11},
+    {physical: 12},
+    {physical: 13},
+    {physical: 14},
+    {physical: 15},
+    {physical: 16},
+    {physical: 17},
+    {physical: 18},
+    {physical: 19},
+    {physical: 20},
+    {physical: 21},
+    {physical: 22},
+    {physical: 23},
+    {physical: 24},
+    {physical: 25},
+    {physical: 26},
+    {physical: 27},
+    {physical: 28},
+    {physical: 29},
+    {physical: 30},
+    {physical: 31}
+];
+
+module sensenova_loop_9b_image_prefill<B, Q, N>(
+    in extent past[B], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4],
+    in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q],
+    out logits[B, Q, 248320], out rope_delta[B, 1]) {
+    model = sense_image_prefill<
+        VOCAB=248320, D=4096, FFN=12288, H=16, KV=4, HD=256, ROPE_DIM=64, KH=16, VH=32, KD=128,
+        VD=128, KERNEL=4, CHUNK=64, MAX_T=524288, MROPE_H=11, MROPE_W=10, VC=3, VTP=2, PATCH=16,
+        VDIM=1152, VFFN=4304, VHEADS=16, VLAYERS=27, TABLE=2304, MERGE=2, STREAMS=2, ITERATIONS=20, LAYERS=LAYERS, VISITS=VISITS>(
+        past=past, segments=segments, boundaries=boundaries, pixels=pixels,
+        vision_positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, ids=ids, positions=positions, logits=logits,
+        rope_delta=rope_delta);
+}
+
+module sensenova_loop_9b_continue<B, Q, CACHED>(
+    in extent past[B], in ids[B, Q], in rope_delta[B, 1], out logits[B, Q, 248320]) {
+    model = sense_continue<
+        VOCAB=248320, D=4096, FFN=12288, H=16, KV=4, HD=256, ROPE_DIM=64, KH=16, VH=32, KD=128,
+        VD=128, KERNEL=4, CHUNK=64, MAX_T=524288, MROPE_H=11, MROPE_W=10, CACHED=CACHED, STREAMS=2, ITERATIONS=20, LAYERS=LAYERS, VISITS=VISITS>(
+        past=past, ids=ids, rope_delta=rope_delta, logits=logits);
+}
+
+module sensenova_loop_9b_video_prefill<B, Q, NV>(in extent past[B],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, 248320], out rope_delta[B, 1]) {
+    model = sense_video_prefill<
+        VOCAB=248320, D=4096, FFN=12288, H=16, KV=4, HD=256, ROPE_DIM=64, KH=16, VH=32, KD=128,
+        VD=128, KERNEL=4, CHUNK=64, MAX_T=524288, MROPE_H=11, MROPE_W=10, VC=3, VTP=2, PATCH=16,
+        VDIM=1152, VFFN=4304, VHEADS=16, VLAYERS=27, TABLE=2304, MERGE=2, STREAMS=2, ITERATIONS=20, LAYERS=LAYERS, VISITS=VISITS>(
+        past=past, video_segments=video_segments, video_boundaries=video_boundaries,
+        video_pixels=video_pixels, video_positions=video_positions, video_indices=video_indices,
+        video_weights=video_weights, ids=ids, positions=positions, logits=logits,
+        rope_delta=rope_delta);
+}
+
+module sensenova_loop_9b_mixed_prefill<B, Q, NI, NV>(in extent past[B],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, 1536], in image_positions[NI, 2],
+    in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, 248320], out rope_delta[B, 1]) {
+    model = sense_mixed_prefill<
+        VOCAB=248320, D=4096, FFN=12288, H=16, KV=4, HD=256, ROPE_DIM=64, KH=16, VH=32, KD=128,
+        VD=128, KERNEL=4, CHUNK=64, MAX_T=524288, MROPE_H=11, MROPE_W=10, VC=3, VTP=2, PATCH=16,
+        VDIM=1152, VFFN=4304, VHEADS=16, VLAYERS=27, TABLE=2304, MERGE=2, STREAMS=2, ITERATIONS=20, LAYERS=LAYERS, VISITS=VISITS>(
+        past=past, image_segments=image_segments, image_boundaries=image_boundaries,
+        image_pixels=image_pixels, image_positions=image_positions, image_indices=image_indices,
+        image_weights=image_weights, video_segments=video_segments,
+        video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights,
+        ids=ids, positions=positions, logits=logits, rope_delta=rope_delta);
+}
+
+module sensenova_loop_9b_text<B, Q, CACHED>(
+    in extent past[B], in ids[B, Q], out logits[B, Q, 248320]) {
+    model = sense_text<VOCAB=248320, D=4096, FFN=12288, H=16, KV=4, HD=256, ROPE_DIM=64, KH=16, VH=32, KD=128, VD=128, KERNEL=4, CHUNK=64, MAX_T=524288, MROPE_H=11, MROPE_W=10, STREAMS=2, ITERATIONS=20,
+        CACHED=CACHED, LAYERS=LAYERS, VISITS=VISITS>(past=past, ids=ids, logits=logits);
+}

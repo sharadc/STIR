@@ -1,0 +1,54 @@
+---
+title: SenseNova Loop 9B
+description: Use the fixed-loop text and media entries and carry their visit-specific state into continuation.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/sensenova/SenseNova-Loop-9B.stir?raw';
+
+SenseNova Loop 9B repeats a middle span of the decoder. Its fixed configuration
+runs physical layers 0–3 and 28–31 once, and runs layers 4–27 twice. The 56 visits
+reuse each physical layer’s learned weights and maintain independent caches.
+The repeated span uses two residual streams and 20 alternating row and
+column normalization iterations.
+[SenseNova release and model card](https://huggingface.co/sensenova/SenseNova-Loop-9B/tree/ca05fa026b14e19a897afaa0c38d07809e84aabb)
+
+## Choose an entry
+
+| Input | Entry |
+| --- | --- |
+| Text prefill or text continuation | `sensenova_loop_9b_text` |
+| Image prompt | `sensenova_loop_9b_image_prefill` |
+| Video prompt | `sensenova_loop_9b_video_prefill` |
+| Prompt with both images and video | `sensenova_loop_9b_mixed_prefill` |
+| Continuation after a media prompt | `sensenova_loop_9b_continue` |
+
+Pass batch-major token IDs `ids[B,Q]`. Each entry returns
+`logits[B,Q,248320]`, one row per input token. For text prefill, select
+`CACHED=0`, set `past[B]` to zero, and start with empty attention history and
+zero convolution and recurrent states.
+
+## Prepare a media prompt
+
+Use the checkpoint processor to produce tokens, the three rotary position
+planes, packed flattened patches, spatial coordinates, and interpolation
+indices and weights. Each flattened patch has 1,536 values. Supply packed span
+boundaries beginning at zero and ending at the patch count. Use one span per
+image or video frame group in processor order. For a video with two groups of
+16 patches, pass two spans and boundaries `[0, 16, 32]`. The mixed entry takes
+image and video spans separately and shares the vision weights between them.
+
+## Continue from produced state
+
+Advance each row’s `past` by the number of prompt tokens consumed. Use
+`CACHED=1` for the next token or chunk. Pass the snapshots for every decoder
+visit, including the convolution history and recurrent matrices for DeltaNet
+visits and keys and values for full-attention visits. A second visit to a
+physical layer consumes its own history.
+
+After image, video, or mixed prefill, pass the returned `rope_delta[B,1]` to
+`sensenova_loop_9b_continue` along with the selected cache. Keep using the
+media-origin offset in later continuation. The checkpoint’s optional MTP
+drafting head uses a separate serving path.
+
+<Code code={model} lang="stir" title="SenseNova-Loop-9B.stir" />

@@ -1,0 +1,142 @@
+from sense_qwen_ops import sense_norm, sense_ffn, sense_full_weights, sense_delta_weights;
+from sense_qwen_ops import sense_attention, sense_gated_delta;
+from multimodal.qwen3_5.qwen35_multimodal import multimodal_rope;
+from torch.binary_ops import add, mul, sub;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, rms_norm;
+from torch.reduction_ops import logsumexp, mean;
+from torch.shape_ops import expand, flatten, split, squeeze, unflatten, unsqueeze;
+from torch.unary_ops import exp, sigmoid;
+
+bundle sense_mhc_weights<D, STREAMS> {
+    weight[2 * STREAMS + STREAMS * STREAMS, STREAMS * D];
+    bias[2 * STREAMS + STREAMS * STREAMS];
+}
+
+module sense_mhc_route<B, Q, D, STREAMS, ITERATIONS>(in x[B, Q, STREAMS, D],
+    in weights: sense_mhc_weights<D, STREAMS>, out branch[B, Q, D],
+    out post[B, Q, STREAMS], out mix[B, Q, STREAMS, STREAMS]) {
+    const epsilon[];
+    rows = flatten<AXIS=2>(x=x);
+    normalized = rms_norm(x=rows.y, epsilon=epsilon);
+    logits = linear(x=normalized.y, weight=weights.weight, bias=weights.bias);
+    pre_logits = split<AXIS=2, FIRST=STREAMS>(x=logits.y);
+    post_logits = split<AXIS=2, FIRST=STREAMS>(x=pre_logits.second);
+    pre = sigmoid(x=pre_logits.first);
+    post_probability = sigmoid(x=post_logits.first);
+    post_weight = mul(a=2, b=post_probability.y, y=post);
+    matrix = unflatten<AXIS=2, FACTOR=STREAMS>(x=post_logits.second);
+
+    FOR sinkhorn[i in 0:ITERATIONS] {
+        current = i == 0 ? matrix.y : sinkhorn[i - 1].balanced.y;
+        row_sum = logsumexp<AXIS=3, KEEPDIM=1>(x=current);
+        row_normalized = sub(a=current, b=row_sum.y);
+        column_sum = logsumexp<AXIS=2, KEEPDIM=1>(x=row_normalized.y);
+        balanced = sub(a=row_normalized.y, b=column_sum.y);
+    }
+    residual_mix = exp(x=sinkhorn[ITERATIONS - 1].balanced.y, y=mix);
+    pre_row = unsqueeze<AXIS=2>(x=pre.y);
+    selected = matmul(a=pre_row.y, b=x);
+    branch_rows = squeeze<AXIS=2>(x=selected.y, y=branch);
+}
+
+module sense_mhc_merge<B, Q, D, STREAMS>(in x[B, Q, STREAMS, D], in branch[B, Q, D],
+    in post[B, Q, STREAMS], in mix[B, Q, STREAMS, STREAMS], out y[B, Q, STREAMS, D]) {
+    mixed = matmul(a=mix, b=x);
+    post_column = unsqueeze<AXIS=3>(x=post);
+    update_row = unsqueeze<AXIS=2>(x=branch);
+    weighted = mul(a=post_column.y, b=update_row.y);
+    updated = add(a=mixed.y, b=weighted.y, y=y);
+}
+
+bundle sense_block_weights<D, FFN> {
+    attention_norm[D];
+    ffn_norm[D];
+    gate[FFN, D];
+    up[FFN, D];
+    down[D, FFN];
+}
+
+module sense_decode_embeddings<B, Q, VOCAB, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, MAX_T, MROPE_H, MROPE_W, CACHED, STREAMS, ITERATIONS,
+    static LAYERS, static VISITS>(
+    in extent past[B], in x[B, Q, D], in positions[3, B, Q], out logits[B, Q, VOCAB]) {
+    const final_weight[D];
+    const output_weight[VOCAB, D];
+    tables = multimodal_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(
+        positions=positions);
+    // Physical weights are allocated once. Each visit owns its own attention cache.
+    FOR layers[i in 0:len(LAYERS)] {
+        static CFG = LAYERS[i];
+        const common: sense_block_weights<D, FFN>;
+        IF (CFG.full) {
+            const attention: sense_full_weights<D, H, KV, HD>;
+        }
+        else {
+            const delta: sense_delta_weights<D, KH, VH, KD, VD, KERNEL>;
+        }
+        IF (CFG.mhc) {
+            const mhc_attn: sense_mhc_weights<D, STREAMS>;
+            const mhc_ffn: sense_mhc_weights<D, STREAMS>;
+        }
+    }
+    FOR visits[t in 0:len(VISITS)] {
+        static I = VISITS[t].physical;
+        static CFG = LAYERS[I];
+        hidden = t == 0 ? x : visits[t - 1].next_hidden;
+        IF (CFG.mhc) {
+            IF (CFG.enter) {
+                first = unsqueeze<AXIS=2>(x=hidden);
+                expanded = expand<AXIS=2, SIZE=STREAMS>(x=first.y, y=streams);
+            }
+            else {
+                restored = unflatten<AXIS=2, FACTOR=STREAMS>(x=hidden, y=streams);
+            }
+            attention_route = sense_mhc_route<ITERATIONS=ITERATIONS>(
+                x=streams, weights=layers[I].mhc_attn);
+            attention_input = attention_route.branch;
+        }
+        else {
+            attention_input = hidden;
+        }
+        attention_norm = sense_norm(x=attention_input, weight=layers[I].common.attention_norm);
+        IF (CFG.full) {
+            full = sense_attention<QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD, ROPE_DIM=ROPE_DIM, MAX_T=MAX_T>(
+                past=past, x=attention_norm.y, rope=tables.rope, weights=layers[I].attention, y=mixed);
+        }
+        else {
+            delta = sense_gated_delta<KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL,
+                DECODE=(Q == 1 ? 1 : 0), CACHED=CACHED, CHUNK=CHUNK>(
+                x=attention_norm.y, weights=layers[I].delta, y=mixed);
+        }
+        IF (CFG.mhc) {
+            attention_residual = sense_mhc_merge(x=streams, branch=mixed,
+                post=attention_route.post, mix=attention_route.mix);
+            ffn_route = sense_mhc_route<ITERATIONS=ITERATIONS>(
+                x=attention_residual.y, weights=layers[I].mhc_ffn);
+            ffn_input = ffn_route.branch;
+        }
+        else {
+            attention_skip = add(a=hidden, b=mixed);
+            ffn_input = attention_skip.y;
+        }
+        ffn_norm = sense_norm(x=ffn_input, weight=layers[I].common.ffn_norm);
+        ff = sense_ffn(x=ffn_norm.y, gate_weight=layers[I].common.gate,
+            up_weight=layers[I].common.up, down_weight=layers[I].common.down);
+        IF (CFG.mhc) {
+            residual = sense_mhc_merge(x=attention_residual.y, branch=ff.y,
+                post=ffn_route.post, mix=ffn_route.mix);
+            IF (CFG.leave) {
+                mean_streams = mean<AXIS=2, KEEPDIM=0>(x=residual.y, y=next_hidden);
+            }
+            else {
+                packed = flatten<AXIS=2>(x=residual.y, y=next_hidden);
+            }
+        }
+        else {
+            ffn_skip = add(a=attention_skip.y, b=ff.y, y=next_hidden);
+        }
+    }
+    final_norm = sense_norm(x=visits[len(VISITS) - 1].next_hidden, weight=final_weight);
+    output = linear(x=final_norm.y, weight=output_weight, y=logits);
+}
