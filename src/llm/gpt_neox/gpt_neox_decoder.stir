@@ -1,0 +1,105 @@
+from llm.llama.ops import rope_tensors;
+from llm.starcoder2.starcoder2_decoder import starcoder2_rope as rope_tables, starcoder2_norm as normalized_features;
+from llm.phi.phi4_mini_decoder import phi4_mini_partial_rope as partial_rope, phi4_mini_causal_bias as causal_bias;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.shape_ops import cat, flatten, slice, swap_axis, unflatten;
+from torch.unary_ops import gelu, tanh;
+
+module gpt_neox_decoder<B, Q, D, FF, H, HD, RD, LAYERS, VOCAB, MAX_T, FAST_GELU, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const input_weight[VOCAB, D];
+    const head_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=input_weight);
+    rotary = rope_tables<Q=Q, HD=RD>(past=past);
+    mask = causal_bias<B=B, Q=Q>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = gpt_neox_block<D=D, FF=FF, H=H, HD=HD, RD=RD, MAX_T=MAX_T, FAST_GELU=FAST_GELU>(
+            past=past, rope=rotary.rope, bias=mask.bias);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+    }
+    final_norm = normalized_features(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        visible = last.y;
+    }
+    else {
+        visible = final_norm.y;
+    }
+    output = linear(x=visible, weight=head_weight, y=logits);
+}
+
+module gpt_neox_block<B, Q, D, FF, H, HD, RD, MAX_T, FAST_GELU>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<1, Q, RD>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const expand_weight[FF, D];
+    const expand_bias[FF];
+    const contract_weight[D, FF];
+    const contract_bias[D];
+    attention_norm = normalized_features(x=x);
+    attention = gpt_neox_attention<H=H, HD=HD, RD=RD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias);
+    ffn_norm = normalized_features(x=x);
+    expanded = linear(x=ffn_norm.y, weight=expand_weight, bias=expand_bias);
+    IF (FAST_GELU) {
+        activation = gpt_neox_fast_gelu(x=expanded.y);
+        activated = activation.y;
+    }
+    else {
+        activation = gelu<APPROXIMATE=0>(x=expanded.y);
+        activated = activation.y;
+    }
+    contracted = linear(x=activated, weight=contract_weight, bias=contract_bias);
+    combined = add(a=contracted.y, b=attention.y);
+    output = add(a=combined.y, b=x, y=y);
+}
+
+module gpt_neox_fast_gelu<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const one[];
+    const half[];
+    const cubic_coefficient[];
+    const argument_scale[];
+    weighted = mul(a=x, b=cubic_coefficient);
+    quadratic = mul(a=weighted.y, b=x);
+    shifted = add(a=quadratic.y, b=one);
+    scaled = mul(a=x, b=argument_scale);
+    argument = mul(a=scaled.y, b=shifted.y);
+    estimate = tanh(x=argument.y);
+    gate = add(a=estimate.y, b=one);
+    half_signal = mul(a=x, b=half);
+    output = mul(a=half_signal.y, b=gate.y, y=y);
+}
+
+module gpt_neox_attention<B, Q, D, H, HD, RD, MAX_T>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<1, Q, RD>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const qkv_weight[3 * H * HD, D];
+    const qkv_bias[3 * H * HD];
+    const output_weight[D, H * HD];
+    const output_bias[D];
+    const scale[];
+    state keys[B, H, (past:MAX_T), HD];
+    state values[B, H, (past:MAX_T), HD];
+
+    qkv = linear(x=x, weight=qkv_weight, bias=qkv_bias);
+    per_head = unflatten<AXIS=2, FACTOR=H>(x=qkv.y);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=per_head.y);
+    query = slice<AXIS=3, START=0, STOP=HD, STEP=1>(x=heads.y);
+    key = slice<AXIS=3, START=HD, STOP=2 * HD, STEP=1>(x=heads.y);
+    value = slice<AXIS=3, START=2 * HD, STOP=3 * HD, STEP=1>(x=heads.y);
+    query_rotary = partial_rope(x=query.y, rope=rope);
+    key_rotary = partial_rope(x=key.y, rope=rope);
+
+    save_keys = cat<AXIS=2>(a=keys, b=key_rotary.y, y=next(keys));
+    save_values = cat<AXIS=2>(a=values, b=value.y, y=next(values));
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=next(keys));
+    dots = matmul(a=query_rotary.y, b=transposed.y);
+    scaled = mul(a=dots.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=next(values));
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    projected = linear(x=merged.y, weight=output_weight, bias=output_bias, y=y);
+}

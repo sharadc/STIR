@@ -1,0 +1,39 @@
+---
+title: GPT-NeoX and Pythia
+description: Run the original GPT-NeoX-20B and Pythia-12B decoders with partial RoPE and BF16 caches.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import neox from '../../../../../src/llm/gpt_neox/GPT-NeoX-20B.stir?raw';
+import pythia from '../../../../../src/llm/gpt_neox/Pythia-12B.stir?raw';
+
+These entries share a decoder that computes attention and the feed-forward
+network in parallel from the same residual. A single projection produces
+the packed query, key and value for each head. The first quarter of the
+query and key features use rotary embeddings. The input embedding and
+vocabulary projection have separate weights.
+
+| Checkpoint | Entry | Layers | Heads | Head width | Activation | Vocabulary |
+| --- | --- | ---: | ---: | ---: | --- | ---: |
+| GPT-NeoX-20B | `gpt_neox_20b` | 44 | 64 | 96 | Fast GELU | 50,432 |
+| Pythia-12B | `pythia_12b` | 36 | 40 | 128 | GELU | 50,688 |
+
+## Prefill and continuation
+
+Start with `past=0` and empty BF16 keys and values. Pass `token_ids[B, Q]`
+for an unpadded batch with a shared prefix length. Then pass the returned
+states into the next call and increase `past` by `Q`. For a three-token
+prefill followed by one token, use `past=3` for the second call. Each layer
+returns states with shape `[B, heads, past + Q, head_width]` up to 2,048 tokens.
+
+Set `LAST_ONLY=1` to return a single logit vector per sequence. The cache
+includes every token from the call in either logit mode.
+
+Source-size audits covered 88 cache fields and 532 learned tensors for
+GPT-NeoX-20B, and 72 cache fields and 436 learned tensors for Pythia-12B.
+Reduced BF16 comparisons covered prefill, decode, cached chunks, last-token
+logits and state handoff across repeated calls.
+
+<Code code={neox} lang="stir" title="GPT-NeoX-20B.stir" />
+
+<Code code={pythia} lang="stir" title="Pythia-12B.stir" />

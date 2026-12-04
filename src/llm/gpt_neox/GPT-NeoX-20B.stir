@@ -1,0 +1,8 @@
+from gpt_neox_decoder import gpt_neox_decoder;
+
+module gpt_neox_20b<B, Q, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), 50432]) {
+    decoder = gpt_neox_decoder<D=6144, FF=24576, H=64, HD=96, RD=24, LAYERS=44,
+        VOCAB=50432, MAX_T=2048, FAST_GELU=1, LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+}
