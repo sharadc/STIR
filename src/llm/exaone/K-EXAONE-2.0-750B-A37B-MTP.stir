@@ -1,0 +1,7 @@
+from llm.exaone.k_exaone_2_mtp import exaone_2_mtp;
+
+module k_exaone_2_750b_mtp<Q>(
+    in embeddings[Q, 6144], in hidden[Q, 6144], in extent past[], out y[Q, 6144]) {
+    predictor = exaone_2_mtp<H=64, KV=8, HD=128, FFN_DIM=18432, WINDOW=128>(
+        embeddings=embeddings, hidden=hidden, past=past, y=y);
+}

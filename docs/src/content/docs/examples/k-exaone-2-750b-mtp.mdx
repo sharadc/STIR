@@ -1,0 +1,23 @@
+---
+title: K-EXAONE 2.0 multi-token predictor
+description: Apply the conditioned BF16 MTP block and carry its own sliding KV state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/exaone/K-EXAONE-2.0-750B-A37B-MTP.stir?raw';
+
+`k_exaone_2_750b_mtp<Q>` takes matching token embeddings and target hidden states, both shaped `[Q, 6144]` for one sequence. Pass the number of preceding positions as `past`. The predictor independently normalizes both inputs, concatenates embeddings before hidden states, and projects the pair into its single dense decoder block. It returns normalized predictor features `y[Q, 6144]`. The caller can apply the target vocabulary head to those features. [Publisher-recommended vLLM predictor](https://github.com/lkm2835/vllm/blob/33fa995c084e1bf652b4a20130ed0f04d99c9381/vllm/model_executor/models/exaone_moe_mtp.py)
+
+## Predictor state
+
+The predictor applies split-half RoPE at absolute positions and uses an inclusive 128-token causal window. It owns a BF16 key tensor and a BF16 value tensor, each shaped `[8, min(past, 127), 128]`. Start with empty histories and carry the returned tails into the next call. The entry uses the one predictor layer shared by the release's four configured speculation steps. The caller supplies aligned conditioning rows for each call. [Pinned K-EXAONE 2.0 BF16 release](https://huggingface.co/LGAI-EXAONE/K-EXAONE-2.0-750B-A37B/tree/fec0c8dd25fdd20ffd09869d5af5277966d5523d)
+
+## Learned tensors
+
+Twelve runtime parameter slots cover the 15 predictor tensors in the checkpoint index. The query, key, and value matrices are packed in that order for their shared projection. The gate matrix precedes the up matrix in the packed SwiGLU projection. The predictor uses FP32 residual normalization statistics and FP32 attention reduction with BF16 projections, rotary values, cache tensors, and output features. [Pinned vLLM CPU attention reference](https://github.com/lkm2835/vllm/blob/33fa995c084e1bf652b4a20130ed0f04d99c9381/tests/kernels/attention/test_cpu_attn.py)
+
+BF16 FX checks cover prefill, a cold single-token call, a cached chunk, and
+cached decode. The handoff comparison passes each implementation its own
+history across the 128-token boundary.
+
+<Code code={source} lang="stir" title="K-EXAONE-2.0-750B-A37B-MTP.stir" />

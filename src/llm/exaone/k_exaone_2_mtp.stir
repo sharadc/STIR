@@ -1,0 +1,133 @@
+from llm.llama.ops import default_rope_frequencies;
+from torch.binary_ops import add, sub, mul, le, ge, bitwise_and, minimum;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import bmm;
+from torch.nn_ops import linear, rms_norm, softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, flatten, repeat_interleave, slice, split, swap_axis;
+from torch.shape_ops import unflatten, unsqueeze;
+from torch.unary_ops import cos, sin, silu;
+
+bundle exaone_mtp_rope<Q, HD> {
+    cosine[Q, exact_div(HD, 2)];
+    sine[Q, exact_div(HD, 2)];
+}
+
+module exaone_mtp_rope_tables<Q, HD>(
+    in extent past[], out table: exaone_mtp_rope<Q, HD>) {
+    frequencies = default_rope_frequencies<D=HD>();
+    indices = arange<N=Q>();
+    positions = add(a=past, b=indices.y);
+    column = unsqueeze<AXIS=1>(x=positions.y);
+    angles = mul(a=column.y, b=frequencies.inv_freq);
+    cosine = cos(x=angles.y, y=table.cosine);
+    sine = sin(x=angles.y, y=table.sine);
+}
+
+module exaone_mtp_rotate<Q, H, HD>(
+    in x[Q, H, HD], in table: exaone_mtp_rope<Q, HD>, out y[Q, H, HD]) {
+    cosine = unsqueeze<AXIS=1>(x=table.cosine);
+    sine = unsqueeze<AXIS=1>(x=table.sine);
+    halves = chunk<AXIS=2>(x=x);
+    left_cos = mul(a=halves.left, b=cosine.y);
+    right_sin = mul(a=halves.right, b=sine.y);
+    first = sub(a=left_cos.y, b=right_sin.y);
+    right_cos = mul(a=halves.right, b=cosine.y);
+    left_sin = mul(a=halves.left, b=sine.y);
+    second = add(a=right_cos.y, b=left_sin.y);
+    rotated = cat<AXIS=2>(a=first.y, b=second.y, y=y);
+}
+
+module exaone_mtp_norm<Q, D>(in x[Q, D], out y[Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module exaone_mtp_head_norm<Q, H, HD>(in x[Q, H, HD], out y[Q, H, HD]) {
+    const weight[HD];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module exaone_mtp_attention<Q, D, H, KV, HD, WINDOW>(
+    in x[Q, D], in extent past[], in table: exaone_mtp_rope<Q, HD>, out y[Q, D]) {
+    const qkv_weight[(H + 2 * KV) * HD, D];
+    const output_weight[D, H * HD];
+    const scale[];
+    const minimum_score[];
+
+    extent history = minimum(a=past, b=WINDOW - 1);
+    extent total = add(a=history.y, b=Q);
+    state keys[KV, (history.y:WINDOW - 1), HD];
+    state values[KV, (history.y:WINDOW - 1), HD];
+
+    projected = linear(x=x, weight=qkv_weight);
+    query_part = split<AXIS=1, FIRST=H * HD>(x=projected.y);
+    kv_parts = split<AXIS=1, FIRST=KV * HD>(x=query_part.second);
+    q_heads = unflatten<AXIS=1, FACTOR=H>(x=query_part.first);
+    k_heads = unflatten<AXIS=1, FACTOR=KV>(x=kv_parts.first);
+    v_heads = unflatten<AXIS=1, FACTOR=KV>(x=kv_parts.second);
+    q_norm = exaone_mtp_head_norm(x=q_heads.y);
+    k_norm = exaone_mtp_head_norm(x=k_heads.y);
+    q_rope = exaone_mtp_rotate(x=q_norm.y, table=table);
+    k_rope = exaone_mtp_rotate(x=k_norm.y, table=table);
+    q = swap_axis<AXIS0=0, AXIS1=1>(x=q_rope.y);
+    key = swap_axis<AXIS0=0, AXIS1=1>(x=k_rope.y);
+    value = swap_axis<AXIS0=0, AXIS1=1>(x=v_heads.y);
+    key_history = cat<AXIS=1>(a=keys, b=key.y);
+    value_history = cat<AXIS=1>(a=values, b=value.y);
+    extent keep = minimum(a=total.y, b=WINDOW - 1);
+    extent start = sub(a=total.y, b=keep.y);
+    save_k = slice<AXIS=1, START=start.y, STOP=total.y, STEP=1>(
+        x=key_history.y, y=next(keys));
+    save_v = slice<AXIS=1, START=start.y, STOP=total.y, STEP=1>(
+        x=value_history.y, y=next(values));
+
+    expanded_k = repeat_interleave<AXIS=0, REPEATS=exact_div(H, KV)>(x=key_history.y);
+    expanded_v = repeat_interleave<AXIS=0, REPEATS=exact_div(H, KV)>(x=value_history.y);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=expanded_k.y);
+    scaled_q = mul(a=q.y, b=scale);
+    scores = bmm(a=scaled_q.y, b=columns.y);
+    key_indices = arange<N=total.y>();
+    query_indices = arange<N=Q>();
+    query_positions = add(a=query_indices.y, b=history.y);
+    query_column = unsqueeze<AXIS=1>(x=query_positions.y);
+    key_row = unsqueeze<AXIS=0>(x=key_indices.y);
+    earliest = sub(a=query_column.y, b=WINDOW - 1);
+    causal = le(a=key_row.y, b=query_column.y);
+    in_window = ge(a=key_row.y, b=earliest.y);
+    keep_scores = bitwise_and(a=causal.y, b=in_window.y);
+    masked = where(condition=keep_scores.y, a=scores.y, b=minimum_score);
+    probabilities = softmax<AXIS=2>(x=masked.y);
+    attended = bmm(a=probabilities.y, b=expanded_v.y);
+    rows = swap_axis<AXIS0=0, AXIS1=1>(x=attended.y);
+    merged = flatten<AXIS=1>(x=rows.y);
+    output = linear(x=merged.y, weight=output_weight, y=y);
+}
+
+module exaone_2_mtp<Q, D, H, KV, HD, FFN_DIM, WINDOW>(
+    in embeddings[Q, D], in hidden[Q, D], in extent past[], out y[Q, D]) {
+    const condition_weight[D, 2 * D];
+    const gate_up_weight[2 * FFN_DIM, D];
+    const down_weight[D, FFN_DIM];
+    embedding_norm = exaone_mtp_norm(x=embeddings);
+    hidden_norm = exaone_mtp_norm(x=hidden);
+    joined = cat<AXIS=1>(a=embedding_norm.y, b=hidden_norm.y);
+    initial = linear(x=joined.y, weight=condition_weight);
+    tables = exaone_mtp_rope_tables<Q=Q, HD=HD>(past=past);
+    attention_norm = exaone_mtp_norm(x=initial.y);
+    attention = exaone_mtp_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW>(
+        x=attention_norm.y, past=past, table=tables.table);
+    attention_sum = add(a=attention.y, b=initial.y);
+    ffn_norm = exaone_mtp_norm(x=attention_sum.y);
+    residual = contiguous(x=attention_sum.y);
+    gate_up = linear(x=ffn_norm.y, weight=gate_up_weight);
+    branches = chunk<AXIS=1>(x=gate_up.y);
+    activated = silu(x=branches.left);
+    gated = mul(a=activated.y, b=branches.right);
+    down = linear(x=gated.y, weight=down_weight);
+    final_sum = add(a=down.y, b=residual.y);
+    output_norm = exaone_mtp_norm(x=final_sum.y, y=y);
+}
