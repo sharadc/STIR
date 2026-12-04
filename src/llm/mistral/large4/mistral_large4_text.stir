@@ -1,0 +1,80 @@
+from ops import learned_rope, latent_kv, indexer, attention;
+from llm.deepseek.ops import latent_norm;
+from llm.gemma4.ops import softcap;
+from llm.glm.ops import causal_bias;
+from llm.llama.ops import embedding;
+from llm.llama.llama_decoder import llama_ffn;
+from llm.mistral.common.ops import mistral_moe;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add;
+from torch.creation_ops import arange;
+from torch.shape_ops import flatten, squeeze, unflatten, unsqueeze;
+
+module mistral_large4_text<B, Q, D, FFN_DIM, MOE_DIM, H, LATENT, NOPE, R, V, IH, ID, LIMIT,
+    SHARED, EXPERTS, TOP_K, GROUPS, TOP_GROUPS, VOCAB, MAX_T, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, VOCAB]) {
+    inputs = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=inputs.y);
+    rotary_tables = learned_rope<Q=Q, R=R>(past=past);
+    mask = causal_bias<Q=Q>(past=past);
+    index_mask = squeeze<AXIS=1>(x=mask.y);
+    extent total = add(a=past, b=Q);
+    steps = arange<N=Q>();
+    rows = unsqueeze<AXIS=0>(x=steps.y);
+    prefix = unsqueeze<AXIS=1>(x=past);
+    positions = add(a=prefix.y, b=rows.y);
+
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        hidden = ((i == 0) ? tokens.y : layers[i - 1].block.y);
+        attn_norm = latent_norm<B=B, Q=Q, D=D>(x=hidden);
+        IF (CFG.kv_source == i) {
+            kv = latent_kv<LATENT=LATENT, MAX_T=MAX_T, ROTARY=CFG.rotary>(
+                past=past, total=total.y, x=attn_norm.y, rope=rotary_tables.rope);
+            latent = kv.values.latent;
+            rotary = kv.values.rotary;
+        }
+        else {
+            latent = layers[CFG.kv_source].kv.values.latent;
+            rotary = layers[CFG.kv_source].kv.values.rotary;
+        }
+        IF (CFG.index_source == i) {
+            selection = indexer<IH=IH, ID=ID, LIMIT=LIMIT, MAX_T=MAX_T, ROTARY=CFG.rotary>(
+                past=past, total=total.y, x=attn_norm.y, positions=positions.y,
+                rope=rotary_tables.rope, bias=index_mask.y);
+            indices = selection.indices;
+        }
+        else {
+            indices = layers[CFG.index_source].selection.indices;
+        }
+        self_attention = attention<H=H, NOPE=NOPE, V=V, LIMIT=LIMIT, ROTARY=CFG.rotary>(
+            past=past, total=total.y, x=attn_norm.y, positions=positions.y,
+            rope=rotary_tables.rope, latent=latent, rotary=rotary, indices=indices, bias=mask.y);
+        block = feed_forward_residual<B=B, Q=Q, D=D, FFN_DIM=FFN_DIM, MOE_DIM=MOE_DIM,
+            SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS,
+            SPARSE=CFG.sparse>(x=hidden, attention_result=self_attention.y);
+    }
+
+    final_norm = latent_norm(x=layers[len(PLAN) - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    bounded = softcap(x=output_projection.y);
+    result = flatten<AXIS=0>(x=bounded.y, y=logits);
+}
+
+module feed_forward_residual<B, Q, D, FFN_DIM, MOE_DIM, SHARED, EXPERTS, TOP_K, GROUPS, TOP_GROUPS,
+    SPARSE>(in x[B, Q, D], in attention_result[B, Q, D], out y[B, Q, D]) {
+    after_attn = add(a=x, b=attention_result);
+    ffn_norm = latent_norm(x=after_attn.y);
+    flat = flatten<AXIS=0>(x=ffn_norm.y);
+    IF (SPARSE) {
+        experts = mistral_moe<MOE_DIM=MOE_DIM, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K,
+            GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(x=flat.y);
+        ffn = experts.y;
+    }
+    else {
+        dense = llama_ffn<FFN_DIM=FFN_DIM>(x=flat.y);
+        ffn = dense.y;
+    }
+    aligned = unflatten<AXIS=0, FACTOR=B>(x=ffn);
+    output = add(a=after_attn.y, b=aligned.y, y=y);
+}

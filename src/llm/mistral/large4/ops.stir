@@ -1,0 +1,170 @@
+from llm.deepseek.ops import yarn_rope_frequencies, latent_norm, r1_rotary, expand_kv;
+from llm.glm.ops import key_layer_norm, index_rotary, sparse_mask;
+from llm.llama.ops import qk_scores, rope_tables;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.selection_ops import topk;
+from torch.shape_ops import cat, flatten, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import exp, log, relu;
+
+bundle rotary_tables<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+bundle kv_tensors<B, T, LATENT, R> {
+    latent[B, 1, T, LATENT];
+    rotary[B, 1, T, R];
+}
+
+module learned_rope<B, Q, R>(in extent past[B], out rope: rotary_tables<B, Q, R>) {
+    const alpha[exact_div(R, 2)];
+    base = yarn_rope_frequencies<D=R>();
+    factor = exp(x=alpha);
+    scaled = mul(a=base.inv_freq, b=factor.y);
+    tables = rope_tables<Q=Q, D=R>(past=past, inv_freq=scaled.y, rope=rope);
+}
+
+module index_weights<B, Q, D, IH>(in x[B, Q, D], out y[B, Q, IH]) {
+    const weight[IH, D];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module query_factor<B, Q, H, HEAD_FIRST>(in positions[B, Q], out factor) {
+    const one[];
+    const scale[H];
+    const bias[H];
+    positive = add(a=positions, b=one);
+    logarithm = log(x=positive.y);
+    scales = unsqueeze<AXIS=0>(x=scale);
+    biases = unsqueeze<AXIS=0>(x=bias);
+    IF (HEAD_FIRST) {
+        rows = unsqueeze<AXIS=1>(x=logarithm.y);
+        scale_column = unsqueeze<AXIS=2>(x=scales.y);
+        bias_column = unsqueeze<AXIS=2>(x=biases.y);
+    }
+    else {
+        rows = unsqueeze<AXIS=2>(x=logarithm.y);
+        scale_column = unsqueeze<AXIS=1>(x=scales.y);
+        bias_column = unsqueeze<AXIS=1>(x=biases.y);
+    }
+    weighted = mul(a=scale_column.y, b=rows.y);
+    shifted = add(a=weighted.y, b=bias_column.y, y=factor);
+}
+
+module scale_head_queries<B, Q, H, D>(in x[B, H, Q, D], in positions[B, Q], out y[B, H, Q, D]) {
+    temperature = query_factor<HEAD_FIRST=1, H=H>(positions=positions);
+    factors = unsqueeze<AXIS=3>(x=temperature.factor);
+    scaled = mul(a=x, b=factors.y, y=y);
+}
+
+module scale_token_queries<B, Q, H, D>(in x[B, Q, H, D], in positions[B, Q], out y[B, Q, H, D]) {
+    temperature = query_factor<HEAD_FIRST=0, H=H>(positions=positions);
+    factors = unsqueeze<AXIS=3>(x=temperature.factor);
+    scaled = mul(a=x, b=factors.y, y=y);
+}
+
+module latent_kv<B, Q, D, LATENT, R, MAX_T, ROTARY>(
+    in extent past[B], in extent total[B], in x[B, Q, D], in rope: rotary_tables<B, Q, R>,
+    out values: kv_tensors<B, jagged(total), LATENT, (ROTARY ? R : 0)>) {
+    static WIDTH = ROTARY ? R : 0;
+    state latent_cache[B, 1, (jagged(past):MAX_T), LATENT];
+    state rotary_cache[B, 1, (jagged(past):MAX_T), WIDTH];
+    projected = fc<OUTPUT_DIM=LATENT + WIDTH>(x=x);
+    pieces = split<AXIS=2, FIRST=LATENT>(x=projected.y);
+    normalized = latent_norm(x=pieces.first);
+    latent = unsqueeze<AXIS=1>(x=normalized.y);
+    rotary = unsqueeze<AXIS=1>(x=pieces.second);
+    IF (ROTARY) {
+        rotation = r1_rotary(x=rotary.y, rope=rope);
+        key = rotation.y;
+    }
+    else {
+        key = rotary.y;
+    }
+    append_latent = cat<AXIS=2>(a=latent_cache, b=latent.y, y=next(latent_cache));
+    append_rotary = cat<AXIS=2>(a=rotary_cache, b=key, y=next(rotary_cache));
+    values.latent = next(latent_cache);
+    values.rotary = next(rotary_cache);
+}
+
+module indexer<B, Q, D, IH, ID, R, LIMIT, MAX_T, ROTARY>(
+    in extent past[B], in extent total[B], in x[B, Q, D], in positions[B, Q],
+    in rope: rotary_tables<B, Q, R>, in bias[B, Q, jagged(total)],
+    out indices[B, Q, minimum(jagged(total), LIMIT)]) {
+    const scale[];
+    const weights_scale[];
+    state index_cache[B, (jagged(past):MAX_T), ID];
+
+    input_norm = key_layer_norm(x=x);
+    q_projection = fc<OUTPUT_DIM=IH * ID>(x=input_norm.y);
+    query_heads = unflatten<AXIS=2, FACTOR=IH>(x=q_projection.y);
+    queries = scale_token_queries(x=query_heads.y, positions=positions);
+    k_projection = fc<OUTPUT_DIM=ID>(x=x);
+    k_norm = key_layer_norm(x=k_projection.y);
+    keys = unsqueeze<AXIS=2>(x=k_norm.y);
+    IF (ROTARY) {
+        query_parts = split<AXIS=3, FIRST=R>(x=queries.y);
+        key_parts = split<AXIS=3, FIRST=R>(x=keys.y);
+        query_rotated = index_rotary(x=query_parts.first, rope=rope);
+        key_rotated = index_rotary(x=key_parts.first, rope=rope);
+        q_full = cat<AXIS=3>(a=query_rotated.y, b=query_parts.second);
+        k_full = cat<AXIS=3>(a=key_rotated.y, b=key_parts.second);
+        query = q_full.y;
+        key = k_full.y;
+    }
+    else {
+        query = queries.y;
+        key = keys.y;
+    }
+    k_rows = squeeze<AXIS=2>(x=key);
+    append = cat<AXIS=1>(a=index_cache, b=k_rows.y, y=next(index_cache));
+    key_rows = swap_axis<AXIS0=1, AXIS1=2>(x=next(index_cache));
+    key_columns = unsqueeze<AXIS=1>(x=key_rows.y);
+    scores = matmul(a=query, b=key_columns.y);
+    scaled = mul(a=scores.y, b=scale);
+    positive = relu(x=scaled.y);
+    weights_projection = index_weights<IH=IH>(x=x);
+    weights = mul(a=weights_projection.y, b=weights_scale);
+    weight_row = unsqueeze<AXIS=2>(x=weights.y);
+    weighted = matmul(a=weight_row.y, b=positive.y);
+    reduced = squeeze<AXIS=2>(x=weighted.y);
+    masked = add(a=reduced.y, b=bias);
+    chosen = topk<AXIS=2, K=minimum(jagged(total), LIMIT), SORTED=1>(
+        x=masked.y, indices=indices);
+}
+
+module attention<B, Q, D, H, LATENT, NOPE, R, V, LIMIT, ROTARY>(
+    in extent past[B], in extent total[B], in x[B, Q, D], in positions[B, Q],
+    in rope: rotary_tables<B, Q, R>,
+    in latent[B, 1, jagged(total), LATENT], in rotary[B, 1, jagged(total), (ROTARY ? R : 0)],
+    in indices[B, Q, minimum(jagged(total), LIMIT)], in bias[B, 1, Q, jagged(total)],
+    out y[B, Q, D]) {
+    static WIDTH = ROTARY ? R : 0;
+    static CONTENT = NOPE + R - WIDTH;
+    q_projection = fc<OUTPUT_DIM=H * (NOPE + R)>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    q_ordered = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    q_parts = split<AXIS=3, FIRST=CONTENT>(x=q_ordered.y);
+    IF (ROTARY) {
+        q_rotated = r1_rotary(x=q_parts.second, rope=rope);
+        q_rotary = q_rotated.y;
+    }
+    else {
+        q_rotary = q_parts.second;
+    }
+    q_joined = cat<AXIS=3>(a=q_parts.first, b=q_rotary);
+    query = scale_head_queries(x=q_joined.y, positions=positions);
+    expanded = expand_kv<QUERY_HEADS=H, NOPE_DIM=CONTENT, VALUE_DIM=V>(
+        total=total, latent=latent, rotary=rotary);
+    scores = qk_scores(total=total, q=query.y, k=expanded.cache.keys);
+    masked = sparse_mask<INDEX_TOPK=LIMIT>(past=past, total=total, x=scores.scores,
+        bias=bias, indices=indices);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=expanded.cache.values);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

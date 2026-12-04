@@ -1,0 +1,46 @@
+---
+title: Mistral Large 4 text decoder
+description: Use the Mistral Large 4 decoder with sparse attention and separate latent and indexer histories.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/mistral/large4/Mistral-Large-4-1T-A52B-text.stir?raw';
+
+`mistral_large4_1t_a52b_text` accepts batch-major `token_ids[B * Q]` and
+cached prefix lengths `past[B]`. It returns 204,800 logits, bounded by a
+soft cap of 30, for each input token. Each sequence supports up to
+1,048,576 positions across its cached prefix and current query.
+
+## Attention and state
+
+The 72-layer language model uses 64 attention heads. Fifty-four layers
+apply learned rotary frequencies to part of each query and key. The
+other 18 layers use unrotated queries and keys. Attention selects up to
+2,048 causal key positions per query.
+
+| State or intermediate | Owners | Use |
+| --- | ---: | --- |
+| Latent and rotary KV history | 63 layers | Nine layers read layer 35's unrotated history. |
+| Indexer key history | 44 layers | Each active indexer grows its own history, including when the layer reads another layer's KV. |
+| Selected token indices | 44 layers | The other 28 layers reuse the latest indexer's selection within the call. |
+
+Start prefill with empty histories and zero lengths. After a call,
+supply the returned histories and advance each `past` value by `Q`.
+The state interface contains 170 fields. The nine NoPE KV owners have
+empty rotary fields with width zero.
+
+## Feed-forward layers and scope
+
+The initial layer uses a dense SwiGLU block. The remaining layers use
+one shared expert and route each token to four of 128 experts. The
+public entry covers the language decoder. The vision encoder, DSpark
+draft predictor, and FP8 checkpoint loading have separate interfaces.
+
+The source-size audit checked parameter shapes and storage, both cache
+ownership schedules, and the independent indexer histories. A reduced
+CPU fixture checked BF16 prefill, token decode, cached chunks and
+cache handoff across the sparse-selection limit. The fixture uses
+synthetic weights and preserves the FP32 operations of the native
+text reference. [Mistral Large 4 model card](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B)
+
+<Code code={source} lang="stir" title="Mistral-Large-4-1T-A52B-text.stir" />
