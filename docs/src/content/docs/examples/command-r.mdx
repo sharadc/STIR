@@ -1,0 +1,25 @@
+---
+title: Command R 08-2024 text decoder
+description: Run Command R with shared input and output embeddings and full causal attention.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/cohere_dense/c4ai-command-r-08-2024.stir?raw';
+
+`c4ai_command_r_08_2024` has 40 layers, 64 query heads, and eight KV heads.
+Every layer uses full causal attention with interleaved rotary positions.
+The attention and SwiGLU branches share a centered LayerNorm input and join
+in the residual stream. The decoder shares its token embedding and output
+projection weight, then scales the logits by 0.0625.
+
+Pass batch-major `token_ids[B * Q]` and the cached token count `past[B]`.
+The decoder returns 256,000 vocabulary logits per token. Start prefill
+with empty key and value states and zero `past`. Continue using the
+committed states and advance `past` by `Q`. Each sequence supports up
+to 131,072 positions across its prefix and query.
+
+Source-size checks verified the resources and cache layout. Reduced BF16
+tests used synthetic weights for prefill, token decode, cached chunks, and
+cache handoff. The release stores its checkpoint weights in FP16.
+
+<Code code={source} lang="stir" title="c4ai-command-r-08-2024.stir" />

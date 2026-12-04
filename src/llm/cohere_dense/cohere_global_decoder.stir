@@ -1,0 +1,29 @@
+from llm.llama.ops import embedding, default_rope_frequencies;
+from ops import fc, layer_norm, rope_tables, logit_scale;
+from cohere_dense_decoder import cohere_dense_block;
+from cohere_decoder import cohere_attention;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten, flatten;
+
+module cohere_global_decoder<B, Q, D, FFN_DIM, H, KV, HD, LAYERS, VOCAB, MAX_T>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    extent total = add(a=past, b=Q);
+    FOR layers[i in 0:LAYERS] {
+        block = cohere_dense_block<
+            FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, WINDOW=MAX_T, MAX_T=MAX_T, LOCAL=0>(
+            past=past, total=total.y, keep=total.y,
+            x=((i == 0) ? rows.y : layers[(i - 1)].block.y), rope=tables.rope);
+    }
+    FOR (i in 0:LAYERS) {
+        replace layers[i].block.attention with cohere_attention<
+            H=H, KV=KV, HD=HD, WINDOW=MAX_T, MAX_T=MAX_T, LOCAL=0, ROTARY=1>;
+    }
+    final_norm = layer_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    scaled = logit_scale(x=output_projection.y);
+    flat = flatten<AXIS=0>(x=scaled.y, y=logits);
+}
