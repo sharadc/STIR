@@ -1,0 +1,28 @@
+---
+title: ERNIE 5.5 Flash Preview feed-forward blocks
+description: Run the dense SiTU block and call the latent and shared expert projections around routing.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Preview-BF16-latent-ffn.stir?raw';
+
+`ernie_55_flash_preview_bf16_dense_ffn<N>` maps `[N, 4096]` BF16 token
+activations back to the same shape in the first decoder layer. The dense
+intermediate width is 14,336. The SiTU activation uses the release's gate
+coefficient 4 and up coefficient 25. [Pinned ERNIE 5.5 Flash Preview BF16 release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-BF16/tree/33a9925b17506c5ff57accac2b31a6520c951c4e)
+
+## Run the sparse layers
+
+1. Pass the `[N, 4096]` BF16 activation to `ernie_55_flash_preview_bf16_latent_input<N>` to obtain `[N, 2048]` expert inputs. Select the experts and their weights with the [dual router](../ernie-5-5-flash-preview-router/).
+2. Dispatch the latent inputs to the selected experts and combine their weighted outputs into a completed `[N, 2048]` BF16 routed sum.
+3. Pass the original activation and the routed sum to `ernie_55_flash_preview_bf16_latent_output<N>`. It applies RMS normalization and projection to the sum, adds the 2,048-wide shared expert branch, and returns `[N, 4096]` in BF16.
+
+## BF16 validation
+
+The native comparisons cover the dense block and the latent projections with a
+prepared routed sum. They use synthetic BF16 weights and match the single-rank
+CPU path bit for bit. The full-size resource audit matches three dense and 252
+sparse-layer checkpoint names. Expert dispatch and weighted accumulation are
+caller operations. [Publisher vLLM feed-forward implementation](https://github.com/baidu/vLLM-ERNIE/blob/ba322a5634f91d3e6f96ae711df72ddaf3c38b6e/src/vllm_ernie/models/ernie5_5/nvidia/moe.py)
+
+<Code code={source} lang="stir" title="ERNIE-5.5-Flash-Preview-BF16-latent-ffn.stir" />

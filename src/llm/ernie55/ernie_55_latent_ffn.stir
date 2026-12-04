@@ -1,0 +1,43 @@
+from llm.kimi.k3.kimi_k3_ffn import kimi_k3_situ;
+from torch.binary_ops import add, mul, pow;
+from torch.nn_ops import linear;
+from torch.reduction_ops import mean;
+from torch.unary_ops import rsqrt;
+
+module ernie_55_situ_ffn<N, D, F>(in x[N, D], out y[N, D]) {
+    const gate_up_weight[2 * F, D];
+    const down_weight[D, F];
+    gate_up = linear(x=x, weight=gate_up_weight);
+    activation = kimi_k3_situ<F=F>(x=gate_up.y);
+    down = linear(x=activation.y, weight=down_weight, y=y);
+}
+
+module ernie_55_latent_input<N, D, L>(in x[N, D], out latent[N, L]) {
+    const weight[L, D];
+    projected = linear(x=x, weight=weight, y=latent);
+}
+
+module ernie_55_latent_output<N, D, L, F>(in x[N, D], in routed_sum[N, L], out y[N, D]) {
+    const norm_weight[L];
+    const epsilon[];
+    const exponent[];
+    const output_weight[D, L];
+
+    // The routed sum has already combined the weighted experts.
+    squared = pow(a=routed_sum, b=exponent);
+    variance = mean<AXIS=1, KEEPDIM=1>(x=squared.y);
+    stabilized = add(a=variance.y, b=epsilon);
+    reciprocal = rsqrt(x=stabilized.y);
+    normalized = mul(a=routed_sum, b=reciprocal.y);
+    weighted = mul(a=normalized.y, b=norm_weight);
+    output_projection = linear(x=weighted.y, weight=output_weight);
+
+    shared = ernie_55_situ_ffn<F=F>(x=x);
+    merged = add(a=shared.y, b=output_projection.y, y=y);
+}
+
+module ernie_55_latent_ffn<N, D, L, F>(
+    in x[N, D], in routed_sum[N, L], out latent[N, L], out y[N, D]) {
+    input_projection = ernie_55_latent_input<L=L>(x=x, latent=latent);
+    output = ernie_55_latent_output<F=F>(x=x, routed_sum=routed_sum, y=y);
+}

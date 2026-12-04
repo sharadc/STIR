@@ -1,0 +1,19 @@
+from llm.ernie55.ernie_55_latent_ffn import ernie_55_latent_input, ernie_55_latent_output;
+from llm.ernie55.ernie_55_latent_ffn import ernie_55_latent_ffn, ernie_55_situ_ffn;
+
+module ernie_55_flash_preview_bf16_latent_input<N>(in x[N, 4096], out latent[N, 2048]) {
+    projection = ernie_55_latent_input<L=2048>(x=x, latent=latent);
+}
+
+module ernie_55_flash_preview_bf16_latent_output<N>(in x[N, 4096], in routed_sum[N, 2048], out y[N, 4096]) {
+    output = ernie_55_latent_output<F=2048>(x=x, routed_sum=routed_sum, y=y);
+}
+
+module ernie_55_flash_preview_bf16_latent_ffn<N>(
+    in x[N, 4096], in routed_sum[N, 2048], out latent[N, 2048], out y[N, 4096]) {
+    ffn = ernie_55_latent_ffn<F=2048>(x=x, routed_sum=routed_sum, latent=latent, y=y);
+}
+
+module ernie_55_flash_preview_bf16_dense_ffn<N>(in x[N, 4096], out y[N, 4096]) {
+    ffn = ernie_55_situ_ffn<F=14336>(x=x, y=y);
+}

@@ -10,4 +10,7 @@ import entry from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Preview-BF16-r
 
 The router sums the two FP32 sigmoid scores for each expert. The correction bias affects selection. The route weights come from the original selected scores, normalized with a denominator floor of `1e-20`, then multiplied by each expert's learned scale. The IDs use the publisher's unsorted Torch top-k order. The caller uses the returned logical IDs for expert dispatch. [Publisher routing implementation](https://github.com/baidu/vLLM-ERNIE/blob/ba322a5634f91d3e6f96ae711df72ddaf3c38b6e/src/vllm_ernie/models/ernie5_5/nvidia/moe.py)
 
+Use the [feed-forward block guide](../ernie-5-5-flash-preview-ffn/) for the latent
+projection before dispatch and the shared branch after expert accumulation.
+
 <Code code={entry} lang="stir" title="ERNIE-5.5-Flash-Preview-BF16-router.stir" />
