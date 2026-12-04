@@ -1,0 +1,36 @@
+---
+title: Qwen3.6-35B-A3B text decoder
+description: Run Qwen3.6’s hybrid mixture-of-experts text decoder through prefill and cached continuation.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/qwen3_5/Qwen3.6-35B-A3B.stir?raw';
+
+`qwen3_6_35b_a3b` takes unpadded token IDs in batch order and reads
+the committed prefix length of each sequence from `past[B]`. It returns
+one row of 248,320 vocabulary logits per input token.
+
+## Layer schedule
+
+Each group of four layers runs three gated DeltaNet layers followed by
+one full causal attention layer. The 40 layers each use one shared
+expert and route each token to eight of 256 experts. The attention
+layers use 16 query heads and two key/value heads. The model configuration
+also defines a vision encoder and a multi-token prediction head with
+separate inference paths. [Qwen3.6-35B-A3B model card](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)
+
+## Carry the cache
+
+| Call | `DECODE` | `CACHED` | `past[B]` |
+| --- | --- | --- | --- |
+| Prompt prefill | `0` | `0` | Zero |
+| Single-token continuation | `1` | `1` | Committed prefix lengths |
+| Multi-token continuation | `0` | `1` | Committed prefix lengths |
+
+Carry forward the BF16 attention keys and values, BF16 DeltaNet convolution
+windows, and FP32 DeltaNet recurrent states. For example, a prefill with
+`Q=5` produces state for a continuation with `past[B]` set to five for
+each batch row. The archived reduced BF16 review covers the three calls
+above and records a passing cache handoff.
+
+<Code code={source} lang="stir" title="Qwen3.6-35B-A3B.stir" />
