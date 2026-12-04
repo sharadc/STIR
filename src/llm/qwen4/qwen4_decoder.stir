@@ -1,0 +1,161 @@
+from ops import gated_residual, final_mixer, inject, sigmoid_norm;
+from qsa import attention;
+from ple import ple;
+from llm.llama.ops import embedding, default_rope_frequencies;
+from llm.qwen3_5.ops import fc, gated_delta, qwen3_5_moe, qwen_rope_tables;
+from torch.binary_ops import add;
+from torch.creation_ops import arange, full_like;
+from torch.shape_ops import unflatten, flatten, repeat;
+from torch.binary_ops import add as extent_add, mul as extent_mul;
+
+bundle rope_tensors<B, T, RD> {
+    cosine[B, T, RD];
+    sine[B, T, RD];
+}
+
+
+module qwen4_decoder<B, Q, P, CACHED, D, H, KV, HD, RD, KH, VH, KD, VD, KERNEL, CHUNK, VOCAB,
+    MAX_T, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, HC, RANK, PLE_DIM, NGRAM_HEADS, TABLE_ROWS,
+    PLE_KERNEL, IH, ID, BUDGET, POOL, H_SECTION, W_SECTION, static PLAN>(
+    in extent past[], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    const extent zero[];
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    token_rows = unflatten<AXIS=0, FACTOR=B>(x=token_ids);
+    streams = repeat<REPEATS=(1, 1, HC)>(x=rows.y);
+    frequencies = default_rope_frequencies<D=RD>();
+    extent batch_indices = arange<N=B>();
+    extent starts = full_like(x=batch_indices.y, value=zero);
+    tables = qwen_rope_tables<Q=P + Q, D=RD, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        past=starts.y, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = qwen4_block<
+            P=P, CACHED=CACHED, H=H, KV=KV, HD=HD, RD=RD, KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL,
+            CHUNK=CHUNK, MAX_T=MAX_T, MOE_DIM=MOE_DIM, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS,
+            TOP_K=TOP_K, HC=HC, RANK=RANK, PLE_DIM=PLE_DIM, NGRAM_HEADS=NGRAM_HEADS,
+            TABLE_ROWS=TABLE_ROWS, PLE_KERNEL=PLE_KERNEL, IH=IH, ID=ID, BUDGET=BUDGET, POOL=POOL,
+            INDEXED=CFG.indexed, PLE=CFG.ple>(
+            past=past, token_ids=token_rows.y, rope=tables.rope,
+            x=((i == 0) ? streams.y : layers[(i - 1)].block.y));
+    }
+    final_mixer = final_mixer<D=D, HC=HC, RANK=RANK>(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_mixer.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module qwen4_block<B, Q, P, CACHED, D, H, KV, HD, RD, KH, VH, KD, VD, KERNEL, CHUNK,
+    MAX_T, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, HC, RANK, PLE_DIM, NGRAM_HEADS,
+    TABLE_ROWS, PLE_KERNEL, IH, ID, BUDGET, POOL, INDEXED, PLE>(
+    in extent past[],
+    in x[B, Q, (HC * D)],
+    in token_ids[B, Q],
+    in rope: rope_tensors<B, (P + Q), RD>,
+    out y[B, Q, (HC * D)]
+) {
+    IF (PLE > 0) {
+        ple = ple<
+            D=D, HC=HC, PLE_DIM=PLE_DIM, NGRAM_HEADS=NGRAM_HEADS, TABLE_ROWS=TABLE_ROWS,
+            KERNEL=PLE_KERNEL, CACHED=CACHED>(
+            x=x, token_ids=token_ids);
+        enriched = add(a=x, b=ple.y, y=branch_input);
+    }
+    else {
+        branch_input = x;
+    }
+    attention_mix = gated_residual<D=D, HC=HC, RANK=RANK>(x=branch_input);
+    IF (INDEXED > 0) {
+        attention = attention<
+            H=H, KV=KV, HD=HD, RD=RD, IH=IH, ID=ID, BUDGET=BUDGET, POOL=POOL, MAX_T=MAX_T>(
+            past=past, x=attention_mix.y, rope=rope, y=mixed);
+    }
+    else {
+        delta = gated_delta<
+            KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, DECODE=(Q == 1 ? 1 : 0),
+            CACHED=CACHED>(
+            x=attention_mix.y, y=mixed);
+        replace delta.norm with sigmoid_norm;
+    }
+    attention_injection = inject<D=D>(
+        x=mixed, weights=attention_mix.injection, residual=attention_mix.residual);
+    ffn_mix = gated_residual<D=D, HC=HC, RANK=RANK>(x=attention_injection.y);
+    ffn = qwen3_5_moe<MOE_DIM=MOE_DIM, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=ffn_mix.y);
+    ffn_injection = inject<D=D>(x=ffn.y, weights=ffn_mix.injection, residual=ffn_mix.residual, y=y);
+}
+
+module qwen4_decoder<B, D, H, KV, HD, RD, KH, VH, KD, VD, KERNEL, CHUNK, VOCAB, MAX_T, MOE_DIM,
+    SHARED_DIM, EXPERTS, TOP_K, HC, RANK, PLE_DIM, NGRAM_HEADS, TABLE_ROWS, PLE_KERNEL, IH, ID,
+    BUDGET, POOL, H_SECTION, W_SECTION, static PLAN>(in extent size[], in extent size1[],
+    in extent size2[], in extent past[], in token_ids[(B * size)], out logits) {
+    static LAYERS = len(PLAN);
+    const extent zero[];
+    extent extent_value_0 = extent_mul(a=B, b=size);
+    embedded = embedding<ROWS=VOCAB, D=D>(size=extent_value_0.y, indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    token_rows = unflatten<AXIS=0, FACTOR=B>(x=token_ids);
+    streams = repeat<REPEATS=(1, 1, HC)>(x=rows.y);
+    frequencies = default_rope_frequencies<D=RD>();
+    extent batch_indices = arange<N=B>();
+    extent starts = full_like(x=batch_indices.y, value=zero);
+    extent extent_value_1 = extent_add(a=size1, b=size);
+    tables = qwen_rope_tables<D=RD, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        size=extent_value_1.y, past=starts.y, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = qwen4_block<
+            H=H, KV=KV, HD=HD, RD=RD, KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK,
+            MAX_T=MAX_T, MOE_DIM=MOE_DIM, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K,
+            HC=HC, RANK=RANK, PLE_DIM=PLE_DIM, NGRAM_HEADS=NGRAM_HEADS, TABLE_ROWS=TABLE_ROWS,
+            PLE_KERNEL=PLE_KERNEL, IH=IH, ID=ID, BUDGET=BUDGET, POOL=POOL, INDEXED=CFG.indexed,
+            PLE=CFG.ple>(
+            size=size, size1=size1, size2=size2, past=past, token_ids=token_rows.y,
+            rope=tables.rope, x=((i == 0) ? streams.y : layers[(i - 1)].block.y));
+    }
+    final_mixer = final_mixer<D=D, HC=HC, RANK=RANK>(size=size, x=layers[(LAYERS - 1)].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(size=size, x=final_mixer.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module qwen4_block<B, D, H, KV, HD, RD, KH, VH, KD, VD, KERNEL, CHUNK, MAX_T, MOE_DIM, SHARED_DIM,
+    EXPERTS, TOP_K, HC, RANK, PLE_DIM, NGRAM_HEADS, TABLE_ROWS, PLE_KERNEL, IH, ID, BUDGET, POOL,
+    INDEXED, PLE>(
+    in extent size[],
+    in extent size1[],
+    in extent size2[],
+    in extent past[],
+    in x[B, size, (HC * D)],
+    in token_ids[B, size],
+    in rope: rope_tensors<B, (size1 + size), RD>,
+    out y[B, size, (HC * D)]
+) {
+    IF ((PLE > 0)) {
+        ple = ple<
+            D=D, HC=HC, PLE_DIM=PLE_DIM, NGRAM_HEADS=NGRAM_HEADS, TABLE_ROWS=TABLE_ROWS,
+            KERNEL=PLE_KERNEL>(
+            size=size, size1=size2, x=x, token_ids=token_ids);
+        enriched = add(a=x, b=ple.y, y=branch_input);
+    }
+    else {
+        branch_input = x;
+    }
+    attention_mix = gated_residual<D=D, HC=HC, RANK=RANK>(size=size, x=branch_input);
+    IF ((INDEXED > 0)) {
+        attention = attention<
+            H=H, KV=KV, HD=HD, RD=RD, IH=IH, ID=ID, BUDGET=BUDGET, POOL=POOL, MAX_T=MAX_T>(
+            size=size, size1=past, past=past, x=attention_mix.y, rope=rope, y=mixed);
+    }
+    else {
+        delta = gated_delta<KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, DECODE=0>(
+            size=size, size1=size2, x=attention_mix.y, y=mixed);
+        replace delta.norm with sigmoid_norm;
+    }
+    attention_injection = inject<D=D>(
+        size=size, x=mixed, weights=attention_mix.injection, residual=attention_mix.residual);
+    ffn_mix = gated_residual<D=D, HC=HC, RANK=RANK>(size=size, x=attention_injection.y);
+    ffn = qwen3_5_moe<MOE_DIM=MOE_DIM, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        size=size, x=ffn_mix.y);
+    ffn_injection = inject<D=D>(
+        size=size, x=ffn.y, weights=ffn_mix.injection, residual=ffn_mix.residual, y=y);
+}

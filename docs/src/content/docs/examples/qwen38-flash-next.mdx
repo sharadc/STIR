@@ -1,0 +1,55 @@
+---
+title: Qwen3.8 Flash-Next
+description: Run text and packed media prompts and continue from Flash-Next's retained position and cache state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/qwen4/Qwen3.8-Flash-Next.stir?raw';
+
+Flash-Next alternates Gated DeltaNet and indexed attention across 48 decoder
+layers. Each layer selects 10 of 512 routed experts. The shared vision tower
+processes both image patches and video frames. The model keeps the original
+token IDs through media embedding replacement so its lexical path can
+look up token n-grams.
+[Qwen model card](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/de4b8e4d43b917e7706784d8bb445c9af86a3540)
+
+## Choose an entry
+
+| Input | Entry |
+| --- | --- |
+| Unpadded text | `qwen3_8_flash_next` |
+| Image prompt | `qwen38_flash_next_image_prefill` |
+| Video prompt | `qwen38_flash_next_video_prefill` |
+| Prompt with images and video | `qwen38_flash_next_mixed_prefill` |
+| Token or chunk following media | `qwen38_flash_next_continue` |
+
+The [text entry](https://github.com/sharadc/STIR/blob/main/src/llm/qwen4/Qwen3.8-Flash-Next.stir)
+takes flattened token IDs `token_ids[B * queries]` and returns flattened
+logits `[B * queries, 248320]`. The media entries take batch-major token IDs
+`ids[B, Q]`, a three-plane prompt position tensor `prompt_positions[3, B, Q]`,
+and processor patch metadata. Each media prefill starts with `past=0` and empty
+indexed attention histories. The media entries return `logits[B, Q, 248320]`.
+
+## Pass packed media from the processor
+
+Supply each requested modality's patches, two-axis patch positions, four
+interpolation indices and weights, and cumulative span boundaries. Use one
+span per image or per video frame. Two video frames with 16 patches each
+have boundaries `[0,16,32]`. The mixed entry accepts separate image and
+video tensors and uses one set of vision weights. Keep the processor's
+original placeholder IDs and rotary position planes.
+
+## Continue with retained state
+
+Carry the decoder snapshots forward with the full indexed position history
+and the returned rotary offset. For a 21-token mixed prompt, pass
+`past=21` and `Q=1` for the first continuation. The retained position
+history grows to 22 entries. Then pass `past=22` and `Q=3` for a chunk.
+The history grows to 25 entries. Continue to use the original media offset.
+
+Gated DeltaNet states include convolution history and a recurrent matrix.
+Indexed layers carry keys, values and raw index keys. The lexical path
+carries token and convolution history. The position history is needed
+to compute rotary phases when the indexer pools earlier key blocks.
+
+<Code code={model} lang="stir" title="Qwen3.8-Flash-Next.stir" />

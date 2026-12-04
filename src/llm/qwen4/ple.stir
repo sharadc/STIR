@@ -1,0 +1,363 @@
+from ops import group_norm;
+from llm.qwen3_5.ops import fc;
+from llm.llama.ops import embedding;
+from torch.binary_ops import add, sub, mul, div, eq, ge, bitwise_and, bitwise_xor, remainder;
+from torch.unary_ops import abs, sign, sqrt, sigmoid, silu, clamp_min;
+from torch.reduction_ops import sum, cummax;
+from torch.creation_ops import arange, full_like;
+from torch.selection_ops import where, gather;
+from torch.shape_ops import cat, slice, unsqueeze, squeeze, unflatten, flatten, expand, swap_axis;
+from torch.shape_ops import pad;
+from torch.nn_ops import conv1d;
+from torch.binary_ops import add as extent_add, mul as extent_mul;
+
+module hash_prime<INDEX>(out modulus[], out offset[]) {
+    const prime[];
+    const before[];
+    modulus = prime;
+    offset = before;
+}
+
+module hash_heads<B, N, HEADS, ORDER>(in x[B, N], out y[B, N, HEADS]) {
+    FOR heads[h in 0:HEADS] {
+        constants = hash_prime<INDEX=(ORDER - 2) * HEADS + h>();
+        modulus = unsqueeze<AXIS=0>(x=constants.modulus);
+        offset = unsqueeze<AXIS=0>(x=constants.offset);
+        IF (h == 0) {
+            moduli = modulus.y;
+            offsets = offset.y;
+        }
+        else {
+            modulus_join = cat(a=heads[h - 1].moduli, b=modulus.y, y=moduli);
+            offset_join = cat(a=heads[h - 1].offsets, b=offset.y, y=offsets);
+        }
+    }
+    modulus_row = unsqueeze<AXIS=0>(x=heads[HEADS - 1].moduli);
+    modulus_column = unsqueeze<AXIS=0>(x=modulus_row.y);
+    offset_row = unsqueeze<AXIS=0>(x=heads[HEADS - 1].offsets);
+    offset_column = unsqueeze<AXIS=0>(x=offset_row.y);
+    column = unsqueeze<AXIS=2>(x=x);
+    reduced = remainder(a=column.y, b=modulus_column.y);
+    shifted = add(a=reduced.y, b=offset_column.y, y=y);
+}
+
+module shift_tokens<B, N, SHIFT>(in x[B, N], out y[B, N]) {
+    const eos[];
+    const negative_one[];
+    const one[];
+    const shift[];
+    const zero[];
+    positions = arange<N=N>();
+    ends = eq(a=x, b=eos);
+    eos_positions = where(condition=ends.y, a=positions.y, b=negative_one);
+    inclusive = cummax<AXIS=1>(x=eos_positions.y);
+    previous = slice<AXIS=1, START=0, STOP=N - 1, STEP=1>(x=inclusive.values);
+    prototype = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=x);
+    prefix = full_like(x=prototype.y, value=negative_one);
+    previous_eos = cat<AXIS=1>(a=prefix.y, b=previous.y);
+    segment_start = add(a=previous_eos.y, b=one);
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    within_segment = sub(a=row.y, b=segment_start.y);
+    sources = sub(a=positions.y, b=shift);
+    safe = clamp_min(x=sources.y, minimum=zero);
+    source_row = unsqueeze<AXIS=0>(x=safe.y);
+    indices = expand<AXIS=0, SIZE=B>(x=source_row.y);
+    selected = gather<AXIS=1>(x=x, indices=indices.y);
+    segment_valid = ge(a=within_segment.y, b=shift);
+    source_column = unsqueeze<AXIS=0>(x=sources.y);
+    in_range = ge(a=source_column.y, b=zero);
+    valid = bitwise_and(a=segment_valid.y, b=in_range.y);
+    result = where(condition=valid.y, a=selected.y, b=eos, y=y);
+}
+
+module ngram_embedding<B, Q, PLE_DIM, NGRAM_HEADS, TABLE_ROWS, CACHED>(
+    in token_ids[B, Q], out y[B, Q, PLE_DIM]) {
+    const multiplier_0[];
+    const multiplier_1[];
+    const multiplier_2[];
+    state token_cache[B, 2];
+    IF (CACHED > 0) {
+        prefix = token_cache;
+    }
+    else {
+        const eos[];
+        initial = full_like(x=token_cache, value=eos, y=prefix);
+    }
+    history = cat<AXIS=1>(a=prefix, b=token_ids);
+    IF (CACHED > 0) {
+        save = slice<AXIS=1, START=Q, STOP=Q + 2, STEP=1>(x=history.y, y=next(token_cache));
+    }
+    else {
+        IF (Q < 2) {
+            cache_input = pad<AXIS=1, LEFT=2 - Q, RIGHT=0>(
+                x=token_ids, value=eos, y=next(token_cache));
+        }
+        else {
+            save = slice<AXIS=1, START=Q - 2, STOP=Q, STEP=1>(x=token_ids, y=next(token_cache));
+        }
+    }
+    shifted_1 = shift_tokens<SHIFT=1>(x=history.y);
+    shifted_2 = shift_tokens<SHIFT=2>(x=history.y);
+    unigram = mul(a=history.y, b=multiplier_0);
+    first = mul(a=shifted_1.y, b=multiplier_1);
+    second = mul(a=shifted_2.y, b=multiplier_2);
+    bigram = bitwise_xor(a=unigram.y, b=first.y);
+    trigram = bitwise_xor(a=bigram.y, b=second.y);
+    bigram_heads = hash_heads<HEADS=exact_div(NGRAM_HEADS, 2), ORDER=2>(x=bigram.y);
+    trigram_heads = hash_heads<HEADS=exact_div(NGRAM_HEADS, 2), ORDER=3>(x=trigram.y);
+    all_ids = cat<AXIS=2>(a=bigram_heads.y, b=trigram_heads.y);
+    current = slice<AXIS=1, START=2, STOP=Q + 2, STEP=1>(x=all_ids.y);
+    rows = flatten<AXIS=0>(x=current.y);
+    ids = flatten<AXIS=0>(x=rows.y);
+    lookup = embedding<ROWS=TABLE_ROWS, D=exact_div(PLE_DIM, NGRAM_HEADS)>(indices=ids.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=lookup.y);
+    tokens = unflatten<AXIS=1, FACTOR=Q>(x=batches.y);
+    joined = flatten<AXIS=2>(x=tokens.y, y=y);
+}
+
+module ple_convolution<B, Q, C, KERNEL, CACHED>(in x[B, Q, C], out y[B, Q, C]) {
+    const weight[C, 1, KERNEL];
+    const zero[];
+    state ple_conv_cache[B, C, (KERNEL - 1) * 3];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    IF (CACHED > 0) {
+        append = cat<AXIS=2>(a=ple_conv_cache, b=channels.y, y=full);
+    }
+    else {
+        IF (Q < (KERNEL - 1) * 3) {
+            initial = pad<AXIS=2, LEFT=(KERNEL - 1) * 3 - Q, RIGHT=0>(
+                x=channels.y, value=zero, y=full);
+        }
+        else {
+            full = channels.y;
+        }
+    }
+    save = slice<
+        AXIS=2,
+        START=(CACHED > 0 ? Q : (Q +(KERNEL - 1) * 3 - minimum(Q,
+            (KERNEL - 1) * 3)) -(KERNEL - 1) * 3),
+        STOP=(CACHED > 0 ? (KERNEL - 1) * 3 + Q : (Q +(KERNEL - 1) * 3 - minimum(Q,
+            (KERNEL - 1) * 3))),
+        STEP=1>(
+        x=full, y=next(ple_conv_cache));
+    padded = pad<AXIS=2, LEFT=(KERNEL - 1) * 3, RIGHT=0>(x=full, value=zero);
+    window = slice<
+        AXIS=2,
+        START=(CACHED > 0 ? (KERNEL - 1) * 3 : (Q +(KERNEL - 1) * 3 - minimum(Q,
+            (KERNEL - 1) * 3)) - Q),
+        STOP=(CACHED > 0 ? 2 *(KERNEL - 1) * 3 + Q : (Q +(KERNEL - 1) * 3 - minimum(Q,
+            (KERNEL - 1) * 3)) +(KERNEL - 1) * 3),
+        STEP=1>(
+        x=padded.y);
+    filter = conv1d<STRIDE=1, PADDING=0, DILATION=3, GROUPS=C>(x=window.y, weight=weight);
+    activated = silu(x=filter.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y, y=y);
+}
+
+module ple<B, Q, D, HC, PLE_DIM, NGRAM_HEADS, TABLE_ROWS, KERNEL, CACHED>(
+    in x[B, Q, HC * D], in token_ids[B, Q], out y[B, Q, HC * D]) {
+    const scale[];
+    const minimum[];
+    embedded = ngram_embedding<
+        PLE_DIM=PLE_DIM, NGRAM_HEADS=NGRAM_HEADS, TABLE_ROWS=TABLE_ROWS, CACHED=CACHED>(
+        token_ids=token_ids);
+    key = fc<OUTPUT_DIM=HC * D>(x=embedded.y);
+    key_norm = group_norm<D=D, HC=HC>(x=key.y);
+    keys = unflatten<AXIS=2, FACTOR=HC>(x=key_norm.y);
+    value = fc<OUTPUT_DIM=D>(x=embedded.y);
+    query_norm = group_norm<D=D, HC=HC>(x=x);
+    queries = unflatten<AXIS=2, FACTOR=HC>(x=query_norm.y);
+    products = mul(a=keys.y, b=queries.y);
+    scores = sum<AXIS=3, KEEPDIM=1>(x=products.y);
+    scaled = div(a=scores.y, b=scale);
+    magnitude = abs(x=scaled.y);
+    clamped = clamp_min(x=magnitude.y, minimum=minimum);
+    root = sqrt(x=clamped.y);
+    direction = sign(x=scaled.y);
+    signed = mul(a=root.y, b=direction.y);
+    gate = sigmoid(x=signed.y);
+    value_row = unsqueeze<AXIS=2>(x=value.y);
+    weighted = mul(a=gate.y, b=value_row.y);
+    merged = flatten<AXIS=2>(x=weighted.y);
+    conv_norm = group_norm<D=D, HC=HC>(x=merged.y);
+    convolution = ple_convolution<KERNEL=KERNEL, CACHED=CACHED>(x=conv_norm.y);
+    result = add(a=merged.y, b=convolution.y, y=y);
+}
+
+module hash_heads<B, HEADS, ORDER>(in extent size[], in x[B, size], out y[B, size, HEADS]) {
+    FOR heads[h in 0:HEADS] {
+        constants = hash_prime<INDEX=(((ORDER - 2) * HEADS) + h)>();
+        modulus = unsqueeze<AXIS=0>(x=constants.modulus);
+        offset = unsqueeze<AXIS=0>(x=constants.offset);
+        IF ((h == 0)) {
+            moduli = modulus.y;
+            offsets = offset.y;
+        }
+        else {
+            modulus_join = cat(a=heads[(h - 1)].moduli, b=modulus.y, y=moduli);
+            offset_join = cat(a=heads[(h - 1)].offsets, b=offset.y, y=offsets);
+        }
+    }
+    modulus_row = unsqueeze<AXIS=0>(x=heads[(HEADS - 1)].moduli);
+    modulus_column = unsqueeze<AXIS=0>(x=modulus_row.y);
+    offset_row = unsqueeze<AXIS=0>(x=heads[(HEADS - 1)].offsets);
+    offset_column = unsqueeze<AXIS=0>(x=offset_row.y);
+    column = unsqueeze<AXIS=2>(x=x);
+    reduced = remainder(a=column.y, b=modulus_column.y);
+    shifted = add(a=reduced.y, b=offset_column.y, y=y);
+}
+
+module shift_tokens<B, SHIFT>(in extent size[], in x[B, size], out y[B, size]) {
+    const eos[];
+    const negative_one[];
+    const one[];
+    const shift[];
+    const zero[];
+    positions = arange<N=size>();
+    ends = eq(a=x, b=eos);
+    eos_positions = where(condition=ends.y, a=positions.y, b=negative_one);
+    inclusive = cummax<AXIS=1>(x=eos_positions.y);
+    previous = slice<AXIS=1, START=0, STOP=(size - 1), STEP=1>(x=inclusive.values);
+    prototype = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=x);
+    prefix = full_like(x=prototype.y, value=negative_one);
+    previous_eos = cat<AXIS=1>(a=prefix.y, b=previous.y);
+    segment_start = add(a=previous_eos.y, b=one);
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    within_segment = sub(a=row.y, b=segment_start.y);
+    sources = sub(a=positions.y, b=shift);
+    safe = clamp_min(x=sources.y, minimum=zero);
+    source_row = unsqueeze<AXIS=0>(x=safe.y);
+    indices = expand<AXIS=0, SIZE=B>(x=source_row.y);
+    selected = gather<AXIS=1>(x=x, indices=indices.y);
+    segment_valid = ge(a=within_segment.y, b=shift);
+    source_column = unsqueeze<AXIS=0>(x=sources.y);
+    in_range = ge(a=source_column.y, b=zero);
+    valid = bitwise_and(a=segment_valid.y, b=in_range.y);
+    result = where(condition=valid.y, a=selected.y, b=eos, y=y);
+}
+
+module ngram_embedding<B, PLE_DIM, NGRAM_HEADS, TABLE_ROWS>(in extent size[], in extent size1[],
+    in token_ids[B, size], out y[B, size, PLE_DIM]) {
+    const multiplier_0[];
+    const multiplier_1[];
+    const multiplier_2[];
+    state token_cache[B, 2];
+    if ((size1 > 0)) {
+        prefix = token_cache;
+    }
+    else {
+        const eos[];
+        initial = full_like(x=token_cache, value=eos, y=prefix);
+    }
+    history = cat<AXIS=1>(a=prefix, b=token_ids);
+    if ((size1 > 0)) {
+        save_branch_1 = slice<AXIS=1, START=size, STOP=(size + 2), STEP=1>(
+            x=history.y, y=next(token_cache));
+    }
+    else {
+        if ((size < 2)) {
+            cache_input = pad<AXIS=1, LEFT=(2 - size), RIGHT=0>(
+                x=token_ids, value=eos, y=next(token_cache));
+        }
+        else {
+            save_branch_2 = slice<AXIS=1, START=(size - 2), STOP=size, STEP=1>(
+                x=token_ids, y=next(token_cache));
+        }
+    }
+    extent extent_value_0 = extent_add(a=2, b=size);
+    shifted_1 = shift_tokens<SHIFT=1>(size=extent_value_0.y, x=history.y);
+    extent extent_value_1 = extent_add(a=2, b=size);
+    shifted_2 = shift_tokens<SHIFT=2>(size=extent_value_1.y, x=history.y);
+    unigram = mul(a=history.y, b=multiplier_0);
+    first = mul(a=shifted_1.y, b=multiplier_1);
+    second = mul(a=shifted_2.y, b=multiplier_2);
+    bigram = bitwise_xor(a=unigram.y, b=first.y);
+    trigram = bitwise_xor(a=bigram.y, b=second.y);
+    extent extent_value_2 = extent_add(a=2, b=size);
+    bigram_heads = hash_heads<HEADS=exact_div(NGRAM_HEADS, 2), ORDER=2>(
+        size=extent_value_2.y, x=bigram.y);
+    extent extent_value_3 = extent_add(a=2, b=size);
+    trigram_heads = hash_heads<HEADS=exact_div(NGRAM_HEADS, 2), ORDER=3>(
+        size=extent_value_3.y, x=trigram.y);
+    all_ids = cat<AXIS=2>(a=bigram_heads.y, b=trigram_heads.y);
+    current = slice<AXIS=1, START=2, STOP=(size + 2), STEP=1>(x=all_ids.y);
+    rows = flatten<AXIS=0>(x=current.y);
+    ids = flatten<AXIS=0>(x=rows.y);
+    extent extent_value_4 = extent_mul(a=(B * NGRAM_HEADS), b=size);
+    lookup = embedding<ROWS=TABLE_ROWS, D=exact_div(PLE_DIM, NGRAM_HEADS)>(
+        size=extent_value_4.y, indices=ids.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=lookup.y);
+    tokens = unflatten<AXIS=1, FACTOR=size>(x=batches.y);
+    joined = flatten<AXIS=2>(x=tokens.y, y=y);
+}
+
+module ple_convolution<B, C, KERNEL>(in extent size[], in extent size1[], in x[B, size, C],
+    out y[B, size, C]) {
+    const weight[C, 1, KERNEL];
+    const zero[];
+    state ple_conv_cache[B, C, ((KERNEL - 1) * 3)];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    if ((size1 > 0)) {
+        append = cat<AXIS=2>(a=ple_conv_cache, b=channels.y, y=full);
+    }
+    else {
+        if ((size < ((KERNEL - 1) * 3))) {
+            initial = pad<AXIS=2, LEFT=(((KERNEL - 1) * 3) - size), RIGHT=0>(
+                x=channels.y, value=zero, y=full);
+        }
+        else {
+            full = channels.y;
+        }
+    }
+    save = slice<
+        AXIS=2,
+        START=((size1 > 0) ?? size : (((size +((KERNEL - 1) * 3)) - minimum(size,
+            ((KERNEL - 1) * 3))) -((KERNEL - 1) * 3))),
+        STOP=
+            ((size1 > 0) ?? (((KERNEL - 1) * 3) + size) : ((size +((KERNEL - 1) * 3)) - minimum(size
+            ,((KERNEL - 1) * 3)))),
+        STEP=1>(
+        x=full, y=next(ple_conv_cache));
+    padded = pad<AXIS=2, LEFT=((KERNEL - 1) * 3), RIGHT=0>(x=full, value=zero);
+    window = slice<
+        AXIS=2,
+        START=((size1 > 0) ?? ((KERNEL - 1) * 3) : (((size +((KERNEL - 1) * 3)) - minimum(size,
+            ((KERNEL - 1) * 3))) - size)),
+        STOP=
+            ((size1 > 0) ?? (((2 *(KERNEL - 1)) * 3) + size) : (((size +((KERNEL - 1) * 3)) -
+            minimum(size,((KERNEL - 1) * 3))) +((KERNEL - 1) * 3))),
+        STEP=1>(
+        x=padded.y);
+    filter = conv1d<STRIDE=1, PADDING=0, DILATION=3, GROUPS=C>(x=window.y, weight=weight);
+    activated = silu(x=filter.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y, y=y);
+}
+
+module ple<B, D, HC, PLE_DIM, NGRAM_HEADS, TABLE_ROWS, KERNEL>(in extent size[], in extent size1[],
+    in x[B, size, (HC * D)], in token_ids[B, size], out y[B, size, (HC * D)]) {
+    const scale[];
+    const minimum[];
+    embedded = ngram_embedding<PLE_DIM=PLE_DIM, NGRAM_HEADS=NGRAM_HEADS, TABLE_ROWS=TABLE_ROWS>(
+        size=size, size1=size1, token_ids=token_ids);
+    key = fc<OUTPUT_DIM=(HC * D)>(size=size, x=embedded.y);
+    key_norm = group_norm<D=D, HC=HC>(size=size, x=key.y);
+    keys = unflatten<AXIS=2, FACTOR=HC>(x=key_norm.y);
+    value = fc<OUTPUT_DIM=D>(size=size, x=embedded.y);
+    query_norm = group_norm<D=D, HC=HC>(size=size, x=x);
+    queries = unflatten<AXIS=2, FACTOR=HC>(x=query_norm.y);
+    products = mul(a=keys.y, b=queries.y);
+    scores = sum<AXIS=3, KEEPDIM=1>(x=products.y);
+    scaled = div(a=scores.y, b=scale);
+    magnitude = abs(x=scaled.y);
+    clamped = clamp_min(x=magnitude.y, minimum=minimum);
+    root = sqrt(x=clamped.y);
+    direction = sign(x=scaled.y);
+    signed = mul(a=root.y, b=direction.y);
+    gate = sigmoid(x=signed.y);
+    value_row = unsqueeze<AXIS=2>(x=value.y);
+    weighted = mul(a=gate.y, b=value_row.y);
+    merged = flatten<AXIS=2>(x=weighted.y);
+    conv_norm = group_norm<D=D, HC=HC>(size=size, x=merged.y);
+    convolution = ple_convolution<KERNEL=KERNEL>(size=size, size1=size1, x=conv_norm.y);
+    result = add(a=merged.y, b=convolution.y, y=y);
+}

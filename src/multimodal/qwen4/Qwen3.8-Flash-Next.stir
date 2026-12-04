@@ -1,0 +1,117 @@
+from multimodal.qwen4.qwen4_media_entries import image_prefill, video_prefill, mixed_prefill, continue_media;
+
+
+
+static TEXT = {
+    D: 2560, VOCAB: 248320, H: 24, KV: 2, HD: 256,
+    RD: 64, KH: 16, VH: 48, KD: 128, VD: 128,
+    KERNEL: 4, CHUNK: 64, MAX_T: 262144, MOE_DIM: 640, SHARED_DIM: 640,
+    EXPERTS: 512, TOP_K: 10, HC: 4, RANK: 320, PLE_DIM: 2560,
+    NGRAM_HEADS: 16, TABLE_ROWS: 320001536, PLE_KERNEL: 4, IH: 4, ID: 128,
+    BUDGET: 2048, POOL: 4, H_SECTION: 11, W_SECTION: 10
+};
+static VISION = {
+    C: 3, TP: 2, PATCH: 16, D: 1152, FFN: 4304,
+    HEADS: 16, LAYERS: 27, TABLE: 2304, MERGE: 2
+};
+static PLAN = [
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 1},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0}
+];
+
+module qwen38_flash_next_image_prefill<B, Q, NIMAGE>(
+    in extent queries[], in extent past[], in ids[B, Q], in prompt_positions[3, B, Q],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NIMAGE, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in image_positions[NIMAGE, 2], in image_indices[NIMAGE, 4], in image_weights[NIMAGE, 4],
+    out logits[B, Q, TEXT.VOCAB]) {
+    model = image_prefill<B=B, Q=Q, NIMAGE=NIMAGE, TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        queries=queries, past=past, ids=ids,
+        prompt_positions=prompt_positions, image_segments=image_segments, image_boundaries=image_boundaries,
+        image_pixels=image_pixels, image_positions=image_positions, image_indices=image_indices,
+        image_weights=image_weights, logits=logits);
+}
+
+module qwen38_flash_next_video_prefill<B, Q, NVIDEO>(
+    in extent queries[], in extent past[], in ids[B, Q], in prompt_positions[3, B, Q],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NVIDEO, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in video_positions[NVIDEO, 2], in video_indices[NVIDEO, 4], in video_weights[NVIDEO, 4],
+    out logits[B, Q, TEXT.VOCAB]) {
+    model = video_prefill<B=B, Q=Q, NVIDEO=NVIDEO, TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        queries=queries, past=past, ids=ids,
+        prompt_positions=prompt_positions, video_segments=video_segments, video_boundaries=video_boundaries,
+        video_pixels=video_pixels, video_positions=video_positions, video_indices=video_indices,
+        video_weights=video_weights, logits=logits);
+}
+
+module qwen38_flash_next_mixed_prefill<B, Q, NIMAGE, NVIDEO>(
+    in extent queries[], in extent past[], in ids[B, Q], in prompt_positions[3, B, Q],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NIMAGE, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in image_positions[NIMAGE, 2], in image_indices[NIMAGE, 4], in image_weights[NIMAGE, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NVIDEO, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in video_positions[NVIDEO, 2], in video_indices[NVIDEO, 4], in video_weights[NVIDEO, 4],
+    out logits[B, Q, TEXT.VOCAB]) {
+    model = mixed_prefill<B=B, Q=Q, NIMAGE=NIMAGE, NVIDEO=NVIDEO, TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        queries=queries, past=past, ids=ids,
+        prompt_positions=prompt_positions, image_segments=image_segments, image_boundaries=image_boundaries,
+        image_pixels=image_pixels, image_positions=image_positions, image_indices=image_indices,
+        image_weights=image_weights, video_segments=video_segments, video_boundaries=video_boundaries,
+        video_pixels=video_pixels, video_positions=video_positions, video_indices=video_indices,
+        video_weights=video_weights, logits=logits);
+}
+
+module qwen38_flash_next_continue<B, Q, P>(
+    in extent queries[], in extent past[], in ids[B, Q], out logits[B, Q, TEXT.VOCAB]) {
+    model = continue_media<B=B, Q=Q, P=P, TEXT=TEXT, PLAN=PLAN>(
+        queries=queries, past=past, ids=ids,
+        logits=logits);
+}

@@ -1,0 +1,82 @@
+from multimodal.qwen3_5.qwen35_multimodal import qwen35_embeddings;
+from multimodal.qwen3_5.qwen35_media import qwen35_insert_media;
+from multimodal.qwen4.qwen4_media_decoder import qwen4_prefill_positions,
+    qwen4_continue_positions, qwen4_decode_media;
+
+module image_prefill<B, Q, NIMAGE, static TEXT, static VISION, static PLAN>(
+    in extent queries[], in extent past[], in ids[B, Q], in prompt_positions[3, B, Q],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NIMAGE, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in image_positions[NIMAGE, 2], in image_indices[NIMAGE, 4], in image_weights[NIMAGE, 4],
+    out logits[B, Q, TEXT.VOCAB]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    image = qwen35_insert_media<
+        VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D, VFFN=VISION.FFN,
+        VHEADS=VISION.HEADS, VLAYERS=VISION.LAYERS, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=image_segments, boundaries=image_boundaries, pixels=image_pixels,
+        vision_positions=image_positions, interp_indices=image_indices,
+        interp_weights=image_weights, ids=ids, x=embedded.y);
+    position_memory = qwen4_prefill_positions<MAX_T=TEXT.MAX_T>(
+        past=past, prompt_positions=prompt_positions);
+    decoder = qwen4_decode_media<P=0, TEXT=TEXT, PLAN=PLAN>(
+        queries=queries, past=past, ids=ids, x=image.y,
+        positions=position_memory.positions, logits=logits);
+}
+
+module video_prefill<B, Q, NVIDEO, static TEXT, static VISION, static PLAN>(
+    in extent queries[], in extent past[], in ids[B, Q], in prompt_positions[3, B, Q],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NVIDEO, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in video_positions[NVIDEO, 2], in video_indices[NVIDEO, 4], in video_weights[NVIDEO, 4],
+    out logits[B, Q, TEXT.VOCAB]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    video = qwen35_insert_media<
+        VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D, VFFN=VISION.FFN,
+        VHEADS=VISION.HEADS, VLAYERS=VISION.LAYERS, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=video_segments, boundaries=video_boundaries, pixels=video_pixels,
+        vision_positions=video_positions, interp_indices=video_indices,
+        interp_weights=video_weights, ids=ids, x=embedded.y);
+    position_memory = qwen4_prefill_positions<MAX_T=TEXT.MAX_T>(
+        past=past, prompt_positions=prompt_positions);
+    decoder = qwen4_decode_media<P=0, TEXT=TEXT, PLAN=PLAN>(
+        queries=queries, past=past, ids=ids, x=video.y,
+        positions=position_memory.positions, logits=logits);
+}
+
+module mixed_prefill<B, Q, NIMAGE, NVIDEO, static TEXT, static VISION, static PLAN>(
+    in extent queries[], in extent past[], in ids[B, Q], in prompt_positions[3, B, Q],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NIMAGE, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in image_positions[NIMAGE, 2], in image_indices[NIMAGE, 4], in image_weights[NIMAGE, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NVIDEO, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in video_positions[NVIDEO, 2], in video_indices[NVIDEO, 4], in video_weights[NVIDEO, 4],
+    out logits[B, Q, TEXT.VOCAB]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    image = qwen35_insert_media<
+        VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D, VFFN=VISION.FFN,
+        VHEADS=VISION.HEADS, VLAYERS=VISION.LAYERS, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=image_segments, boundaries=image_boundaries, pixels=image_pixels,
+        vision_positions=image_positions, interp_indices=image_indices,
+        interp_weights=image_weights, ids=ids, x=embedded.y);
+    video = qwen35_insert_media<
+        VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D, VFFN=VISION.FFN,
+        VHEADS=VISION.HEADS, VLAYERS=VISION.LAYERS, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=video_segments, boundaries=video_boundaries, pixels=video_pixels,
+        vision_positions=video_positions, interp_indices=video_indices,
+        interp_weights=video_weights, ids=ids, x=image.y);
+    position_memory = qwen4_prefill_positions<MAX_T=TEXT.MAX_T>(
+        past=past, prompt_positions=prompt_positions);
+    decoder = qwen4_decode_media<P=0, TEXT=TEXT, PLAN=PLAN>(
+        queries=queries, past=past, ids=ids, x=video.y,
+        positions=position_memory.positions, logits=logits);
+}
+
+module continue_media<B, Q, P, static TEXT, static PLAN>(
+    in extent queries[], in extent past[], in ids[B, Q], out logits[B, Q, TEXT.VOCAB]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    position_memory = qwen4_continue_positions<B=B, Q=Q, P=P, MAX_T=TEXT.MAX_T>(past=past);
+    decoder = qwen4_decode_media<P=P, TEXT=TEXT, PLAN=PLAN>(
+        queries=queries, past=past, ids=ids, x=embedded.y,
+        positions=position_memory.positions, logits=logits);
+}

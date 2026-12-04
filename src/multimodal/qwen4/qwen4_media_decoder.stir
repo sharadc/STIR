@@ -1,0 +1,63 @@
+from llm.qwen4.qwen4_decoder import qwen4_block;
+from multimodal.qwen4.qsa import qsa_indexer, masked_scores;
+from llm.qwen4.ops import final_mixer;
+from llm.qwen3_5.ops import fc;
+from multimodal.qwen3_5.qwen35_multimodal import multimodal_rope;
+from multimodal.qwen3_5.qwen35_media import qwen35_prefill_delta;
+from torch.binary_ops import add;
+from torch.creation_ops import arange;
+from torch.shape_ops import cat, expand, repeat, unsqueeze;
+
+module qwen4_prefill_positions<B, Q, MAX_T>(
+    in extent past[], in prompt_positions[3, B, Q], out positions[3, B, Q]) {
+    state indexer_positions[3, B, (past:MAX_T)];
+    state rope_delta[B, 1];
+    offset = qwen35_prefill_delta<B=B, Q=Q>(positions=prompt_positions, y=next(rope_delta));
+    next(indexer_positions) = prompt_positions;
+    positions = prompt_positions;
+}
+
+module qwen4_continue_positions<B, Q, P, MAX_T>(
+    in extent past[], out positions[3, B, P + Q]) {
+    state indexer_positions[3, B, (past:MAX_T)];
+    state rope_delta[B, 1];
+    offsets = arange<N=Q>();
+    absolute = add(a=offsets.y, b=past);
+    row = unsqueeze<AXIS=0>(x=absolute.y);
+    plane = unsqueeze<AXIS=0>(x=row.y);
+    batches = expand<AXIS=1, SIZE=B>(x=plane.y);
+    axes = expand<AXIS=0, SIZE=3>(x=batches.y);
+    current = add(a=axes.y, b=rope_delta);
+    history = cat<AXIS=2>(a=indexer_positions, b=current.y, y=next(indexer_positions));
+    positions = next(indexer_positions);
+    next(rope_delta) = rope_delta;
+}
+
+module qwen4_decode_media<B, Q, P, static TEXT, static PLAN>(
+    in extent queries[], in extent past[], in ids[B, Q], in x[B, Q, TEXT.D], in positions[3, B, P + Q],
+    out logits[B, Q, TEXT.VOCAB]) {
+    streams = repeat<REPEATS=(1, 1, TEXT.HC)>(x=x);
+    tables = multimodal_rope<B=B, Q=P + Q, ROPE_DIM=TEXT.RD, MROPE_H=TEXT.H_SECTION, MROPE_W=TEXT.W_SECTION>(
+        positions=positions);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = qwen4_block<
+            B=B, D=TEXT.D, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD, RD=TEXT.RD,
+            KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL,
+            CHUNK=TEXT.CHUNK, MAX_T=TEXT.MAX_T, MOE_DIM=TEXT.MOE_DIM, SHARED_DIM=TEXT.SHARED_DIM,
+            EXPERTS=TEXT.EXPERTS, TOP_K=TEXT.TOP_K, HC=TEXT.HC, RANK=TEXT.RANK, PLE_DIM=TEXT.PLE_DIM,
+            NGRAM_HEADS=TEXT.NGRAM_HEADS, TABLE_ROWS=TEXT.TABLE_ROWS, PLE_KERNEL=TEXT.PLE_KERNEL,
+            IH=TEXT.IH, ID=TEXT.ID, BUDGET=TEXT.BUDGET, POOL=TEXT.POOL, INDEXED=CFG.indexed, PLE=CFG.ple>(
+            size=queries, size1=past, size2=past, past=past, token_ids=ids, rope=tables.rope,
+            x=i == 0 ? streams.y : layers[i - 1].block.y);
+        IF (CFG.indexed > 0) {
+            replace block.attention.indexer with qsa_indexer<
+                IH=TEXT.IH, ID=TEXT.ID, RD=TEXT.RD, BUDGET=TEXT.BUDGET, POOL=TEXT.POOL, MAX_T=TEXT.MAX_T>;
+            replace block.attention.masked with masked_scores;
+        }
+    }
+    final_mixer = final_mixer<B=B, D=TEXT.D, HC=TEXT.HC, RANK=TEXT.RANK>(
+        size=queries, x=layers[len(PLAN) - 1].block.y);
+    output_projection = fc<B=B, INPUT_DIM=TEXT.D, OUTPUT_DIM=TEXT.VOCAB>(
+        size=queries, x=final_mixer.y, y=logits);
+}

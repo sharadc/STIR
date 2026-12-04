@@ -1,0 +1,128 @@
+from llm.qwen3_5.ops import fc;
+from torch.nn_ops import rms_norm;
+from torch.binary_ops import add, mul, div;
+from torch.unary_ops import silu, sigmoid;
+from torch.reduction_ops import mean;
+from torch.shape_ops import unflatten, flatten, unsqueeze;
+
+module group_norm<B, Q, D, HC>(in x[B, Q, HC * D], out y[B, Q, HC * D]) {
+    const weight[HC * D];
+    const epsilon[];
+    const one[];
+    streams = unflatten<AXIS=2, FACTOR=HC>(x=x);
+    normalized = rms_norm(x=streams.y, epsilon=epsilon);
+    merged = flatten<AXIS=2>(x=normalized.y);
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=merged.y, b=offset_weight.y, y=y);
+}
+
+module gated_residual<B, Q, D, HC, RANK>(in x[B, Q, HC * D],
+    out y[B, Q, D], out residual[B, Q, HC * D], out injection[B, Q, HC]) {
+    const two[];
+    residual = x;
+    norm = group_norm<D=D, HC=HC>(x=x);
+    down = fc<OUTPUT_DIM=RANK>(x=norm.y);
+    divided = div(a=down.y, b=HC);
+    activated = silu(x=divided.y);
+    up = fc<OUTPUT_DIM=HC * D>(x=activated.y);
+    weights = sigmoid(x=up.y);
+    weight_streams = unflatten<AXIS=2, FACTOR=HC>(x=weights.y);
+    streams = unflatten<AXIS=2, FACTOR=HC>(x=norm.y);
+    weighted = mul(a=weight_streams.y, b=streams.y);
+    mixed = mean<AXIS=2, KEEPDIM=0>(x=weighted.y, y=y);
+    projection = fc<OUTPUT_DIM=HC>(x=norm.y);
+    inject_divided = div(a=projection.y, b=HC);
+    beta = sigmoid(x=inject_divided.y);
+    doubled = mul(a=beta.y, b=two, y=injection);
+}
+
+module final_mixer<B, Q, D, HC, RANK>(in x[B, Q, HC * D], out y[B, Q, D]) {
+    norm = group_norm<D=D, HC=HC>(x=x);
+    down = fc<OUTPUT_DIM=RANK>(x=norm.y);
+    divided = div(a=down.y, b=HC);
+    activated = silu(x=divided.y);
+    up = fc<OUTPUT_DIM=HC * D>(x=activated.y);
+    weights = sigmoid(x=up.y);
+    weight_streams = unflatten<AXIS=2, FACTOR=HC>(x=weights.y);
+    streams = unflatten<AXIS=2, FACTOR=HC>(x=norm.y);
+    weighted = mul(a=weight_streams.y, b=streams.y);
+    mixed = mean<AXIS=2, KEEPDIM=0>(x=weighted.y, y=y);
+}
+
+module inject<B, Q, D, HC>(in x[B, Q, D], in weights[B, Q, HC],
+    in residual[B, Q, HC * D], out y[B, Q, HC * D]) {
+    branch = unsqueeze<AXIS=2>(x=x);
+    column = unsqueeze<AXIS=3>(x=weights);
+    weighted = mul(a=branch.y, b=column.y);
+    merged = flatten<AXIS=2>(x=weighted.y);
+    added = add(a=residual, b=merged.y, y=y);
+}
+
+module sigmoid_norm<N, D>(in x[N, D], in gate[N, D], out y[N, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon);
+    activated = sigmoid(x=gate);
+    gated = mul(a=normalized.y, b=activated.y, y=y);
+}
+
+module group_norm<B, D, HC>(in extent size[], in x[B, size, (HC * D)], out y[B, size, (HC * D)]) {
+    const weight[(HC * D)];
+    const epsilon[];
+    const one[];
+    streams = unflatten<AXIS=2, FACTOR=HC>(x=x);
+    normalized = rms_norm(x=streams.y, epsilon=epsilon);
+    merged = flatten<AXIS=2>(x=normalized.y);
+    offset_weight = add(a=weight, b=one);
+    scaled = mul(a=merged.y, b=offset_weight.y, y=y);
+}
+
+module gated_residual<B, D, HC, RANK>(in extent size[], in x[B, size, (HC * D)], out y[B, size, D],
+    out residual[B, size, (HC * D)], out injection[B, size, HC]) {
+    const two[];
+    residual = x;
+    norm = group_norm<D=D, HC=HC>(size=size, x=x);
+    down = fc<OUTPUT_DIM=RANK>(size=size, x=norm.y);
+    divided = div(a=down.y, b=HC);
+    activated = silu(x=divided.y);
+    up = fc<OUTPUT_DIM=(HC * D)>(size=size, x=activated.y);
+    weights = sigmoid(x=up.y);
+    weight_streams = unflatten<AXIS=2, FACTOR=HC>(x=weights.y);
+    streams = unflatten<AXIS=2, FACTOR=HC>(x=norm.y);
+    weighted = mul(a=weight_streams.y, b=streams.y);
+    mixed = mean<AXIS=2, KEEPDIM=0>(x=weighted.y, y=y);
+    projection = fc<OUTPUT_DIM=HC>(size=size, x=norm.y);
+    inject_divided = div(a=projection.y, b=HC);
+    beta = sigmoid(x=inject_divided.y);
+    doubled = mul(a=beta.y, b=two, y=injection);
+}
+
+module final_mixer<B, D, HC, RANK>(in extent size[], in x[B, size, (HC * D)], out y[B, size, D]) {
+    norm = group_norm<D=D, HC=HC>(size=size, x=x);
+    down = fc<OUTPUT_DIM=RANK>(size=size, x=norm.y);
+    divided = div(a=down.y, b=HC);
+    activated = silu(x=divided.y);
+    up = fc<OUTPUT_DIM=(HC * D)>(size=size, x=activated.y);
+    weights = sigmoid(x=up.y);
+    weight_streams = unflatten<AXIS=2, FACTOR=HC>(x=weights.y);
+    streams = unflatten<AXIS=2, FACTOR=HC>(x=norm.y);
+    weighted = mul(a=weight_streams.y, b=streams.y);
+    mixed = mean<AXIS=2, KEEPDIM=0>(x=weighted.y, y=y);
+}
+
+module inject<B, D, HC>(in extent size[], in x[B, size, D], in weights[B, size, HC], in residual[B,
+    size, (HC * D)], out y[B, size, (HC * D)]) {
+    branch = unsqueeze<AXIS=2>(x=x);
+    column = unsqueeze<AXIS=3>(x=weights);
+    weighted = mul(a=branch.y, b=column.y);
+    merged = flatten<AXIS=2>(x=weighted.y);
+    added = add(a=residual, b=merged.y, y=y);
+}
+
+module sigmoid_norm<D>(in extent size[], in x[size, D], in gate[size, D], out y[size, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon);
+    activated = sigmoid(x=gate);
+    gated = mul(a=normalized.y, b=activated.y, y=y);
+}
