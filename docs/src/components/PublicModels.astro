@@ -1,14 +1,13 @@
 ---
-import models from '../data/public-models.json';
+import { publicModelGroups } from '../data/public-model-groups';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-const groups = Object.groupBy(models, (model) => model.developer);
 ---
 
-{Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([developer, entries]) => (
+{publicModelGroups.map(({ developer, id, models }) => (
   <section>
-    <h2>{developer}</h2>
-    {Object.entries(Object.groupBy(entries ?? [], (model) => model.family))
+    <h2 id={id}>{developer}</h2>
+    {Object.entries(Object.groupBy(models, (model) => model.family))
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([family, familyModels]) => (
         <section>
