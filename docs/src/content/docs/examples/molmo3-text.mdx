@@ -1,0 +1,39 @@
+---
+title: Molmo 3 text decoder
+description: The Molmo 3 language backbone and its committed key/value state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/molmo/Molmo3-4B.stir?raw';
+
+The text entry accepts unpadded text IDs outside the media and grounding
+token ranges. It returns the last decoder block's hidden state before
+final normalization, vocabulary logits, and the updated key/value cache.
+
+## Choose a model
+
+| Model | STIR entry | Hidden width | FFN width | RoPE theta |
+| --- | --- | ---: | ---: | ---: |
+| Molmo 3 4B | `molmo3_4b_text` | 2,560 | 9,728 | 5,000,000 |
+| Molmo 3 8B | `molmo3_8b_text` | 4,096 | 12,288 | 1,000,000 |
+
+Both models use 36 decoder blocks with 32 query heads, eight key/value
+heads, and 128 channels per head. The input embedding combines 151,936
+base rows and 128 additional rows. The separate output projection produces
+152,064 logits per token. Ai2 publishes FP32 checkpoint storage and
+documents BF16 inference. [Molmo 3 release](https://allenai.org/blog/molmo3)
+
+## Continue from the cache
+
+Pass one prefix length in `past[B]` for each request. Positions start at
+that length and advance by one for each new token. Start with empty
+cache states. Pass the returned 72 BF16 key and value tensors to the
+next call.
+
+| Call | `past` | `Q` |
+| --- | --- | ---: |
+| Prefill a five-token prompt | `[0]` | 5 |
+| Continue by one token | `[5]` | 1 |
+| Continue with three tokens | `[6]` | 3 |
+
+<Code code={model} lang="stir" title="Molmo3-4B.stir" />

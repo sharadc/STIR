@@ -1,0 +1,9 @@
+from molmo3_text import molmo3_text;
+
+// Unpadded text IDs with default positions. Media and grounding control IDs are outside this entry.
+module molmo3_4b_text<B, Q>(in extent past[B], in token_ids[B, Q],
+    out hidden[B, Q, 2560], out logits[B, Q, 152064]) {
+    decoder = molmo3_text<D=2560, FFN=9728, H=32, KV=8, HD=128, LAYERS=36,
+        BASE_VOCAB=151936, SPECIAL_VOCAB=128, MAX_T=16384>(
+        past=past, token_ids=token_ids, hidden=hidden, logits=logits);
+}

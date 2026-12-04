@@ -1,0 +1,103 @@
+from llm.cohere_dense.ops import fc;
+from llm.llama.ops import apply_rope, causal_mask, default_rope_frequencies, qk_scores, rope_tensors;
+from llm.qwen3.ops import head_rms_norm;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, rms_norm, softmax;
+from torch.shape_ops import cat, chunk, flatten, repeat_interleave, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, silu, sin;
+
+bundle molmo3_text_cache<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module molmo3_text_embeddings<B, Q, D, BASE_VOCAB, SPECIAL_VOCAB>(
+    in token_ids[B, Q], out y[B, Q, D]) {
+    const base[BASE_VOCAB, D];
+    const special[SPECIAL_VOCAB, D];
+    weight = cat<AXIS=0>(a=base, b=special);
+    lookup = embedding(indices=token_ids, weight=weight.y, y=y);
+}
+
+module molmo3_text_rotary<B, Q, HD>(in extent past[B], out rope: rope_tensors<B, Q, HD>) {
+    frequencies = default_rope_frequencies<D=HD>();
+    offsets = arange<N=Q>();
+    origin = unsqueeze<AXIS=1>(x=past);
+    row = unsqueeze<AXIS=0>(x=offsets.y);
+    positions = add(a=origin.y, b=row.y);
+    column = unsqueeze<AXIS=2>(x=positions.y);
+    phases = mul(a=column.y, b=frequencies.inv_freq);
+    duplicated = cat<AXIS=2>(a=phases.y, b=phases.y);
+    sine = sin(x=duplicated.y, y=rope.sine);
+    cosine = cos(x=duplicated.y, y=rope.cosine);
+}
+
+module molmo3_text_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module molmo3_text_attention<B, Q, D, H, KV, HD, MAX_T>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: molmo3_text_cache<B, KV, jagged(past), MAX_T, HD>;
+
+    projection = fc<OUTPUT_DIM=(H + 2 * KV) * HD>(x=x);
+    query_kv = split<AXIS=2, FIRST=H * HD>(x=projection.y);
+    kv = chunk<AXIS=2>(x=query_kv.second);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=query_kv.first);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=kv.left);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=kv.right);
+    q_norm = head_rms_norm(x=q_heads.y);
+    k_norm = head_rms_norm(x=k_heads.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = apply_rope(x=query.y, rope=rope);
+    k_rotary = apply_rope(x=key.y, rope=rope);
+    all_keys = cat<AXIS=2>(a=cache.keys, b=k_rotary.y, y=next(cache.keys));
+    all_values = cat<AXIS=2>(a=cache.values, b=value.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=all_keys.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=all_values.y);
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=token_context.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module molmo3_text_block<B, Q, D, FFN, H, KV, HD, MAX_T>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    attention_norm = molmo3_text_norm(x=x);
+    attention = molmo3_text_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+        past=past, rope=rope, x=attention_norm.y);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = molmo3_text_norm(x=residual.y);
+    input_projection = fc<OUTPUT_DIM=2 * FFN>(x=ffn_norm.y);
+    parts = chunk<AXIS=2>(x=input_projection.y);
+    // The fused checkpoint matrix places the linear branch before the gate.
+    gate = silu(x=parts.right);
+    features = mul(a=gate.y, b=parts.left);
+    output_projection = fc<OUTPUT_DIM=D>(x=features.y);
+    result = add(a=residual.y, b=output_projection.y, y=y);
+}
+
+module molmo3_text<B, Q, D, FFN, H, KV, HD, LAYERS, BASE_VOCAB, SPECIAL_VOCAB, MAX_T>(
+    in extent past[B], in token_ids[B, Q], out hidden[B, Q, D],
+    out logits[B, Q, BASE_VOCAB + SPECIAL_VOCAB]) {
+    embeddings = molmo3_text_embeddings<D=D, BASE_VOCAB=BASE_VOCAB, SPECIAL_VOCAB=SPECIAL_VOCAB>(
+        token_ids=token_ids);
+    tables = molmo3_text_rotary<Q=Q, HD=HD>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = molmo3_text_block<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+            past=past, rope=tables.rope, x=(i == 0 ? embeddings.y : layers[i - 1].block.y));
+    }
+    hidden = layers[LAYERS - 1].block.y;
+    final_norm = molmo3_text_norm(x=hidden);
+    lm_head = fc<OUTPUT_DIM=BASE_VOCAB + SPECIAL_VOCAB>(x=final_norm.y, y=logits);
+}
