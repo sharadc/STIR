@@ -12,7 +12,7 @@ new token and the state snapshots for the next call.
 | GLM-5 | `glm_5` | 202,752 | 78 full indexers |
 | GLM-5.1 | `glm_5_1` | 202,752 | 78 full indexers |
 | GLM-5.2 | `glm_5_2` | 1,048,576 | 21 full indexers and 57 sharing layers |
-| GLM-5.3-BF16 | `glm_5_3` | 1,048,576 | 21 full indexers and 57 sharing layers |
+| GLM-5.3 and GLM-5.3-BF16 | `glm_5_3` | 1,048,576 | 21 full indexers and 57 sharing layers |
 
 The first three blocks use dense feed-forward layers. The remaining 75
 blocks select eight of 256 routed experts and run one shared expert.
@@ -31,3 +31,10 @@ BF16 review uses a top-two limit so short prompts exercise sparse
 attention and the first-token clamp. It checks the native causal
 language model's logits and all cached latent, rotary-key, and index-key
 snapshots.
+
+## GLM-5.3 checkpoint formats
+
+GLM-5.3 stores selected learned weights in block FP8. STIR uses the same
+text decoder entry for GLM-5.3 and GLM-5.3-BF16. It checks the FP8
+release’s decoder geometry with seeded synthetic BF16 resources, under
+a separate model ID and verification profile. [GLM-5.3 model card](https://huggingface.co/zai-org/GLM-5.3)
