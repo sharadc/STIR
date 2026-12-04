@@ -36,3 +36,9 @@ generic primitive module slice_scatter<static AXIS, START, STOP, static STEP>(
     in x&, in src&, out y&slice_scatter_dim(x.dim, src.dim, AXIS, START, STOP, STEP));
 generic primitive module select_scatter<static AXIS, INDEX>(
     in x&, in src&, out y&select_scatter_dim(x.dim, src.dim, AXIS, INDEX));
+
+// Append a window axis after stepping along the selected input axis.
+primitive module unfold<static AXIS, SIZE, STEP, A0, A1, A2>(in x[A0, A1, A2],
+    out y[AXIS == 0 ? floor_div(A0 - SIZE, STEP) + 1 : A0,
+        AXIS == 1 ? floor_div(A1 - SIZE, STEP) + 1 : A1,
+        AXIS == 2 ? floor_div(A2 - SIZE, STEP) + 1 : A2, SIZE]);
