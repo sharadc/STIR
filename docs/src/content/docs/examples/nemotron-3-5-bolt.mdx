@@ -1,0 +1,42 @@
+---
+title: Nemotron 3.5 Bolt text decoder
+description: Prefill and continue text with Bolt's Mamba, attention, and expert blocks.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/nemotron/NVIDIA-Nemotron-3.5-Bolt.stir?raw';
+
+Bolt orders its 88 text blocks explicitly. The decoder has 40 Mamba
+blocks, eight full-attention blocks, and 40 latent MoE blocks. Each MoE
+block selects nine experts. The width and expert inventory vary by layer.
+
+| Routed experts | Expert widths |
+| ---: | --- |
+| 240 | 1,536, 2,048, 2,304 |
+| 304 | 2,048, 2,304, 2,560 |
+| 368 | 2,048, 2,304, 2,560 |
+| 432 | 2,304, 2,560 |
+| 496 | 2,560 |
+
+## Prefill and continue
+
+`nemotron3_5_bolt<B, Q, CACHED>` takes flattened `token_ids[B * Q]` and
+prefix lengths `past[B]`. It returns logits of shape `[B * Q, 131072]`
+and 96 next-state tensors.
+
+| Call | `past` | `Q` | `CACHED` |
+| --- | --- | ---: | ---: |
+| Prefill a three-token prompt | `[0]` | 3 | 0 |
+| Continue by one token | `[3]` | 1 | 1 |
+| Continue with a two-token chunk | `[4]` | 2 | 1 |
+
+Each continuation consumes the preceding call's snapshots. Mamba keeps
+BF16 convolution history and FP32 recurrent state. The attention blocks
+retain BF16 keys and values. A cached single-token call uses recurrent
+Mamba update. Longer chunks use the blocked state-space recurrence.
+
+The archived BF16 comparison used synthetic weights and covered prefill,
+single-token continuation, chunked continuation, and cache handoff
+across all 12 MoE variants. This entry covers unpadded text generation.
+
+<Code code={model} lang="stir" title="NVIDIA-Nemotron-3.5-Bolt.stir" />
