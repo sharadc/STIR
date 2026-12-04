@@ -1,10 +1,10 @@
 ---
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
 import HuggingFaceModelMap from '../../../components/HuggingFaceModelMap.astro';
-import { publicModelGroups } from '../../../data/public-model-groups';
+import { huggingFaceProviders } from '../../../data/public-model-groups';
 
 export function getStaticPaths() {
-  return publicModelGroups.map((provider) => ({
+  return huggingFaceProviders.map((provider) => ({
     params: { provider: provider.slug },
     props: { provider },
   }));
@@ -16,15 +16,15 @@ const headings = provider.families.map(({ id, name }) => ({ depth: 2, slug: id, 
 ---
 
 <StarlightPage frontmatter={{
-  title: provider.developer,
-  description: `Hugging Face model IDs mapped to STIR for ${provider.developer}.`,
+  title: provider.name,
+  description: `Hugging Face model IDs mapped to STIR for ${provider.name}.`,
   tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 2 },
 }} headings={headings}>
   <p><a href={`${base}/models/hugging-face/`}>All providers</a></p>
-  {provider.families.map(({ id, name, models }) => (
+  {provider.families.map(({ id, name, mappings }) => (
     <section>
       <h2 id={id}>{name}</h2>
-      <HuggingFaceModelMap models={models} />
+      <HuggingFaceModelMap mappings={mappings} />
     </section>
   ))}
 </StarlightPage>

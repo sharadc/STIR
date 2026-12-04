@@ -2,7 +2,7 @@ import models from './public-models.json';
 
 type PublicModel = (typeof models)[number];
 
-function groupSections(entries: PublicModel[], labelOf: (model: PublicModel) => string) {
+function groupSections<T>(entries: T[], labelOf: (entry: T) => string) {
   const usedSlugs = new Set<string>();
   return Object.entries(Object.groupBy(entries, labelOf))
     .sort(([a], [b]) => a.localeCompare(b))
@@ -23,7 +23,6 @@ export const publicModelGroups = groupSections(models, (model) => model.develope
     developer,
     slug,
     id: `developer-${slug}`,
-    mappedCount: models.reduce((count, model) => count + 1 + (model.aliases?.length ?? 0), 0),
     families: groupSections(models, (model) => model.family).map(({ label, slug, models }) => ({
       name: label,
       id: `family-${slug}`,
@@ -31,4 +30,26 @@ export const publicModelGroups = groupSections(models, (model) => model.develope
     })),
   }));
 
-export type { PublicModel };
+type HuggingFaceMapping = Pick<PublicModel, 'id' | 'entry' | 'source' | 'family'>;
+
+const publisher = (id: string) => id.split('/')[0];
+const providerLabels = new Map(models.map(({ id, developer }) => [publisher(id), developer]));
+const mappings = models.flatMap(({ id, aliases, entry, source, family }) =>
+  [id, ...(aliases ?? [])].map((modelId) => ({
+    id: modelId, entry, source, family, provider: providerLabels.get(publisher(modelId)) ?? publisher(modelId),
+  })),
+);
+
+export const huggingFaceProviders = groupSections(mappings, ({ provider }) => provider)
+  .map(({ label: name, slug, models }) => ({
+    name,
+    slug,
+    mappedCount: models.length,
+    families: groupSections(models, ({ family }) => family).map(({ label, slug, models }) => ({
+      name: label,
+      id: `family-${slug}`,
+      mappings: models,
+    })),
+  }));
+
+export type { HuggingFaceMapping };

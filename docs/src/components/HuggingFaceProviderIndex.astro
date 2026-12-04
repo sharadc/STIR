@@ -1,8 +1,8 @@
 ---
-import { publicModelGroups } from '../data/public-model-groups';
+import { huggingFaceProviders } from '../data/public-model-groups';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-const mappedTotal = publicModelGroups.reduce((total, provider) => total + provider.mappedCount, 0);
+const mappedTotal = huggingFaceProviders.reduce((total, provider) => total + provider.mappedCount, 0);
 ---
 
 <p><strong>{mappedTotal.toLocaleString('en-US')}</strong> mapped Hugging Face model IDs, including aliases.</p>
@@ -12,9 +12,9 @@ const mappedTotal = publicModelGroups.reduce((total, provider) => total + provid
     <tr><th scope="col">Provider</th><th scope="col">Mapped Hugging Face IDs</th></tr>
   </thead>
   <tbody>
-    {publicModelGroups.map(({ developer, slug, mappedCount }) => (
+    {huggingFaceProviders.map(({ name, slug, mappedCount }) => (
       <tr>
-        <th scope="row"><a href={`${base}/models/hugging-face/${encodeURIComponent(slug)}/`}>{developer}</a></th>
+        <th scope="row"><a href={`${base}/models/hugging-face/${encodeURIComponent(slug)}/`}>{name}</a></th>
         <td>{mappedCount}</td>
       </tr>
     ))}
