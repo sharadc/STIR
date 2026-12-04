@@ -1,0 +1,61 @@
+from llm.deepseek.ops import routed_experts;
+from llm.deepseek.v4_ops import norm;
+from llm.qwen3_5.ops import ffn as swiglu;
+from llm.sarvam.sarvam_mla import sarvam_mla;
+from llm.sarvam.sarvam_router import sarvam_router;
+from torch.binary_ops import add;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import flatten, slice, unflatten;
+
+module sarvam_moe<B, Q, D, EXPERT_FFN, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    choose = sarvam_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(x=x);
+    rows = flatten<AXIS=0>(x=x);
+    routed = routed_experts<MOE_DIM=EXPERT_FFN, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing.indices=choose.indices, routing.weights=choose.weights);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=routed.y);
+    shared = swiglu<FFN_DIM=EXPERT_FFN>(x=x);
+    combined = add(a=tokens.y, b=shared.y, y=y);
+}
+
+module sarvam_block<B, Q, D, H, LATENT, NOPE, R, V, MAX_T, FFN,
+                    EXPERT_FFN, EXPERTS, TOP_K, GROUPS, TOP_GROUPS, SPARSE>(
+    in extent past[], in x[B, Q, D], in position_ids[B, Q], in bias[B, 1, Q, past + Q],
+    out y[B, Q, D]) {
+    attention_input = norm(x=x);
+    attention = sarvam_mla<H=H, LATENT=LATENT, NOPE=NOPE, R=R, V=V, MAX_T=MAX_T>(
+        past=past, x=attention_input.y, position_ids=position_ids, bias=bias);
+    residual = add(a=x, b=attention.y);
+    ffn_input = norm(x=residual.y);
+    IF (SPARSE == 1) {
+        sparse = sarvam_moe<EXPERT_FFN=EXPERT_FFN, EXPERTS=EXPERTS, TOP_K=TOP_K,
+                            GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(x=ffn_input.y, y=ffn);
+    }
+    else {
+        dense = swiglu<FFN_DIM=FFN>(x=ffn_input.y, y=ffn);
+    }
+    result = add(a=residual.y, b=ffn, y=y);
+}
+
+module sarvam_decoder<B, Q, D, H, LATENT, NOPE, R, V, MAX_T, FFN,
+                      EXPERT_FFN, EXPERTS, TOP_K, GROUPS, TOP_GROUPS, LAYERS, VOCAB, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in position_ids[B, Q], in bias[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    const output_weight[VOCAB, D];
+    words = embedding(indices=token_ids, weight=token_weight);
+    FOR layers[i in 0:LAYERS] {
+        block = sarvam_block<H=H, LATENT=LATENT, NOPE=NOPE, R=R, V=V, MAX_T=MAX_T, FFN=FFN,
+                             EXPERT_FFN=EXPERT_FFN, EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS,
+                             TOP_GROUPS=TOP_GROUPS, SPARSE=(i == 0 ? 0 : 1)>(
+            past=past, x=(i == 0 ? words.y : layers[i - 1].block.y), position_ids=position_ids, bias=bias);
+    }
+    normalized = norm(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY == 1) {
+        selected = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=normalized.y, y=head_input);
+    }
+    else {
+        head_input = normalized.y;
+    }
+    output = linear(x=head_input, weight=output_weight, y=logits);
+}

@@ -1,0 +1,23 @@
+---
+title: Sarvam-105B-1711-BF16 decoder
+description: Run Sarvam's text decoder with YaRN attention, grouped experts, and expanded BF16 cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/sarvam/Sarvam-105B-1711-BF16.stir?raw';
+
+The decoder accepts unpadded token IDs, the cached token count `past`, position IDs, and a BF16 additive bias of shape `[B, 1, Q, past + Q]`. Use positions `past` through `past + Q - 1` and add the BF16 minimum where a query cannot attend to a later token. The vocabulary projection returns 262,144 FP32 logit values per query. Set `LAST_ONLY=1` for the final query row. [Pinned Sarvam release](https://huggingface.co/sarvamai/sarvam-105b-1711-bf16/tree/a57c9d7a039433d097809c065ab6e71890950fd5)
+
+## Attention and expert routing
+
+Each of the 32 decoder layers has 64 query heads. Query and key heads have 128 content coordinates and 64 YaRN rotary coordinates. A 512-coordinate latent projection expands into content keys and values. The attention step applies a publisher-scaled dot product, FP32 softmax, and a BF16 context projection.
+
+The first layer uses a dense SwiGLU feed-forward block. Each later layer uses one shared expert and eight routed experts out of 128. The FP32 router adds an expert-specific correction for expert selection. It scores each of 16 groups by summing its two highest corrected scores, then selects experts from the top two groups. It gathers weights from the original sigmoid scores, normalizes them, and applies the 2.5 routing scale. Routed outputs accumulate in FP32 before conversion back to BF16.
+
+## Cached continuation
+
+Start with empty key and value tensors in each layer. After a call, rotated keys have shape `[B, 64, past + Q, 192]` and values have shape `[B, 64, past + Q, 128]`. For example, after five prompt tokens, a three-token continuation uses `past=5`, positions 5 through 7, and an attention bias over eight key positions. The source supports a context of up to 163,840 tokens.
+
+The comparison uses synthetic BF16 parameters, FP32 router corrections, and the publisher's eager CPU text computation. It checks prefill, multi-token continuation, single-token decode, and the final-row output. [Publisher tensor source](https://huggingface.co/sarvamai/sarvam-105b-1711-bf16/blob/a57c9d7a039433d097809c065ab6e71890950fd5/modeling_sarvam_moe.py)
+
+<Code code={source} lang="stir" title="Sarvam-105B-1711-BF16.stir" />

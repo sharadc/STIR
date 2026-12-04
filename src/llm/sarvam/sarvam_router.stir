@@ -1,0 +1,9 @@
+from llm.deepseek.ops import r1_router;
+from torch.shape_ops import flatten;
+
+module sarvam_router<B, Q, D, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(
+    in x[B, Q, D], out indices[B * Q, TOP_K], out weights[B * Q, TOP_K]) {
+    tokens = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(
+        x=tokens.y, routing.indices=indices, routing.weights=weights);
+}

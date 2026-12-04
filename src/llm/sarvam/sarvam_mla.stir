@@ -1,0 +1,71 @@
+from llm.deepseek.v4_ops import fc, norm;
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.shape_ops import cat, expand, flatten, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import neg;
+
+module sarvam_rotary<B, H, Q, R>(
+    in x[B, H, Q, R], in cosine[B, 1, Q, R], in sine[B, 1, Q, R], out y[B, H, Q, R]) {
+    pairs = unflatten<AXIS=3, FACTOR=exact_div(R, 2)>(x=x);
+    halves = swap_axis<AXIS0=3, AXIS1=4>(x=pairs.y);
+    ordered = flatten<AXIS=3>(x=halves.y);
+    first = slice<AXIS=3, START=0, STOP=exact_div(R, 2), STEP=1>(x=ordered.y);
+    second = slice<AXIS=3, START=exact_div(R, 2), STOP=R, STEP=1>(x=ordered.y);
+    negative = neg(x=second.y);
+    rotated = cat<AXIS=3>(a=negative.y, b=first.y);
+    real = mul(a=ordered.y, b=cosine);
+    imaginary = mul(a=rotated.y, b=sine);
+    result = add(a=real.y, b=imaginary.y, y=y);
+}
+
+module sarvam_mla<B, Q, D, H, LATENT, NOPE, R, V, MAX_T>(
+    in extent past[], in x[B, Q, D], in position_ids[B, Q], in bias[B, 1, Q, past + Q],
+    out y[B, Q, D]) {
+    const cosine_table[MAX_T, R];
+    const sine_table[MAX_T, R];
+    const scale[];
+    state keys[B, H, (past:MAX_T), NOPE + R];
+    state values[B, H, (past:MAX_T), V];
+
+    query = fc<OUTPUT_DIM=H * (NOPE + R)>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    query_rows = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    query_parts = split<AXIS=3, FIRST=NOPE>(x=query_rows.y);
+
+    compressed = fc<OUTPUT_DIM=LATENT + R>(x=x);
+    latent_parts = split<AXIS=2, FIRST=LATENT>(x=compressed.y);
+    key_rotary_heads = unsqueeze<AXIS=1>(x=latent_parts.second);
+    normalized = norm(x=latent_parts.first);
+    kv = fc<OUTPUT_DIM=H * (NOPE + V)>(x=normalized.y);
+    kv_heads = unflatten<AXIS=2, FACTOR=H>(x=kv.y);
+    kv_rows = swap_axis<AXIS0=1, AXIS1=2>(x=kv_heads.y);
+    kv_parts = split<AXIS=3, FIRST=NOPE>(x=kv_rows.y);
+
+    extent total = add(a=past, b=Q);
+    live_cosine = slice<AXIS=0, START=0, STOP=total.y, STEP=1>(x=cosine_table);
+    live_sine = slice<AXIS=0, START=0, STOP=total.y, STEP=1>(x=sine_table);
+    cos_rows = embedding(indices=position_ids, weight=live_cosine.y);
+    sin_rows = embedding(indices=position_ids, weight=live_sine.y);
+    cosine = unsqueeze<AXIS=1>(x=cos_rows.y);
+    sine = unsqueeze<AXIS=1>(x=sin_rows.y);
+    rotated_query = sarvam_rotary<R=R>(x=query_parts.second, cosine=cosine.y, sine=sine.y);
+    rotated_key = sarvam_rotary<R=R>(x=key_rotary_heads.y, cosine=cosine.y, sine=sine.y);
+    query_state = cat<AXIS=3>(a=query_parts.first, b=rotated_query.y);
+    key_heads = expand<AXIS=1, SIZE=H>(x=rotated_key.y);
+    key_state = cat<AXIS=3>(a=kv_parts.first, b=key_heads.y);
+
+    append_key = cat<AXIS=2>(a=keys, b=key_state.y, y=next(keys));
+    append_value = cat<AXIS=2>(a=values, b=kv_parts.second, y=next(values));
+    key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=next(keys));
+    scores = matmul(a=query_state.y, b=key_columns.y);
+    scaled = mul(a=scores.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=next(values));
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    packed = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=packed.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
