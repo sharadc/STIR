@@ -1,0 +1,10 @@
+// Text decoder for swiss-ai/Apertus-v1.5-8B-base.
+from apertus15_text import apertus15_text;
+
+module apertus_v1_5_8b_base_text<B, Q>(
+    in extent past[B], in token_ids[B, Q], out logits[B, Q, 131072]) {
+    decoder = apertus15_text<
+        D=4096, FFN=21504, H=32, KV=8, HD=128, LAYERS=32, INPUT_VOCAB=266752, OUTPUT_VOCAB=131072,
+        MAX_T=262144>(
+        past=past, token_ids=token_ids, logits=logits);
+}

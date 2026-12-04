@@ -1,0 +1,23 @@
+from apertus_decoder import apertus_block;
+from llm.hunyuan.ops import norm;
+from llm.llama.ops import rope_tables;
+from llm.qwen3_5.ops import fc;
+from torch.nn_ops import embedding;
+
+module apertus15_tokens<B, Q, D, VOCAB>(in token_ids[B, Q], out y[B, Q, D]) {
+    const weight[VOCAB, D];
+    lookup = embedding(indices=token_ids, weight=weight, y=y);
+}
+
+module apertus15_text<B, Q, D, FFN, H, KV, HD, LAYERS, INPUT_VOCAB, OUTPUT_VOCAB, MAX_T>(
+    in extent past[B], in token_ids[B, Q], out logits[B, Q, OUTPUT_VOCAB]) {
+    const inv_freq[exact_div(HD, 2)];
+    embedded = apertus15_tokens<VOCAB=INPUT_VOCAB, D=D>(token_ids=token_ids);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        block = apertus_block<FFN_DIM=FFN, H=H, KV=KV, MAX_T=MAX_T>(
+            past=past, x=(i == 0 ? embedded.y : layers[i - 1].block.y), rope=tables.rope);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    project = fc<OUTPUT_DIM=OUTPUT_VOCAB>(x=final_norm.y, y=logits);
+}
