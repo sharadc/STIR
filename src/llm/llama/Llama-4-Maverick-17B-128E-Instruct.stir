@@ -1,0 +1,83 @@
+// Maverick interleaves dense and expert FFNs and rotates queries without L2 normalization.
+
+from llama_decoder import llama_decoder, llama_ffn;
+from llama4_decoder import llama4_decoder;
+from ops import default_rope_frequencies;
+
+module llama4_maverick<B, Q>
+(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, 202048]
+)
+{
+    decoder = llama_decoder<
+        D=5120, FFN_DIM=8192, QUERY_HEADS=40, LAYERS=48, VOCAB=202048, MAX_T=1048576>(
+        past=past, token_ids=token_ids, logits=logits);
+    static REPLACEMENT_PLAN = [
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 0},
+        {no_rope: 1}
+    ];
+    replace decoder with llama4_decoder<
+        D=5120, FFN_DIM=8192, QUERY_HEADS=40, VOCAB=202048, MAX_T=1048576, KV_HEADS=8, EXPERTS=128,
+        TOP_K=1, CHUNK_SIZE=8192, PLAN=REPLACEMENT_PLAN>;
+
+    replace decoder.frequencies with default_rope_frequencies<D=128>;
+    FOR (i in 0:len(REPLACEMENT_PLAN)) {
+        IF ((i % 2) == 0) {
+            replace decoder.layers[i].block.ffn with llama_ffn<FFN_DIM=16384>;
+        }
+        IF (REPLACEMENT_PLAN[i].no_rope == 0) {
+            replace decoder.layers[i].block.attention.q_norm with unnormalized_heads;
+            replace decoder.layers[i].block.attention.k_norm with unnormalized_heads;
+        }
+    }
+}
+
+module unnormalized_heads<B, Q, H, D>(in x[B, Q, H, D], out y[B, Q, H, D]) {
+    y = x;
+}

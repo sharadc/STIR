@@ -65,3 +65,16 @@ Llama 3.1 Nemotron 70B Instruct and Hermes 3 Llama 3.1 70B use
 The three checkpoints have individual BF16 receipts for their mirrored
 configs. The entries take token IDs and cache state. Apply the chat
 template and stopping rules for the selected checkpoint.
+
+## Llama 4 Maverick text
+
+`llama4_maverick` has 48 layers and returns 202,048 vocabulary logits per
+token. It alternates dense feed-forward blocks with blocks that route tokens
+to experts. Three in every four layers use rotary positions and chunked
+causal attention. Every fourth layer attends over the full prefix without
+rotary positions. The cache capacity is 1,048,576 tokens.
+
+The text decoder accepts flattened token IDs and the cached prefix length
+per sequence. Reduced BF16 checks cover prefill, token decode, cached chunks,
+and state handoff between them. The vision tower and image preparation use
+separate interfaces.
