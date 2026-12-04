@@ -1,0 +1,34 @@
+from llm.llama.ops import rms_norm;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import mul;
+from torch.creation_ops import full_like;
+from torch.shape_ops import cat, unsqueeze;
+
+module dfly_anchor_fusion<B, Q, D>(in anchor[B, D], in target_hidden[B, D], out addition[B, Q, D]) {
+    const gate[D];
+    const zero[];
+    anchor_norm = rms_norm(x=anchor);
+    hidden_norm = rms_norm(x=target_hidden);
+    streams = cat<AXIS=1>(a=anchor_norm.y, b=hidden_norm.y);
+    fused = fc<OUTPUT_DIM=D>(x=streams.y);
+
+    anchor_gate = unsqueeze<AXIS=0>(x=gate);
+    IF (Q > 1) {
+        masked_gate = full_like(x=gate, value=zero);
+        masked_row = unsqueeze<AXIS=0>(x=masked_gate.y);
+        FOR slots[i in 1:Q] {
+            block_gates = cat<AXIS=0>(a=i == 1 ? anchor_gate.y : slots[i - 1].block_gates.y, b=masked_row.y);
+        }
+        block = slots[Q - 1].block_gates.y;
+    }
+    else {
+        block = anchor_gate.y;
+    }
+    rows = unsqueeze<AXIS=1>(x=fused.y);
+    gated = mul(a=block, b=rows.y, y=addition);
+}
+
+module glm53_flash_dfly2_anchor_fusion<B>(in anchor[B, 4096], in target_hidden[B, 4096],
+    out addition[B, 6, 4096]) {
+    fusion = dfly_anchor_fusion<Q=6>(anchor=anchor, target_hidden=target_hidden, addition=addition);
+}

@@ -5,6 +5,7 @@ description: Read prepared target latents with the GLM-5.3 Flash DFly2 draft att
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/glm/drafts/GLM-5.3-Flash-DFly2-B6-attention.stir?raw';
+import fusion from '../../../../../src/llm/glm/drafts/GLM-5.3-Flash-DFly2-B6-anchor-fusion.stir?raw';
 
 `glm53_flash_dfly2_attention<B, C, K>` is the sparse attention layer used
 at each of the three DFly2 draft layers. Their zero-based target layer
@@ -28,6 +29,14 @@ The layer returns `[B, 6, 4096]` and leaves the caller's target cache
 intact. The caller builds the sparse selections and runs the surrounding
 draft block.
 
+## Fuse the target into the anchor slot
+
+`glm53_flash_dfly2_anchor_fusion<B>` accepts the target's final hidden row
+for the last accepted token and the embedding of the next anchor token,
+both shaped `[B, 4096]`. Add the returned `[B, 6, 4096]` tensor to the
+draft block's input embeddings. The learned channel gate applies the
+fusion at slot zero. The other five rows are zero.
+
 ## BF16 verification
 
 Three reduced CPU FX cases matched AngelSpec's Torch sparse attention bit
@@ -35,4 +44,9 @@ for bit. They cover mixed rows, empty target history, and a 2,048-entry
 target selection. The full geometry audit matched all 21 attention
 tensors across the three draft layers. [Pinned AngelSpec attention implementation](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/glm53_mla.py)
 
+The anchor fusion matched in single-request and batched BF16 cases. Its
+full geometry audit matched the four fusion tensors. [Pinned AngelSpec fusion implementation](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/dflash.py)
+
 <Code code={source} lang="stir" title="GLM-5.3-Flash-DFly2-B6-attention.stir" />
+
+<Code code={fusion} lang="stir" title="GLM-5.3-Flash-DFly2-B6-anchor-fusion.stir" />
