@@ -1,0 +1,29 @@
+---
+title: Tencent Yuanbao Reranker v1.5
+description: Score a query and document with the Yuanbao 2B and 0.4B rerankers.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/yuanbao/Tencent-Yuanbao-Reranker-v1.5-2B.stir?raw';
+
+Yuanbao Reranker scores one query and document at a time. Each entry takes a
+complete, unpadded prompt as `token_ids[Q]` and returns one FP32 scalar `score`.
+The prompt can contain 1 to 40,960 tokens.
+
+| Model | STIR entry | Layers | Query / KV heads |
+| --- | --- | ---: | ---: |
+| Yuanbao Reranker v1.5 2B | `yuanbao_reranker_v1_5_2b<Q>` | 24 | 24 / 6 |
+| Yuanbao Reranker v1.5 0.4B | `yuanbao_reranker_v1_5_04b<Q>` | 18 | 16 / 8 |
+
+## Prepare and score a prompt
+
+Use the checkpoint tokenizer and Yuanbao v1 prompt format to assemble the
+instruction, query, and document. Include the assistant header and response
+cue. Tokenize the formatted prompt with additional special tokens disabled.
+
+The causal decoder uses one tied embedding and vocabulary projection. It
+projects the final token and reads the logits for `yes` (9693) and `no` (2152).
+With BF16 weights, compute the score as `sigmoid(float32(yes) - float32(no))`.
+Each call processes its own prompt without KV cache inputs or outputs.
+
+<Code code={model} lang="stir" title="Tencent-Yuanbao-Reranker-v1.5-2B.stir" />
