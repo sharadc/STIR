@@ -1,0 +1,10 @@
+from glm4v_vision import glm4v_prepared_vision;
+
+module glm46v_flash_prepared_vision<N>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1176], in positions[N, 2], in prepared_positions[N, 1536],
+    out features[exact_div(N, 4), 4096]) {
+    vision = glm4v_prepared_vision<C=3, TP=2, PATCH=14, D=1536, H=12, LAYERS=24,
+        M=2, OUT=4096, CONNECTOR_FFN=13696>(segments=segments, boundaries=boundaries,
+        pixels=pixels, positions=positions, prepared_positions=prepared_positions, features=features);
+}

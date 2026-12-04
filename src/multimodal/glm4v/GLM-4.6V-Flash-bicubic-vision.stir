@@ -1,0 +1,10 @@
+from glm4v_bicubic_vision import glm4v_bicubic_vision;
+
+module glm46v_flash_vision<N>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1176], in positions[N, 2], in grids[segments, 3],
+    out features[exact_div(N, 4), 4096]) {
+    image = glm4v_bicubic_vision<C=3, TP=2, PATCH=14, D=1536, H=12, LAYERS=24,
+        M=2, OUT=4096, CONNECTOR_FFN=13696, SIDE=24>(segments=segments, boundaries=boundaries,
+        pixels=pixels, positions=positions, grids=grids, features=features);
+}

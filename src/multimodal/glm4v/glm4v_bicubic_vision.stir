@@ -1,0 +1,66 @@
+from glm4v_vision import glm4v_prepared_vision;
+from torch.binary_ops import add, div, ge, mul, sub;
+from torch.creation_ops import arange;
+from torch.grid_sampling import grid_sample_bicubic_border;
+from torch.reduction_ops import cumsum, sum;
+from torch.selection_ops import index_lookup;
+from torch.shape_ops import cat, permute, select, slice, squeeze, swap_axis, unflatten, unsqueeze;
+
+module glm4v_bicubic_positions<N, D, SIDE>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in positions[N, 2], in grids[segments, 3], out y[N, D]) {
+    const position_weight[SIDE * SIDE, D];
+    const half[];
+    const one[];
+    const two[];
+    before = slice<AXIS=0, START=0, STOP=segments, STEP=1>(x=boundaries);
+    after = slice<AXIS=0, START=1, STOP=segments + 1, STEP=1>(x=boundaries);
+    lengths = sub(a=after.y, b=before.y);
+    endings = cumsum<AXIS=0>(x=lengths.y);
+    ending = unsqueeze<AXIS=1>(x=endings.y);
+    items = arange<N=N>();
+    item = unsqueeze<AXIS=0>(x=items.y);
+    complete = ge(a=item.y, b=ending.y);
+    row = sum<AXIS=0, KEEPDIM=0>(x=complete.y);
+    row_index = unsqueeze<AXIS=0>(x=row.y);
+    heights = select<AXIS=1, INDEX=1>(x=grids);
+    widths = select<AXIS=1, INDEX=2>(x=grids);
+    height_per_patch = index_lookup(x=heights.y, indices=row_index.y);
+    width_per_patch = index_lookup(x=widths.y, indices=row_index.y);
+    height = squeeze<AXIS=0>(x=height_per_patch.y);
+    width = squeeze<AXIS=0>(x=width_per_patch.y);
+    raw_h = select<AXIS=1, INDEX=0>(x=positions);
+    raw_w = select<AXIS=1, INDEX=1>(x=positions);
+    pixel_h = add(a=raw_h.y, b=half);
+    pixel_w = add(a=raw_w.y, b=half);
+    frac_h = div(a=pixel_h.y, b=height.y);
+    frac_w = div(a=pixel_w.y, b=width.y);
+    span_h = mul(a=frac_h.y, b=two);
+    span_w = mul(a=frac_w.y, b=two);
+    norm_h = sub(a=span_h.y, b=one);
+    norm_w = sub(a=span_w.y, b=one);
+    x_column = unsqueeze<AXIS=1>(x=norm_w.y);
+    y_column = unsqueeze<AXIS=1>(x=norm_h.y);
+    xy = cat<AXIS=1>(a=x_column.y, b=y_column.y);
+    single = unsqueeze<AXIS=0>(x=xy.y);
+    grid = unsqueeze<AXIS=2>(x=single.y);
+
+    origin = unflatten<AXIS=0, FACTOR=SIDE>(x=position_weight);
+    channel = permute<ORDER=(2, 0, 1)>(x=origin.y);
+    table = unsqueeze<AXIS=0>(x=channel.y);
+    sampled = grid_sample_bicubic_border(x=table.y, grid=grid.y);
+    chw = squeeze<AXIS=0>(x=sampled.y);
+    columns = squeeze<AXIS=2>(x=chw.y);
+    rows = swap_axis<AXIS0=0, AXIS1=1>(x=columns.y, y=y);
+}
+
+module glm4v_bicubic_vision<N, C, TP, PATCH, D, H, LAYERS, M, OUT, CONNECTOR_FFN, SIDE>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, C * TP * PATCH * PATCH], in positions[N, 2], in grids[segments, 3],
+    out features[exact_div(N, M * M), OUT]) {
+    vectors = glm4v_bicubic_positions<D=D, SIDE=SIDE>(
+        segments=segments, boundaries=boundaries, grids=grids, positions=positions);
+    vision = glm4v_prepared_vision<D=D, C=C, TP=TP, PATCH=PATCH, H=H, LAYERS=LAYERS,
+        M=M, OUT=OUT, CONNECTOR_FFN=CONNECTOR_FFN>(segments=segments, boundaries=boundaries,
+        pixels=pixels, positions=positions, prepared_positions=vectors.y, features=features);
+}

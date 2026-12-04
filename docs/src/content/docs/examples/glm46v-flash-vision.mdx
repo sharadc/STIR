@@ -1,0 +1,28 @@
+---
+title: GLM-4.6V-Flash vision encoder
+description: Encode prepared image patches or separately packed video frames into language-model features.
+---
+
+import { base } from 'astro:config/client';
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/glm4v/GLM-4.6V-Flash-bicubic-vision.stir?raw';
+
+The vision entry accepts pixel patches, block-major height and width coordinates, frame grids, and cumulative frame boundaries. It samples the learned position table and returns one 4,096-wide feature vector per spatial 2×2 patch group.
+
+[Vision entry](https://github.com/sharadc/STIR/blob/main/src/multimodal/glm4v/GLM-4.6V-Flash-bicubic-vision.stir) · [Prepared-position entry](https://github.com/sharadc/STIR/blob/main/src/multimodal/glm4v/GLM-4.6V-Flash-vision.stir)
+
+## Prepare the grids
+
+Each pixel patch contains three channels, two temporal samples, and a 14×14 spatial tile, flattened into 1,176 values. Put the patches in block-major order so each consecutive group of four rows represents a 2×2 spatial block. `boundaries` starts at zero and gives the end offset of every frame. Supply one `[1, height, width]` row per frame, with positive patch-grid height and width divisible by two.
+
+The 24×24 learned position table is sampled in FP32 with bicubic interpolation, border padding, and pixel-center coordinates. The encoder casts the sampled vectors to BF16 before adding them to the patch features. Use the prepared-position entry when the caller already has those BF16 vectors.
+
+## Encoder and connector
+
+A 3D patch projection and RMS normalization produce the patch features. The model adds the prepared position vectors and runs 24 vision blocks with axial rotary positions and separate attention for each frame. A learned stride-two spatial convolution reduces each 2×2 patch group. The connector applies a linear projection, LayerNorm, GELU and a SwiGLU network.
+
+The compact BF16 comparisons cover a rectangular image, two packed images with different aspect ratios and two separately packed frames. They compare the encoder and connector embeddings against the unchanged Transformers vision model. [GLM-4.6V-Flash text decoder]({base + '/examples/glm46v-flash-text/'})
+
+[Pinned GLM vision source](https://github.com/huggingface/transformers/blob/18329f1065382e54db698e242cf98bd3f3e5a766/src/transformers/models/glm4v/modeling_glm4v.py)
+
+<Code code={source} lang="stir" title="GLM-4.6V-Flash-bicubic-vision.stir" />
