@@ -1,0 +1,107 @@
+from llm.deepseek.v4_ops import fc;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, layer_norm, safe_softmax;
+from torch.shape_ops import cat, chunk, flatten, select, slice, swap_axis, unflatten;
+from torch.unary_ops import neg, silu;
+
+module olmo1_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const epsilon[];
+    normalized = layer_norm(x=x, epsilon=epsilon, y=y);
+}
+
+module olmo1_rotate<B, H, HD>(in extent count[], in x[B, H, count, HD],
+    in cosine[1, 1, count, HD], in sine[1, 1, count, HD], out y[B, H, count, HD]) {
+    halves = unflatten<AXIS=3, FACTOR=2>(x=x);
+    left = select<AXIS=3, INDEX=0>(x=halves.y);
+    right = select<AXIS=3, INDEX=1>(x=halves.y);
+    negative = neg(x=right.y);
+    rotated = cat<AXIS=3>(a=negative.y, b=left.y);
+    direct = mul(a=x, b=cosine);
+    shifted = mul(a=rotated.y, b=sine);
+    result = add(a=direct.y, b=shifted.y, y=y);
+}
+
+module olmo1_attention<B, Q, D, H, HD, MAX_T>(
+    in extent past[], in extent total[], in x[B, Q, D], in bias[B, 1, Q, total],
+    in query_cosine[1, 1, Q, HD], in query_sine[1, 1, Q, HD],
+    in key_cosine[1, 1, total, HD], in key_sine[1, 1, total, HD], out y[B, Q, D]) {
+    const sdpa_sqrt_scale[];
+    state raw_keys[B, H, (past:MAX_T), HD];
+    state values[B, H, (past:MAX_T), HD];
+    projected = fc<OUTPUT_DIM=3 * H * HD>(x=x);
+    query_rows = slice<AXIS=2, START=0, STOP=H * HD, STEP=1>(x=projected.y);
+    key_rows = slice<AXIS=2, START=H * HD, STOP=2 * H * HD, STEP=1>(x=projected.y);
+    value_rows = slice<AXIS=2, START=2 * H * HD, STOP=3 * H * HD, STEP=1>(x=projected.y);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_rows.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key_rows.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value_rows.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+
+    // The publisher saves the complete unrotated key cache for its next call.
+    append_keys = cat<AXIS=2>(a=raw_keys, b=key.y);
+    append_values = cat<AXIS=2>(a=values, b=value.y);
+    next(raw_keys) = append_keys.y;
+    next(values) = append_values.y;
+    query_rotary = olmo1_rotate(count=Q, x=query.y, cosine=query_cosine, sine=query_sine);
+    key_rotary = olmo1_rotate(count=total, x=append_keys.y, cosine=key_cosine, sine=key_sine);
+    scaled_query = mul(a=query_rotary.y, b=sdpa_sqrt_scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=key_rotary.y);
+    scaled_keys = mul(a=columns.y, b=sdpa_sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_keys.y);
+    masked = add(a=scores.y, b=bias);
+    probabilities = safe_softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=append_values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module olmo1_block<B, Q, D, H, HD, FFN, MAX_T>(
+    in extent past[], in extent total[], in x[B, Q, D], in bias[B, 1, Q, total],
+    in query_cosine[1, 1, Q, HD], in query_sine[1, 1, Q, HD],
+    in key_cosine[1, 1, total, HD], in key_sine[1, 1, total, HD], out y[B, Q, D]) {
+    attention_input = olmo1_norm(x=x);
+    attention = olmo1_attention<H=H, HD=HD, MAX_T=MAX_T>(past=past, total=total,
+        x=attention_input.y, bias=bias, query_cosine=query_cosine, query_sine=query_sine,
+        key_cosine=key_cosine, key_sine=key_sine);
+    residual = add(a=x, b=attention.y);
+    ffn_input = olmo1_norm(x=residual.y);
+    ffn_projection = fc<OUTPUT_DIM=2 * FFN>(x=ffn_input.y);
+    parts = chunk<AXIS=2>(x=ffn_projection.y);
+    gate = silu(x=parts.right);
+    gated = mul(a=gate.y, b=parts.left);
+    ffn_output = fc<OUTPUT_DIM=D>(x=gated.y);
+    result = add(a=residual.y, b=ffn_output.y, y=y);
+}
+
+module olmo1_decoder<B, Q, D, H, HD, FFN, LAYERS, EMBEDDING, MAX_T, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in bias[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), EMBEDDING]) {
+    const token_weight[EMBEDDING, D];
+    const cosine[1, 1, MAX_T, HD];
+    const sine[1, 1, MAX_T, HD];
+    words = embedding(indices=token_ids, weight=token_weight);
+    extent total = add(a=past, b=Q);
+    keys_cosine = slice<AXIS=2, START=0, STOP=total.y, STEP=1>(x=cosine);
+    keys_sine = slice<AXIS=2, START=0, STOP=total.y, STEP=1>(x=sine);
+    queries_cosine = slice<AXIS=2, START=past, STOP=total.y, STEP=1>(x=keys_cosine.y);
+    queries_sine = slice<AXIS=2, START=past, STOP=total.y, STEP=1>(x=keys_sine.y);
+    FOR layers[i in 0:LAYERS] {
+        block = olmo1_block<H=H, HD=HD, FFN=FFN, MAX_T=MAX_T>(past=past, total=total.y,
+            x=(i == 0 ? words.y : layers[i - 1].block.y), bias=bias,
+            query_cosine=queries_cosine.y, query_sine=queries_sine.y,
+            key_cosine=keys_cosine.y, key_sine=keys_sine.y);
+    }
+    IF (LAST_ONLY == 1) {
+        selected = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=layers[LAYERS - 1].block.y);
+        final_input = selected.y;
+    }
+    else {
+        final_input = layers[LAYERS - 1].block.y;
+    }
+    normalized = olmo1_norm(x=final_input);
+    result = fc<OUTPUT_DIM=EMBEDDING>(x=normalized.y, y=logits);
+}

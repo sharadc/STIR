@@ -1,0 +1,21 @@
+---
+title: OLMo-7B decoder
+description: Run the original Ai2 OLMo-7B text decoder with raw BF16 key and value continuation.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/olmo/OLMo-7B.stir?raw';
+
+The original OLMo-7B entry accepts unpadded token IDs, a cached token count `past`, and a BF16 additive causal bias with shape `[B, 1, Q, past + Q]`. Set the bias to zero for visible keys and the minimum finite BF16 value for future keys. Set `LAST_ONLY=0` for all `Q` rows of logits or `LAST_ONLY=1` for the final row. The vocabulary projection returns 50,304 learned logit rows for a tokenizer with 50,280 entries. [Pinned Ai2 release](https://huggingface.co/allenai/OLMo-7B/tree/0f605aa2bf7f9585bcedfa9b419326f15b453ddd)
+
+## Decoder
+
+Each of the 32 layers applies non-affine LayerNorm before attention and before its feed-forward network. A single projection packs queries, keys and values in that order. Attention uses 32 heads of width 128. The bias-free SwiGLU projection packs the up and gate sections in that order, applies SiLU to the gate, and multiplies the result by the up section.
+
+## Cache and precision
+
+Start with `past=0` and empty key and value tensors for each layer. Carry the returned raw BF16 projections of shape `[B, 32, past + Q, 128]` into the next call and advance `past` by `Q`. Each attention call applies FP32 rotary math to the current queries and the entire accumulated key history. For example, after a five-token prefill, a three-token continuation rotates queries at positions 5 through 7 and uses eight key positions.
+
+The offline comparison uses synthetic BF16 weights and the stock Ai2 CPU attention path. It checks cold prefill, cached multi-token continuation, single-token decode and final-row logits. The publisher's checkpoint stores FP32 tensors. [Pinned Ai2 implementation](https://github.com/allenai/OLMo/blob/68fbfc36a4f16a5502f32ceac46899bd591ddef3/olmo/model.py)
+
+<Code code={source} lang="stir" title="OLMo-7B.stir" />
