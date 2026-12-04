@@ -1,0 +1,49 @@
+---
+title: DeepSeek V4.1 Flash compressed attention components
+description: Pool complete KV groups and select candidate blocks and visible compressed positions.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import compression from '../../../../../src/llm/deepseek/v41/compression.stir?raw';
+import selection from '../../../../../src/llm/deepseek/v41/index_selection.stir?raw';
+
+DeepSeek V4.1 Flash uses a 128-token sliding window in all 40 text
+layers. Two layers use the window alone. Eighteen layers also attend
+to KV compressed at a ratio of two tokens per group. The final 20
+layers use one token per compressed entry. Layers 2, 8, 14, and 20
+publish shared compressed KV. Layer numbers start at zero.
+
+## Complete a compression group
+
+`deepseek_v41_compressor` takes `x[B, Q, D]` and the uniform prefix
+length `P`. At ratio two, it projects each token in FP32 and pools a
+complete pair with learned softmax weights. It returns the pooled KV
+latent and the position of the first token in the pair. Start with a
+zero-filled pending KV and gate pair of buffers. Each buffer keeps
+one projected row per sequence when a call ends mid-pair.
+
+For example, a call with `P=0` and `Q=3` returns one latent and saves
+the third token's projections. The next call with `P=3` and `Q=1`
+returns the latent for the second pair. The ratio-one branch projects
+each token separately and has no partial group buffers.
+
+## Select compressed positions
+
+`deepseek_v41_visible_scores` masks a group until its last token is
+visible. Layer 20 publishes a candidate mask using
+`deepseek_v41_candidate_blocks`. It scores eight-position blocks by
+their best visible entry, keeps up to 2,048 blocks per query, and
+includes the block with the newest visible entry. Layers 24, 28, 32,
+and 36 rescore entries inside these blocks. Each query selects up to
+512 visible compressed positions. The candidate selector takes a
+non-empty compressed history. Until the first group completes, the
+attention path uses the sliding window.
+
+The reduced offline comparisons cover the two compression rates,
+including a call that ends before its first group completes, and
+exact masking and selection values for both indexer paths.
+[Pinned publisher attention code](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/inference/model.py)
+
+<Code code={compression} lang="stir" title="compression.stir" />
+
+<Code code={selection} lang="stir" title="index_selection.stir" />

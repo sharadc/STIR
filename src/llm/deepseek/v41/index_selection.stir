@@ -1,0 +1,52 @@
+from torch.binary_ops import eq, floor_divide, ge, gt, sub;
+from torch.creation_ops import arange, full_like;
+from torch.reduction_ops import amax;
+from torch.selection_ops import scatter, topk, where;
+from torch.shape_ops import pad, repeat_interleave, slice, unflatten;
+from torch.unary_ops import bitwise_not;
+
+// Keep the most recent reachable block even if an older block scores higher.
+module deepseek_v41_candidate_blocks<B, Q, T, BLOCK, LIMIT>(
+    in scores[B, Q, T], in visible[B, Q, 1], out selected[B, Q, T]) {
+    static COUNT = floor_div(T + BLOCK - 1, BLOCK);
+    const negative_infinity[];
+    const positive_infinity[];
+    padded = pad<AXIS=2, LEFT=0, RIGHT=COUNT * BLOCK - T>(x=scores, value=negative_infinity);
+    blocks = unflatten<AXIS=2, FACTOR=COUNT>(x=padded.y);
+    block_maxima = amax<AXIS=3, KEEPDIM=0>(x=blocks.y);
+    newest_position = sub(a=visible, b=1);
+    latest_block = floor_divide(a=newest_position.y, b=BLOCK);
+    indices = arange<N=COUNT>();
+    is_latest = eq(a=indices.y, b=latest_block.y);
+    block_scores = where(condition=is_latest.y, a=positive_infinity, b=block_maxima.y);
+    best_blocks = topk<AXIS=2, K=minimum(LIMIT, COUNT), SORTED=1>(x=block_scores.y);
+    valid = gt(a=best_blocks.values, b=negative_infinity);
+    blank = full_like(x=block_scores.y, value=0);
+    kept_blocks = scatter<AXIS=2>(x=blank.y, indices=best_blocks.indices, values=valid.y);
+    repeated = repeat_interleave<AXIS=2, REPEATS=BLOCK>(x=kept_blocks.y);
+    clipped = slice<AXIS=2, START=0, STOP=T, STEP=1>(x=repeated.y, y=selected);
+}
+
+module deepseek_v41_visible_scores<B, Q, T>(
+    in scores[B, Q, T], in visible[B, Q, 1], out y[B, Q, T]) {
+    const negative_infinity[];
+    indices = arange<N=T>();
+    future = ge(a=indices.y, b=visible);
+    masked = where(condition=future.y, a=negative_infinity, b=scores, y=y);
+}
+
+module deepseek_v41_select_groups<B, Q, T, TOP, REINDEX>(
+    in scores[B, Q, T], in candidates[B, Q, T], out indices[B, Q, minimum(T, TOP)]) {
+    const negative_infinity[];
+    IF (REINDEX) {
+        excluded = bitwise_not(x=candidates);
+        masked = where(condition=excluded.y, a=negative_infinity, b=scores);
+        allowed = masked.y;
+    }
+    else {
+        allowed = scores;
+    }
+    chosen = topk<AXIS=2, K=minimum(T, TOP), SORTED=0>(x=allowed);
+    reachable = gt(a=chosen.values, b=negative_infinity);
+    selected = where(condition=reachable.y, a=chosen.indices, b=-1, y=indices);
+}
