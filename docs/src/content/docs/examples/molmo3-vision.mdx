@@ -1,0 +1,39 @@
+---
+title: Molmo 3 image embeddings
+description: The Molmo 3 vision encoder and connector for prepared RGB patches.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/molmo/Molmo3-4B-vision.stir?raw';
+
+The vision entry converts prepared RGB patches into embeddings for the
+Molmo 3 language backbone. It concatenates the outputs of vision layers
+24 and 18 in that order and adds a learned projection of each patch's
+time, row, and column coordinates. The connector pools the patches in
+each output window and projects the result to the language model width.
+
+## Prepare patches and pooling indices
+
+| Input | Shape | Contents |
+| --- | --- | --- |
+| `pixel_values` | `[B, crops, 729, 588]` | Unsigned 8-bit RGB values in prepared 14×14 patches |
+| `patch_pos_ids` | `[B, crops, 729, 3]` | Integer time, row, and column coordinates |
+| `token_pooling` | `[B, windows, 9]` | Patch indices flattened over all crops of one request |
+
+Each pooling window needs at least one patch index in range. Negative
+indices mark padding. For one request with two crops, the window
+`[0, 1, 729, -1, -1, -1, -1, -1, -1]` selects the first two patches
+from the first crop and the first patch from the second crop.
+
+## Read the projected embeddings
+
+| Model | STIR entry | Embedding width |
+| --- | --- | ---: |
+| Molmo 3 4B | `molmo3_4b_vision` | 2,560 |
+| Molmo 3 8B | `molmo3_8b_vision` | 4,096 |
+
+The output contains one embedding per window in batch order. The caller
+handles token replacement and grounding. Ai2 publishes FP32 checkpoint
+storage and documents BF16 inference. [Molmo 3 release](https://allenai.org/blog/molmo3)
+
+<Code code={model} lang="stir" title="Molmo3-4B-vision.stir" />

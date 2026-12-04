@@ -1,0 +1,11 @@
+from molmo3_vision import molmo3_vision;
+
+// Prepared uint8 RGB patches and nine-slot pooling windows, each with a valid patch index.
+module molmo3_4b_vision<B, CROPS, WINDOWS>(
+    in pixel_values[B, CROPS, 729, 588], in token_pooling[B, WINDOWS, 9],
+    in patch_pos_ids[B, CROPS, 729, 3], out image_features[B * WINDOWS, 2560]) {
+    image = molmo3_vision<PATCHES=729, PIXELS=588, POOL=9, VISION_D=1152,
+        VISION_FFN=4304, HEADS=16, HD=72, LAYERS=25, FIRST_TAP=24, SECOND_TAP=18,
+        POS_DIM=512, ADAPTER_FFN=9728, TEXT_D=2560>(pixel_values=pixel_values,
+        token_pooling=token_pooling, patch_pos_ids=patch_pos_ids, image_features=image_features);
+}

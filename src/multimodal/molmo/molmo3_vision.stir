@@ -1,0 +1,156 @@
+from llm.cohere_dense.ops import fc;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+from torch.binary_ops import add, div, ge, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import safe_softmax, softmax;
+from torch.reduction_ops import sum;
+from torch.selection_ops import index, where;
+from torch.shape_ops import cat, flatten, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp_min, cos, exp, silu, sin;
+
+module molmo3_vision_attention<B, N, D, H, HD>(in x[B, N, D], out y[B, N, D]) {
+    const sqrt_scale[];
+    query = biased_fc<OUTPUT=H * HD>(x=x);
+    key = biased_fc<OUTPUT=H * HD>(x=x);
+    value = biased_fc<OUTPUT=H * HD>(x=x);
+    q_rows = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    k_rows = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    v_rows = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    query_heads = swap_axis<AXIS0=1, AXIS1=2>(x=q_rows.y);
+    key_heads = swap_axis<AXIS0=1, AXIS1=2>(x=k_rows.y);
+    value_heads = swap_axis<AXIS0=1, AXIS1=2>(x=v_rows.y);
+    q = mul(a=query_heads.y, b=sqrt_scale);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=key_heads.y);
+    k = mul(a=kt.y, b=sqrt_scale);
+    scores = matmul(a=q.y, b=k.y);
+    probabilities = safe_softmax<AXIS=3>(x=scores.y);
+    attended = matmul(a=probabilities.y, b=value_heads.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module molmo3_vision_block<B, N, D, FFN, H, HD>(in x[B, N, D], out y[B, N, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = molmo3_vision_attention<H=H, HD=HD>(x=attention_norm.y);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=1>(x=ffn_norm.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module molmo3_vision_pixels<B, CROPS, N, D>(in x[B, CROPS, N, D], out y[B * CROPS, N, D]) {
+    const pixel_max[];
+    const two[];
+    const one[];
+    crops = flatten<AXIS=0>(x=x);
+    unit = div(a=crops.y, b=pixel_max);
+    span = mul(a=unit.y, b=two);
+    normalized = sub(a=span.y, b=one, y=y);
+}
+
+module molmo3_vision_position<B, N, DIM, OUT>(in position_ids[B, N, 3], out y[B, N, OUT]) {
+    const zero[];
+    const coefficient[];
+    positions = clamp_min(x=position_ids, minimum=zero);
+    axes = unsqueeze<AXIS=3>(x=positions.y);
+    indices = arange<N=exact_div(DIM, 2)>();
+    even = mul(a=indices.y, b=2);
+    exponents = mul(a=even.y, b=coefficient);
+    inv_frequency = exp(x=exponents.y);
+    phases = mul(a=axes.y, b=inv_frequency.y);
+    sine = sin(x=phases.y);
+    cosine = cos(x=phases.y);
+    left = unsqueeze<AXIS=4>(x=sine.y);
+    right = unsqueeze<AXIS=4>(x=cosine.y);
+    interleaved = cat<AXIS=4>(a=left.y, b=right.y);
+    channels = flatten<AXIS=3>(x=interleaved.y);
+    coordinates = flatten<AXIS=2>(x=channels.y);
+    projection = biased_fc<OUTPUT=OUT>(x=coordinates.y, y=y);
+}
+
+module molmo3_vision_gather<B, N, D, WINDOWS, POOL>(in features[B, N, D],
+    in token_pooling[B, WINDOWS, POOL], out patches[B * WINDOWS, POOL, D], out mask[B * WINDOWS, POOL]) {
+    const zero[];
+    rows = arange<N=B>();
+    row_windows = unsqueeze<AXIS=1>(x=rows.y);
+    row_slots = unsqueeze<AXIS=2>(x=row_windows.y);
+    valid = ge(a=token_pooling, b=zero);
+    indices = clamp_min(x=token_pooling, minimum=zero);
+    gathered = index(x=features, batch=row_slots.y, indices=indices.y);
+    columns = unsqueeze<AXIS=3>(x=valid.y);
+    zero_padded = mul(a=gathered.y, b=columns.y);
+    packed = flatten<AXIS=0>(x=zero_padded.y, y=patches);
+    flags = flatten<AXIS=0>(x=valid.y, y=mask);
+}
+
+module molmo3_vision_pool_attention<N, POOL, D, H, HD>(in query[N, 1, D], in patches[N, POOL, D],
+    in mask[N, POOL], out y[N, 1, H * HD]) {
+    const divisor[];
+    const minimum[];
+    q_projection = biased_fc<OUTPUT=H * HD>(x=query);
+    k_projection = biased_fc<OUTPUT=H * HD>(x=patches);
+    v_projection = biased_fc<OUTPUT=H * HD>(x=patches);
+    q_rows = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_rows = unflatten<AXIS=2, FACTOR=H>(x=k_projection.y);
+    v_rows = unflatten<AXIS=2, FACTOR=H>(x=v_projection.y);
+    q_heads = swap_axis<AXIS0=1, AXIS1=2>(x=q_rows.y);
+    k_heads = swap_axis<AXIS0=1, AXIS1=2>(x=k_rows.y);
+    v_heads = swap_axis<AXIS0=1, AXIS1=2>(x=v_rows.y);
+    q = div(a=q_heads.y, b=divisor);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k_heads.y);
+    scores = matmul(a=q.y, b=kt.y);
+    slot_mask = unsqueeze<AXIS=1>(x=mask);
+    head_mask = unsqueeze<AXIS=1>(x=slot_mask.y);
+    invalid = bitwise_not(x=head_mask.y);
+    masked = where(condition=invalid.y, a=minimum, b=scores.y);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=v_heads.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y, y=y);
+}
+
+module molmo3_vision_connector<N, POOL, D, H, HD, FFN, OUT>(in patches[N, POOL, D],
+    in mask[N, POOL], out features[N, OUT]) {
+    const position[POOL, D];
+    const one[];
+    // Padded slots keep their positional bias in the query sum. Attention masks those keys below.
+    positioned = add(a=patches, b=position);
+    count = sum<AXIS=1, KEEPDIM=0>(x=mask);
+    nonzero = clamp_min(x=count.y, minimum=one);
+    row_count = unsqueeze<AXIS=1>(x=nonzero.y);
+    denominator = unsqueeze<AXIS=2>(x=row_count.y);
+    magnitude = sum<AXIS=1, KEEPDIM=1>(x=positioned.y);
+    query = div(a=magnitude.y, b=denominator.y);
+    pooled = molmo3_vision_pool_attention<H=H, HD=HD>(query=query.y, patches=positioned.y, mask=mask);
+    gate = fc<OUTPUT_DIM=FFN>(x=pooled.y);
+    up = fc<OUTPUT_DIM=FFN>(x=pooled.y);
+    activation = silu(x=gate.y);
+    features_product = mul(a=activation.y, b=up.y);
+    projected = fc<OUTPUT_DIM=OUT>(x=features_product.y);
+    image = squeeze<AXIS=1>(x=projected.y, y=features);
+}
+
+module molmo3_vision<B, CROPS, WINDOWS, PATCHES, PIXELS, POOL, VISION_D, VISION_FFN,
+    HEADS, HD, LAYERS, FIRST_TAP, SECOND_TAP, POS_DIM, ADAPTER_FFN, TEXT_D>(
+    in pixel_values[B, CROPS, PATCHES, PIXELS], in token_pooling[B, WINDOWS, POOL],
+    in patch_pos_ids[B, CROPS, PATCHES, 3], out image_features[B * WINDOWS, TEXT_D]) {
+    const patch_position[PATCHES, VISION_D];
+    pixels = molmo3_vision_pixels(x=pixel_values);
+    patch_embedding = biased_fc<OUTPUT=VISION_D>(x=pixels.y);
+    embedded = add(a=patch_embedding.y, b=patch_position);
+    FOR layers[i in 0:LAYERS] {
+        block = molmo3_vision_block<FFN=VISION_FFN, H=HEADS, HD=HD>(
+            x=(i == 0 ? embedded.y : layers[i - 1].block.y));
+    }
+    taps = cat<AXIS=2>(a=layers[FIRST_TAP].block.y, b=layers[SECOND_TAP].block.y);
+    patch_rows = flatten<AXIS=0>(x=taps.y);
+    request_rows = unflatten<AXIS=0, FACTOR=B>(x=patch_rows.y);
+    patch_positions = flatten<AXIS=1>(x=patch_pos_ids);
+    positions = molmo3_vision_position<DIM=POS_DIM, OUT=2 * VISION_D>(position_ids=patch_positions.y);
+    positioned = add(a=request_rows.y, b=positions.y);
+    windows = molmo3_vision_gather(features=positioned.y, token_pooling=token_pooling);
+    connector = molmo3_vision_connector<H=HEADS, HD=HD, FFN=ADAPTER_FFN, OUT=TEXT_D>(
+        patches=windows.patches, mask=windows.mask, features=image_features);
+}
