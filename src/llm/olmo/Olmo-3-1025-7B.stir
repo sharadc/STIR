@@ -1,0 +1,42 @@
+from olmo3_decoder import olmo3_decoder;
+
+module olmo3_7b<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    static DECODER_PLAN = [
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0}
+    ];
+    decoder = olmo3_decoder<
+        D=4096, FFN_DIM=11008, VOCAB=100278, MAX_T=65536, H=32, KV=32, WINDOW=4096, HD=128,
+        PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

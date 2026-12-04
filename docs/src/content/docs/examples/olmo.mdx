@@ -1,6 +1,6 @@
 ---
 title: OLMo text decoders
-description: Read the OLMo 3.1 sliding/global and OLMo Hybrid recurrent decoder entries.
+description: Use the OLMo 3 and OLMo Hybrid decoders with their explicit attention and recurrent states.
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -11,14 +11,25 @@ per sequence. At elaboration, `B` fixes the batch size and `Q` fixes the
 number of new tokens. The entries return one vocabulary logit row per
 token and update each layer's state through `next()`.
 
-## OLMo 3.1 32B Instruct
+## OLMo 3 sliding and full attention
 
-The entry preserves the 64-layer schedule. Every group of four layers
+Every group of four layers
 has three sliding-attention layers followed by one full-attention layer.
 Sliding layers use default RoPE, attend within a 4,096-token window, and
 retain up to 4,095 cached tokens for the next call. Full-attention layers
 use YaRN and retain the full cache. `past[B]` tracks absolute positions
 after sliding layers evict old tokens. The context capacity is 65,536.
+
+| Model | Layers | Query / KV heads | Entry |
+| --- | ---: | ---: | --- |
+| OLMo 3 1025 7B | 32 | 32 / 32 | `olmo3_7b` |
+| OLMo 3 1125 32B | 64 | 40 / 8 | `olmo3_32b` |
+| OLMo 3.1 32B Instruct | 64 | 40 / 8 | `olmo3_1_32b_instruct` |
+
+The OLMo 3 7B reduced BF16 comparison preserves one KV head per query
+head. The 32B check preserves five query heads per KV head. Both
+use the same sliding/full schedule and update their caches across
+prefill, decode, and cached chunks.
 
 ## OLMo Hybrid 7B
 
