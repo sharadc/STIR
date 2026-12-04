@@ -1,0 +1,9 @@
+from ergo_decoder import ergo_decoder;
+
+module ergo_bf16<B, Q>(in extent past[B], in token_ids[B, Q], out logits) {
+    model = ergo_decoder<
+        D=8192, H=64, KV=8, HD=128, VOCAB=262144, LAYERS=64, GLOBAL_EVERY=4, DENSE_LAYERS=1,
+        DENSE_FFN=32768, EXPERT_FFN=4096, SHARED_FFN=8192, EXPERTS=256, TOP_K=8, WINDOW=512,
+        MAX_T=1048576>(
+        past=past, token_ids=token_ids, logits=logits);
+}

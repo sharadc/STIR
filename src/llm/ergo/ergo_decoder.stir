@@ -1,0 +1,178 @@
+from llm.cohere_dense.ops import rope_tensors, rope_tables, apply_rope, attention_mask, fc;
+from llm.llama.ops import qk_scores;
+from llm.llama.ops import fc as row_fc;
+from llm.lfm2.ops import head_norm, norm;
+from llm.nemotron.ops import non_gated_ffn, relu_squared;
+from torch.binary_ops import add, div, minimum, mul, sub;
+from torch.linalg_ops import bmm, matmul;
+from torch.nn_ops import embedding, rms_norm, softmax;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, index_select, topk;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, split, squeeze, swap_axis,
+    unflatten, unsqueeze;
+from torch.unary_ops import exp, sigmoid, softplus, sqrt;
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module ergo_attention<B, Q, D, H, KV, HD, WINDOW, MAX_T, LOCAL>(
+    in extent past[B], in rope: rope_tensors<B, Q, HD>, in x[B, Q, D], out y[B, Q, D]) {
+    IF (LOCAL) {
+        extent retained = minimum(a=past, b=WINDOW - 1, y=history);
+    }
+    else {
+        history = past;
+    }
+    extent total = add(a=history, b=Q);
+    state cache: cache_tensors<B, KV, jagged(history), MAX_T, HD>;
+
+    qkv = fc<OUTPUT_DIM=(H + 2 * KV) * HD>(x=x);
+    heads = unflatten<AXIS=2, FACTOR=H + 2 * KV>(x=qkv.y);
+    query_part = split<AXIS=2, FIRST=H>(x=heads.y);
+    kv_parts = split<AXIS=2, FIRST=KV>(x=query_part.second);
+    query_norm = head_norm(x=query_part.first);
+    key_norm = head_norm(x=kv_parts.first);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_norm.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=kv_parts.second);
+    IF (LOCAL) {
+        rotate_query = apply_rope(x=q.y, rope=rope, y=query);
+        rotate_key = apply_rope(x=k.y, rope=rope, y=key);
+    }
+    else {
+        query = q.y;
+        key = k.y;
+    }
+    append_key = cat<AXIS=2>(a=cache.keys, b=key);
+    append_value = cat<AXIS=2>(a=cache.values, b=value.y);
+    IF (LOCAL) {
+        extent keep = minimum(a=total.y, b=WINDOW - 1);
+        extent start = sub(a=total.y, b=keep.y);
+        save_key = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_key.y, y=next(cache.keys));
+        save_value = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_value.y, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = append_key.y;
+        next(cache.values) = append_value.y;
+    }
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_key.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_value.y);
+    scores = qk_scores(total=total.y, q=query, k=keys.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=LOCAL>(
+        past=history, total=total.y, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    joined = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=joined.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module residual_gate<B, Q, D>(in branch[B, Q, D], in residual[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const one[];
+    const negative_half[];
+    branch_gate = sigmoid(x=weight);
+    positive = add(a=one, b=branch_gate.y);
+    amplitude = sqrt(x=positive.y);
+    smooth = softplus(x=weight);
+    decay = mul(a=negative_half, b=smooth.y);
+    attenuation = exp(x=decay.y);
+    residual_gate = mul(a=amplitude.y, b=attenuation.y);
+    mixed_branch = mul(a=branch_gate.y, b=branch);
+    mixed_residual = mul(a=residual_gate.y, b=residual);
+    combined = add(a=mixed_branch.y, b=mixed_residual.y, y=y);
+}
+
+module ergo_router<N, D, EXPERTS, TOP_K>(in x[N, D], out indices[N, TOP_K], out weights[N, TOP_K]) {
+    const correction[EXPERTS];
+    const epsilon[];
+    const scale[];
+    projection = row_fc<OUTPUT_DIM=EXPERTS>(x=x);
+    scores = sigmoid(x=projection.y);
+    corrected = add(a=scores.y, b=correction);
+    chosen = topk<AXIS=1, K=TOP_K, SORTED=0>(x=corrected.y, indices=indices);
+    selected = gather<AXIS=1>(x=scores.y, indices=indices);
+    total = sum<AXIS=1, KEEPDIM=1>(x=selected.y);
+    safe = add(a=total.y, b=epsilon);
+    normalized = div(a=selected.y, b=safe.y);
+    scaled = mul(a=normalized.y, b=scale, y=weights);
+}
+
+module expert_projection<N, IN, OUT, EXPERTS>(in x[N, IN], in indices[N], out y[N, OUT]) {
+    const weight[EXPERTS, IN, OUT];
+    selected = index_select<AXIS=0>(x=weight, indices=indices);
+    rows = unsqueeze<AXIS=1>(x=x);
+    projected = bmm(a=rows.y, b=selected.y);
+    squeezed = squeeze<AXIS=1>(x=projected.y, y=y);
+}
+
+module sparse_ffn<N, D, FFN, SHARED, EXPERTS, TOP_K>(in x[N, D], out y[N, D]) {
+    const expert_norm[EXPERTS, D];
+    const epsilon[];
+    const last_expert[];
+    const shared_weight[D];
+    const shared_epsilon[];
+    routing = ergo_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=x);
+    indices = flatten<AXIS=0>(x=routing.indices);
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    up = expert_projection<OUT=FFN, EXPERTS=EXPERTS>(x=repeated.y, indices=indices.y);
+    activated = relu_squared(x=up.y);
+    down = expert_projection<OUT=D, EXPERTS=EXPERTS>(x=activated.y, indices=indices.y);
+    normal = rms_norm(x=down.y, epsilon=epsilon);
+    norm_indices = minimum(a=indices.y, b=last_expert);
+    norm_rows = index_select<AXIS=0>(x=expert_norm, indices=norm_indices.y);
+    scaled = mul(a=normal.y, b=norm_rows.y);
+    routes = unflatten<AXIS=0, FACTOR=N>(x=scaled.y);
+    weights = unsqueeze<AXIS=2>(x=routing.weights);
+    weighted = mul(a=routes.y, b=weights.y);
+    routed = sum<AXIS=1, KEEPDIM=0>(x=weighted.y);
+    shared = non_gated_ffn<FFN_DIM=SHARED>(x=x);
+    shared_norm = rms_norm(x=shared.y, weight=shared_weight, epsilon=shared_epsilon);
+    combined = add(a=routed.y, b=shared_norm.y, y=y);
+}
+
+module ergo_block<B, Q, D, H, KV, HD, WINDOW, MAX_T, LOCAL, DENSE,
+    DENSE_FFN, EXPERT_FFN, SHARED_FFN, EXPERTS, TOP_K>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    before_attention = norm(x=x);
+    attention = ergo_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=LOCAL>(
+        past=past, x=before_attention.y, rope=rope);
+    after_attention = norm(x=attention.y);
+    residual = residual_gate(branch=after_attention.y, residual=x);
+    before_ffn = norm(x=residual.y);
+    rows = flatten<AXIS=0>(x=before_ffn.y);
+    IF (DENSE) {
+        dense = non_gated_ffn<FFN_DIM=DENSE_FFN>(x=rows.y, y=ffn_output);
+    }
+    else {
+        sparse = sparse_ffn<FFN=EXPERT_FFN, SHARED=SHARED_FFN, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+            x=rows.y, y=ffn_output);
+    }
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=ffn_output);
+    after_ffn = norm(x=tokens.y);
+    output_gate = residual_gate(branch=after_ffn.y, residual=residual.y, y=y);
+}
+
+module ergo_decoder<B, Q, D, H, KV, HD, VOCAB, LAYERS, GLOBAL_EVERY, DENSE_LAYERS,
+    DENSE_FFN, EXPERT_FFN, SHARED_FFN, EXPERTS, TOP_K, WINDOW, MAX_T>(
+    in extent past[B], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    const inv_freq[exact_div(HD, 2)];
+    tokens = embedding(indices=token_ids, weight=token_weight);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        static LOCAL = (i + 1) % GLOBAL_EVERY != 0;
+        static DENSE = i < DENSE_LAYERS;
+        block = ergo_block<
+            H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=LOCAL, DENSE=DENSE,
+            DENSE_FFN=DENSE_FFN, EXPERT_FFN=EXPERT_FFN, SHARED_FFN=SHARED_FFN, EXPERTS=EXPERTS,
+            TOP_K=TOP_K>(
+            past=past, x=(i == 0 ? tokens.y : layers[i - 1].block.y), rope=tables.rope);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    lm_head = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}

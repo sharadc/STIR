@@ -1,0 +1,33 @@
+---
+title: Ergo BF16
+description: Start text generation from a prompt and continue with Ergo's local and global attention caches.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/ergo/Ergo-BF16.stir?raw';
+
+Ergo BF16 uses 64 decoder layers. Every fourth layer attends over the full
+history with unrotated queries and keys. The other layers use a 512-token
+sliding window with rotary positions. The first feed-forward layer is dense. Each later
+layer selects eight of 256 routed experts and also runs a shared expert.
+[Amazon Ergo model card](https://huggingface.co/Amazon-FMR/Ergo-bf16/tree/173c7520f36aca27fd694aeb5835c42b1a182827)
+
+## Prefill a text prompt
+
+Select `ergo_bf16<B,Q>` for a batch of `B` unpadded sequences with `Q` new tokens
+each. Pass `token_ids[B,Q]` and set each row of `past[B]` to zero. Start
+with empty key and value states for all 64 layers. The output
+`logits[B,Q,262144]` contains FP32 vocabulary scores for each input token.
+
+## Continue from the returned cache
+
+Pass the preceding call's key and value states into the next call. Advance
+each row of `past` by the number of tokens already processed in that row.
+A six-token prompt uses `Q=6` and `past=[0]`. Its next token uses `Q=1`
+and `past=[6]`. A subsequent four-token chunk uses `Q=4` and `past=[7]`.
+Global layers retain all earlier tokens, while each sliding layer retains
+up to 511 past tokens so the current token fits in its 512-token window.
+Keep the absolute position in `past` even after a sliding state evicts
+older tokens.
+
+<Code code={model} lang="stir" title="Ergo-BF16.stir" />
