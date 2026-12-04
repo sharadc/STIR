@@ -1,0 +1,65 @@
+from torch.nn_ops import linear, rms_norm, embedding;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import gelu, cos, sin;
+from torch.shape_ops import swap_axis, unsqueeze, cat;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+module fc<B, Q, INPUT, OUTPUT>(in x[B, Q, INPUT], out y[B, Q, OUTPUT]) {
+    const weight[OUTPUT, INPUT];
+    projection = linear(x=x, weight=weight, y=y);
+}
+
+module gemma_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    shifted_weight = add(a=weight, b=1);
+    weighted = mul(a=normalized.y, b=shifted_weight.y, y=y);
+}
+
+module gemma_norm<B, H, Q, D>(in x[B, H, Q, D], out y[B, H, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    shifted_weight = add(a=weight, b=1);
+    weighted = mul(a=normalized.y, b=shifted_weight.y, y=y);
+}
+
+module gemma_rope<B, Q, HD>(in positions[B, Q], out rope: rope_tensors<B, Q, HD>) {
+    const inv_freq[exact_div(HD, 2)];
+    position_column = unsqueeze<AXIS=2>(x=positions);
+    phase = mul(a=position_column.y, b=inv_freq);
+    repeated_phase = cat<AXIS=2>(a=phase.y, b=phase.y);
+    cosine_values = cos(x=repeated_phase.y);
+    sine_values = sin(x=repeated_phase.y);
+    scaled_cosine = mul(a=cosine_values.y, b=1, y=rope.cosine);
+    scaled_sine = mul(a=sine_values.y, b=1, y=rope.sine);
+}
+
+module scaled_scores<B, H, Q, HD>(in extent total[], in q[B, H, Q, HD],
+    in k[B, H, total, HD], out y[B, H, Q, total]) {
+    const scale[];
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=q, b=transposed.y);
+    scaled = mul(a=product.y, b=scale, y=y);
+}
+
+module gemma_mlp<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    gate = fc<OUTPUT=FFN>(x=x);
+    up = fc<OUTPUT=FFN>(x=x);
+    activated = gelu<APPROXIMATE=1>(x=gate.y);
+    gated = mul(a=activated.y, b=up.y);
+    down = fc<OUTPUT=D>(x=gated.y, y=y);
+}
+
+module text_embedding<B, Q, VOCAB, D>(in ids[B, Q], out y[B, Q, D]) {
+    const weight[VOCAB, D];
+    const scale[];
+    tokens = embedding(indices=ids, weight=weight);
+    scaled = mul(a=tokens.y, b=scale, y=y);
+}

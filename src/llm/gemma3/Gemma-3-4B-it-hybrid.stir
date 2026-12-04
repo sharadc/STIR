@@ -1,0 +1,86 @@
+from gemma3_hybrid import gemma3_hybrid_session;
+
+static LAYERS = [
+    {kind: 0, slot: 0},
+    {kind: 0, slot: 1},
+    {kind: 0, slot: 2},
+    {kind: 0, slot: 3},
+    {kind: 0, slot: 4},
+    {kind: 1, slot: 0},
+    {kind: 0, slot: 5},
+    {kind: 0, slot: 6},
+    {kind: 0, slot: 7},
+    {kind: 0, slot: 8},
+    {kind: 0, slot: 9},
+    {kind: 1, slot: 1},
+    {kind: 0, slot: 10},
+    {kind: 0, slot: 11},
+    {kind: 0, slot: 12},
+    {kind: 0, slot: 13},
+    {kind: 0, slot: 14},
+    {kind: 1, slot: 2},
+    {kind: 0, slot: 15},
+    {kind: 0, slot: 16},
+    {kind: 0, slot: 17},
+    {kind: 0, slot: 18},
+    {kind: 0, slot: 19},
+    {kind: 1, slot: 3},
+    {kind: 0, slot: 20},
+    {kind: 0, slot: 21},
+    {kind: 0, slot: 22},
+    {kind: 0, slot: 23},
+    {kind: 0, slot: 24},
+    {kind: 1, slot: 4},
+    {kind: 0, slot: 25},
+    {kind: 0, slot: 26},
+    {kind: 0, slot: 27},
+    {kind: 0, slot: 28}
+];
+static LOCAL_LAYERS = [
+    {layer: 0},
+    {layer: 1},
+    {layer: 2},
+    {layer: 3},
+    {layer: 4},
+    {layer: 6},
+    {layer: 7},
+    {layer: 8},
+    {layer: 9},
+    {layer: 10},
+    {layer: 12},
+    {layer: 13},
+    {layer: 14},
+    {layer: 15},
+    {layer: 16},
+    {layer: 18},
+    {layer: 19},
+    {layer: 20},
+    {layer: 21},
+    {layer: 22},
+    {layer: 24},
+    {layer: 25},
+    {layer: 26},
+    {layer: 27},
+    {layer: 28},
+    {layer: 30},
+    {layer: 31},
+    {layer: 32},
+    {layer: 33}
+];
+static GLOBAL_LAYERS = [
+    {layer: 5},
+    {layer: 11},
+    {layer: 17},
+    {layer: 23},
+    {layer: 29}
+];
+
+module gemma3_4b_hybrid<B, Q>(in extent past[], in ids[B, Q], in positions[B, Q],
+    in local_bias[B, 1, Q, minimum(past, 1023) + Q],
+    in global_bias[B, 1, Q, past + Q], out logits[B, Q, 262208]) {
+    model = gemma3_hybrid_session<
+        VOCAB=262208, D=2560, FFN=10240, H=8, KV=4, HD=256, WINDOW=1024, MAX_T=131072, PLAN=LAYERS,
+        LOCAL_LAYERS=LOCAL_LAYERS, GLOBAL_LAYERS=GLOBAL_LAYERS>(
+        past=past, ids=ids, positions=positions, local_bias=local_bias, global_bias=global_bias,
+        logits=logits);
+}

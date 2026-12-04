@@ -1,0 +1,153 @@
+from gemma3_text import gemma3_block;
+from gemma3_ops import gemma_rope, gemma_norm, fc, text_embedding;
+from torch.binary_ops import minimum;
+from torch.shape_ops import select, slice, unsqueeze, cat;
+
+bundle local_cache_group_tensors<LAYERS, B, KV, T, HD> {
+    keys[LAYERS, B, KV, T, HD];
+    values[LAYERS, B, KV, T, HD];
+}
+
+bundle global_cache_group_tensors<LAYERS, B, KV, past, HD> {
+    keys[LAYERS, B, KV, past, HD];
+    values[LAYERS, B, KV, past, HD];
+}
+
+bundle local_cache_tensors<LAYERS, B, KV, T, CAPACITY, HD> {
+    keys[LAYERS, B, KV, (T:CAPACITY), HD];
+    values[LAYERS, B, KV, (T:CAPACITY), HD];
+}
+
+bundle global_cache_tensors<LAYERS, B, KV, past, MAX_T, HD> {
+    keys[LAYERS, B, KV, (past:MAX_T), HD];
+    values[LAYERS, B, KV, (past:MAX_T), HD];
+}
+
+
+bundle hybrid_cache_tensors<LOCAL, GLOBAL, B, KV, LOCAL_T, PAST, WINDOW, MAX_T, HD> {
+    local: local_cache_tensors<LOCAL, B, KV, LOCAL_T, WINDOW - 1, HD>;
+    global: global_cache_tensors<GLOBAL, B, KV, PAST, MAX_T, HD>;
+}
+
+
+module gemma3_hybrid_text<B, Q, D, FFN, H, KV, HD, WINDOW, static PLAN, static LOCAL_LAYERS,
+    static GLOBAL_LAYERS>(
+    in extent past[],
+    in x[B, Q, D],
+    in positions[B, Q],
+    in local_bias[B, 1, Q, (minimum(past, (WINDOW - 1)) + Q)],
+    in global_bias[B, 1, Q, (past + Q)],
+    in local_cache_group: local_cache_group_tensors<len(LOCAL_LAYERS), B, KV, minimum(past,
+        (WINDOW - 1)), HD>,
+    in global_cache_group: global_cache_group_tensors<len(GLOBAL_LAYERS), B, KV, past, HD>,
+    out y[B, Q, D],
+    out updated_local_cache: local_cache_group_tensors<len(LOCAL_LAYERS), B, KV,
+        minimum((past + Q), (WINDOW - 1)), HD>,
+    out updated_global_cache: local_cache_group_tensors<len(GLOBAL_LAYERS), B, KV, (past + Q), HD>
+) {
+    extent retained = minimum(a=past, b=WINDOW - 1);
+    local_rope = gemma_rope<HD=HD>(positions=positions);
+    global_rope = gemma_rope<HD=HD>(positions=positions);
+    FOR layers[i in 0:len(PLAN)] {
+        IF (PLAN[i].kind == 0) {
+            entry_keys = select<AXIS=0, INDEX=PLAN[i].slot>(x=local_cache_group.keys);
+            entry_values = select<AXIS=0, INDEX=PLAN[i].slot>(x=local_cache_group.values);
+            block = gemma3_block<FFN=FFN, H=H, KV=KV, HD=HD>(
+                past=retained.y, x=((i == 0) ? x : layers[(i - 1)].hidden), rope=local_rope.rope,
+                bias=local_bias, past_cache.keys=entry_keys.y, past_cache.values=entry_values.y,
+                y=hidden);
+            trim_keys = slice<
+                AXIS=2, START=((retained.y + Q) - minimum((past + Q),(WINDOW - 1))),
+                STOP=(retained.y + Q), STEP=1>(
+                x=block.cache.keys, y=saved_keys);
+            trim_values = slice<
+                AXIS=2, START=((retained.y + Q) - minimum((past + Q),(WINDOW - 1))),
+                STOP=(retained.y + Q), STEP=1>(
+                x=block.cache.values, y=saved_values);
+        }
+        else {
+            entry_keys = select<AXIS=0, INDEX=PLAN[i].slot>(x=global_cache_group.keys);
+            entry_values = select<AXIS=0, INDEX=PLAN[i].slot>(x=global_cache_group.values);
+            block = gemma3_block<FFN=FFN, H=H, KV=KV, HD=HD>(
+                past=past, x=((i == 0) ? x : layers[(i - 1)].hidden), rope=global_rope.rope,
+                bias=global_bias, past_cache.keys=entry_keys.y, past_cache.values=entry_values.y,
+                y=hidden);
+            saved_keys = block.cache.keys;
+            saved_values = block.cache.values;
+        }
+    }
+    FOR local_cache[j in 0:len(LOCAL_LAYERS)] {
+        key_row = unsqueeze<AXIS=0>(x=layers[LOCAL_LAYERS[j].layer].saved_keys);
+        value_row = unsqueeze<AXIS=0>(x=layers[LOCAL_LAYERS[j].layer].saved_values);
+        IF (j == 0) {
+            packed_keys = key_row.y;
+            packed_values = value_row.y;
+        }
+        else {
+            append_keys = cat<AXIS=0>(a=local_cache[j - 1].packed_keys, b=key_row.y, y=packed_keys);
+            append_values = cat<AXIS=0>(
+                a=local_cache[j - 1].packed_values, b=value_row.y, y=packed_values);
+        }
+    }
+    FOR global_cache[j in 0:len(GLOBAL_LAYERS)] {
+        key_row = unsqueeze<AXIS=0>(x=layers[GLOBAL_LAYERS[j].layer].saved_keys);
+        value_row = unsqueeze<AXIS=0>(x=layers[GLOBAL_LAYERS[j].layer].saved_values);
+        IF (j == 0) {
+            packed_keys = key_row.y;
+            packed_values = value_row.y;
+        }
+        else {
+            append_keys = cat<AXIS=0>(
+                a=global_cache[j - 1].packed_keys, b=key_row.y, y=packed_keys);
+            append_values = cat<AXIS=0>(
+                a=global_cache[j - 1].packed_values, b=value_row.y, y=packed_values);
+        }
+    }
+    final_norm = gemma_norm(x=layers[len(PLAN) - 1].hidden, y=y);
+    updated_local_cache.keys = local_cache[len(LOCAL_LAYERS) - 1].packed_keys;
+    updated_local_cache.values = local_cache[len(LOCAL_LAYERS) - 1].packed_values;
+    updated_global_cache.keys = global_cache[len(GLOBAL_LAYERS) - 1].packed_keys;
+    updated_global_cache.values = global_cache[len(GLOBAL_LAYERS) - 1].packed_values;
+}
+
+module gemma3_hybrid_decode<B, Q, VOCAB, D, FFN, H, KV, HD, WINDOW, static PLAN,
+    static LOCAL_LAYERS, static GLOBAL_LAYERS>(
+    in extent past[],
+    in ids[B, Q],
+    in positions[B, Q],
+    in local_bias[B, 1, Q, (minimum(past, (WINDOW - 1)) + Q)],
+    in global_bias[B, 1, Q, (past + Q)],
+    in local_cache: local_cache_group_tensors<len(LOCAL_LAYERS), B, KV, minimum(past,
+        (WINDOW - 1)), HD>,
+    in global_cache: global_cache_group_tensors<len(GLOBAL_LAYERS), B, KV, past, HD>,
+    out logits[B, Q, VOCAB],
+    out updated_local_cache: local_cache_group_tensors<len(LOCAL_LAYERS), B, KV,
+        minimum((past + Q), (WINDOW - 1)), HD>,
+    out updated_global_cache: local_cache_group_tensors<len(GLOBAL_LAYERS), B, KV, (past + Q), HD>
+) {
+    words = text_embedding<VOCAB=VOCAB, D=D>(ids=ids);
+    decoder = gemma3_hybrid_text<
+        FFN=FFN, H=H, KV=KV, HD=HD, WINDOW=WINDOW, PLAN=PLAN, LOCAL_LAYERS=LOCAL_LAYERS,
+        GLOBAL_LAYERS=GLOBAL_LAYERS>(
+        past=past, x=words.y, positions=positions, local_bias=local_bias, global_bias=global_bias,
+        local_cache_group=local_cache, global_cache_group=global_cache,
+        updated_local_cache=updated_local_cache, updated_global_cache=updated_global_cache);
+    head = fc<OUTPUT=VOCAB>(x=decoder.y, y=logits);
+}
+
+module gemma3_hybrid_session<B, Q, VOCAB, D, FFN, H, KV, HD, WINDOW, MAX_T,
+    static PLAN, static LOCAL_LAYERS, static GLOBAL_LAYERS>(in extent past[], in ids[B, Q],
+    in positions[B, Q], in local_bias[B, 1, Q, minimum(past, WINDOW - 1) + Q],
+    in global_bias[B, 1, Q, past + Q], out logits[B, Q, VOCAB]) {
+    state cache: hybrid_cache_tensors<len(LOCAL_LAYERS), len(GLOBAL_LAYERS), B, KV,
+        minimum(past, WINDOW - 1), past, WINDOW, MAX_T, HD>;
+
+    words = text_embedding<VOCAB=VOCAB, D=D>(ids=ids);
+    decoder = gemma3_hybrid_text<
+        FFN=FFN, H=H, KV=KV, HD=HD, WINDOW=WINDOW, PLAN=PLAN, LOCAL_LAYERS=LOCAL_LAYERS,
+        GLOBAL_LAYERS=GLOBAL_LAYERS>(
+        past=past, x=words.y, positions=positions, local_bias=local_bias, global_bias=global_bias,
+        local_cache_group=cache.local, global_cache_group=cache.global,
+        updated_local_cache=next(cache.local), updated_global_cache=next(cache.global));
+    head = fc<OUTPUT=VOCAB>(x=decoder.y, y=logits);
+}

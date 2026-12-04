@@ -1,0 +1,77 @@
+from gemma3_ops import fc, gemma_norm, gemma_rope, gemma_mlp, scaled_scores;
+from llm.llama.ops import apply_rope;
+from torch.binary_ops import add;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import cat, swap_axis, unflatten, flatten, repeat_interleave;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle past_cache_tensors<B, KV, past, HD> {
+    keys[B, KV, past, HD];
+    values[B, KV, past, HD];
+}
+
+bundle cache_tensors<B, KV, T, HD> {
+    keys[B, KV, T, HD];
+    values[B, KV, T, HD];
+}
+
+module gemma3_attention<B, Q, D, H, KV, HD>(
+    in extent past[],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, (past + Q)],
+    in past_cache: past_cache_tensors<B, KV, past, HD>,
+    out y[B, Q, D],
+    out cache: cache_tensors<B, KV, (past + Q), HD>
+) {
+    extent total = add(a=past, b=Q);
+    query = fc<OUTPUT=H * HD>(x=x);
+    key = fc<OUTPUT=KV * HD>(x=x);
+    value = fc<OUTPUT=KV * HD>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    query_norm = gemma_norm(x=q.y);
+    key_norm = gemma_norm(x=k.y);
+    rotated_q = apply_rope(x=query_norm.y, rope=rope);
+    rotated_k = apply_rope(x=key_norm.y, rope=rope);
+    append_keys = cat<AXIS=2>(a=past_cache.keys, b=rotated_k.y, y=cache.keys);
+    append_values = cat<AXIS=2>(a=past_cache.values, b=v.y, y=cache.values);
+    grouped_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=cache.keys);
+    grouped_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=cache.values);
+    scores = scaled_scores(total=total.y, q=rotated_q.y, k=grouped_keys.y);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=grouped_values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module gemma3_block<B, Q, D, FFN, H, KV, HD>(
+    in extent past[],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, (past + Q)],
+    in past_cache: past_cache_tensors<B, KV, past, HD>,
+    out y[B, Q, D],
+    out cache: cache_tensors<B, KV, (past + Q), HD>
+) {
+    attention_norm = gemma_norm(x=x);
+    attention = gemma3_attention<H=H, KV=KV, HD=HD>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias, past_cache=past_cache, cache=cache);
+    post_attention_norm = gemma_norm(x=attention.y);
+    residual = add(a=x, b=post_attention_norm.y);
+    mlp_norm = gemma_norm(x=residual.y);
+    mlp = gemma_mlp<FFN=FFN>(x=mlp_norm.y);
+    post_mlp_norm = gemma_norm(x=mlp.y);
+    output = add(a=residual.y, b=post_mlp_norm.y, y=y);
+}

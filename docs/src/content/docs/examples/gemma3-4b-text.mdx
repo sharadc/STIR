@@ -1,0 +1,42 @@
+---
+title: Gemma 3 4B IT text decoder
+description: Run unpadded Gemma 3 text with bounded local and growing global KV caches.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/gemma3/Gemma-3-4B-it-hybrid.stir?raw';
+
+`gemma3_4b_hybrid` accepts text token IDs and position IDs in `[B, Q]`.
+It returns one row of 262,208 vocabulary logits per token. The tied token
+embedding and output projection share a weight. The publisher’s checkpoint
+also has a separate vision encoder and image-token projection.
+[Gemma 3 model card](https://huggingface.co/google/gemma-3-4b-it)
+
+## Supply the causal masks
+
+All rows share a scalar `past` length. Pass `past=0` and empty cache states
+for a text prompt. On continuation, supply the committed prefix length and
+the absolute positions of the new tokens. The entry holds up to 131,072
+positions across the prefix and current query.
+
+| Bias input | Key length | Allowed keys for a query |
+| --- | --- | --- |
+| `local_bias` | `min(past, 1023) + Q` | The query itself and up to 1,023 preceding tokens |
+| `global_bias` | `past + Q` | The query itself and every earlier token |
+
+Both biases have shape `[B, 1, Q, key length]`. Supply BF16 additive masks
+with zero for allowed keys and the BF16 minimum for masked keys.
+
+## Commit the KV state
+
+Gemma 3 4B IT has 29 sliding-attention layers and five full-attention layers.
+Each cache group stores separate BF16 keys and values shaped
+`[layers, B, 4, length, 256]`. After each call, `next()` commits the local
+tail of at most 1,023 tokens and the entire global prefix. Use the resulting
+states and increment `past` by `Q` before the next call.
+
+The archived reduced BF16 review covers one-token and multi-token
+continuation and repeated state commits with prefixes inside and beyond
+the local window.
+
+<Code code={source} lang="stir" title="Gemma-3-4B-it-hybrid.stir" />
