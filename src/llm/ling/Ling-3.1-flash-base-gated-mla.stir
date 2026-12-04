@@ -1,0 +1,8 @@
+from ling_31_mla import ling_31_mla_session;
+
+// Headwise gated MLA with the compressed Transformers cache for unpadded text.
+module ling_31_flash_base_gated_mla<B, Q>(
+    in extent past[], in x[B, Q, 4096], in positions[B, Q], in bias[B, 1, Q, past + Q], out y[B, Q, 4096]) {
+    session = ling_31_mla_session<H=64, QR=1536, LR=512, NOPE=128, R=64, V=128, CAPACITY=262144>(
+        past=past, x=x, positions=positions, bias=bias, y=y);
+}

@@ -1,0 +1,27 @@
+---
+title: Ling 3.1 Flash Base gated MLA
+description: Run the headwise gated attention block with the compressed BF16 cache used by Transformers.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import entry from '../../../../../src/llm/ling/Ling-3.1-flash-base-gated-mla.stir?raw';
+import attention from '../../../../../src/llm/ling/ling_31_mla.stir?raw';
+
+`ling_31_flash_base_gated_mla<B, Q>` runs the gated multi-head latent attention used at layers 7, 15, 23, 31, 39, 47, 55, 63, and 71 in zero-based numbering. Pass BF16 activations `x[B, Q, 4096]`, integer absolute `positions[B, Q]`, and additive causal bias `bias[B, 1, Q, past + Q]`. The entry returns BF16 attention output `y[B, Q, 4096]`. For an unpadded causal sequence, set visible bias entries to zero and masked entries to the smallest finite BF16 value. [Pinned InclusionAI BF16 release](https://huggingface.co/inclusionAI/Ling-3.1-flash-base/tree/c2cad79e46fcb7b46d96f9cf876ce1f2418b6e64)
+
+## Carry the compressed cache
+
+Supply a scalar `past` shared by the batch. Start with empty state and `past=0`. Carry both updated states and advance `past` by `Q` after each call. The entry accepts up to 262,144 positions.
+
+| State | Shape before the call | Datatype |
+| --- | --- | --- |
+| `session.cache.latent` | `[B, 1, past, 512]` | BF16 |
+| `session.cache.rotary` | `[B, 1, past, 64]` | BF16 |
+
+The latent state contains normalized KV projections. The rotary state contains one rotated key per position. Attention expands the latent state into 64 key and value heads, computes softmax in FP32, and applies one sigmoid coefficient per head before the output projection. The stock Transformers eager attention uses this compressed state. In the publisher’s eager path, the corresponding cache holds expanded keys and values. [Transformers gated MLA](https://github.com/huggingface/transformers/blob/100a003cfc8854ef2d743c259304ae05d4b97b1e/src/transformers/models/bailing_hybrid/modeling_bailing_hybrid.py) · [Publisher eager attention](https://huggingface.co/inclusionAI/Ling-3.1-flash-base/blob/c2cad79e46fcb7b46d96f9cf876ce1f2418b6e64/modeling_bailing_moe_v3.py)
+
+The caller supplies the attention input after layer normalization and handles the residual and feed-forward paths. The offline check uses synthetic BF16 matrices from the attention geometry and carries independent caches through prefill, chunk, and single-token decode.
+
+<Code code={entry} lang="stir" title="Ling-3.1-flash-base-gated-mla.stir" />
+
+<Code code={attention} lang="stir" title="ling_31_mla.stir" />

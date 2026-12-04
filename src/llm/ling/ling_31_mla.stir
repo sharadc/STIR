@@ -1,0 +1,95 @@
+from llm.deepseek.ops import r1_rotary, rope_tensors;
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, rms_norm, softmax;
+from torch.shape_ops import cat, expand, flatten, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, sigmoid, sin;
+
+bundle ling_31_mla_history<B, T, LR, R> {
+    latent[B, 1, T, LR];
+    rotary[B, 1, T, R];
+}
+
+bundle ling_31_mla_state<B, T, CAPACITY, LR, R> {
+    latent[B, 1, (T:CAPACITY), LR];
+    rotary[B, 1, (T:CAPACITY), R];
+}
+
+module ling_31_rope<B, Q, R>(in positions[B, Q], out tables: rope_tensors<B, Q, R>) {
+    const inverse_frequency[exact_div(R, 2)];
+    const attention_scaling[];
+    column = unsqueeze<AXIS=2>(x=positions);
+    angles = mul(a=column.y, b=inverse_frequency);
+    duplicated = cat<AXIS=2>(a=angles.y, b=angles.y);
+    cosine = cos(x=duplicated.y);
+    sine = sin(x=duplicated.y);
+    scaled_cosine = mul(a=cosine.y, b=attention_scaling, y=tables.cosine);
+    scaled_sine = mul(a=sine.y, b=attention_scaling, y=tables.sine);
+}
+
+module ling_31_mla_step<B, Q, D, H, QR, LR, NOPE, R, V>(
+    in extent past[], in x[B, Q, D], in positions[B, Q], in bias[B, 1, Q, past + Q],
+    in cache: ling_31_mla_history<B, past, LR, R>,
+    out y[B, Q, D], out updated: ling_31_mla_history<B, past + Q, LR, R>) {
+    const query_down_weight[QR, D];
+    const query_norm_weight[QR];
+    const query_norm_epsilon[];
+    const query_up_weight[H * (NOPE + R), QR];
+    const compressed_weight[LR + R, D];
+    const latent_norm_weight[LR];
+    const latent_norm_epsilon[];
+    const expand_weight[H * (NOPE + V), LR];
+    const gate_weight[H, D];
+    const output_weight[D, H * V];
+    const attention_scale[];
+
+    query_down = linear(x=x, weight=query_down_weight);
+    query_norm = rms_norm(x=query_down.y, weight=query_norm_weight, epsilon=query_norm_epsilon);
+    query_up = linear(x=query_norm.y, weight=query_up_weight);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_up.y);
+    query_rows = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    query_parts = split<AXIS=3, FIRST=NOPE>(x=query_rows.y);
+
+    compressed = linear(x=x, weight=compressed_weight);
+    compressed_parts = split<AXIS=2, FIRST=LR>(x=compressed.y);
+    latent_norm = rms_norm(x=compressed_parts.first, weight=latent_norm_weight, epsilon=latent_norm_epsilon);
+    latent_rows = unsqueeze<AXIS=1>(x=latent_norm.y);
+    rotary_rows = unsqueeze<AXIS=1>(x=compressed_parts.second);
+    tables = ling_31_rope<R=R>(positions=positions);
+    query_rotary = r1_rotary(x=query_parts.second, rope=tables.tables);
+    key_rotary = r1_rotary(x=rotary_rows.y, rope=tables.tables);
+    latent_history = cat<AXIS=2>(a=cache.latent, b=latent_rows.y, y=updated.latent);
+    rotary_history = cat<AXIS=2>(a=cache.rotary, b=key_rotary.y, y=updated.rotary);
+
+    query_state = cat<AXIS=3>(a=query_parts.first, b=query_rotary.y);
+    kv_projection = linear(x=updated.latent, weight=expand_weight);
+    kv_tokens = squeeze<AXIS=1>(x=kv_projection.y);
+    kv_heads = unflatten<AXIS=2, FACTOR=H>(x=kv_tokens.y);
+    kv_rows = swap_axis<AXIS0=1, AXIS1=2>(x=kv_heads.y);
+    kv = split<AXIS=3, FIRST=NOPE>(x=kv_rows.y);
+    positional_keys = expand<AXIS=1, SIZE=H>(x=updated.rotary);
+    keys = cat<AXIS=3>(a=kv.first, b=positional_keys.y);
+    key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scores = matmul(a=query_state.y, b=key_columns.y);
+    scaled = mul(a=scores.y, b=attention_scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=kv.second);
+    context_rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    context_tokens = contiguous(x=context_rows.y);
+
+    gate_projection = linear(x=x, weight=gate_weight);
+    head_gate = sigmoid(x=gate_projection.y);
+    gate_columns = unsqueeze<AXIS=3>(x=head_gate.y);
+    gated = mul(a=context_tokens.y, b=gate_columns.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    projected = linear(x=merged.y, weight=output_weight, y=y);
+}
+
+module ling_31_mla_session<B, Q, D, H, QR, LR, NOPE, R, V, CAPACITY>(
+    in extent past[], in x[B, Q, D], in positions[B, Q], in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    state cache: ling_31_mla_state<B, past, CAPACITY, LR, R>;
+    attention = ling_31_mla_step<H=H, QR=QR, LR=LR, NOPE=NOPE, R=R, V=V>(
+        past=past, x=x, positions=positions, bias=bias, cache=cache, y=y, updated=next(cache));
+}
