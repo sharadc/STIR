@@ -1,0 +1,114 @@
+from llm.qwen4.qsa import rope_tensors_6, query_rotary, complete_blocks, empty_tokens;
+from llm.qwen3_5.ops import fc, unit_norm;
+from torch.binary_ops import add, ge, le;
+from torch.binary_ops import add as extent_add;
+from torch.unary_ops import bitwise_not;
+from torch.creation_ops import arange, full_like;
+from torch.selection_ops import where, scatter;
+from torch.shape_ops import cat, expand, select, select_scatter, slice, slice_scatter, split,
+    unflatten,
+    unsqueeze;
+
+// The stock Qwen4 MoE selector exposes a boolean support mask before attention scoring.
+module qsa_indexer<B, D, IH, ID, RD, BUDGET, POOL, MAX_T>(
+    in extent size[],
+    in extent size1[],
+    in extent past[],
+    in x[B, size, D],
+    in rope: rope_tensors_6<B, (size1 + size), RD>,
+    out y[B, 1, size, (size1 + size)]
+) {
+    if (((size1 + size) >= POOL)) {
+        const k_weight[ID];
+        const epsilon[];
+        const one[];
+        const scale[];
+    }
+    const negative_one[];
+    const true_value[];
+    state index_cache[B, (past:MAX_T), ID];
+    qk_projection = fc<OUTPUT_DIM=((IH + 1) * ID)>(size=size, x=x);
+    fields = split<AXIS=2, FIRST=(IH * ID)>(x=qk_projection.y);
+    queries = unflatten<AXIS=2, FACTOR=IH>(x=fields.first);
+    q_norm = unit_norm(size=size, x=queries.y);
+    current_cosine = slice<AXIS=1, START=size1, STOP=(size1 + size), STEP=1>(x=rope.cosine);
+    current_sine = slice<AXIS=1, START=size1, STOP=(size1 + size), STEP=1>(x=rope.sine);
+    q_rotary = query_rotary(
+        size=size, x=q_norm.y, rope.cosine=current_cosine.y, rope.sine=current_sine.y);
+    appended = cat<AXIS=1>(a=index_cache, b=fields.second, y=next(index_cache));
+    table_prototype = arange<N=((B * size) *((BUDGET + POOL) - 1))>();
+    table_batches = unflatten<AXIS=0, FACTOR=B>(x=table_prototype.y);
+    table_queries = unflatten<AXIS=1, FACTOR=size>(x=table_batches.y);
+    table = full_like(x=table_queries.y, value=negative_one);
+    FOR batches[b in 0:B] {
+        initial = ((b == 0) ? table.y : batches[(b - 1)].updated);
+        raw_keys = select<AXIS=0, INDEX=b>(x=next(index_cache));
+        query_values = select<AXIS=0, INDEX=b>(x=q_rotary.y);
+        batch_cosine = select<AXIS=0, INDEX=b>(x=rope.cosine);
+        batch_sine = select<AXIS=0, INDEX=b>(x=rope.sine);
+        for queries[t in 0:size; carry query_result=batches[b].initial] {
+            if ((floor_div(((size1 + t) + 1), POOL) > 0)) {
+                query = select<AXIS=0, INDEX=t>(x=batches[b].query_values.y);
+                extent extent_value_0 = extent_add(a=size1, b=size);
+                extent extent_value_1 = extent_add(a=size1, b=t);
+                extent extent_value_2 = extent_add(a=extent_value_1.y, b=1);
+                complete = complete_blocks<BUDGET=BUDGET, POOL=POOL>(
+                    size=extent_value_0.y, size1=extent_value_2.y, raw_keys=batches[b].raw_keys.y,
+                    query=query.y, rope.cosine=batches[b].batch_cosine.y,
+                    rope.sine=batches[b].batch_sine.y, k_weight=k_weight, epsilon=epsilon, one=one,
+                    scale=scale, y=complete_tokens);
+            }
+            else {
+                empty = empty_tokens(y=complete_tokens);
+            }
+            visible_positions = arange<N=((size1 + t) + 1)>();
+            tail = slice<
+                AXIS=0, START=(floor_div(((size1 + t) + 1), POOL) * POOL), STOP=((size1 + t) + 1),
+                STEP=1>(
+                x=visible_positions.y);
+            selected = cat(a=complete_tokens, b=tail.y);
+            prior = query_result;
+            batch_view = select<AXIS=0, INDEX=b>(x=prior);
+            row_view = select<AXIS=0, INDEX=t>(x=batch_view.y);
+            inserted = slice_scatter<
+                AXIS=0, START=0,
+                STOP=((minimum(exact_div(BUDGET, POOL), floor_div(((size1 + t) + 1),
+                    POOL)) * POOL) +(((size1 + t) + 1) % POOL)),
+                STEP=1>(
+                x=row_view.y, src=selected.y);
+            updated_batch = select_scatter<AXIS=0, INDEX=t>(x=batch_view.y, src=inserted.y);
+            updated_table = select_scatter<AXIS=0, INDEX=b>(
+                x=prior, src=updated_batch.y, y=next(query_result));
+        }
+        updated = query_result;
+    }
+    nonnegative = ge(a=batches[(B - 1)].updated, b=0);
+    extent extent_value_3 = extent_add(a=size1, b=size);
+    safe_indices = where(condition=nonnegative.y, a=batches[(B - 1)].updated, b=extent_value_3.y);
+    prototype = arange<N=((B * size) *((size1 + size) + 1))>();
+    prototype_batches = unflatten<AXIS=0, FACTOR=B>(x=prototype.y);
+    prototype_queries = unflatten<AXIS=1, FACTOR=size>(x=prototype_batches.y);
+    empty_mask = full_like(x=prototype_queries.y, value=0);
+    true_values = full_like(x=safe_indices.y, value=true_value);
+    selected_mask = scatter<AXIS=2>(x=empty_mask.y, indices=safe_indices.y, values=true_values.y);
+    valid_mask = slice<AXIS=2, START=0, STOP=(size1 + size), STEP=1>(x=selected_mask.y);
+    heads = unsqueeze<AXIS=1>(x=valid_mask.y, y=y);
+}
+
+module masked_scores<B, H>(in extent size[], in extent size1[], in extent past[], in x[B, H, size,
+    (size1 + size)], in selected[B, 1, size, (size1 + size)], out y[B, H, size, (size1 + size)]) {
+    const zero[];
+    const minimum[];
+    queries = arange<N=size>();
+    positions = add(a=queries.y, b=past);
+    rows = unsqueeze<AXIS=1>(x=positions.y);
+    keys = arange<N=(size1 + size)>();
+    allowed = le(a=keys.y, b=rows.y);
+    batch = unsqueeze<AXIS=0>(x=allowed.y);
+    head = unsqueeze<AXIS=0>(x=batch.y);
+    batches = expand<AXIS=0, SIZE=B>(x=head.y);
+    bias = where(condition=batches.y, a=zero, b=minimum);
+    rejected = bitwise_not(x=selected);
+    filled = where(condition=rejected.y, a=minimum, b=bias.y);
+    masked = add(a=x, b=filled.y, y=y);
+}

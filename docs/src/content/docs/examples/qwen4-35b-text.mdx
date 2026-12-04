@@ -1,0 +1,48 @@
+---
+title: Qwen4-35B-A3B text decoder
+description: STIR entry for the Qwen4-35B-A3B BF16 text decoder, including sparse attention and continuation state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/qwen4/Qwen4-35B-A3B.stir?raw';
+
+The `qwen4_35b_a3b_text` entry takes `B` as a structural parameter and
+`queries` and `past` as runtime extents. Supply `B × queries` token IDs
+in row-major order with one committed prefix length shared by the batch.
+Each batch row represents an unpadded text stream. The entry returns
+248,320 logits per token. A call can address up to 1,048,576 positions
+including the prefix. [Qwen4 release](https://huggingface.co/blog/qwen4)
+
+## Sparse attention and routing
+
+The 40 decoder layers repeat three Gated DeltaNet layers followed by
+one Qwen Sparse Attention (QSA) layer. Each QSA query selects up to 512
+complete blocks of four visible tokens and includes any visible tokens
+from the current incomplete block. The decoder has four gated residual
+streams, a hashed trigram embedding in the second layer, and 256 routed
+experts with eight selected per token.
+
+## Carry state between calls
+
+Start with empty attention history, zero convolution and recurrence
+snapshots, and EOS token ID `248044` in the integer trigram history. Carry
+the returned state into each continuation and advance `past` by the
+number of tokens processed. An EOS token resets the trigram lookup history.
+
+| Call | `past` | `queries` |
+| --- | ---: | ---: |
+| Prefill a five-token prompt | 0 | 5 |
+| Continue by one token | 5 | 1 |
+| Continue with three tokens | 6 | 3 |
+
+Each QSA layer keeps BF16 keys, values, and raw index keys. Each DeltaNet
+layer carries FP32 recurrence state and a BF16 convolution buffer. The
+second layer also carries a BF16 dilated-convolution buffer and integer
+trigram history.
+
+The synthetic BF16 checks compare prefill, single-token and chunked
+continuation, and produced-cache handoffs to the stock Transformers text
+path. Image and video input and multi-token prediction use separate
+interfaces. [Pinned model configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/config.json), [Pinned Transformers implementation](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
+
+<Code code={model} lang="stir" title="Qwen4-35B-A3B.stir" />

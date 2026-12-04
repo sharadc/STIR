@@ -1,0 +1,61 @@
+from qwen4_decoder import qwen4_decoder;
+from qwen4_moe.qsa import qsa_indexer as release_indexer, masked_scores as release_masked_scores;
+
+module qwen4_35b_a3b_text<B>(in extent queries[], in extent past[], in token_ids[B * queries],
+    out logits) {
+    static DECODER_PLAN = [
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 1},
+        {indexed: 0, ple: 0},
+        {indexed: 1, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 1, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 1, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 1, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 1, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 1, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 1, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 1, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 1, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 0, ple: 0},
+        {indexed: 1, ple: 0}
+    ];
+    decoder = qwen4_decoder<
+        B=B, D=2048, H=16, KV=2, HD=256, RD=64, KH=16, VH=32, KD=128, VD=128, KERNEL=4, CHUNK=64,
+        VOCAB=248320, MAX_T=1048576, MOE_DIM=512, SHARED_DIM=512, EXPERTS=256, TOP_K=8, HC=4,
+        RANK=256, PLE_DIM=2048, NGRAM_HEADS=16, TABLE_ROWS=160003584, PLE_KERNEL=4, IH=4, ID=128,
+        BUDGET=2048, POOL=4, H_SECTION=11, W_SECTION=10, PLAN=DECODER_PLAN>(
+        size=queries, size1=past, size2=past, past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:len(DECODER_PLAN)) {
+        IF (DECODER_PLAN[i].indexed > 0) {
+            replace decoder.layers[i].block.attention.indexer with release_indexer<
+                IH=4, ID=128, RD=64, BUDGET=2048, POOL=4, MAX_T=1048576>;
+            replace decoder.layers[i].block.attention.masked with release_masked_scores;
+        }
+    }
+}
