@@ -1,0 +1,43 @@
+---
+title: Kimi-K3 attention residuals
+description: Run Kimi-K3's attention residual reads and block updates with prepared BF16 branch outputs.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/kimi/k3/kimi_k3_attn_res.stir?raw';
+
+`kimi_k3_attention_residual` exposes the residual operations around one
+Kimi-K3 decoder layer. Pass the current `prefix[B, Q, 7168]`, completed
+block prefixes `completed[B * Q, S, 7168]`, and the prepared attention
+and FFN outputs `attended` and `processed`. Use BF16 for all four
+inputs. The component returns the normalized inputs to each branch,
+the updated prefix, and the completed block prefixes for the next
+layer.
+
+## Carry residuals across layers
+
+Start each forward call with the leading text activations as the current
+prefix and a completed tensor with zero blocks. Decoder layers 0, 12,
+24, 36, 48, 60, 72, and 84 use `RESET=1`. Each reset appends the
+incoming prefix after the attention read and starts a new prefix with
+the attention output. All other layers add the attention output to the
+incoming prefix. Both paths read residuals for the FFN and add its output
+to the current prefix.
+
+The first layer sends the incoming prefix straight to the input RMS
+normalization. Later reads score the completed blocks and current
+prefix with FP32 normalized keys and a learned direction. The read
+weights the original residuals in FP32 and returns BF16. After the 93rd
+layer, `kimi_k3_final_attention_residual` reads eight completed blocks
+and the current prefix, then applies the final RMS normalization.
+
+These residual buffers travel between layers within one call. Token
+cache inputs for the mixers live in the [gated MLA](../kimi-k3-mla/)
+and [Kimi Delta Attention](../kimi-k3-kda/) components.
+
+The offline BF16 comparison covers the first layer, the layers
+immediately before and after a block reset, the reset layer, and the
+final read. It uses independently carried residuals and prepared
+attention and FFN outputs.
+
+<Code code={source} lang="stir" title="kimi_k3_attn_res.stir" />

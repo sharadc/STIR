@@ -1,0 +1,90 @@
+from llm.deepseek.v4_ops import norm;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import rms_norm, softmax;
+from torch.reduction_ops import sum;
+from torch.shape_ops import cat, flatten, squeeze, unflatten, unsqueeze;
+
+module kimi_k3_attn_res_read<T, D, S>(
+    in prefix[T, D], in completed[T, S, D], out y[T, D]) {
+    const norm_weight[D];
+    const query_weight[1, D];
+    const epsilon[];
+    current = unsqueeze<AXIS=1>(x=prefix);
+    values = cat<AXIS=1>(a=completed, b=current.y);
+    keys = rms_norm(x=values.y, epsilon=epsilon);
+    query = squeeze<AXIS=0>(x=query_weight);
+    direction = mul(a=norm_weight, b=query.y);
+    weighted = mul(a=keys.y, b=direction.y);
+    scores = sum<AXIS=2, KEEPDIM=0>(x=weighted.y);
+    probabilities = softmax<AXIS=1>(x=scores.y);
+    row = unsqueeze<AXIS=1>(x=probabilities.y);
+    aggregate = matmul(a=row.y, b=values.y);
+    flattened = squeeze<AXIS=1>(x=aggregate.y, y=y);
+}
+
+module kimi_k3_before_attention<B, Q, D, S>(
+    in prefix[B, Q, D], in completed[B * Q, S, D], out y[B, Q, D]) {
+    IF (S > 0) {
+        prefix_rows = flatten<AXIS=0>(x=prefix);
+        read = kimi_k3_attn_res_read(prefix=prefix_rows.y, completed=completed);
+        restored = unflatten<AXIS=0, FACTOR=B>(x=read.y, y=selected);
+    }
+    else {
+        selected = prefix;
+    }
+    normalization = norm(x=selected, y=y);
+}
+
+module kimi_k3_before_ffn<B, Q, D, S, RESET>(
+    in prefix[B, Q, D], in completed[B * Q, S, D], in attended[B, Q, D],
+    out partial[B, Q, D], out next_completed[B * Q, S + RESET, D], out y[B, Q, D]) {
+    IF (RESET == 1) {
+        prefix_rows = flatten<AXIS=0>(x=prefix);
+        boundary = unsqueeze<AXIS=1>(x=prefix_rows.y);
+        appended = cat<AXIS=1>(a=completed, b=boundary.y, y=next_completed);
+        partial = attended;
+    }
+    else {
+        next_completed = completed;
+        accumulated = add(a=prefix, b=attended, y=partial);
+    }
+    partial_rows = flatten<AXIS=0>(x=partial);
+    read = kimi_k3_attn_res_read(prefix=partial_rows.y, completed=next_completed);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=read.y);
+    normalization = norm(x=restored.y, y=y);
+}
+
+module kimi_k3_attn_res_layer<B, Q, D, S, RESET>(
+    in prefix[B, Q, D], in completed[B * Q, S, D], in attended[B, Q, D],
+    in processed[B, Q, D], out attention_input[B, Q, D], out ffn_input[B, Q, D],
+    out next_prefix[B, Q, D], out next_completed[B * Q, S + RESET, D]) {
+    attention = kimi_k3_before_attention(prefix=prefix, completed=completed, y=attention_input);
+    ffn = kimi_k3_before_ffn<RESET=RESET>(
+        prefix=prefix, completed=completed, attended=attended, next_completed=next_completed,
+        y=ffn_input);
+    updated = add(a=ffn.partial, b=processed, y=next_prefix);
+}
+
+module kimi_k3_attn_res_final<B, Q, D, S>(
+    in prefix[B, Q, D], in completed[B * Q, S, D], out y[B, Q, D]) {
+    prefix_rows = flatten<AXIS=0>(x=prefix);
+    read = kimi_k3_attn_res_read(prefix=prefix_rows.y, completed=completed);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=read.y);
+    normalization = norm(x=restored.y, y=y);
+}
+
+module kimi_k3_attention_residual<B, Q, S, RESET>(
+    in prefix[B, Q, 7168], in completed[B * Q, S, 7168], in attended[B, Q, 7168],
+    in processed[B, Q, 7168], out attention_input[B, Q, 7168], out ffn_input[B, Q, 7168],
+    out next_prefix[B, Q, 7168], out next_completed[B * Q, S + RESET, 7168]) {
+    layer = kimi_k3_attn_res_layer<RESET=RESET>(
+        prefix=prefix, completed=completed, attended=attended, processed=processed,
+        attention_input=attention_input, ffn_input=ffn_input, next_prefix=next_prefix,
+        next_completed=next_completed);
+}
+
+module kimi_k3_final_attention_residual<B, Q>(
+    in prefix[B, Q, 7168], in completed[B * Q, 8, 7168], out y[B, Q, 7168]) {
+    output = kimi_k3_attn_res_final(prefix=prefix, completed=completed, y=y);
+}
