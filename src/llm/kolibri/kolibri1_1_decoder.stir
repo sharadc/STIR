@@ -1,0 +1,80 @@
+from kolibri1_1_attention import kolibri_attention_core, kolibri_global_kv, kolibri_query,
+    kolibri_rope, kolibri_sliding_attention;
+from kolibri1_1_experts import kolibri1_1_moe;
+from kolibri1_1_index import kolibri_index_pool, kolibri_index_tokens, kolibri_visible_keys;
+from llm.granite.ops import norm;
+from llm.qwen3_5.ops import fc, ffn;
+from torch.binary_ops import add;
+from torch.nn_ops import embedding;
+from torch.shape_ops import slice;
+
+module kolibri_residual<B, Q, D>(in residual[B, Q, D], in update[B, Q, D], out y[B, Q, D]) {
+    sum = add(a=residual, b=update, y=y);
+}
+
+module kolibri1_1_decoder<B, Q, D, H, KV, HD, VOCAB, DENSE_DIM, WIDTH, SHARED_DIM, EXPERTS, TOP,
+    WINDOW, MAX_T, INDEX_HEADS, POOL, COMPRESSION, INDEX_TOP, SINKS, LOCAL, LAST, static PLAN>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST ? 1 : Q), VOCAB]) {
+    const embedding_weight[VOCAB, D];
+    extent entries = add(a=past, b=Q);
+    input_tokens = embedding(indices=token_ids, weight=embedding_weight);
+    rope = kolibri_rope<B=B, Q=Q, HD=HD>(past=past);
+    prefix = kolibri_visible_keys<B=B, Q=Q>(past=past);
+    FOR layers[i in 0:len(PLAN)] {
+        static LAYER = PLAN[i];
+        input = (i == 0) ? input_tokens.y : layers[i - 1].result.y;
+        attention_norm = norm(x=input);
+        IF (LAYER.sliding) {
+            sliding = kolibri_sliding_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW>(
+                past=past, x=attention_norm.y, rope=rope.rope);
+            attended = sliding.y;
+        }
+        else {
+            query = kolibri_query<H=H, HD=HD>(x=attention_norm.y);
+            IF (LAYER.kv == i) {
+                own = kolibri_global_kv<KV=KV, HD=HD, MAX_T=MAX_T>(past=past, x=attention_norm.y);
+                keys = own.keys;
+                values = own.values;
+            }
+            else {
+                keys = layers[LAYER.kv].keys;
+                values = layers[LAYER.kv].values;
+            }
+            IF (LAYER.pool == i) {
+                selected_pool = kolibri_index_pool<INDEX_HEADS=INDEX_HEADS, POOL=POOL, COMPRESSION=COMPRESSION>(
+                    entries=entries.y, q=query.q, keys=keys, lengths=prefix.lengths, visible=prefix.visible);
+                pool = selected_pool.pool;
+            }
+            else {
+                pool = layers[LAYER.pool].pool;
+            }
+            selected_tokens = kolibri_index_tokens<INDEX_HEADS=INDEX_HEADS, TOPK=INDEX_TOP, SINKS=SINKS, LOCAL=LOCAL>(
+                entries=entries.y, q=query.q, keys=keys, lengths=prefix.lengths, visible=prefix.visible, pool=pool);
+            sparse = kolibri_attention_core<D=D, SPARSE=1>(
+                entries=entries.y, q=query.q, k=keys, v=values, visible=selected_tokens.selected);
+            attended = sparse.y;
+        }
+        attention_output_norm = norm(x=attended);
+        with_attention = kolibri_residual<B=B, Q=Q, D=D>(residual=input, update=attention_output_norm.y);
+        feedforward_norm = norm(x=with_attention.y);
+        IF (LAYER.dense) {
+            dense_ffn = ffn<FFN_DIM=DENSE_DIM>(x=feedforward_norm.y);
+            mixed = dense_ffn.y;
+        }
+        else {
+            moe = kolibri1_1_moe<WIDTH=WIDTH, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP=TOP>(x=feedforward_norm.y);
+            mixed = moe.y;
+        }
+        feedforward_output_norm = norm(x=mixed);
+        result = kolibri_residual<B=B, Q=Q, D=D>(residual=with_attention.y, update=feedforward_output_norm.y);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].result.y);
+    IF (LAST) {
+        latest = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        selected = latest.y;
+    }
+    else {
+        selected = final_norm.y;
+    }
+    head = fc<OUTPUT_DIM=VOCAB>(x=selected, y=logits);
+}

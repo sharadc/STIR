@@ -1,0 +1,32 @@
+from torch.binary_ops import copysign, div, lt, minimum, mul;
+from torch.reduction_ops import amax;
+from torch.rounding_ops import round;
+from torch.selection_ops import where;
+from torch.shape_ops import flatten, unflatten;
+from torch.unary_ops import abs, clamp, round_e4m3fn;
+
+module kolibri_nvfp4_rows<D>(in extent rows[], in x[rows, D], out y[rows, D]) {
+    const minimum_scale[];
+    const half[];
+    const one[];
+    const two[];
+    blocks = unflatten<AXIS=1, FACTOR=exact_div(D, 16)>(x=x);
+    absolute = abs(x=blocks.y);
+    maxima = amax<AXIS=2, KEEPDIM=1>(x=absolute.y);
+    scale = div(a=maxima.y, b=6);
+    bounded_scale = clamp(x=scale.y, minimum=minimum_scale, maximum=448);
+    rounded_scale = round_e4m3fn(x=bounded_scale.y);
+    scaled = div(a=blocks.y, b=rounded_scale.y);
+    scaled_absolute = abs(x=scaled.y);
+    magnitude = minimum(a=scaled_absolute.y, b=6);
+    low = lt(a=magnitude.y, b=2);
+    middle = lt(a=magnitude.y, b=4);
+    middle_or_high = where(condition=middle.y, a=one, b=two);
+    spacing = where(condition=low.y, a=half, b=middle_or_high.y);
+    codes = div(a=magnitude.y, b=spacing.y);
+    rounded = round(x=codes.y);
+    quantized = mul(a=rounded.y, b=spacing.y);
+    signed_value = copysign(a=quantized.y, b=scaled.y);
+    rescaled = mul(a=signed_value.y, b=rounded_scale.y);
+    output = flatten<AXIS=1>(x=rescaled.y, y=y);
+}

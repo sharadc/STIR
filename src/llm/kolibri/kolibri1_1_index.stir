@@ -1,0 +1,142 @@
+from kolibri1_1_rounding import kolibri_nvfp4_rows;
+from torch.binary_ops import add, bitwise_and, bitwise_or, div, eq, floor_divide, ge, gt, le, lt, mul, sub;
+from torch.creation_ops import arange, full_like;
+from torch.linalg_ops import matmul;
+from torch.reduction_ops import cumsum, sum;
+from torch.selection_ops import topk, where;
+from torch.shape_ops import expand, flatten, pad, repeat_interleave, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import relu;
+
+module kolibri_visible_keys<B, Q>(in extent past[], out lengths[B, Q, 1], out visible[B, Q, past + Q]) {
+    query = arange<N=Q>();
+    last = add(a=query.y, b=past);
+    counts = add(a=last.y, b=1);
+    by_query = unsqueeze<AXIS=1>(x=counts.y);
+    batch = unsqueeze<AXIS=0>(x=by_query.y);
+    broadcast = expand<AXIS=0, SIZE=B>(x=batch.y, y=lengths);
+    positions = arange<N=past + Q>();
+    causal = lt(a=positions.y, b=lengths, y=visible);
+}
+
+module kolibri_index_queries<B, H, Q, HD, INDEX_HEADS>(
+    in q[B, H, Q, HD], out rounded[B, INDEX_HEADS, Q, HD]) {
+    routing_heads = slice<AXIS=1, START=0, STOP=INDEX_HEADS, STEP=1>(x=q);
+    batch_heads = flatten<AXIS=0>(x=routing_heads.y);
+    rows = flatten<AXIS=0>(x=batch_heads.y);
+    quantized = kolibri_nvfp4_rows<D=HD>(rows=B * INDEX_HEADS * Q, x=rows.y);
+    restored_batch = unflatten<AXIS=0, FACTOR=B>(x=quantized.y);
+    restored_heads = unflatten<AXIS=1, FACTOR=INDEX_HEADS>(x=restored_batch.y, y=rounded);
+}
+
+module kolibri_index_keys<B, HD>(in extent entries[], in keys[B, entries, HD], out rounded[B, entries, HD]) {
+    flat_keys = flatten<AXIS=0>(x=keys);
+    extent row_count = mul(a=B, b=entries);
+    quantized = kolibri_nvfp4_rows<D=HD>(rows=row_count.y, x=flat_keys.y);
+    restored_batch = unflatten<AXIS=0, FACTOR=B>(x=quantized.y, y=rounded);
+}
+
+module kolibri_index_scores<B, INDEX_HEADS, Q, HD>(
+    in extent entries[], in q[B, INDEX_HEADS, Q, HD], in keys[B, entries, HD], out scores[B, Q, entries]) {
+    const head_weight[];
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=keys);
+    FOR heads[i in 0:INDEX_HEADS] {
+        queries = select<AXIS=1, INDEX=i>(x=q);
+        dots = matmul(a=queries.y, b=transposed.y);
+        positive = relu(x=dots.y);
+        IF (i == 0) {
+            zeros = full_like(x=positive.y, value=0);
+            prior = zeros.y;
+        }
+        else {
+            prior = heads[i - 1].accumulated.y;
+        }
+        accumulated = add(a=prior, b=positive.y);
+    }
+    weighted = mul(a=heads[INDEX_HEADS - 1].accumulated.y, b=head_weight, y=scores);
+}
+
+// Resolve exact ties in favor of the earliest positions, leaving minus infinity masked.
+module kolibri_stable_topk<B, Q, K>(in extent entries[], in scores[B, Q, entries], out chosen[B, Q, entries]) {
+    const negative_infinity[];
+    largest = topk<AXIS=2, K=K, SORTED=1>(x=scores);
+    cutoff = slice<AXIS=2, START=K - 1, STOP=K, STEP=1>(x=largest.values);
+    above = gt(a=scores, b=cutoff.y);
+    equal = eq(a=scores, b=cutoff.y);
+    valid = gt(a=cutoff.y, b=negative_infinity);
+    ties = bitwise_and(a=equal.y, b=valid.y);
+    already_chosen = sum<AXIS=2, KEEPDIM=1>(x=above.y);
+    free_slots = sub(a=K, b=already_chosen.y);
+    tie_rank = cumsum<AXIS=2>(x=ties.y);
+    rank_fits = le(a=tie_rank.y, b=free_slots.y);
+    kept_ties = bitwise_and(a=ties.y, b=rank_fits.y);
+    combined = bitwise_or(a=above.y, b=kept_ties.y, y=chosen);
+}
+
+// The unpadded prefix starts at position zero for every query. The final query sees every key.
+module kolibri_index_pool<B, H, KV, Q, HD, INDEX_HEADS, POOL, COMPRESSION>(
+    in extent entries[], in q[B, H, Q, HD], in keys[B, KV, entries, HD],
+    in lengths[B, Q, 1], in visible[B, Q, entries], out pool[B, Q, entries]) {
+    const negative_infinity[];
+    if (entries > POOL) {
+        extent complete_blocks = floor_divide(a=entries, b=COMPRESSION);
+        extent scored_blocks = add(a=complete_blocks.y, b=1);
+        head = select<AXIS=1, INDEX=0>(x=keys);
+        complete_keys = slice<AXIS=1, START=0, STOP=complete_blocks.y * COMPRESSION, STEP=1>(x=head.y);
+        blocks = unflatten<AXIS=1, FACTOR=complete_blocks.y>(x=complete_keys.y);
+        block_totals = sum<AXIS=2, KEEPDIM=0>(x=blocks.y);
+        block_means = div(a=block_totals.y, b=COMPRESSION);
+        summaries = kolibri_index_keys<HD=HD>(entries=complete_blocks.y, keys=block_means.y);
+        queries = kolibri_index_queries<INDEX_HEADS=INDEX_HEADS>(q=q);
+        scoring = kolibri_index_scores<HD=HD>(entries=complete_blocks.y, q=queries.rounded, keys=summaries.rounded);
+
+        // The newest partial block competes at score zero. Entirely future blocks are excluded.
+        including_partial = pad<AXIS=2, LEFT=0, RIGHT=1>(x=scoring.scores, value=0);
+        block_positions = arange<N=scored_blocks.y>();
+        full_visible = floor_divide(a=lengths, b=COMPRESSION);
+        fully_seen = lt(a=block_positions.y, b=full_visible.y);
+        seen_scores = where(condition=fully_seen.y, a=including_partial.y, b=0);
+        padded_lengths = add(a=lengths, b=COMPRESSION - 1);
+        any_visible = floor_divide(a=padded_lengths.y, b=COMPRESSION);
+        present = lt(a=block_positions.y, b=any_visible.y);
+        scores = where(condition=present.y, a=seen_scores.y, b=negative_infinity);
+        chosen = kolibri_stable_topk<K=exact_div(POOL, COMPRESSION)>(entries=scored_blocks.y, scores=scores.y);
+        tokens = repeat_interleave<AXIS=2, REPEATS=COMPRESSION>(x=chosen.chosen);
+        clipped = slice<AXIS=2, START=0, STOP=entries, STEP=1>(x=tokens.y);
+        allowed = bitwise_and(a=clipped.y, b=visible);
+        all_fit = le(a=lengths, b=POOL);
+        selected = where(condition=all_fit.y, a=visible, b=allowed.y, y=pool);
+    }
+    else {
+        pool = visible;
+    }
+}
+
+module kolibri_index_tokens<B, H, KV, Q, HD, INDEX_HEADS, TOPK, SINKS, LOCAL>(
+    in extent entries[], in q[B, H, Q, HD], in keys[B, KV, entries, HD],
+    in lengths[B, Q, 1], in visible[B, Q, entries], in pool[B, Q, entries], out selected[B, Q, entries]) {
+    const negative_infinity[];
+    if (entries > TOPK + SINKS + LOCAL) {
+        head = select<AXIS=1, INDEX=0>(x=keys);
+        keys_for_index = kolibri_index_keys<HD=HD>(entries=entries, keys=head.y);
+        queries = kolibri_index_queries<INDEX_HEADS=INDEX_HEADS>(q=q);
+        scoring = kolibri_index_scores<HD=HD>(entries=entries, q=queries.rounded, keys=keys_for_index.rounded);
+        positions = arange<N=entries>();
+        sinks = lt(a=positions.y, b=SINKS);
+        after_sinks = ge(a=positions.y, b=SINKS);
+        local_start = sub(a=lengths, b=LOCAL);
+        before_local = lt(a=positions.y, b=local_start.y);
+        from_local = ge(a=positions.y, b=local_start.y);
+        included = bitwise_or(a=sinks.y, b=from_local.y);
+        middle = bitwise_and(a=after_sinks.y, b=before_local.y);
+        candidates = bitwise_and(a=pool, b=middle.y);
+        scores = where(condition=candidates.y, a=scoring.scores, b=negative_infinity);
+        best = kolibri_stable_topk<K=TOPK>(entries=entries, scores=scores.y);
+        combined = bitwise_or(a=best.chosen, b=included.y);
+        allowed = bitwise_and(a=combined.y, b=visible);
+        all_fit = le(a=lengths, b=TOPK + SINKS + LOCAL);
+        keep = where(condition=all_fit.y, a=visible, b=allowed.y, y=selected);
+    }
+    else {
+        selected = visible;
+    }
+}

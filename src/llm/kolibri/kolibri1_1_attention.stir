@@ -1,0 +1,133 @@
+from kolibri1_1_index import kolibri_visible_keys;
+from kolibri1_1_rounding import kolibri_nvfp4_rows;
+from llm.granite.ops import norm;
+from llm.llama.ops import apply_rope, default_rope_frequencies, rope_tensors;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, bitwise_and, ge, minimum as min_tensor, mul, sub;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, sin;
+
+paramfn sliding_history(P, W) = minimum(P, W - 1);
+
+bundle kolibri_kv_state<B, KV, T, CAPACITY, HD> {
+    keys[B, KV, (T:CAPACITY), HD];
+    values[B, KV, (T:CAPACITY), HD];
+}
+
+module kolibri_rope<B, Q, HD>(in extent past[], out rope: rope_tensors<B, Q, HD>) {
+    const attention_factor[];
+    inverse = default_rope_frequencies<D=HD>();
+    steps = arange<N=Q>();
+    absolute = add(a=steps.y, b=past);
+    row = unsqueeze<AXIS=0>(x=absolute.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    columns = unsqueeze<AXIS=2>(x=positions.y);
+    half_angles = mul(a=columns.y, b=inverse.inv_freq);
+    repeated = cat<AXIS=2>(a=half_angles.y, b=half_angles.y);
+    cosines = cos(x=repeated.y);
+    sines = sin(x=repeated.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor, y=rope.cosine);
+    scaled_sine = mul(a=sines.y, b=attention_factor, y=rope.sine);
+}
+
+module kolibri_query<B, Q, D, H, HD>(in x[B, Q, D], out q[B, H, Q, HD]) {
+    projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    split_heads = unflatten<AXIS=2, FACTOR=H>(x=projection.y);
+    head_first = swap_axis<AXIS0=1, AXIS1=2>(x=split_heads.y);
+    head_norm = norm(x=head_first.y, y=q);
+}
+
+module kolibri_project_kv<B, Q, D, KV, HD>(in x[B, Q, D], out k[B, KV, Q, HD], out v[B, KV, Q, HD]) {
+    key_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    value_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key_projection.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value_projection.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y, y=v);
+    key_norm = norm(x=keys.y, y=k);
+}
+
+module kolibri_global_kv<B, Q, D, KV, HD, MAX_T>(
+    in extent past[], in x[B, Q, D], out keys[B, KV, past + Q, HD], out values[B, KV, past + Q, HD]) {
+    state cache: kolibri_kv_state<B, KV, past, MAX_T, HD>;
+    current = kolibri_project_kv<KV=KV, HD=HD>(x=x);
+    all_keys = cat<AXIS=2>(a=cache.keys, b=current.k, y=keys);
+    all_values = cat<AXIS=2>(a=cache.values, b=current.v, y=values);
+    next(cache.keys) = keys;
+    next(cache.values) = values;
+}
+
+// Sparse attention rounds its cache read, leaving the persisted and shared tensors untouched.
+module kolibri_rounded_cache_read<B, KV, HD>(
+    in extent entries[], in x[B, KV, entries, HD], out y[B, KV, entries, HD]) {
+    extent count = mul(a=B * KV, b=entries);
+    batch_heads = flatten<AXIS=0>(x=x);
+    rows = flatten<AXIS=0>(x=batch_heads.y);
+    rounded = kolibri_nvfp4_rows<D=HD>(rows=count.y, x=rows.y);
+    regroup = unflatten<AXIS=0, FACTOR=B * KV>(x=rounded.y);
+    original_shape = unflatten<AXIS=0, FACTOR=B>(x=regroup.y);
+    difference = sub(a=original_shape.y, b=x);
+    restored = add(a=x, b=difference.y, y=y);
+}
+
+module kolibri_attention_core<B, Q, D, H, KV, HD, SPARSE>(
+    in extent entries[], in q[B, H, Q, HD], in k[B, KV, entries, HD], in v[B, KV, entries, HD],
+    in visible[B, Q, entries], out y[B, Q, D]) {
+    const scale[];
+    const mask_zero[];
+    const mask_floor[];
+    IF (SPARSE) {
+        read_k = kolibri_rounded_cache_read(entries=entries, x=k);
+        read_v = kolibri_rounded_cache_read(entries=entries, x=v);
+        used_k = read_k.y;
+        used_v = read_v.y;
+    }
+    else {
+        used_k = k;
+        used_v = v;
+    }
+    repeated_k = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=used_k);
+    repeated_v = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=used_v);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=repeated_k.y);
+    scores = matmul(a=q, b=transposed.y);
+    scaled = mul(a=scores.y, b=scale);
+    mask = where(condition=visible, a=mask_zero, b=mask_floor);
+    broadcast = unsqueeze<AXIS=1>(x=mask.y);
+    masked = add(a=scaled.y, b=broadcast.y);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=repeated_v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    ordered = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=ordered.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module kolibri_sliding_attention<B, Q, D, H, KV, HD, WINDOW>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    state cache: kolibri_kv_state<B, KV, sliding_history(past, WINDOW), WINDOW - 1, HD>;
+    extent offset = min_tensor(a=past, b=WINDOW - 1);
+    extent entries = add(a=offset.y, b=Q);
+    query = kolibri_query<H=H, HD=HD>(x=x);
+    current = kolibri_project_kv<KV=KV, HD=HD>(x=x);
+    query_rope = apply_rope(x=query.q, rope=rope);
+    key_rope = apply_rope(x=current.k, rope=rope);
+    keys = cat<AXIS=2>(a=cache.keys, b=key_rope.y);
+    values = cat<AXIS=2>(a=cache.values, b=current.v);
+    save_k = slice<AXIS=2, START=sliding_history(past, WINDOW) + Q - sliding_history(past + Q, WINDOW),
+        STOP=sliding_history(past, WINDOW) + Q, STEP=1>(x=keys.y, y=next(cache.keys));
+    save_v = slice<AXIS=2, START=sliding_history(past, WINDOW) + Q - sliding_history(past + Q, WINDOW),
+        STOP=sliding_history(past, WINDOW) + Q, STEP=1>(x=values.y, y=next(cache.values));
+
+    prefix = kolibri_visible_keys<B=B, Q=Q>(past=offset.y);
+    positions = arange<N=entries.y>();
+    first = sub(a=prefix.lengths, b=WINDOW);
+    recent = ge(a=positions.y, b=first.y);
+    visible = bitwise_and(a=prefix.visible, b=recent.y);
+    attention = kolibri_attention_core<D=D, SPARSE=0>(
+        entries=entries.y, q=query_rope.y, k=keys.y, v=values.y, visible=visible.y, y=y);
+}
