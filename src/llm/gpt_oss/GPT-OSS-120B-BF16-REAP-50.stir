@@ -1,0 +1,46 @@
+from gpt_oss_decoder import gpt_oss_decoder;
+
+module gpt_oss_120b_bf16_reap_50<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    static DECODER_PLAN = [
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0}
+    ];
+    decoder = gpt_oss_decoder<
+        D=2880, FFN_DIM=2880, H=64, KV=8, HD=64, VOCAB=201088, WINDOW=128, MAX_T=131072,
+        EXPERTS=64, TOP_K=4, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

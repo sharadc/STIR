@@ -5,6 +5,7 @@ description: Use the Laguna XS, S, and M model entries with local and global att
 
 import { Code } from '@astrojs/starlight/components';
 import xs from '../../../../../src/llm/laguna/Laguna-XS-2.1.stir?raw';
+import reap from '../../../../../src/llm/laguna/Laguna-XS-2.1-REAP-50.stir?raw';
 
 The Laguna text decoders share query and key normalization, gated attention
 output, and a mixture of shared and routed experts. The layer plan specifies
@@ -15,8 +16,13 @@ and whether its feed-forward layer is dense or sparse.
 | Model | Layers | Global / local query heads | Routed experts per token | Attention gate |
 | --- | ---: | --- | ---: | --- |
 | XS 2.1 | 40 | 48 / 64 | 8 | Per head |
+| AMD XS 2.1 REAP-50 | 40 | 48 / 64 | 8 | Per head |
 | S 2.1 | 48 | 48 / 72 | 10 | Per head |
 | M.1 | 70 | 64 / global only | 16 | Per element |
+
+AMD's `laguna_xs_2_1_reap_50` entry has 128 routed experts in each sparse
+layer. The XS 2.1 release has 256. Both entries retain the initial dense layer
+and one shared expert in each sparse layer. [AMD release](https://huggingface.co/amd/Laguna-XS-2.1-reap-50-llmcompressor)
 
 Local layers use full rotary embeddings. Global layers use YaRN with
 partial rotation for XS and S and full rotation for M.1. Each layer retains
@@ -32,6 +38,8 @@ absolute prefix length, including tokens that have left a local cache.
 
 For an XS sequence with a prefix of 512 tokens, a three-token continuation
 returns a 511-token local tail and a 515-token global history. The BF16
-review exercises eviction, decode, and cached chunks with synthetic weights.
+review exercises eviction, decode, and cached chunks using the
+Transformers Laguna reference and synthetic weights.
 
 <Code code={xs} lang="stir" title="Laguna-XS-2.1.stir" />
+<Code code={reap} lang="stir" title="Laguna-XS-2.1-REAP-50.stir" />
