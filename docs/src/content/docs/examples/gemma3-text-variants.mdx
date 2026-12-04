@@ -1,0 +1,63 @@
+---
+title: Gemma 3 27B, 12B, and 1B IT text decoders
+description: Run Gemma 3 text prefill and continuation with separate sliding and full-attention KV caches.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import large from '../../../../../src/llm/gemma3/Gemma-3-27B-it-hybrid.stir?raw';
+import medium from '../../../../../src/llm/gemma3/Gemma-3-12B-it-hybrid.stir?raw';
+import small from '../../../../../src/llm/gemma3/Gemma-3-1B-it-hybrid.stir?raw';
+
+These entries accept unpadded text token IDs and absolute position IDs in
+`[B, Q]`. Each returns one vocabulary logit row per token. The token
+embedding and output projection share a weight. The 27B and 12B entries
+cover the text component of the publisher's multimodal models. Image
+encoding and image-token replacement have separate interfaces.
+
+## Select a model
+
+| Model | Sliding / full layers | Attention window | Maximum positions | KV heads × head width | Text entry |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Gemma 3 27B IT | 52 / 10 | 1,024 | 131,072 | 16 × 128 | `gemma3_27b_hybrid` |
+| Gemma 3 12B IT | 40 / 8 | 1,024 | 131,072 | 8 × 256 | `gemma3_12b_hybrid` |
+| Gemma 3 1B IT | 22 / 4 | 512 | 32,768 | 1 × 256 | `gemma3_1b_hybrid` |
+
+The 27B and 12B entries produce 262,208 logits per token and use
+linear scaling for the full-attention RoPE frequencies. The 1B entry
+produces 262,144 logits and uses default full-attention RoPE. All three
+use default sliding-attention RoPE and alternate five sliding layers
+with one full layer. [Gemma 3 27B IT](https://huggingface.co/google/gemma-3-27b-it)
+[Gemma 3 12B IT](https://huggingface.co/google/gemma-3-12b-it)
+[Gemma 3 1B IT](https://huggingface.co/google/gemma-3-1b-it)
+
+## Supply masks and carry state
+
+Pass a scalar `past` shared by the batch and two BF16 additive masks of
+shape `[B, 1, Q, key length]`. Use zero for allowed keys and the BF16
+minimum for masked keys.
+
+| Bias input | Key length | Visible key positions for query at position `q` |
+| --- | --- | --- |
+| `local_bias` | `min(past, window - 1) + Q` | `q - window + 1` through `q`, clipped to the retained history |
+| `global_bias` | `past + Q` | `0` through `q` |
+
+Start with `past=0` and empty cache groups. Each group contains separate
+BF16 key and value tensors of shape `[layers, B, KV heads, length, head width]`.
+After each call, `next()` commits the sliding tail of at most `window - 1`
+tokens and the complete full-attention prefix. Advance `past` by `Q` and
+supply the returned states for continuation.
+
+For example, a 27B IT prompt of 1,030 tokens commits 1,023 local and
+1,030 global positions. A following single-token call uses positions
+`[[1030]]` for a one-row batch. Its local bias includes 1,024 key columns
+and its global bias includes 1,031.
+
+The three entries passed reduced BF16 checks for prefill, single-token
+decode, cached chunks, and transitions across the sliding window. The
+source-size checks cover the complete layer schedules and learned tensors.
+
+## Read the STIR definitions
+
+<Code code={large} lang="stir" title="Gemma-3-27B-it-hybrid.stir" />
+<Code code={medium} lang="stir" title="Gemma-3-12B-it-hybrid.stir" />
+<Code code={small} lang="stir" title="Gemma-3-1B-it-hybrid.stir" />
