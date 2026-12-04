@@ -1,0 +1,33 @@
+---
+title: OmniEVIE text embeddings
+description: Compute variable-width per-token embeddings from the OmniEVIE 4B text backbone.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/omnievie/OmniEVIE-4B.stir?raw';
+
+`omnievie_4b_text<Q, HEAD>` consumes one unpadded text prompt as `ids[1, Q]`.
+It produces one BF16 embedding vector per token and carries zero persistent
+state. The 32-layer text backbone combines 24 causal Gated DeltaNet layers
+with eight bidirectional attention layers.
+
+## Choose an embedding width
+
+`HEAD` selects how many coordinates to keep from the shared biased projection.
+The entry slices the projection before applying L2 normalization.
+
+| `HEAD` | Output width |
+| ---: | ---: |
+| 0 | 64 |
+| 1 | 128 |
+| 2 | 256 |
+| 3 | 512 |
+| 4 | 1,024 |
+| 5 | 2,048 |
+
+For a seven-token prompt and `HEAD=1`, the output shape is `[1, 7, 128]`.
+Process the complete prompt in one call so the bidirectional layers can use
+the final token when computing earlier vectors. Image, video, retrieval,
+and localization use separate paths in the publisher application.
+
+<Code code={model} lang="stir" title="OmniEVIE-4B.stir" />

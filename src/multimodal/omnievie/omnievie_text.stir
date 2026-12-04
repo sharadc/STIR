@@ -1,0 +1,68 @@
+from llm.qwen3_5.ops import unit_norm;
+from llm.qwen3_5.qwen3_5_decoder import qwen3_5_block;
+from multimodal.qwen3_5.qwen35_multimodal import qwen35_embeddings, multimodal_rope;
+from multimodal.singvl.singvl_decision import full_prompt_attention, cold_prompt_delta;
+from torch.creation_ops import arange, full_like;
+from torch.nn_ops import linear;
+from torch.reduction_ops import norm;
+from torch.shape_ops import expand, slice, unsqueeze;
+from torch.binary_ops import div, mul;
+from torch.unary_ops import clamp_min;
+
+module omnievie_prefix<B, Q, D, MAX_WIDTH, WIDTH>(
+    in x[B, Q, D], in valid[B, Q], out vectors[B, Q, WIDTH]) {
+    const weight[MAX_WIDTH, D];
+    const bias[MAX_WIDTH];
+    const minimum[];
+    projected = linear(x=x, weight=weight, bias=bias);
+    selected = slice<AXIS=2, START=0, STOP=WIDTH, STEP=1>(x=projected.y);
+    magnitude = norm<AXIS=2, KEEPDIM=1>(x=selected.y);
+    safe_magnitude = clamp_min(x=magnitude.y, minimum=minimum);
+    normalized = div(a=selected.y, b=safe_magnitude.y);
+    mask = unsqueeze<AXIS=2>(x=valid);
+    masked = mul(a=normalized.y, b=mask.y, y=vectors);
+}
+
+module omnievie_text_decoder<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, MAX_T, MROPE_H, MROPE_W, MAX_WIDTH, WIDTH, static PLAN>(
+    in extent origin[B], in x[B, Q, D], in positions[3, B, Q], in valid[B, Q],
+    out vectors[B, Q, WIDTH]) {
+    tables = multimodal_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=positions);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = qwen3_5_block<
+            FFN_DIM=FFN, QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD, ROPE_DIM=ROPE_DIM,
+            KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T,
+            DECODE=0, CACHED=0, ATTENTION=CFG.attention>(
+            past=origin, rope=tables.rope, x=(i == 0 ? x : layers[i - 1].block.y));
+        IF (CFG.attention) {
+            replace block.mixer with full_prompt_attention<
+                QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD, ROPE_DIM=ROPE_DIM, KEY_MASKED=0>;
+        }
+        else {
+            replace block.linear_attention with cold_prompt_delta<
+                KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK>;
+        }
+    }
+    final_norm = unit_norm(x=layers[len(PLAN) - 1].block.y);
+    prefix = omnievie_prefix<MAX_WIDTH=MAX_WIDTH, WIDTH=WIDTH>(
+        x=final_norm.y, valid=valid, vectors=vectors);
+}
+
+// Ordinary Tencent text encoding runs one complete, unpadded sample.
+module omnievie_text<Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK, VOCAB,
+    MAX_T, MROPE_H, MROPE_W, MAX_WIDTH, WIDTH, static PLAN>(
+    in ids[1, (Q:MAX_T)], out vectors[1, Q, WIDTH]) {
+    extent origin = arange<N=1>();
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    indices = arange<N=Q>();
+    batch = unsqueeze<AXIS=0>(x=indices.y);
+    plane = unsqueeze<AXIS=0>(x=batch.y);
+    positions = expand<AXIS=0, SIZE=3>(x=plane.y);
+    valid = full_like(x=ids, value=1);
+    decoder = omnievie_text_decoder<
+        FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH, KD=KD, VD=VD,
+        KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T, MROPE_H=MROPE_H, MROPE_W=MROPE_W,
+        MAX_WIDTH=MAX_WIDTH, WIDTH=WIDTH, PLAN=PLAN>(
+        origin=origin.y, x=embedded.y, positions=positions.y, valid=valid.y, vectors=vectors);
+}
