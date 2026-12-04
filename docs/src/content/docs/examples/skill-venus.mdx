@@ -1,0 +1,36 @@
+---
+title: Skill-Venus Embedding 0.6B
+description: Turn a tokenized skill or search query into a normalized embedding.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/skill_venus/Skill-Venus-Embedding-0.6B.stir?raw';
+
+Call `skill_venus_embedding_06b<Q>` with one unpadded sequence
+`token_ids[Q]`. The entry accepts 1 to 8,192 tokens and returns a
+normalized vector with 1,024 components.
+
+## Prepare a search query or a skill
+
+Use the checkpoint tokenizer. For a query, prepend the release's retrieval
+instruction and query prefix. For a skill document, combine the name,
+description, and body in that order, separated by ` | `. The published
+recipe removes leading YAML front matter from the body and truncates from
+the right at 8,192 tokens.
+
+```text
+Instruct: Given an agent's search query, retrieve skills that provide the knowledge or procedures needed to address it.
+Query: Find a skill for grouping product reviews.
+```
+
+## Pool the final token
+
+The Qwen3 backbone attends causally within the supplied sequence. Take
+the last hidden row and divide it by its L2 norm with a floor of `1e-12`. Each call starts at
+position zero and returns the embedding without cache state.
+
+The checkpoint stores learned tensors in FP32. Its BF16 evaluation path
+uses BF16 for eligible attention and linear operations and returns the
+normalized embedding in FP32.
+
+<Code code={model} lang="stir" title="Skill-Venus-Embedding-0.6B.stir" />

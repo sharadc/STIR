@@ -1,0 +1,41 @@
+from llm.qwen3.qwen3_decoder import qwen3_block;
+from llm.yuanbao.yuanbao_reranker import prompt_attention;
+from llm.llama.ops import default_rope_frequencies, rope_tables, rms_norm;
+from torch.binary_ops import div;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding as token_embedding;
+from torch.reduction_ops import norm;
+from torch.shape_ops import expand, select;
+from torch.unary_ops import clamp_min;
+
+module skill_venus_embedding<Q, D, FFN_DIM, H, KV, HD, LAYERS, VOCAB, MAX_T, MAX_INPUT>(
+    in token_ids[(Q:MAX_INPUT)], out embedding[D]) {
+    const token_weight[VOCAB, D];
+    const epsilon[];
+
+    extent origin = arange<N=1>();
+    vocabulary = token_embedding(indices=token_ids, weight=token_weight);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=origin.y, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        block = qwen3_block<FFN_DIM=FFN_DIM, QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD, MAX_T=MAX_T>(
+            past=origin.y, rope=tables.rope, x=(i == 0 ? vocabulary.y : layers[i - 1].block.y));
+    }
+    FOR (i in 0:LAYERS) {
+        replace layers[i].block.attention with prompt_attention<
+            QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD, MAX_T=MAX_T>;
+    }
+    hidden = rms_norm(x=layers[LAYERS - 1].block.y);
+    last = select<AXIS=0, INDEX=Q - 1>(x=hidden.y);
+    magnitude = norm<AXIS=0, KEEPDIM=1>(x=last.y);
+    stabilized = clamp_min(x=magnitude.y, minimum=epsilon);
+    denominator = expand<AXIS=0, SIZE=D>(x=stabilized.y);
+    normalized = div(a=last.y, b=denominator.y, y=embedding);
+}
+
+module skill_venus_embedding_06b<Q>(in token_ids[Q], out embedding[1024]) {
+    model = skill_venus_embedding<
+        D=1024, FFN_DIM=3072, H=16, KV=8, HD=128, LAYERS=28, VOCAB=151669, MAX_T=32768,
+        MAX_INPUT=8192>(
+        token_ids=token_ids, embedding=embedding);
+}
