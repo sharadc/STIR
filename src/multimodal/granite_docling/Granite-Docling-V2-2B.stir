@@ -1,0 +1,22 @@
+// ibm-granite/granite-docling-v2-2b ordinary inference.
+from docling_model import docling_image, docling_text;
+
+static VISION_TAPS = [
+    {layer: 8},
+    {layer: 16},
+    {layer: 24}
+];
+
+module granite_docling_v2_2b_image<B, Q, N>(
+    in extent past[B], in tokens[B, Q], in pixels[N, 3, 512, 512], out logits[B, Q, 133800]) {
+    model = docling_image<
+        D=2048, FFN=8192, H=16, KV=4, HD=128, L=24, VOCAB=133800, MAX_T=131072, PATCH=16, VD=1152,
+        VFFN=4304, VH=16, VL=27, SCALE=2, TAPS=VISION_TAPS>(
+        past=past, tokens=tokens, pixels=pixels, logits=logits);
+}
+
+module granite_docling_v2_2b_text<B, Q>(
+    in extent past[B], in tokens[B, Q], out logits[B, Q, 133800]) {
+    model = docling_text<D=2048, FFN=8192, H=16, KV=4, HD=128, L=24, VOCAB=133800, MAX_T=131072>(
+        past=past, tokens=tokens, logits=logits);
+}

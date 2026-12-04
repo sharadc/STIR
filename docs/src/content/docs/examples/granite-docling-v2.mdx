@@ -1,0 +1,39 @@
+---
+title: Granite Docling V2 2B
+description: Convert prepared document tiles into text with image prefill and cached decoding.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/granite_docling/Granite-Docling-V2-2B.stir?raw';
+
+Granite Docling V2 uses a 27-layer SigLIP2 vision encoder and a 24-layer
+Granite text decoder. This entry covers ordinary generation with the
+released coarse connector. The token embedding and vocabulary projection
+use separate weight tensors. [Pinned checkpoint](https://huggingface.co/ibm-granite/granite-docling-v2-2b/tree/1a542535d21bf6cc423f9b0fa96e94641b65217a)
+
+## Prefill from document tiles
+
+Call `granite_docling_v2_2b_image` with token IDs of shape `[B, Q]` and
+prepared image tiles of shape `[N, 3, 512, 512]`. Set each entry in
+`past[B]` to zero. Pack valid tiles in batch and tile order using the
+processor's tile mask. Each tile contributes 256 image placeholder tokens.
+Rows in a batch use the same token length. The processor performs image
+resizing, tiling, and tokenization before this call.
+
+The coarse connector applies 2×2 pixel shuffle and fixed 2D sinusoidal
+positions. It inserts its main features at the image placeholders.
+Vision layers 8, 16, and 24, counted from zero, supply DeepStack features
+for the first three text layers. The entry returns logits shaped
+`[B, Q, 133800]` and each layer's key and value snapshots.
+
+## Continue generation
+
+Call `granite_docling_v2_2b_text` with the produced cache snapshots and
+new token IDs. Set `past` to the number of tokens already cached, using the
+same length for each row in the batch.
+A one-token call or a causal chunk appends to all 48 cache tensors.
+The ordinary path uses the vocabulary head directly. The checkpoint's
+three speculative drafting layers have their own serving path.
+[Publisher model description](https://huggingface.co/ibm-granite/granite-docling-v2-2b/blob/1a542535d21bf6cc423f9b0fa96e94641b65217a/README.md#model-size)
+
+<Code code={model} lang="stir" title="Granite-Docling-V2-2B.stir" />

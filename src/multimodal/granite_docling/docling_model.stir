@@ -1,0 +1,73 @@
+from llm.granite.granite_decoder import granite_block;
+from llm.granite.ops import embedding_scale, logits_scale, norm;
+from llm.llama.ops import rope_tables;
+from llm.qwen3_5.ops import fc;
+from multimodal.qwen3_vl.qwen3_vl_text import deepstack_update;
+from torch.nn_ops import embedding;
+from torch.binary_ops import eq;
+from torch.shape_ops import unsqueeze, select;
+from torch.masked_tensor_primitives import masked_scatter;
+from docling_vision import docling_vision;
+
+module docling_tokens<B, Q, D, VOCAB>(in tokens[B, Q], out y[B, Q, D]) {
+    const weight[VOCAB, D];
+    lookup = embedding(indices=tokens, weight=weight, y=y);
+}
+
+module docling_decoder<B, Q, D, FFN, H, KV, HD, L, VOCAB, MAX_T, DEEP, VIS>(
+    in extent past[B], in x[B, Q, D], in mask[B, Q], in visual[DEEP, VIS, D], out logits[B, Q,
+        VOCAB]) {
+    const inv_freq[exact_div(HD, 2)];
+    scaled = embedding_scale(x=x);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=inv_freq);
+    FOR layers[i in 0:L] {
+        block = granite_block<FFN_DIM=FFN, H=H, KV=KV, MAX_T=MAX_T>(
+            past=past, x=(i == 0 ? scaled.y : layers[i - 1].hidden), rope=tables.rope);
+        IF (i < DEEP) {
+            features = select<AXIS=0, INDEX=i>(x=visual);
+            injection = deepstack_update(x=block.y, mask=mask, features=features.y, y=hidden);
+        }
+        else {
+            hidden = block.y;
+        }
+    }
+    final_norm = norm(x=layers[L - 1].hidden);
+    project = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    divided = logits_scale(x=project.y, y=logits);
+}
+
+module docling_decoder<B, Q, D, FFN, H, KV, HD, L, VOCAB, MAX_T>(
+    in extent past[B], in x[B, Q, D], out logits[B, Q, VOCAB]) {
+    const inv_freq[exact_div(HD, 2)];
+    scaled = embedding_scale(x=x);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=inv_freq);
+    FOR layers[i in 0:L] {
+        block = granite_block<FFN_DIM=FFN, H=H, KV=KV, MAX_T=MAX_T>(
+            past=past, x=(i == 0 ? scaled.y : layers[i - 1].block.y), rope=tables.rope);
+    }
+    final_norm = norm(x=layers[L - 1].block.y);
+    project = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    divided = logits_scale(x=project.y, y=logits);
+}
+
+module docling_image<B, Q, N, D, FFN, H, KV, HD, L, VOCAB, MAX_T, C, SIZE, PATCH, VD,
+    VFFN, VH, VL, SCALE, static TAPS>(
+    in extent past[B], in tokens[B, Q], in pixels[N, C, SIZE, SIZE], out logits[B, Q, VOCAB]) {
+    const image_token_id[];
+    embedded = docling_tokens<VOCAB=VOCAB, D=D>(tokens=tokens);
+    vision = docling_vision<
+        D=VD, FFN=VFFN, HEADS=VH, LAYERS=VL, OUTPUT=D, PATCH=PATCH, SCALE=SCALE, TAPS=TAPS>(
+        pixels=pixels);
+    mask = eq(a=tokens, b=image_token_id);
+    column = unsqueeze<AXIS=2>(x=mask.y);
+    merged = masked_scatter(x=embedded.y, mask=column.y, source=vision.features.main);
+    decoder = docling_decoder<FFN=FFN, H=H, KV=KV, HD=HD, L=L, VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, x=merged.y, mask=mask.y, visual=vision.features.deep, logits=logits);
+}
+
+module docling_text<B, Q, D, FFN, H, KV, HD, L, VOCAB, MAX_T>(
+    in extent past[B], in tokens[B, Q], out logits[B, Q, VOCAB]) {
+    embedded = docling_tokens<VOCAB=VOCAB, D=D>(tokens=tokens);
+    decoder = docling_decoder<FFN=FFN, H=H, KV=KV, HD=HD, L=L, VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, x=embedded.y, logits=logits);
+}

@@ -1,0 +1,89 @@
+from multimodal.clip.clip_vision import vision_block, position_embedding;
+from vision.common.transformer_ops import vision_norm, biased_fc;
+from llm.qwen3_5.ops import fc;
+from torch.cnn_primitives import conv2d;
+from torch.unary_ops import gelu;
+from torch.binary_ops import add;
+from torch.shape_ops import flatten, swap_axis, unflatten, cat, unsqueeze;
+
+bundle docling_features<N, D, DEEP> {
+    main[N, D];
+    deep[DEEP, N, D];
+}
+
+module tile_embeddings<N, C, SIZE, PATCH, D>(
+    in pixels[N, C, SIZE, SIZE], out y[N, exact_div(SIZE, PATCH) * exact_div(SIZE, PATCH), D]) {
+    const weight[D, C, PATCH, PATCH];
+    const bias[D];
+    patch = conv2d<SH=PATCH, SW=PATCH, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(
+        x=pixels, weight=weight, bias=bias);
+    sequence = flatten<AXIS=2>(x=patch.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=sequence.y);
+    positions = position_embedding<N=exact_div(SIZE, PATCH) * exact_div(SIZE, PATCH), D=D>();
+    embedded = add(a=rows.y, b=positions.y, y=y);
+}
+
+// Merge a square neighborhood in row-major order, retaining the channel order within each patch.
+module coarse_shuffle<N, G, D, SCALE>(
+    in x[N, G * G, D],
+    out y[N, exact_div(G, SCALE) * exact_div(G, SCALE), D * SCALE * SCALE]) {
+    rows = unflatten<AXIS=1, FACTOR=G>(x=x);
+    row_columns = flatten<AXIS=2>(x=rows.y);
+    groups = unflatten<AXIS=2, FACTOR=exact_div(G, SCALE)>(x=row_columns.y);
+    width_first = swap_axis<AXIS0=1, AXIS1=2>(x=groups.y);
+    columns = flatten<AXIS=2>(x=width_first.y);
+    coarse_rows = unflatten<AXIS=2, FACTOR=exact_div(G, SCALE)>(x=columns.y);
+    row_first = swap_axis<AXIS0=1, AXIS1=2>(x=coarse_rows.y);
+    packed = flatten<AXIS=1>(x=row_first.y, y=y);
+}
+
+module coarse_main<N, G, D, OUTPUT, SCALE>(
+    in x[N, G * G, D], out y[N * exact_div(G, SCALE) * exact_div(G, SCALE), OUTPUT]) {
+    const position_table[exact_div(G, SCALE) * exact_div(G, SCALE), OUTPUT];
+    input_norm = vision_norm(x=x);
+    coarse = coarse_shuffle<G=G, SCALE=SCALE>(x=input_norm.y);
+    project = fc<OUTPUT_DIM=OUTPUT>(x=coarse.y);
+    position = add(a=project.y, b=position_table);
+    middle_norm = vision_norm(x=position.y);
+    activation = gelu<APPROXIMATE=0>(x=middle_norm.y);
+    output_projection = fc<OUTPUT_DIM=OUTPUT>(x=activation.y);
+    output_norm = vision_norm(x=output_projection.y);
+    packed = flatten<AXIS=0>(x=output_norm.y, y=y);
+}
+
+module coarse_tap<N, G, D, OUTPUT, SCALE>(
+    in x[N, G * G, D], out y[N * exact_div(G, SCALE) * exact_div(G, SCALE), OUTPUT]) {
+    coarse = coarse_shuffle<G=G, SCALE=SCALE>(x=x);
+    normalize = vision_norm(x=coarse.y);
+    up = biased_fc<OUTPUT=OUTPUT>(x=normalize.y);
+    activation = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=OUTPUT>(x=activation.y);
+    packed = flatten<AXIS=0>(x=down.y, y=y);
+}
+
+module docling_vision<N, C, SIZE, PATCH, D, FFN, HEADS, LAYERS, OUTPUT, SCALE, static TAPS>(
+    in pixels[N, C, SIZE, SIZE],
+    out features: docling_features<N * exact_div(SIZE, PATCH * SCALE) * exact_div(SIZE,
+        PATCH * SCALE),
+        OUTPUT, len(TAPS)>) {
+    embedded = tile_embeddings<D=D, PATCH=PATCH>(pixels=pixels);
+    FOR layers[i in 0:LAYERS] {
+        block = vision_block<FFN=FFN, HEADS=HEADS, APPROXIMATE=1>(
+            x=i == 0 ? embedded.y : layers[i - 1].block.y);
+    }
+    final_norm = vision_norm(x=layers[LAYERS - 1].block.y);
+    main = coarse_main<G=exact_div(SIZE, PATCH), OUTPUT=OUTPUT, SCALE=SCALE>(
+        x=final_norm.y, y=features.main);
+    FOR taps[i in 0:len(TAPS)] {
+        merger = coarse_tap<G=exact_div(SIZE, PATCH), OUTPUT=OUTPUT, SCALE=SCALE>(
+            x=layers[TAPS[i].layer].block.y);
+        row = unsqueeze<AXIS=0>(x=merger.y);
+        IF (i == 0) {
+            stacked = row.y;
+        }
+        else {
+            append = cat<AXIS=0>(a=taps[i - 1].stacked, b=row.y, y=stacked);
+        }
+    }
+    features.deep = taps[len(TAPS) - 1].stacked;
+}
