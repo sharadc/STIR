@@ -1,0 +1,33 @@
+---
+title: QVQ-72B-Preview text decoder
+description: Run the Qwen2-VL text path with absolute token positions and a cumulative KV cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/qwen2/QVQ-72B-Preview-text.stir?raw';
+
+`qvq_72b_preview_text` accepts unpadded text token IDs in batch-major order
+as `token_ids[B * Q]`. Supply each row's committed prefix length in
+`past[B]`. Each query token returns 152,064 vocabulary logits.
+
+## Positions and attention
+
+The text path assigns each token the same temporal, height, and width
+coordinate. As a result, the three contiguous rotary frequency sections
+recombine to ordinary one-dimensional RoPE with base 1,000,000. The 80
+layers use full causal attention. Image and video inputs require their
+own spatial positions and visual encoder. [QVQ-72B-Preview model card](https://huggingface.co/Qwen/QVQ-72B-Preview)
+
+## Continue from KV state
+
+Begin with empty key and value states and `past=0` for every sequence.
+Carry the states returned by `next()` to the next call and increase each
+entry of `past` by `Q`. Each layer stores keys and values with eight KV
+heads of width 128. Each sequence can accumulate up to 128,000 positions
+across the prefix and current query.
+
+Reduced BF16 checks covered prefill, single-token decode, cached chunks,
+and cache handoff. The causal text reference matched the stock Qwen2-VL
+text forward pass and cumulative cache in all three phases.
+
+<Code code={source} lang="stir" title="QVQ-72B-Preview-text.stir" />
