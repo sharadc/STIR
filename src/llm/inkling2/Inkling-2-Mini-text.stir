@@ -1,0 +1,63 @@
+// thinkingmachines/Inkling-2-Mini ordinary unpadded text inference.
+// The same physical layer resources are consumed at each of the three core passes.
+from inkling_decoder import inkling_decoder;
+
+static LOCAL = [{local: 1}, {local: 1}, {local: 1}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1}, {local: 1}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1}, {local: 1}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1}, {local: 1}, {local: 1}, {local: 1}, {local: 0}];
+static VISITS = [
+    {layer: 0, prior: -1, message: -1, slot: 0, block_count: 0, boundary: 1},
+    {layer: 1, prior: 0, message: -1, slot: 1, block_count: 1, boundary: 0},
+    {layer: 2, prior: 1, message: -1, slot: 2, block_count: 1, boundary: 0},
+    {layer: 3, prior: 2, message: -1, slot: 3, block_count: 1, boundary: 0},
+    {layer: 4, prior: 3, message: -1, slot: 4, block_count: 1, boundary: 0},
+    {layer: 5, prior: 4, message: -1, slot: 5, block_count: 1, boundary: 0},
+    {layer: 6, prior: 5, message: -1, slot: 6, block_count: 1, boundary: 1},
+    {layer: 7, prior: 6, message: -1, slot: 7, block_count: 2, boundary: 0},
+    {layer: 8, prior: 7, message: -1, slot: 8, block_count: 2, boundary: 0},
+    {layer: 9, prior: 8, message: -1, slot: 9, block_count: 2, boundary: 0},
+    {layer: 10, prior: 9, message: -1, slot: 10, block_count: 2, boundary: 0},
+    {layer: 11, prior: 10, message: -1, slot: 11, block_count: 2, boundary: 0},
+    {layer: 12, prior: 11, message: -1, slot: 12, block_count: 2, boundary: 1},
+    {layer: 13, prior: 12, message: -1, slot: 13, block_count: 3, boundary: 0},
+    {layer: 14, prior: 13, message: -1, slot: 14, block_count: 3, boundary: 0},
+    {layer: 15, prior: 14, message: -1, slot: 15, block_count: 3, boundary: 0},
+    {layer: 16, prior: 15, message: -1, slot: 16, block_count: 3, boundary: 0},
+    {layer: 17, prior: 16, message: -1, slot: 17, block_count: 3, boundary: 0},
+    {layer: 6, prior: 5, message: 17, slot: 24, block_count: 1, boundary: 1},
+    {layer: 7, prior: 18, message: 17, slot: 25, block_count: 2, boundary: 0},
+    {layer: 8, prior: 19, message: 17, slot: 26, block_count: 2, boundary: 0},
+    {layer: 9, prior: 20, message: 17, slot: 27, block_count: 2, boundary: 0},
+    {layer: 10, prior: 21, message: 17, slot: 28, block_count: 2, boundary: 0},
+    {layer: 11, prior: 22, message: 17, slot: 29, block_count: 2, boundary: 0},
+    {layer: 12, prior: 23, message: 17, slot: 30, block_count: 2, boundary: 1},
+    {layer: 13, prior: 24, message: 17, slot: 31, block_count: 3, boundary: 0},
+    {layer: 14, prior: 25, message: 17, slot: 32, block_count: 3, boundary: 0},
+    {layer: 15, prior: 26, message: 17, slot: 33, block_count: 3, boundary: 0},
+    {layer: 16, prior: 27, message: 17, slot: 34, block_count: 3, boundary: 0},
+    {layer: 17, prior: 28, message: 17, slot: 35, block_count: 3, boundary: 0},
+    {layer: 6, prior: 5, message: 29, slot: 36, block_count: 1, boundary: 1},
+    {layer: 7, prior: 30, message: 29, slot: 37, block_count: 2, boundary: 0},
+    {layer: 8, prior: 31, message: 29, slot: 38, block_count: 2, boundary: 0},
+    {layer: 9, prior: 32, message: 29, slot: 39, block_count: 2, boundary: 0},
+    {layer: 10, prior: 33, message: 29, slot: 40, block_count: 2, boundary: 0},
+    {layer: 11, prior: 34, message: 29, slot: 41, block_count: 2, boundary: 0},
+    {layer: 12, prior: 35, message: 29, slot: 42, block_count: 2, boundary: 1},
+    {layer: 13, prior: 36, message: 29, slot: 43, block_count: 3, boundary: 0},
+    {layer: 14, prior: 37, message: 29, slot: 44, block_count: 3, boundary: 0},
+    {layer: 15, prior: 38, message: 29, slot: 45, block_count: 3, boundary: 0},
+    {layer: 16, prior: 39, message: 29, slot: 46, block_count: 3, boundary: 0},
+    {layer: 17, prior: 40, message: 29, slot: 47, block_count: 3, boundary: 0},
+    {layer: 18, prior: 41, message: -1, slot: 18, block_count: 3, boundary: 1},
+    {layer: 19, prior: 42, message: -1, slot: 19, block_count: 4, boundary: 0},
+    {layer: 20, prior: 43, message: -1, slot: 20, block_count: 4, boundary: 0},
+    {layer: 21, prior: 44, message: -1, slot: 21, block_count: 4, boundary: 0},
+    {layer: 22, prior: 45, message: -1, slot: 22, block_count: 4, boundary: 0},
+    {layer: 23, prior: 46, message: -1, slot: 23, block_count: 4, boundary: 0}
+];
+
+module inkling2_mini_text<B, Q, CACHED>(in extent past[B], in ids[B, Q], out logits) {
+    model = inkling_decoder<
+        D=2304, H=24, KV=8, HD=128, RD=16, REL=1024, W=1024,
+        MAX_T=1048576, K=4, E=128, F=1152, TOP=8, V=201024, OUT=200058,
+        FIRST=6, END=18, PASSES=3, BLOCK=6, RANK=64,
+        CACHED=CACHED, LOCAL=LOCAL, VISITS=VISITS>(past=past, ids=ids, logits=logits);
+}

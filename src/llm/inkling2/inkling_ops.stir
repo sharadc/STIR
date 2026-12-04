@@ -1,0 +1,175 @@
+from torch.audio_primitives import flip;
+from torch.layout_primitives import contiguous;
+from torch.binary_ops import add, sub, mul, div;
+from torch.creation_ops import full_like;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, rms_norm, softmax, conv1d;
+from torch.reduction_ops import sum, norm;
+from torch.selection_ops import topk, gather, index_select;
+from torch.shape_ops import cat, unsqueeze, squeeze, flatten, unflatten, swap_axis, select, slice, split, repeat_interleave, pad, expand, unfold;
+from torch.unary_ops import sigmoid, tanh, neg, clamp;
+ 
+bundle inkling_controller<D, RANK> {
+    down[RANK, 2 * D];
+    forget[D, RANK];
+    gain[D, RANK];
+}
+
+module inkling_attention_residual<B, Q, D, N, M>(
+    in previous[B, Q, N, D], in current[B, Q, D], in query[M, D], out y[B, Q, M, D]) {
+    const epsilon[];
+    const scale[];
+    latest = unsqueeze<AXIS=2>(x=current);
+    all_blocks = cat<AXIS=2>(a=previous, b=latest.y);
+    normalized = rms_norm(x=all_blocks.y, epsilon=epsilon);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=normalized.y);
+    query_tokens = unsqueeze<AXIS=0>(x=query);
+    query_batch = unsqueeze<AXIS=0>(x=query_tokens.y);
+    repeated_batches = expand<AXIS=0, SIZE=B>(x=query_batch.y);
+    repeated_queries = expand<AXIS=1, SIZE=Q>(x=repeated_batches.y);
+    product = matmul(a=repeated_queries.y, b=columns.y);
+    scores = mul(a=product.y, b=scale);
+    probabilities = softmax<AXIS=3>(x=scores.y);
+    result = matmul(a=probabilities.y, b=normalized.y, y=y);
+}
+
+module inkling_message_gate<B, Q, D, RANK>(
+    in hidden[B, Q, D], in message[B, Q, D], in weights: inkling_controller<D, RANK>,
+    out y[B, Q, D]) {
+    const epsilon[];
+    x_norm = rms_norm(x=hidden, epsilon=epsilon);
+    m_norm = rms_norm(x=message, epsilon=epsilon);
+    input_row = cat<AXIS=2>(a=x_norm.y, b=m_norm.y);
+    reduced = linear(x=input_row.y, weight=weights.down);
+    forget = linear(x=reduced.y, weight=weights.forget);
+    gain = linear(x=reduced.y, weight=weights.gain);
+    forget_signal = tanh(x=forget.y);
+    gain_signal = tanh(x=gain.y);
+    kept = sub(a=1, b=forget_signal.y);
+    from_hidden = mul(a=kept.y, b=hidden);
+    from_message = mul(a=gain_signal.y, b=message);
+    mixed = add(a=from_hidden.y, b=from_message.y, y=y);
+}
+
+module inkling_conv_window<B, Q, C, K, CACHED, L>(
+    in x[B, Q, C], out context[B, C, L]) {
+    state history[B, C, K];
+    signal = contiguous(x=x);
+    row = swap_axis<AXIS0=1, AXIS1=2>(x=signal.y);
+    IF (CACHED) {
+        joined = cat<AXIS=2>(a=history, b=row.y, y=context);
+    }
+    else {
+        IF (Q < K) {
+            left = pad<AXIS=2, LEFT=K - Q, RIGHT=0>(x=row.y, value=0, y=context);
+        }
+        else {
+            context = row.y;
+        }
+    }
+    saved = slice<AXIS=2, START=L - K, STOP=L, STEP=1>(x=context, y=next(history));
+}
+
+module inkling_static_conv<B, Q, C, K, CACHED>(
+    in x[B, Q, C], in weight[C, 1, K], out y[B, Q, C]) {
+    static L = (CACHED ? Q + K : ((Q < K) ? K : Q));
+    const scale[];
+    window = inkling_conv_window<K=K, CACHED=CACHED, L=L>(x=x);
+    IF (CACHED ? (Q == 1) : (0 == 1)) {
+        step = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=C>(
+            x=window.context, weight=weight);
+        newest = slice<AXIS=2, START=1, STOP=Q + 1, STEP=1>(x=step.y, y=filtered);
+    }
+    else {
+        padded = conv1d<STRIDE=1, PADDING=K - 1, DILATION=1, GROUPS=C>(
+            x=window.context, weight=weight);
+        causal = slice<AXIS=2, START=0, STOP=L, STEP=1>(x=padded.y);
+        newest = slice<AXIS=2, START=L - Q, STOP=L, STEP=1>(x=causal.y, y=filtered);
+    }
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=filtered);
+    residual = add(a=rows.y, b=x);
+    scaled = div(a=residual.y, b=scale, y=y);
+}
+
+module inkling_dynamic_conv<B, Q, KV, HD, D, K, CACHED>(
+    in x[B, Q, KV * HD], in seed[B, Q, D],
+    in base[K, KV * HD], in projection[KV * K, D], out y[B, Q, KV * HD]) {
+    static L = (CACHED ? Q + K : ((Q < K) ? K : Q));
+    const scale[];
+    window = inkling_conv_window<K=K, CACHED=CACHED, L=L>(x=x);
+    left = pad<AXIS=2, LEFT=K - 1, RIGHT=0>(x=window.context, value=0);
+    visible = slice<AXIS=2, START=L - Q, STOP=L + K - 1, STEP=1>(x=left.y);
+    windows = unfold<AXIS=2, SIZE=K, STEP=1>(x=visible.y);
+    lags = flip<AXIS=3>(x=windows.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=lags.y);
+    heads = unflatten<AXIS=2, FACTOR=KV>(x=rows.y);
+
+    projection_rows = linear(x=seed, weight=projection);
+    narrow = contiguous(x=projection_rows.y);
+    dynamic = unflatten<AXIS=2, FACTOR=KV>(x=narrow.y);
+    dynamic_rows = unsqueeze<AXIS=3>(x=dynamic.y);
+    transposed = swap_axis<AXIS0=0, AXIS1=1>(x=base);
+    static_rows = unflatten<AXIS=0, FACTOR=KV>(x=transposed.y);
+    tap_weight = add(a=static_rows.y, b=dynamic_rows.y);
+    product = mul(a=heads.y, b=tap_weight.y);
+    filtered = sum<AXIS=4, KEEPDIM=0>(x=product.y);
+    flattened = flatten<AXIS=2>(x=filtered.y);
+    residual = add(a=flattened.y, b=x);
+    scaled = div(a=residual.y, b=scale, y=y);
+}
+
+module inkling_expert_linear<N, D, F, E>(
+    in x[N, D], in indices[N], in weight[E, F, D], out y[N, F]) {
+    selected = index_select<AXIS=0>(x=weight, indices=indices);
+    columns = unsqueeze<AXIS=2>(x=x);
+    projected = matmul(a=selected.y, b=columns.y);
+    rows = squeeze<AXIS=2>(x=projected.y, y=y);
+}
+
+module inkling_moe<B, Q, D, E, F, TOP>(
+    in x[B, Q, D], in router[E, D], in bias[E], in gate_up[E, 2 * F, D],
+    in down[E, D, F], out y[B, Q, D]) {
+    const epsilon[];
+    const route_scale[];
+    const gate_cap[];
+    const up_cap[];
+    rows = flatten<AXIS=0>(x=x);
+    logits = linear(x=rows.y, weight=router);
+    scores = sigmoid(x=logits.y);
+    corrected = add(a=scores.y, b=bias);
+    chosen = topk<K=TOP, SORTED=0, AXIS=1>(x=corrected.y);
+    probabilities = gather<AXIS=1>(x=scores.y, indices=chosen.indices);
+    totals = sum<AXIS=1, KEEPDIM=1>(x=probabilities.y);
+    safe = add(a=totals.y, b=epsilon);
+    normalized = div(a=probabilities.y, b=safe.y);
+    weighted_probabilities = mul(a=normalized.y, b=route_scale);
+    // The CPU reference accumulates the selected experts in increasing expert order.
+    negative = neg(x=chosen.indices);
+    order = topk<K=TOP, SORTED=1, AXIS=1>(x=negative.y);
+    picked = gather<AXIS=1>(x=chosen.indices, indices=order.indices);
+    routing = gather<AXIS=1>(x=weighted_probabilities.y, indices=order.indices);
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP>(x=rows.y);
+    indices = flatten<AXIS=0>(x=picked.y);
+    projected = inkling_expert_linear(x=repeated.y, indices=indices.y, weight=gate_up);
+    parts = split<AXIS=1, FIRST=F>(x=projected.y);
+    gate_fraction = div(a=parts.first, b=gate_cap);
+    gate_tanh = tanh(x=gate_fraction.y);
+    gate_curve = mul(a=gate_tanh.y, b=gate_cap);
+    gate = sigmoid(x=parts.first);
+    gate_signal = mul(a=gate_curve.y, b=gate.y);
+    up_fraction = div(a=parts.second, b=up_cap);
+    up_tanh = tanh(x=up_fraction.y);
+    up_signal = mul(a=up_tanh.y, b=up_cap);
+    activated = mul(a=gate_signal.y, b=up_signal.y);
+    expert = inkling_expert_linear(x=activated.y, indices=indices.y, weight=down);
+    grouped = unflatten<AXIS=0, FACTOR=B * Q>(x=expert.y);
+    column = unsqueeze<AXIS=2>(x=routing.y);
+    products = mul(a=grouped.y, b=column.y);
+    shape = select<AXIS=1, INDEX=0>(x=products.y);
+    empty = full_like(x=shape.y, value=0);
+    FOR choices[i in 0:TOP] {
+        update = select<AXIS=1, INDEX=i>(x=products.y);
+        accumulator = add(a=(i == 0 ? empty.y : choices[i - 1].accumulator.y), b=update.y);
+    }
+    reduced = unflatten<AXIS=0, FACTOR=B>(x=choices[TOP - 1].accumulator.y, y=y);
+}

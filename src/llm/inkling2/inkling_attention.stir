@@ -1,0 +1,163 @@
+from llm.cohere_dense.ops import attention_mask;
+from llm.llama.ops import qk_scores;
+from torch.layout_primitives import contiguous;
+from torch.binary_ops import add, sub, mul, div, minimum, lt, ge, bitwise_or;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, rms_norm, softmax;
+from torch.reduction_ops import norm;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import unsqueeze, unflatten, flatten, expand, swap_axis, cat, slice, repeat_interleave;
+from torch.unary_ops import clamp, clamp_min, log, reciprocal, sigmoid;
+
+bundle inkling_attention_weights<D, H, KV, HD, RD, REL> {
+    query[H * HD, D];
+    key[KV * HD, D];
+    value[KV * HD, D];
+    q_scale[H, HD];
+    relative[H * RD, D];
+    rel_scale[H, RD];
+    distances[RD, REL];
+    sink[H, D];
+    gate[H * HD, D];
+    output[D, H * HD];
+}
+
+module inkling_l2_clip<B, Q, N, D>(in x[B, Q, N, D], in threshold[], out y[B, Q, N, D]) {
+    const epsilon[];
+    const one[];
+    magnitude = norm<AXIS=3, KEEPDIM=1>(x=x);
+    stabilized = add(a=magnitude.y, b=epsilon);
+    inverse = reciprocal(x=stabilized.y);
+    ratio = mul(a=inverse.y, b=threshold);
+    bounded = minimum(a=ratio.y, b=one);
+    scaled = mul(a=x, b=bounded.y, y=y);
+}
+
+module inkling_position_scale<B, Q>(in positions[B, Q], out y[B, Q, 1, 1]) {
+    const floor_position[];
+    const alpha[];
+    const one[];
+    one_based = add(a=positions, b=1);
+    ratio = div(a=one_based.y, b=floor_position);
+    bounded = clamp_min(x=ratio.y, minimum=one);
+    logarithm = log(x=bounded.y);
+    correction = mul(a=logarithm.y, b=alpha);
+    scaled = add(a=correction.y, b=one);
+    wide = unsqueeze<AXIS=2>(x=scaled.y);
+    full = unsqueeze<AXIS=3>(x=wide.y, y=y);
+}
+
+module inkling_scaled_clip<B, Q, N, D, LOCAL>(
+    in x[B, Q, N, D], in scale[N, D], in positions[B, Q], in threshold[],
+    out y[B, Q, N, D]) {
+    affine = mul(a=x, b=scale);
+    clipped = inkling_l2_clip(x=affine.y, threshold=threshold);
+    rounded = contiguous(x=clipped.y);
+    IF (LOCAL) {
+        y = rounded.y;
+    }
+    else {
+        position = inkling_position_scale(positions=positions);
+        scaled = mul(a=rounded.y, b=position.y, y=y);
+    }
+}
+
+module inkling_relative_bias<B, Q, D, H, RD, REL, LOCAL>(
+    in x[B, Q, D], in positions[B, Q], in extent visible[B], in extent total[B],
+    in projection[H * RD, D], in gain[H, RD], in bank[RD, REL],
+    out y[B, H, Q, jagged(total)]) {
+    const threshold[];
+    const zero[];
+    const min_distance[];
+    const max_distance[];
+    const distance_limit[];
+    rel = linear(x=x, weight=projection);
+    rel_heads = unflatten<AXIS=2, FACTOR=H>(x=rel.y);
+    clipped = inkling_scaled_clip<LOCAL=LOCAL>(
+        x=rel_heads.y, scale=gain, positions=positions, threshold=threshold);
+    rel_logits = matmul(a=clipped.y, b=bank);
+    tables = swap_axis<AXIS0=1, AXIS1=2>(x=rel_logits.y);
+    current = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=current.y);
+    offset = unsqueeze<AXIS=1>(x=visible);
+    q_positions = add(a=row.y, b=offset.y);
+    keys = arange(lengths=total);
+    q_columns = unsqueeze<AXIS=2>(x=q_positions.y);
+    k_rows = unsqueeze<AXIS=1>(x=keys.y);
+    distance = sub(a=q_columns.y, b=k_rows.y);
+    lag = clamp(x=distance.y, minimum=min_distance, maximum=max_distance);
+    future = lt(a=distance.y, b=min_distance);
+    too_far = ge(a=distance.y, b=distance_limit);
+    invalid = bitwise_or(a=future.y, b=too_far.y);
+    lags = unsqueeze<AXIS=1>(x=lag.y);
+    for_heads = expand<AXIS=1, SIZE=H>(x=lags.y);
+    gathered = gather<AXIS=3>(x=tables.y, indices=for_heads.y);
+    invalid_heads = unsqueeze<AXIS=1>(x=invalid.y);
+    selected = where(condition=invalid_heads.y, a=zero, b=gathered.y, y=y);
+}
+
+module inkling_attention<B, Q, D, H, KV, HD, RD, REL, W, MAX_T, LOCAL>(
+    in queries[B, Q, D], in keys_in[B, Q, KV * HD], in values_in[B, Q, KV * HD],
+    in extent past[B], in positions[B, Q],
+    in weights: inkling_attention_weights<D, H, KV, HD, RD, REL>, out y[B, Q, D]) {
+    const threshold[];
+    const epsilon[];
+    IF (LOCAL) {
+        extent prior = minimum(a=past, b=W - 1);
+        visible = prior.y;
+    }
+    else {
+        visible = past;
+    }
+    extent total = add(a=visible, b=Q);
+    state keys[B, KV, (jagged(visible):MAX_T), HD];
+    state values[B, KV, (jagged(visible):MAX_T), HD];
+    qi = linear(x=queries, weight=weights.query);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=qi.y);
+    qn = inkling_scaled_clip<LOCAL=LOCAL>(
+        x=q_heads.y, scale=weights.q_scale, positions=positions, threshold=threshold);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=qn.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=keys_in);
+    kn = inkling_l2_clip(x=k_heads.y, threshold=threshold);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=kn.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=values_in);
+    vn = rms_norm(x=v_heads.y, epsilon=epsilon);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=vn.y);
+    appended_k = cat<AXIS=2>(a=keys, b=k.y);
+    appended_v = cat<AXIS=2>(a=values, b=v.y);
+    IF (LOCAL) {
+        extent keep = minimum(a=total.y, b=W - 1);
+        extent start = sub(a=total.y, b=keep.y);
+        saved_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=appended_k.y, y=next(keys));
+        saved_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=appended_v.y, y=next(values));
+    }
+    else {
+        next(keys) = appended_k.y;
+        next(values) = appended_v.y;
+    }
+    all_k = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=appended_k.y);
+    all_v = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=appended_v.y);
+    scores = qk_scores(total=total.y, q=q.y, k=all_k.y);
+    rel = inkling_relative_bias<REL=REL, LOCAL=LOCAL>(
+        x=queries, positions=positions, visible=visible, total=total.y,
+        projection=weights.relative, gain=weights.rel_scale, bank=weights.distances);
+    positioned = add(a=scores.scores, b=rel.y);
+    mask = attention_mask<WINDOW=W, SLIDING=LOCAL>(past=visible, total=total.y, x=positioned.y);
+    sink_rows = linear(x=queries, weight=weights.sink);
+    sink_heads = swap_axis<AXIS0=1, AXIS1=2>(x=sink_rows.y);
+    sink = unsqueeze<AXIS=3>(x=sink_heads.y);
+    combined = cat<AXIS=3>(a=mask.y, b=sink.y);
+    // A learned sink contributes a logit and has zero value.
+    probabilities = softmax<AXIS=3>(x=combined.y);
+    real = slice<AXIS=3, START=0, STOP=jagged(total.y), STEP=1>(x=probabilities.y);
+    context = matmul(a=real.y, b=all_v.y);
+    output_rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=output_rows.y);
+    gate_rows = linear(x=queries, weight=weights.gate);
+    gate = sigmoid(x=gate_rows.y);
+    gated = mul(a=merged.y, b=gate.y);
+    projection = linear(x=gated.y, weight=weights.output, y=y);
+}

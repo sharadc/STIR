@@ -1,0 +1,43 @@
+---
+title: Thinking Machines Inkling 2 Mini text decoder
+description: Run the ordinary text decoder with three shared-weight passes over the middle blocks.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/inkling2/Inkling-2-Mini-text.stir?raw';
+
+The `inkling2_mini_text<B, Q, CACHED>` entry accepts an unpadded batch of
+token IDs with shape `[B, Q]` and the absolute prefix lengths `past[B]`.
+It returns FP32 logits with shape `[B, Q, 200058]` after the untied
+output projection and logit softcap. The comparison uses synthetic BF16
+tensors for the native eager text path. The published checkpoint stores
+expert weights in NVFP4 and MXFP8. Image encoding, draft prediction, and
+quantized inference have separate execution paths.
+[Model card](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/fcd43a4241eb71e9f56f5f4d4bb125438cc613d9/README.md)
+
+## Follow the three passes
+
+The 24 physical layers form four blocks of six. The first and last
+blocks run once, and the middle two run three times for every input
+token. The schedule is structural. Each core pass reads the same physical
+layer resources. The second and third passes start from the prelude’s
+hidden state and use the preceding pass’s block summaries to form
+learned query, key, value and expert-input messages.
+[Thinking Machines release](https://thinkingmachines.ai/news/inkling-2-mini/#looping-design)
+
+## Continue a prefix
+
+Start with `CACHED=0`, zero convolution histories, empty key/value
+snapshots and zero past lengths. For a warm call use `CACHED=1` and
+supply the state produced by the previous call. Advance `past` by the
+number of processed tokens. A three-token prefill uses `past=[0]` and
+`Q=3`. Continue with `past=[3]` and `Q=1`, then pass the resulting
+state into a two-token call with `past=[4]` and `Q=2`.
+
+The 48 visits each own four FP32 convolution histories and BF16 keys
+and values. Local attention keeps 1,023 key/value rows for its
+1,024-token window. Full attention keeps the prefix and uses
+absolute query positions for logarithmic scaling. Every visit adds a
+learned relative position bias and an attention sink.
+
+<Code code={model} lang="stir" title="Inkling-2-Mini-text.stir" />

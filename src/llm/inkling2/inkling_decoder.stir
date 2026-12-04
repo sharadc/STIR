@@ -1,0 +1,213 @@
+from inkling_attention import inkling_attention, inkling_attention_weights;
+from inkling_ops import inkling_attention_residual, inkling_controller, inkling_message_gate;
+from inkling_ops import inkling_static_conv, inkling_dynamic_conv, inkling_moe;
+from torch.layout_primitives import contiguous;
+from torch.binary_ops import add, div, mul;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, linear, rms_norm;
+from torch.shape_ops import unsqueeze, squeeze, cat, select, slice;
+from torch.unary_ops import tanh;
+
+bundle inkling_layer_weights<D, H, KV, HD, RD, REL, F, E, K> {
+    attention: inkling_attention_weights<D, H, KV, HD, RD, REL>;
+    mlp_query[D];
+    mlp_norm[D];
+    router[E, D];
+    router_bias[E];
+    expert_gate_up[E, 2 * F, D];
+    expert_down[E, D, F];
+    after_attention[D, 1, K];
+    after_mlp[D, 1, K];
+}
+
+module inkling_decoder<B, Q, D, H, KV, HD, RD, REL, W, MAX_T, K, E, F, TOP, V, OUT,
+    FIRST, END, PASSES, BLOCK, RANK, CACHED, static LOCAL, static VISITS>(
+    in extent past[B], in ids[B, Q], out logits[B, Q, OUT]) {
+    const epsilon[];
+    const logit_cap[];
+    const embedding_weight[V, D];
+    const embedding_norm[D];
+    const cross_pass_queries[END - FIRST, 4, D];
+    const final_query[D];
+    const final_norm[D];
+    const output_weight[OUT, D];
+
+    embedded = embedding(indices=ids, weight=embedding_weight);
+    tokens = rms_norm(x=embedded.y, weight=embedding_norm, epsilon=epsilon);
+    one_block = unsqueeze<AXIS=2>(x=tokens.y);
+    empty_blocks = slice<AXIS=2, START=0, STOP=0, STEP=1>(x=one_block.y);
+    token_range = arange<N=Q>();
+    token_row = unsqueeze<AXIS=0>(x=token_range.y);
+    past_column = unsqueeze<AXIS=1>(x=past);
+    positions = add(a=past_column.y, b=token_row.y);
+
+    // Physical layer resources are declared once; visits carry independent state.
+    FOR layers[i in 0:len(LOCAL)] {
+        static REL_SIZE = LOCAL[i].local ? W : REL;
+        const weights: inkling_layer_weights<D, H, KV, HD, RD, REL_SIZE, F, E, K>;
+        IF (LOCAL[i].local) {
+            const input_norm[D];
+            const static_key[KV * HD, 1, K];
+            const static_value[KV * HD, 1, K];
+            IF (i > 0) {
+                const attention_query[D];
+            }
+        }
+        else {
+            const query_norm[D];
+            const key_norm[D];
+            const value_norm[D];
+            const full_attention_query[3, D];
+            const key_kernel[K, KV * HD];
+            const value_kernel[K, KV * HD];
+            const key_kernel_proj[KV * K, D];
+            const value_kernel_proj[KV * K, D];
+        }
+        IF (i >= FIRST ? i < END : 0) {
+            const query_controller: inkling_controller<D, RANK>;
+            const key_controller: inkling_controller<D, RANK>;
+            const value_controller: inkling_controller<D, RANK>;
+            const mlp_controller: inkling_controller<D, RANK>;
+        }
+    }
+
+    FOR visits[t in 0:len(VISITS)] {
+        static STEP = VISITS[t];
+        static I = STEP.layer;
+        static IS_LOCAL = LOCAL[I].local;
+        static REL_SIZE = IS_LOCAL ? W : REL;
+        static WITH_MESSAGE = STEP.message >= 0;
+        IF (t == 0) {
+            hidden = tokens.y;
+            blocks = empty_blocks.y;
+        }
+        else {
+            hidden = visits[STEP.prior].new_hidden;
+            blocks = visits[STEP.prior].next_blocks;
+        }
+
+        IF (I == 0) {
+            base_q = hidden;
+            base_k = hidden;
+            base_v = hidden;
+        }
+        else {
+            IF (IS_LOCAL) {
+                attn_query = unsqueeze<AXIS=0>(x=layers[I].attention_query);
+                read = inkling_attention_residual(previous=blocks, current=hidden, query=attn_query.y);
+                shared = squeeze<AXIS=2>(x=read.y);
+                base_q = shared.y;
+                base_k = shared.y;
+                base_v = shared.y;
+            }
+            else {
+                read = inkling_attention_residual(
+                    previous=blocks, current=hidden, query=layers[I].full_attention_query);
+                q_read = select<AXIS=2, INDEX=0>(x=read.y, y=base_q);
+                k_read = select<AXIS=2, INDEX=1>(x=read.y, y=base_k);
+                v_read = select<AXIS=2, INDEX=2>(x=read.y, y=base_v);
+            }
+        }
+        IF (WITH_MESSAGE) {
+            // The previous pass's first core boundary repeats the pre-core hidden.
+            // Read only the remaining completed core blocks and its final hidden.
+            prior_blocks = slice<AXIS=2,
+                START=exact_div(FIRST, BLOCK) + 1, STOP=exact_div(END, BLOCK), STEP=1>(
+                    x=visits[STEP.message].next_blocks);
+            message_query = select<AXIS=0, INDEX=I - FIRST>(x=cross_pass_queries);
+            messages = inkling_attention_residual(previous=prior_blocks.y,
+                current=visits[STEP.message].new_hidden, query=message_query.y);
+            qm = select<AXIS=2, INDEX=0>(x=messages.y);
+            km = select<AXIS=2, INDEX=1>(x=messages.y);
+            vm = select<AXIS=2, INDEX=2>(x=messages.y);
+            mm = select<AXIS=2, INDEX=3>(x=messages.y);
+            q_gate = inkling_message_gate(hidden=base_q, message=qm.y,
+                weights=layers[I].query_controller, y=q_seed);
+            k_gate = inkling_message_gate(hidden=base_k, message=km.y,
+                weights=layers[I].key_controller, y=k_seed);
+            v_gate = inkling_message_gate(hidden=base_v, message=vm.y,
+                weights=layers[I].value_controller, y=v_seed);
+        }
+        else {
+            q_seed = base_q;
+            k_seed = base_k;
+            v_seed = base_v;
+        }
+        IF (IS_LOCAL ? WITH_MESSAGE == 0 : 0) {
+            shared_norm = rms_norm(x=q_seed, weight=layers[I].input_norm, epsilon=epsilon);
+            q_in = shared_norm.y;
+            k_in = shared_norm.y;
+            v_in = shared_norm.y;
+        }
+        else {
+            IF (IS_LOCAL) {
+                q_weight = layers[I].input_norm;
+                k_weight = layers[I].input_norm;
+                v_weight = layers[I].input_norm;
+            }
+            else {
+                q_weight = layers[I].query_norm;
+                k_weight = layers[I].key_norm;
+                v_weight = layers[I].value_norm;
+            }
+            q_input = rms_norm(x=q_seed, weight=q_weight, epsilon=epsilon, y=q_in);
+            k_input = rms_norm(x=k_seed, weight=k_weight, epsilon=epsilon, y=k_in);
+            v_input = rms_norm(x=v_seed, weight=v_weight, epsilon=epsilon, y=v_in);
+        }
+        raw_k = linear(x=k_in, weight=layers[I].weights.attention.key);
+        raw_v = linear(x=v_in, weight=layers[I].weights.attention.value);
+        IF (IS_LOCAL) {
+            k_static = inkling_static_conv<K=K, CACHED=CACHED>(
+                x=raw_k.y, weight=layers[I].static_key, y=key_tokens);
+            v_static = inkling_static_conv<K=K, CACHED=CACHED>(
+                x=raw_v.y, weight=layers[I].static_value, y=value_tokens);
+        }
+        else {
+            k_dynamic = inkling_dynamic_conv<KV=KV, HD=HD, K=K, CACHED=CACHED>(
+                x=raw_k.y, seed=k_in, base=layers[I].key_kernel,
+                projection=layers[I].key_kernel_proj, y=key_tokens);
+            v_dynamic = inkling_dynamic_conv<KV=KV, HD=HD, K=K, CACHED=CACHED>(
+                x=raw_v.y, seed=v_in, base=layers[I].value_kernel,
+                projection=layers[I].value_kernel_proj, y=value_tokens);
+        }
+        attention = inkling_attention<H=H, KV=KV, HD=HD, RD=RD, REL=REL_SIZE, W=W, MAX_T=MAX_T,
+            LOCAL=IS_LOCAL>(queries=q_in, keys_in=key_tokens, values_in=value_tokens,
+                past=past, positions=positions.y, weights=layers[I].weights.attention);
+        filtered = inkling_static_conv<K=K, CACHED=CACHED>(
+            x=attention.y, weight=layers[I].weights.after_attention);
+        IF (STEP.boundary) {
+            block = unsqueeze<AXIS=2>(x=hidden);
+            saved_blocks = cat<AXIS=2>(a=blocks, b=block.y, y=next_blocks);
+            reset = contiguous(x=filtered.y, y=residual);
+        }
+        else {
+            next_blocks = blocks;
+            added = add(a=hidden, b=filtered.y, y=residual);
+        }
+        mlp_query = unsqueeze<AXIS=0>(x=layers[I].weights.mlp_query);
+        mlp_read = inkling_attention_residual(previous=next_blocks, current=residual, query=mlp_query.y);
+        mlp_row = squeeze<AXIS=2>(x=mlp_read.y);
+        IF (WITH_MESSAGE) {
+            mlp_gate = inkling_message_gate(hidden=mlp_row.y, message=mm.y,
+                weights=layers[I].mlp_controller, y=mlp_seed);
+        }
+        else {
+            mlp_seed = mlp_row.y;
+        }
+        mlp_input = rms_norm(x=mlp_seed, weight=layers[I].weights.mlp_norm, epsilon=epsilon);
+        moe = inkling_moe<E=E, F=F, TOP=TOP>(x=mlp_input.y,
+            router=layers[I].weights.router, bias=layers[I].weights.router_bias,
+            gate_up=layers[I].weights.expert_gate_up, down=layers[I].weights.expert_down);
+        after_mlp = inkling_static_conv<K=K, CACHED=CACHED>(x=moe.y, weight=layers[I].weights.after_mlp);
+        result = add(a=residual, b=after_mlp.y, y=new_hidden);
+    }
+    last_query = unsqueeze<AXIS=0>(x=final_query);
+    final_read = inkling_attention_residual(previous=visits[len(VISITS) - 1].next_blocks,
+        current=visits[len(VISITS) - 1].new_hidden, query=last_query.y);
+    final_row = squeeze<AXIS=2>(x=final_read.y);
+    normalized = rms_norm(x=final_row.y, weight=final_norm, epsilon=epsilon);
+    unembedded = linear(x=normalized.y, weight=output_weight);
+    divided = div(a=unembedded.y, b=logit_cap);
+    bounded = tanh(x=divided.y);
+    capped = mul(a=bounded.y, b=logit_cap, y=logits);
+}
