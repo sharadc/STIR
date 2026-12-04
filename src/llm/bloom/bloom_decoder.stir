@@ -1,0 +1,164 @@
+from llm.starcoder2.starcoder2_decoder import starcoder2_norm as normalized_features;
+from torch.batched_addmm import baddbmm;
+from torch.binary_ops import add, bitwise_and, le, mul, pow, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import bmm;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.reduction_ops import cumsum;
+from torch.scalar_creation import arange_interval, scalar_fill;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import tanh;
+from torch.vision_primitives import index2d;
+
+module bloom_decoder<B, Q, D, H, HEAD_POWER, HD, LAYERS, VOCAB, MAX_T, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in attention_mask[B, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    embeddings = normalized_features(x=embedded.y);
+    alibi = bloom_alibi<H=H, HEAD_POWER=HEAD_POWER, Q=Q>(past=past, attention_mask=attention_mask);
+    mask = bloom_causal_bias<B=B, Q=Q>(past=past, attention_mask=attention_mask);
+
+    FOR layers[i in 0:LAYERS] {
+        block = bloom_block<H=H, HD=HD, MAX_T=MAX_T>(past=past, alibi=alibi.y, bias=mask.y);
+        block.x = (i == 0) ? embeddings.y : layers[i - 1].block.y;
+    }
+
+    final_norm = normalized_features(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        visible = last.y;
+    }
+    else {
+        visible = final_norm.y;
+    }
+    output = linear(x=visible, weight=token_weight, y=logits);
+}
+
+module bloom_alibi<B, H, HEAD_POWER, Q>(in extent past[], in attention_mask[B, past + Q],
+    out y[B * H, 1, past + Q]) {
+    const base[];
+    first = scalar_fill(value=base);
+    powers = arange_interval<START=1, N=HEAD_POWER, STEP=1>();
+    main_slopes = pow(a=first.y, b=powers.y);
+    IF (H > HEAD_POWER) {
+        const extra_base[];
+        more = scalar_fill(value=extra_base);
+        extra_powers = arange_interval<START=1, N=H - HEAD_POWER, STEP=2>();
+        extra_slopes = pow(a=more.y, b=extra_powers.y);
+        complete = cat(a=main_slopes.y, b=extra_slopes.y);
+        slopes = complete.y;
+    }
+    else {
+        slopes = main_slopes.y;
+    }
+    counts = cumsum<AXIS=1>(x=attention_mask);
+    positions = sub(a=counts.y, b=1);
+    padded_positions = mul(a=positions.y, b=attention_mask);
+    position_rows = unsqueeze<AXIS=1>(x=padded_positions.y);
+    slope_columns = unsqueeze<AXIS=1>(x=slopes);
+    weighted = mul(a=slope_columns.y, b=position_rows.y);
+    packed = flatten<AXIS=0>(x=weighted.y);
+    bias = unsqueeze<AXIS=1>(x=packed.y, y=y);
+}
+
+module bloom_causal_bias<B, Q>(in extent past[], in attention_mask[B, past + Q],
+    out y[B, 1, Q, past + Q]) {
+    const allow[];
+    const zero[];
+    const masked[];
+    samples = arange<N=B>();
+    rows1 = unsqueeze<AXIS=1>(x=samples.y);
+    rows2 = unsqueeze<AXIS=2>(x=rows1.y);
+    rows = unsqueeze<AXIS=3>(x=rows2.y);
+    offsets = arange<N=Q>();
+    positions = add(a=offsets.y, b=past);
+    queries1 = unsqueeze<AXIS=1>(x=positions.y);
+    queries2 = unsqueeze<AXIS=0>(x=queries1.y);
+    queries = unsqueeze<AXIS=0>(x=queries2.y);
+    columns = arange<N=past + Q>();
+    keys1 = unsqueeze<AXIS=0>(x=columns.y);
+    keys2 = unsqueeze<AXIS=0>(x=keys1.y);
+    keys = unsqueeze<AXIS=0>(x=keys2.y);
+    causal = le(a=keys.y, b=queries.y);
+    seed = scalar_fill(value=allow);
+    visible = bitwise_and(a=seed.y, b=causal.y);
+    valid = to_mask(x=attention_mask);
+    per_sample = index2d(x=valid.y, rows=rows.y, columns=keys.y);
+    allowed = bitwise_and(a=visible.y, b=per_sample.y);
+    bias = where(condition=allowed.y, a=zero, b=masked, y=y);
+}
+
+module bloom_block<B, Q, D, H, HD, MAX_T>(in extent past[], in x[B, Q, D],
+    in alibi[B * H, 1, past + Q], in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const expand_weight[4 * D, D];
+    const expand_bias[4 * D];
+    const contract_weight[D, 4 * D];
+    const contract_bias[D];
+    attention_norm = normalized_features(x=x);
+    attention = bloom_attention<H=H, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, alibi=alibi, bias=bias);
+    hidden = add(a=x, b=attention.y);
+    ffn_norm = normalized_features(x=hidden.y);
+    expanded = linear(x=ffn_norm.y, weight=expand_weight, bias=expand_bias);
+    activation = bloom_gelu(x=expanded.y);
+    contracted = linear(x=activation.y, weight=contract_weight, bias=contract_bias);
+    output = add(a=hidden.y, b=contracted.y, y=y);
+}
+
+module bloom_gelu<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const one[];
+    const half[];
+    const cubic_coefficient[];
+    const argument_scale[];
+    weighted = mul(a=x, b=cubic_coefficient);
+    quadratic = mul(a=weighted.y, b=x);
+    shifted = add(a=quadratic.y, b=1);
+    scaled = mul(a=x, b=argument_scale);
+    argument = mul(a=scaled.y, b=shifted.y);
+    estimate = tanh(x=argument.y);
+    gate = add(a=estimate.y, b=one);
+    half_signal = mul(a=x, b=half);
+    output = mul(a=half_signal.y, b=gate.y, y=y);
+}
+
+module bloom_attention<B, Q, D, H, HD, MAX_T>(in extent past[], in x[B, Q, D],
+    in alibi[B * H, 1, past + Q], in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const qkv_weight[3 * H * HD, D];
+    const qkv_bias[3 * H * HD];
+    const output_weight[D, H * HD];
+    const output_bias[D];
+    const scale[];
+    const beta[];
+    state keys[B, H, (past:MAX_T), HD];
+    state values[B, H, (past:MAX_T), HD];
+
+    qkv = linear(x=x, weight=qkv_weight, bias=qkv_bias);
+    per_head = unflatten<AXIS=2, FACTOR=H>(x=qkv.y);
+    grouped = unflatten<AXIS=3, FACTOR=3>(x=per_head.y);
+    query_view = select<AXIS=3, INDEX=0>(x=grouped.y);
+    key_view = select<AXIS=3, INDEX=1>(x=grouped.y);
+    value_view = select<AXIS=3, INDEX=2>(x=grouped.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=query_view.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=key_view.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=value_view.y);
+    save_keys = cat<AXIS=2>(a=keys, b=key.y, y=next(keys));
+    save_values = cat<AXIS=2>(a=values, b=value.y, y=next(values));
+
+    queries = flatten<AXIS=0>(x=query.y);
+    flattened_keys = flatten<AXIS=0>(x=next(keys));
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=flattened_keys.y);
+    flattened_values = flatten<AXIS=0>(x=next(values));
+    dots = baddbmm(input=alibi, a=queries.y, b=transposed.y, alpha=scale, beta=beta);
+    scores = unflatten<AXIS=0, FACTOR=B>(x=dots.y);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    flattened_probabilities = flatten<AXIS=0>(x=probabilities.y);
+    context = bmm(a=flattened_probabilities.y, b=flattened_values.y);
+    heads = unflatten<AXIS=0, FACTOR=B>(x=context.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    projected = linear(x=merged.y, weight=output_weight, bias=output_bias, y=y);
+}

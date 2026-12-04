@@ -1,0 +1,33 @@
+---
+title: BLOOM with ALiBi
+description: Run BLOOM with padded prompts, ALiBi attention, and BF16 key and value state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/bloom/BLOOM.stir?raw';
+
+`bloom<B, Q, LAST_ONLY>` runs the 70-layer BLOOM decoder. Each layer
+uses 112 attention heads of width 128. The token embedding is followed
+by LayerNorm and shares its weight with the 250,880-class output projection.
+
+## Prompts and continuation
+
+Pass `token_ids[B, Q]` and a binary `attention_mask[B, past + Q]`. Mark
+padding with zero and real tokens with one. The mask covers both the
+cached prefix and the current tokens. ALiBi uses cumulative non-padding
+positions to build a position bias for each attention head.
+
+Start with `past=0` and empty BF16 key and value state. After a prompt
+with mask `[0, 1, 1]`, pass `past=3` and mask `[0, 1, 1, 1]` when adding
+one token. The cache counts the physical token slots, including padding.
+Each layer returns keys and values with shape `[B, 112, past + Q, 128]`.
+The entry uses the 2,048-token training context as its cache bound.
+
+Set `LAST_ONLY=1` for the final logit row in each sequence. The row is
+selected by its physical position in the current input.
+
+The source-size audit covers 140 cache fields and 845 learned tensor
+bindings. Reduced BF16 FX comparisons cover prefill, decode, cached
+chunks, left-padded batches and last-token logits.
+
+<Code code={source} lang="stir" title="BLOOM.stir" />
