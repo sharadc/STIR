@@ -1,0 +1,160 @@
+from dfly_sparse_attention import dfly_project_heads;
+from llm.deepseek.v4_ops import norm;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, ge, lt, mul, remainder, sub;
+from torch.creation_ops import arange, full_like;
+from torch.index_columns import index_columns;
+from torch.linalg_ops import bmm;
+from torch.logaddexp import logaddexp;
+from torch.reduction_ops import any, logsumexp;
+from torch.selection_ops import index_select, scatter, where;
+from torch.shape_ops import cat, expand, flatten, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp_min, exp, silu, tanh;
+
+// The extra column absorbs unused candidate IDs. Scatter coalesces repeats.
+module dfly_correction_context_keep<B, S, C, K>(in indices[B, S, K], out keep[B, S, C]) {
+    const clear[];
+    const set_value[];
+    valid = ge(a=indices, b=0);
+    safe = where(condition=valid.y, a=indices, b=C);
+    column_ids = arange<N=C + 1>();
+    row = unsqueeze<AXIS=0>(x=column_ids.y);
+    row_block = unsqueeze<AXIS=0>(x=row.y);
+    slots = expand<AXIS=1, SIZE=S>(x=row_block.y);
+    batches = expand<AXIS=0, SIZE=B>(x=slots.y);
+    empty = full_like(x=batches.y, value=clear);
+    flags = full_like(x=indices, value=set_value);
+    updated = scatter<AXIS=2>(x=empty.y, indices=safe.y, values=flags.y);
+    trimmed = slice<AXIS=2, START=0, STOP=C, STEP=1>(x=updated.y, y=keep);
+}
+
+module dfly_correction_context<B, S, C, K, H, LR>(in query[B, S, H, LR],
+    in latent[B, C, LR], in indices[B, S, K], out read[B, S, H, LR], out alive[B, S]) {
+    const scale[];
+    const blocked[];
+    const zero[];
+    listed = dfly_correction_context_keep<C=C>(indices=indices);
+    live_context = any<AXIS=2, KEEPDIM=0>(x=listed.keep, y=alive);
+    head_queries = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    query_rows = flatten<AXIS=1>(x=head_queries.y);
+    key_columns = swap_axis<AXIS0=1, AXIS1=2>(x=latent);
+    attention_scores = bmm(a=query_rows.y, b=key_columns.y);
+    by_head = unflatten<AXIS=1, FACTOR=H>(x=attention_scores.y);
+    scaled = mul(a=by_head.y, b=scale);
+    inverse_keep = bitwise_not(x=listed.keep);
+    mask = unsqueeze<AXIS=1>(x=inverse_keep.y);
+    masked = where(condition=mask.y, a=blocked, b=scaled.y);
+    log_total = logsumexp<AXIS=3, KEEPDIM=1>(x=masked.y);
+    centered = sub(a=masked.y, b=log_total.y);
+    probs = exp(x=centered.y);
+    token_probs = swap_axis<AXIS0=1, AXIS1=2>(x=probs.y);
+    prob_rows = flatten<AXIS=1>(x=token_probs.y);
+    // Read the value extent separately before its FP32 conversion.
+    value_latent = slice<AXIS=2, START=0, STOP=LR, STEP=1>(x=latent);
+    value_rows = bmm(a=prob_rows.y, b=value_latent.y);
+    read_rows = unflatten<AXIS=1, FACTOR=S>(x=value_rows.y);
+    alive_slots = unsqueeze<AXIS=2>(x=live_context.y);
+    alive_heads = unsqueeze<AXIS=3>(x=alive_slots.y);
+    zero_empty = where(condition=alive_heads.y, a=read_rows.y, b=zero, y=read);
+}
+
+module dfly_correction_block<B, G, BS, D, H, LR, SLOT_CAP>(
+    in joined[B, G * BS, D], in query[B, G * BS, H, LR],
+    in latent[B, G * BS, LR], out read[B, G * BS, H, LR]) {
+    const scale[];
+    const blocked[];
+    const block_sink[H];
+    const block_rel_bias[H, SLOT_CAP];
+    const block_gate_bias[H, SLOT_CAP];
+    const zero_index[];
+
+    query_groups = unflatten<AXIS=1, FACTOR=G>(x=query);
+    query_heads = swap_axis<AXIS0=2, AXIS1=3>(x=query_groups.y);
+    queries_by_head = flatten<AXIS=2>(x=query_heads.y);
+    q_rows = flatten<AXIS=0>(x=queries_by_head.y);
+    latent_groups = unflatten<AXIS=1, FACTOR=G>(x=latent);
+    kv_rows = flatten<AXIS=0>(x=latent_groups.y);
+    k_columns = swap_axis<AXIS0=1, AXIS1=2>(x=kv_rows.y);
+    products = bmm(a=q_rows.y, b=k_columns.y);
+    groups = unflatten<AXIS=0, FACTOR=B>(x=products.y);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=groups.y);
+    scaled = mul(a=heads.y, b=scale);
+
+    steps = arange<N=BS>();
+    rows = unsqueeze<AXIS=1>(x=steps.y);
+    columns = unsqueeze<AXIS=0>(x=steps.y);
+    distance = sub(a=rows.y, b=columns.y);
+    forward_mask = lt(a=distance.y, b=zero_index);
+    relative_indices = clamp_min(x=distance.y, minimum=zero_index);
+    selected_bias = index_columns(x=block_rel_bias, indices=relative_indices.y);
+    biased = add(a=scaled.y, b=selected_bias.y);
+    masked = where(condition=forward_mask.y, a=blocked, b=biased.y);
+    non_sink_total = logsumexp<AXIS=4, KEEPDIM=1>(x=masked.y);
+    sink_rows = unsqueeze<AXIS=1>(x=block_sink);
+    sink_columns = unsqueeze<AXIS=2>(x=sink_rows.y);
+    sink_group = unsqueeze<AXIS=0>(x=sink_columns.y);
+    sink_batch = unsqueeze<AXIS=0>(x=sink_group.y);
+    total = logaddexp(a=non_sink_total.y, b=sink_batch.y);
+    centered = sub(a=masked.y, b=total.y);
+    probabilities = exp(x=centered.y);
+    slot_probs = swap_axis<AXIS0=2, AXIS1=3>(x=probabilities.y);
+    prob_heads = flatten<AXIS=2>(x=slot_probs.y);
+    prob_groups = flatten<AXIS=0>(x=prob_heads.y);
+    attended = bmm(a=prob_groups.y, b=kv_rows.y);
+    attended_groups = unflatten<AXIS=0, FACTOR=B>(x=attended.y);
+    attended_slots = unflatten<AXIS=2, FACTOR=BS>(x=attended_groups.y);
+    attended_rows = flatten<AXIS=1>(x=attended_slots.y);
+
+    slot_rows = arange<N=G * BS>();
+    slot_indices = remainder(a=slot_rows.y, b=BS);
+    slot_bias = index_select<AXIS=1>(x=block_gate_bias, indices=slot_indices.y);
+    gate_bias = swap_axis<AXIS0=0, AXIS1=1>(x=slot_bias.y);
+    block_gate = fc<OUTPUT_DIM=H>(x=joined);
+    gate_input = add(a=block_gate.y, b=gate_bias.y);
+    gates = tanh(x=gate_input.y);
+    gate_heads = unsqueeze<AXIS=3>(x=gates.y);
+    gated = mul(a=attended_rows.y, b=gate_heads.y, y=read);
+}
+
+module dfly_hidden_correction<B, G, BS, C, K, D, F, H, QR, LR, ND, VD, SLOT_CAP>(
+    in hidden[B, G * BS, D], in previous_embedding[B, G * BS, D],
+    in context_latent[B, C, LR], in context_indices[B, G * BS, K],
+    out corrected[B, G * BS, D]) {
+    const key_value_weight[H * (ND + VD), LR];
+    const zero[];
+    hidden_norm = norm(x=hidden);
+    embed_norm = norm(x=previous_embedding);
+    combined = cat<AXIS=2>(a=hidden_norm.y, b=embed_norm.y);
+    mlp_gate = fc<OUTPUT_DIM=F>(x=combined.y);
+    mlp_up = fc<OUTPUT_DIM=F>(x=combined.y);
+    mlp_activation = silu(x=mlp_gate.y);
+    mlp_product = mul(a=mlp_activation.y, b=mlp_up.y);
+    mlp_down = fc<OUTPUT_DIM=D>(x=mlp_product.y);
+
+    query_input = fc<OUTPUT_DIM=QR>(x=combined.y);
+    query_norm = norm(x=query_input.y);
+    query_projection = fc<OUTPUT_DIM=H * ND>(x=query_norm.y);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=query_projection.y);
+    kv_heads = unflatten<AXIS=0, FACTOR=H>(x=key_value_weight);
+    kv_split = split<AXIS=1, FIRST=ND>(x=kv_heads.y);
+    mla_query = dfly_project_heads(x=queries.y, weight=kv_split.first);
+
+    block_input = fc<OUTPUT_DIM=LR>(x=combined.y);
+    block_norm = norm(x=block_input.y);
+    context = dfly_correction_context(query=mla_query.y, latent=context_latent, indices=context_indices);
+    block = dfly_correction_block<G=G, BS=BS, SLOT_CAP=SLOT_CAP>(
+        joined=combined.y, query=mla_query.y, latent=block_norm.y);
+    attended = add(a=context.read, b=block.read);
+    value_weights = swap_axis<AXIS0=1, AXIS1=2>(x=kv_split.second);
+    values = dfly_project_heads(x=attended.y, weight=value_weights.y);
+    // A gated block always has its current slot, including when the context is empty.
+    alive_rows = full_like(x=context.alive, value=1);
+    alive_slots = unsqueeze<AXIS=2>(x=alive_rows.y);
+    alive = unsqueeze<AXIS=3>(x=alive_slots.y);
+    inactive = full_like(x=values.y, value=zero);
+    available = where(condition=alive.y, a=values.y, b=inactive.y);
+    packed_values = flatten<AXIS=2>(x=available.y);
+    attention_output = fc<OUTPUT_DIM=D>(x=packed_values.y);
+    delta = add(a=mlp_down.y, b=attention_output.y);
+    residual = add(a=hidden, b=delta.y, y=corrected);
+}

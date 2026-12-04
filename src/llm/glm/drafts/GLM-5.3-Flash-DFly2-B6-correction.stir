@@ -1,0 +1,10 @@
+from dfly_hidden_correction import dfly_hidden_correction;
+
+module glm53_flash_dfly2_b6_correction<B, G, C>(
+    in hidden[B, G * 6, 4096], in previous_embedding[B, G * 6, 4096],
+    in context_latent[B, C, 512], in context_indices[B, G * 6, 2048],
+    out corrected[B, G * 6, 4096]) {
+    correction = dfly_hidden_correction<BS=6, F=4096, H=64, QR=1536, ND=256, VD=256,
+        SLOT_CAP=16>(hidden=hidden, previous_embedding=previous_embedding,
+        context_latent=context_latent, context_indices=context_indices, corrected=corrected);
+}

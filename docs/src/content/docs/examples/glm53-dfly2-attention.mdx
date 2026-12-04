@@ -1,11 +1,12 @@
 ---
 title: GLM-5.3 Flash DFly2 attention
-description: Read prepared target latents with the GLM-5.3 Flash DFly2 draft attention layer.
+description: Apply sparse attention, anchor fusion, and hidden correction to six-slot DFly2 draft blocks.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/glm/drafts/GLM-5.3-Flash-DFly2-B6-attention.stir?raw';
 import fusion from '../../../../../src/llm/glm/drafts/GLM-5.3-Flash-DFly2-B6-anchor-fusion.stir?raw';
+import correction from '../../../../../src/llm/glm/drafts/GLM-5.3-Flash-DFly2-B6-correction.stir?raw';
 
 `glm53_flash_dfly2_attention<B, C, K>` is the sparse attention layer used
 at each of the three DFly2 draft layers. Their zero-based target layer
@@ -37,6 +38,14 @@ both shaped `[B, 4096]`. Add the returned `[B, 6, 4096]` tensor to the
 draft block's input embeddings. The learned channel gate applies the
 fusion at slot zero. The other five rows are zero.
 
+## Correct the draft hidden states
+
+`glm53_flash_dfly2_b6_correction<B, G, C>` takes `G` consecutive six-slot draft blocks per batch row. Supply the backbone hidden states and the preceding token embeddings, both shaped `[B, G * 6, 4096]`. The entry returns corrected hidden states with the same shape and BF16 precision.
+
+Pass the prepared `context_latent[B, C, 512]` from the drafter's final target tap, zero-based layer 43, with at least one target row. Each `context_indices[B, G * 6, 2048]` row addresses those `C` target rows. Use `-1` for unused entries. Repeated IDs refer to the same row in the attention mask.
+
+The correction adds a SwiGLU update and an attentive read. Each slot can read its selected context and the current and preceding slots of its own block. The block read has a per-head sink, a relative-distance bias and a learned gate. A fully masked context row gets its attention contribution from the gated block read. [Pinned AngelSpec attentive correction](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/attentive_correction.py)
+
 ## BF16 verification
 
 Three reduced CPU FX cases matched AngelSpec's Torch sparse attention bit
@@ -47,6 +56,10 @@ tensors across the three draft layers. [Pinned AngelSpec attention implementatio
 The anchor fusion matched in single-request and batched BF16 cases. Its
 full geometry audit matched the four fusion tensors. [Pinned AngelSpec fusion implementation](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/dflash.py)
 
+The attentive correction matched the pinned AngelSpec CPU implementation bit for bit in three reduced BF16 cases. The cases cover one draft block, multiple blocks with mixed context rows, and fully masked context. The full model geometry audit matched all 16 correction tensors from the checkpoint index.
+
 <Code code={source} lang="stir" title="GLM-5.3-Flash-DFly2-B6-attention.stir" />
 
 <Code code={fusion} lang="stir" title="GLM-5.3-Flash-DFly2-B6-anchor-fusion.stir" />
+
+<Code code={correction} lang="stir" title="GLM-5.3-Flash-DFly2-B6-correction.stir" />
