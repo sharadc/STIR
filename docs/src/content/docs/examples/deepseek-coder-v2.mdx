@@ -1,0 +1,39 @@
+---
+title: DeepSeek Coder V2 Instruct
+description: Run the 60-layer decoder with low-rank queries and grouped expert routing.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/deepseek/DeepSeek-Coder-V2-Instruct.stir?raw';
+
+`deepseek_coder_v2<B, Q>` accepts `B * Q` flattened token IDs and
+one cached prefix length per sequence in `past[B]`. It returns
+`logits[B * Q, 102400]` and advances the attention cache in each of
+the 60 layers.
+
+## Attention and cache
+
+The query projection passes through a 1,536-wide normalized latent.
+Each layer retains a 512-wide normalized KV latent and a 64-wide
+rotary key per cached token. Start with `past=0` and empty caches.
+For a three-token prefill followed by one token, pass back the
+prefill caches and set `past=3` and `Q=1` on the next call.
+
+## Grouped experts
+
+The first layer uses a dense feed-forward network. Each later layer
+uses two shared experts and 160 routed experts divided into eight
+groups. The router ranks groups by their highest softmax score,
+keeps three groups, and chooses six experts from those groups. It
+scales the selected probabilities by 16 before combining the expert
+outputs.
+
+## Verification
+
+The offline review uses synthetic BF16 parameters and cache tensors.
+It checks source-size bindings and compares reduced FX graphs, data
+types, and values for prefill, decode, and cached chunks. A separate
+sequence passes each implementation's own cache to its next call.
+[Pinned release](https://huggingface.co/deepseek-ai/DeepSeek-Coder-V2-Instruct/tree/2453c79a2a0947968a054947b53daa598cb3be52)
+
+<Code code={source} lang="stir" title="DeepSeek-Coder-V2-Instruct.stir" />
