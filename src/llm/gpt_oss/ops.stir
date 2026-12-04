@@ -1,0 +1,203 @@
+from llm.llama.ops import qk_scores;
+from llm.gemma4.ops import attention_mask;
+from torch.nn_ops import linear, softmax;
+from torch.binary_ops import add, sub, mul, minimum;
+from torch.unary_ops import sigmoid, clamp, cos, sin;
+from torch.reduction_ops import amax, sum;
+from torch.linalg_ops import matmul, bmm;
+from torch.creation_ops import arange;
+from torch.selection_ops import topk, index_select;
+from torch.shape_ops import unflatten, flatten, unsqueeze, squeeze, chunk, cat, slice;
+from torch.shape_ops import swap_axis, repeat_interleave, expand;
+
+bundle affine_parameters<OUTPUT_DIM, INPUT_DIM> {
+    weight[OUTPUT_DIM, INPUT_DIM];
+    bias[OUTPUT_DIM];
+}
+
+bundle rope_tensors<B, Q, HEAD_DIM> {
+    cosine[B, Q, HEAD_DIM];
+    sine[B, Q, HEAD_DIM];
+}
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+bundle affine_parameters_2<EXPERTS, D> {
+    weight[EXPERTS, D];
+    bias[EXPERTS];
+}
+
+bundle affine_parameters_3<EXPERTS, D, OUTPUT_DIM> {
+    weight[EXPERTS, D, OUTPUT_DIM];
+    bias[EXPERTS, OUTPUT_DIM];
+}
+
+bundle routing_tensors_2<N, TOP_K> {
+    indices[N, TOP_K];
+    weights[N, TOP_K];
+}
+
+module biased_fc<B, Q, INPUT_DIM, OUTPUT_DIM>(in x[B, Q, INPUT_DIM], out y[B, Q, OUTPUT_DIM]) {
+    const parameters: affine_parameters<OUTPUT_DIM, INPUT_DIM>;
+
+    projection = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module half_rope_tables<B, Q, D>(
+    in extent past[B],
+    in inv_freq[exact_div(D, 2)],
+    out rope: rope_tensors<B, Q, exact_div(D, 2)>
+) {
+    const attention_factor[];
+    indices = arange<N=Q>();
+    past_column = unsqueeze<AXIS=1>(x=past);
+    token_row = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=past_column.y, b=token_row.y);
+    positions_column = unsqueeze<AXIS=2>(x=positions.y);
+    angles = mul(a=positions_column.y, b=inv_freq);
+    cosines = cos(x=angles.y);
+    sines = sin(x=angles.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor, y=rope.cosine);
+    scaled_sine = mul(a=sines.y, b=attention_factor, y=rope.sine);
+}
+
+module half_rope<B, H, Q, D>(in x[B, H, Q, D], in rope: rope_tensors<B, Q, exact_div(D, 2)>,
+    out y[B, H, Q, D]) {
+    cosine_heads = unsqueeze<AXIS=1>(x=rope.cosine);
+    sine_heads = unsqueeze<AXIS=1>(x=rope.sine);
+    parts = chunk<AXIS=3>(x=x);
+    first_cos = mul(a=parts.left, b=cosine_heads.y);
+    second_sin = mul(a=parts.right, b=sine_heads.y);
+    first = sub(a=first_cos.y, b=second_sin.y);
+    second_cos = mul(a=parts.right, b=cosine_heads.y);
+    first_sin = mul(a=parts.left, b=sine_heads.y);
+    second = add(a=second_cos.y, b=first_sin.y);
+    combined = cat<AXIS=3>(a=first.y, b=second.y, y=y);
+}
+
+module attention<B, Q, D, H, KV, HD, WINDOW, MAX_T, LOCAL>(
+    in extent past[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, exact_div(HD, 2)>,
+    out y[B, Q, D]
+) {
+    const sinks[H];
+    IF (LOCAL > 0) {
+        extent retained = minimum(a=past, b=WINDOW - 1, y=history);
+    }
+    else {
+        history = past;
+    }
+    extent total = add(a=history, b=Q);
+    state cache: cache_tensors<B, KV, jagged(history), MAX_T, HD>;
+
+    q_projection = biased_fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = biased_fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = biased_fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = half_rope(x=q.y, rope=rope);
+    k_rotary = half_rope(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y);
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y);
+    IF (LOCAL > 0) {
+        extent keep = minimum(a=total.y, b=WINDOW - 1);
+        extent start = sub(a=total.y, b=keep.y);
+        save_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_k.y, y=next(cache.keys));
+        save_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_v.y, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = append_k.y;
+        next(cache.values) = append_v.y;
+    }
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=keys.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=LOCAL>(
+        past=history, total=total.y, x=scores.scores);
+    sink_batch = unsqueeze<AXIS=0>(x=sinks);
+    sink_query = unsqueeze<AXIS=2>(x=sink_batch.y);
+    sink_key = unsqueeze<AXIS=3>(x=sink_query.y);
+    batches = expand<AXIS=0, SIZE=B>(x=sink_key.y);
+    queries = expand<AXIS=2, SIZE=Q>(x=batches.y);
+    appended = cat<AXIS=3>(a=masked.y, b=queries.y);
+    maximum = amax<AXIS=3, KEEPDIM=1>(x=appended.y);
+    centered = sub(a=appended.y, b=maximum.y);
+    probabilities = softmax<AXIS=3>(x=centered.y);
+    remove_sink = slice<AXIS=3, START=0, STOP=jagged(total.y), STEP=1>(x=probabilities.y);
+    context = matmul(a=remove_sink.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = biased_fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module router<N, D, EXPERTS, TOP_K>(in x[N, D], out logits[N, EXPERTS],
+    out routing: routing_tensors<N, TOP_K>) {
+    const parameters: affine_parameters_2<EXPERTS, D>;
+
+    projection = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=logits);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(x=projection.y, indices=routing.indices);
+    probabilities = softmax<AXIS=1>(x=selected.values, y=routing.weights);
+}
+
+module expert_affine<N, D, OUTPUT_DIM, EXPERTS>(in x[N, D], in indices[N], out y[N, OUTPUT_DIM]) {
+    const parameters: affine_parameters_3<EXPERTS, D, OUTPUT_DIM>;
+
+    selected_weight = index_select<AXIS=0>(x=parameters.weight, indices=indices);
+    selected_bias = index_select<AXIS=0>(x=parameters.bias, indices=indices);
+    rows = unsqueeze<AXIS=1>(x=x);
+    product = bmm(a=rows.y, b=selected_weight.y);
+    flat = squeeze<AXIS=1>(x=product.y);
+    biased = add(a=flat.y, b=selected_bias.y, y=y);
+}
+
+module clipped_gate<N, D>(in x[N, 2 * D], out y[N, D]) {
+    const limit[];
+    const negative_limit[];
+    const alpha[];
+    gate = slice<AXIS=1, START=0, STOP=2 * D, STEP=2>(x=x);
+    up = slice<AXIS=1, START=1, STOP=2 * D, STEP=2>(x=x);
+    clipped_gate = minimum(a=gate.y, b=limit);
+    clipped_up = clamp(x=up.y, minimum=negative_limit, maximum=limit);
+    scaled_gate = mul(a=clipped_gate.y, b=alpha);
+    activated = sigmoid(x=scaled_gate.y);
+    glu = mul(a=clipped_gate.y, b=activated.y);
+    shifted = add(a=clipped_up.y, b=1);
+    product = mul(a=shifted.y, b=glu.y, y=y);
+}
+
+module experts<N, D, FFN_DIM, EXPERTS, TOP_K>(in x[N, D], in routing: routing_tensors_2<N, TOP_K>,
+    out y[N, D]) {
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    ids = flatten<AXIS=0>(x=routing.indices);
+    gate_up = expert_affine<OUTPUT_DIM=2 * FFN_DIM, EXPERTS=EXPERTS>(x=repeated.y, indices=ids.y);
+    gated = clipped_gate(x=gate_up.y);
+    down = expert_affine<OUTPUT_DIM=D, EXPERTS=EXPERTS>(x=gated.y, indices=ids.y);
+    flat_weights = flatten<AXIS=0>(x=routing.weights);
+    column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down.y, b=column.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=choices.y, y=y);
+}
+
+module moe<B, Q, D, FFN_DIM, EXPERTS, TOP_K>(in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y);
+    experts = experts<FFN_DIM=FFN_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    result = unflatten<AXIS=0, FACTOR=B>(x=experts.y, y=y);
+}

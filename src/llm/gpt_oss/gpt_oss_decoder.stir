@@ -1,0 +1,46 @@
+from llm.llama.ops import embedding;
+from llm.deepseek.ops import yarn_rope_frequencies;
+from llm.trinity.ops import norm;
+from llm.qwen3_5.ops import fc;
+from ops import half_rope_tables, attention, moe;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten, flatten;
+
+bundle rope_tensors<B, Q, HEAD_DIM> {
+    cosine[B, Q, HEAD_DIM];
+    sine[B, Q, HEAD_DIM];
+}
+
+module gpt_oss_decoder<B, Q, D, FFN_DIM, H, KV, HD, VOCAB, WINDOW, MAX_T, EXPERTS, TOP_K,
+    static PLAN>(in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = yarn_rope_frequencies<D=HD>();
+    tables = half_rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = gpt_oss_block<
+            FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=CFG.local,
+            EXPERTS=EXPERTS, TOP_K=TOP_K>(
+            past=past, x=((i == 0) ? rows.y : layers[(i - 1)].block.y), rope=tables.rope);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    flat = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module gpt_oss_block<B, Q, D, FFN_DIM, H, KV, HD, WINDOW, MAX_T, LOCAL, EXPERTS, TOP_K>(
+    in extent past[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, exact_div(HD, 2)>,
+    out y[B, Q, D]
+) {
+    attention_norm = norm(x=x);
+    attention = attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=LOCAL>(
+        past=past, x=attention_norm.y, rope=rope);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = norm(x=residual.y);
+    ffn = moe<FFN_DIM=FFN_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(x=ffn_norm.y);
+    result = add(a=residual.y, b=ffn.y, y=y);
+}
