@@ -1,6 +1,11 @@
 ---
-import models from '../data/public-models.json';
+import type { PublicModel } from '../data/public-model-groups';
 
+interface Props {
+  models: PublicModel[];
+}
+
+const { models } = Astro.props;
 const mappings = models.flatMap(({ id, aliases, entry, source }) =>
   [id, ...(aliases ?? [])].map((modelId) => ({ modelId, entry, source })),
 ).sort((a, b) => a.modelId.localeCompare(b.modelId));

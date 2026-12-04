@@ -1,0 +1,30 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+import HuggingFaceModelMap from '../../../components/HuggingFaceModelMap.astro';
+import { publicModelGroups } from '../../../data/public-model-groups';
+
+export function getStaticPaths() {
+  return publicModelGroups.map((provider) => ({
+    params: { provider: provider.slug },
+    props: { provider },
+  }));
+}
+
+const { provider } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const headings = provider.families.map(({ id, name }) => ({ depth: 2, slug: id, text: name }));
+---
+
+<StarlightPage frontmatter={{
+  title: provider.developer,
+  description: `Hugging Face model IDs mapped to STIR for ${provider.developer}.`,
+  tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 2 },
+}} headings={headings}>
+  <p><a href={`${base}/models/hugging-face/`}>All providers</a></p>
+  {provider.families.map(({ id, name, models }) => (
+    <section>
+      <h2 id={id}>{name}</h2>
+      <HuggingFaceModelMap models={models} />
+    </section>
+  ))}
+</StarlightPage>

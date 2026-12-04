@@ -1,17 +1,34 @@
 import models from './public-models.json';
 
-const usedIds = new Set<string>();
+type PublicModel = (typeof models)[number];
 
-export const publicModelGroups = Object.entries(Object.groupBy(models, (model) => model.developer))
-  .sort(([a], [b]) => a.localeCompare(b))
-  .map(([developer, entries]) => {
-    const slug = developer.normalize('NFKC').toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
-    const prefix = `developer-${slug || 'section'}`;
-    let id = prefix;
-    for (let suffix = 2; usedIds.has(id); suffix += 1) {
-      id = `${prefix}-${suffix}`;
-    }
-    usedIds.add(id);
-    return { developer, id, models: entries ?? [] };
-  });
+function groupSections(entries: PublicModel[], labelOf: (model: PublicModel) => string) {
+  const usedSlugs = new Set<string>();
+  return Object.entries(Object.groupBy(entries, labelOf))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([label, members]) => {
+      const stem = label.normalize('NFKC').toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '') || 'section';
+      let slug = stem;
+      for (let suffix = 2; usedSlugs.has(slug); suffix += 1) {
+        slug = `${stem}-${suffix}`;
+      }
+      usedSlugs.add(slug);
+      return { label, slug, models: members ?? [] };
+    });
+}
+
+export const publicModelGroups = groupSections(models, (model) => model.developer)
+  .map(({ label: developer, slug, models }) => ({
+    developer,
+    slug,
+    id: `developer-${slug}`,
+    mappedCount: models.reduce((count, model) => count + 1 + (model.aliases?.length ?? 0), 0),
+    families: groupSections(models, (model) => model.family).map(({ label, slug, models }) => ({
+      name: label,
+      id: `family-${slug}`,
+      models,
+    })),
+  }));
+
+export type { PublicModel };

@@ -4,35 +4,33 @@ import { publicModelGroups } from '../data/public-model-groups';
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 ---
 
-{publicModelGroups.map(({ developer, id, models }) => (
+{publicModelGroups.map(({ developer, id, families }) => (
   <section>
     <h2 id={id}>{developer}</h2>
-    {Object.entries(Object.groupBy(models, (model) => model.family))
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([family, familyModels]) => (
-        <section>
-          <h3>{family}</h3>
-          <table>
-            <thead>
-              <tr><th scope="col">Model</th><th scope="col">Entry point</th><th scope="col">Source</th></tr>
-            </thead>
-            <tbody>
-              {familyModels?.map((model) => (
-                <tr id={model.id}>
-                  <th scope="row">
-                    <a href={`${base}/${model.guide}/`}>{model.name}</a>
-                  </th>
-                  <td><code>{model.entry}</code></td>
-                  <td>
-                    <a href={`https://github.com/sharadc/STIR/blob/main/src/${model.source.split('/').map(encodeURIComponent).join('/')}`}>
-                      {model.source.split('/').at(-1)}
-                    </a>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
-      ))}
+    {families.map(({ name, models }) => (
+      <section>
+        <h3>{name}</h3>
+        <table>
+          <thead>
+            <tr><th scope="col">Model</th><th scope="col">Entry point</th><th scope="col">Source</th></tr>
+          </thead>
+          <tbody>
+            {models.map((model) => (
+              <tr id={model.id}>
+                <th scope="row">
+                  <a href={`${base}/${model.guide}/`}>{model.name}</a>
+                </th>
+                <td><code>{model.entry}</code></td>
+                <td>
+                  <a href={`https://github.com/sharadc/STIR/blob/main/src/${model.source.split('/').map(encodeURIComponent).join('/')}`}>
+                    {model.source.split('/').at(-1)}
+                  </a>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+    ))}
   </section>
 ))}
