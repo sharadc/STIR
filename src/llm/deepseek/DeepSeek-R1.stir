@@ -1,0 +1,76 @@
+from deepseek_v3_decoder import deepseek_v3_decoder;
+
+module deepseek_r1<B, Q, DECODE>
+(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, 129280]
+)
+{
+    static DECODER_PLAN = [
+        {sparse_ffn: 0},
+        {sparse_ffn: 0},
+        {sparse_ffn: 0},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1},
+        {sparse_ffn: 1}
+    ];
+    decoder = deepseek_v3_decoder<
+        D=7168, FFN_DIM=18432, MOE_DIM=2048, QUERY_HEADS=128, QUERY_RANK=1536, LATENT_DIM=512,
+        NOPE_DIM=128, ROPE_DIM=64, VALUE_DIM=128, EXPERTS=256, TOP_K=8, SHARED=1, GROUPS=8,
+        TOP_GROUPS=4, VOCAB=129280, MAX_T=163840, DECODE=DECODE, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

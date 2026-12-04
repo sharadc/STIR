@@ -1,0 +1,34 @@
+---
+title: DeepSeek R1 text decoder
+description: Run DeepSeek R1 text prefill and absorbed-MLA continuation with explicit cache state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/deepseek/DeepSeek-R1.stir?raw';
+
+`deepseek_r1` takes `B × Q` token IDs in batch order and a committed prefix
+length for each batch row. It returns one 129,280-element logit row per input
+token. The first three of its 61 layers use dense feed-forward blocks. The
+remaining layers select eight routed experts and apply one shared expert.
+
+## Prefill, decode, and cached chunks
+
+| Phase | Specialization | Attention |
+| --- | --- | --- |
+| Prefill or cached chunk | `DECODE=0`, any positive `Q` | Expand accumulated KV latents into per-head keys and values. |
+| Single-token continuation | `DECODE=1`, `Q=1` | Attend over compressed latents and project the weighted result into value space. |
+
+Start with `past=0` for each row and empty per-layer states. Carry forward
+each layer's 512-wide KV latent and its 64-wide rotary key. Both phases
+append to the same states. After a prefill with `Q=3`, pass the returned
+states and `past=3` for the next token.
+
+## Verification scope
+
+Archived reduced BF16 checks cover prefill, decode, and cached chunks with
+synthetic weights. The expanded reference is the native Transformers decoder.
+The single-token absorbed core also has a comparison against the publisher's
+MLA contraction. Checkpoint FP8 storage and multi-token prediction are
+outside the text decoder entry. [DeepSeek R1 release](https://huggingface.co/deepseek-ai/DeepSeek-R1)
+
+<Code code={model} lang="stir" title="DeepSeek-R1.stir" />
