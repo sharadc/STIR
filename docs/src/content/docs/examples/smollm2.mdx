@@ -1,0 +1,23 @@
+---
+title: SmolLM2 1.7B Instruct
+description: Run the SmolLM2 text decoder with multi-head attention and tied embedding weights.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/smollm/SmolLM2-1.7B.stir?raw';
+
+`smollm2_1_7b` takes `B × Q` text token IDs in batch order
+and returns 49,152 logits per token. Its 24 layers use 32 query
+heads with one key and one value head per query head. The language
+head and input embedding share their weights.
+
+Start a prompt with empty key and value states and `past[B]` set to
+zero. For a cached chunk or single-token continuation, pass the
+updated states and the number of previously committed tokens per
+batch row. The model supports up to 8,192 positions.
+
+Source-size checks confirm weight sharing and the full state layout.
+Reduced BF16 tests cover prefill, decode, cached chunks, and
+state handoff. [SmolLM2 1.7B Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct)
+
+<Code code={source} lang="stir" title="SmolLM2-1.7B.stir" />
