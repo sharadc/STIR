@@ -1,0 +1,8 @@
+from qwen3_moe_decoder import qwen3_moe_decoder;
+
+module moe_10b_a1b_8k_wsd_lr3e4_1t<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = qwen3_moe_decoder<
+        D=1536, FFN_DIM=4096, QUERY_HEADS=24, KV_HEADS=4, HEAD_DIM=128, LAYERS=32, VOCAB=151936,
+        MAX_T=8192, MOE_DIM=512, EXPERTS=128, TOP_K=8>(
+        past=past, token_ids=token_ids, logits=logits);
+}
