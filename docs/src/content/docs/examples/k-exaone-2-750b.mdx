@@ -1,0 +1,34 @@
+---
+title: K-EXAONE 2.0 750B A37B
+description: Text logits with per-layer KV windows and capped SwiGLU experts.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/exaone/K-EXAONE-2.0-750B-A37B.stir?raw';
+
+`k_exaone_2_750b<B, Q>` takes `Q` unpadded token IDs per sequence and the absolute past lengths for the `B` sequences. It returns `[B * Q, 153600]` vocabulary logits and updates 156 key and value state tensors. Carry the updated states and advance each past length by the query length before continuing. [Pinned K-EXAONE 2.0 BF16 release](https://huggingface.co/LGAI-EXAONE/K-EXAONE-2.0-750B-A37B/tree/fec0c8dd25fdd20ffd09869d5af5277966d5523d)
+
+## Attention state
+
+The main decoder has 78 blocks and supports up to 262,144 positions. Twenty blocks keep a full prefix and use attention without rotary position embeddings. One block has a 4,096-token sliding window and 57 have 128-token windows. The local blocks apply RoPE at absolute positions and keep the most recent `window - 1` entries for the next call. Learned Q and K normalization runs in both attention types. [Publisher Transformer text implementation](https://github.com/nuxlear/transformers/tree/24cd77ea6ab77dc4d38da69d93fb5e193e4c86e2/src/transformers/models/exaone_moe)
+
+## Feed-forward layers
+
+Two dense blocks precede 76 sparse blocks. Each sparse block chooses eight of 256 experts in FP32 and adds an independent shared expert. At layers 62 through 77, the gate projection is capped at 7 and the up projection is bounded to `[-7, 7]` before SiLU and multiplication. The STIR plan lists the window and activation limit for every layer. A zero window selects global attention and a zero limit gives unbounded SwiGLU. [Publisher layer configuration and expert math](https://github.com/nuxlear/transformers/blob/24cd77ea6ab77dc4d38da69d93fb5e193e4c86e2/src/transformers/models/exaone_moe/modular_exaone_moe.py)
+
+<Code code={source} lang="stir" title="K-EXAONE-2.0-750B-A37B.stir" />
+
+## BF16 validation
+
+The source-size review matched 1,165 learned resources and 156 cache state
+tensors. The checkpoint index audit matched all 59,381 names for the main text
+decoder. Reduced BF16 comparisons cover prefill, token decode, and chunked
+continuation across both sliding-window sizes. The cache handoffs use each
+implementation's own state from the previous call.
+An additional synthetic fixture reaches both up-projection bounds and the
+upper gate bound in the shared and routed experts while preserving the
+negative gate values. It matches the native logits and cache outputs.
+
+## Multi-token prediction
+
+The checkpoint separately provides a one-layer MTP predictor with 15 learned tensors. It combines normalized target embeddings and hidden states, then runs a dense decoder block with its own 128-token sliding state. The main text entry produces the target logits directly. [Publisher-recommended vLLM MTP implementation](https://github.com/lkm2835/vllm/blob/33fa995c084e1bf652b4a20130ed0f04d99c9381/vllm/model_executor/models/exaone_moe_mtp.py)

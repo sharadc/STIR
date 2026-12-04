@@ -1,0 +1,88 @@
+from llm.deepseek.ops import r1_router;
+from llm.exaone.ops import attention, rope_tensors;
+from llm.granite.ops import norm;
+from llm.lfm2.moe.ops import expert_fc, routing_tensors_2;
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul;
+from torch.clipping import clamp_max;
+from torch.reduction_ops import sum;
+from torch.shape_ops import flatten, unflatten, repeat_interleave, unsqueeze, chunk;
+from torch.unary_ops import clamp, silu;
+
+module exaone_2_ffn<B, Q, D, FFN_DIM, LIMIT>(in x[B, Q, D], out y[B, Q, D]) {
+    const upper[];
+    const lower[];
+    gate = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    bounded_gate = clamp_max(x=gate.y, maximum=upper);
+    bounded_up = clamp(x=up.y, minimum=lower, maximum=upper);
+    activated = silu(x=bounded_gate.y);
+    product = mul(a=activated.y, b=bounded_up.y);
+    down = fc<OUTPUT_DIM=D>(x=product.y, y=y);
+}
+
+module exaone_2_experts<N, D, FFN_DIM, EXPERTS, TOP_K, LIMIT>(
+    in x[N, D], in routing: routing_tensors_2<N, TOP_K>, out y[N, D]) {
+    const upper[];
+    const lower[];
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    ids = flatten<AXIS=0>(x=routing.indices);
+    gate_up = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * FFN_DIM>(x=repeated.y, indices=ids.y);
+    parts = chunk<AXIS=1>(x=gate_up.y);
+    bounded_gate = clamp_max(x=parts.left, maximum=upper);
+    bounded_up = clamp(x=parts.right, minimum=lower, maximum=upper);
+    activated = silu(x=bounded_gate.y);
+    product = mul(a=activated.y, b=bounded_up.y);
+    down = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=product.y, indices=ids.y);
+    flat_weights = flatten<AXIS=0>(x=routing.weights);
+    column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down.y, b=column.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=choices.y, y=y);
+}
+
+module exaone_2_sparse_moe<B, Q, D, MOE_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS, SHARED, LIMIT>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(x=rows.y);
+    experts = exaone_2_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, LIMIT=LIMIT>(
+        x=rows.y, routing=router.routing);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+    shared_expert = exaone_2_ffn<FFN_DIM=MOE_DIM * SHARED, LIMIT=LIMIT>(x=x);
+    combined = add(a=tokens.y, b=shared_expert.y, y=y);
+}
+
+module exaone_2_block<B, Q, D, FFN_DIM, H, KV, HD, WINDOW, MAX_T, LOCAL, LIMIT>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    attention_norm = norm(x=x);
+    attention = attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=LOCAL>(
+        past=past, x=attention_norm.y, rope=rope);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = norm(x=attention_residual.y);
+    ffn = exaone_2_ffn<FFN_DIM=FFN_DIM, LIMIT=LIMIT>(x=ffn_norm.y);
+    result = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module exaone_2_decoder<B, Q, D, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS, SHARED,
+    H, KV, HD, VOCAB, MAX_T, static PLAN>(in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = exaone_2_block<FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD,
+            WINDOW=(CFG.window > 0 ? CFG.window : MAX_T), MAX_T=MAX_T, LOCAL=(CFG.window > 0), LIMIT=CFG.limit>(
+            past=past, x=((i == 0) ? rows.y : layers[(i - 1)].block.y), rope=tables.rope);
+        IF (CFG.sparse_ffn) {
+            replace block.ffn with exaone_2_sparse_moe<
+                MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS,
+                SHARED=SHARED, LIMIT=CFG.limit>;
+        }
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
