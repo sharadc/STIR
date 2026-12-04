@@ -1,0 +1,38 @@
+---
+title: GLM-5.3 Flash DFly2 attention
+description: Read prepared target latents with the GLM-5.3 Flash DFly2 draft attention layer.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/glm/drafts/GLM-5.3-Flash-DFly2-B6-attention.stir?raw';
+
+`glm53_flash_dfly2_attention<B, C, K>` is the sparse attention layer used
+at each of the three DFly2 draft layers. Their zero-based target layer
+pairs are 35, 39, and 43. Bind the attention parameters for the draft
+layer and pass the cached latents and index selections for its paired
+target layer. [Pinned DFly2 release](https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6/tree/d714f8ede02e9a2952b6a39ec7daee2db5949a94)
+
+## Prepare a draft block
+
+Pass the six draft hidden rows as `x[B, 6, 4096]` and the `C` committed
+target latents as `target_latent[B, C, 512]`. Each `indices[B, 6, K]` row
+addresses the `C` target latents followed by the six current draft
+latents. Use `-1` for unused entries. A row filled with `-1` returns zero.
+
+For `C=32`, the first draft slot can read a target position such as `11`
+and its own draft position `32`. Keeping later draft positions out of
+that row preserves the drafter's causal order. A later slot can include
+the preceding draft slots in its own selection.
+
+The layer returns `[B, 6, 4096]` and leaves the caller's target cache
+intact. The caller builds the sparse selections and runs the surrounding
+draft block.
+
+## BF16 verification
+
+Three reduced CPU FX cases matched AngelSpec's Torch sparse attention bit
+for bit. They cover mixed rows, empty target history, and a 2,048-entry
+target selection. The full geometry audit matched all 21 attention
+tensors across the three draft layers. [Pinned AngelSpec attention implementation](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/glm53_mla.py)
+
+<Code code={source} lang="stir" title="GLM-5.3-Flash-DFly2-B6-attention.stir" />

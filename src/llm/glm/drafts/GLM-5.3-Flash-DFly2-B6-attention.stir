@@ -1,0 +1,9 @@
+from dfly_sparse_attention import dfly_glm53_mla;
+
+// Instantiate one attention layer for each of the target-layer pairs.
+// Index values address the prepared target latents followed by six draft slots.
+module glm53_flash_dfly2_attention<B, C, K>(in x[B, 6, 4096],
+    in target_latent[B, C, 512], in indices[B, 6, K], out y[B, 6, 4096]) {
+    attention = dfly_glm53_mla<D=4096, H=64, QR=1536, LR=512, ND=256, VD=256>(
+        x=x, target_latent=target_latent, indices=indices, y=y);
+}

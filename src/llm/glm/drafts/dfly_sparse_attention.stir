@@ -1,0 +1,73 @@
+from llm.deepseek.v4_ops import norm;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import ge, mul, ne;
+from torch.creation_ops import full_like;
+from torch.linalg_ops import bmm, matmul;
+from torch.nn_ops import softmax;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, expand, flatten, permute, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp_min;
+
+module dfly_project_heads<B, Q, H, D, O>(in x[B, Q, H, D], in weight[H, D, O],
+    out y[B, Q, H, O]) {
+    rows = flatten<AXIS=0>(x=x);
+    by_head = swap_axis<AXIS0=0, AXIS1=1>(x=rows.y);
+    projected = bmm(a=by_head.y, b=weight);
+    tokens = swap_axis<AXIS0=0, AXIS1=1>(x=projected.y);
+    batched = unflatten<AXIS=0, FACTOR=B>(x=tokens.y, y=y);
+}
+
+module dfly_sparse_latent<B, Q, T, K, H, LR>(in query[B, Q, H, LR], in latent[B, T, LR],
+    in indices[B, Q, K], out y[B, Q, H, LR]) {
+    const scale[];
+    const zero_index[];
+    const blocked[];
+    const zero_probability[];
+    valid = ge(a=indices, b=zero_index);
+    safe = clamp_min(x=indices, minimum=zero_index);
+    rows = flatten<AXIS=1>(x=safe.y);
+    column = unsqueeze<AXIS=2>(x=rows.y);
+    gather_indices = expand<AXIS=2, SIZE=LR>(x=column.y);
+    gathered = gather<AXIS=1>(x=latent, indices=gather_indices.y);
+    keys = unflatten<AXIS=1, FACTOR=Q>(x=gathered.y);
+
+    key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scores = matmul(a=query, b=key_columns.y);
+    scaled = mul(a=scores.y, b=scale);
+    invalid = bitwise_not(x=valid.y);
+    mask = unsqueeze<AXIS=2>(x=invalid.y);
+    masked = where(condition=mask.y, a=blocked, b=scaled.y);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    missing = ne(a=probabilities.y, b=probabilities.y);
+    zeros = full_like(x=probabilities.y, value=zero_probability);
+    safe_probabilities = where(condition=missing.y, a=zeros.y, b=probabilities.y);
+    read = matmul(a=safe_probabilities.y, b=keys.y);
+    // Materialize the completed BF16 query block before the value projection.
+    empty = slice<AXIS=1, START=0, STOP=0, STEP=1>(x=read.y);
+    block = cat<AXIS=1>(a=read.y, b=empty.y, y=y);
+}
+
+module dfly_glm53_mla<B, Q, C, K, D, H, QR, LR, ND, VD>(in x[B, Q, D],
+    in target_latent[B, C, LR], in indices[B, Q, K], out y[B, Q, D]) {
+    const kv_b_weight[H * (ND + VD), LR];
+    q_a = fc<OUTPUT_DIM=QR>(x=x);
+    q_norm = norm(x=q_a.y);
+    q_b = fc<OUTPUT_DIM=H * ND>(x=q_norm.y);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q_b.y);
+    kv_a = fc<OUTPUT_DIM=LR>(x=x);
+    kv_norm = norm(x=kv_a.y);
+    keys = cat<AXIS=1>(a=target_latent, b=kv_norm.y);
+
+    head_weights = unflatten<AXIS=0, FACTOR=H>(x=kv_b_weight);
+    projections = split<AXIS=1, FIRST=ND>(x=head_weights.y);
+    compressed_query = dfly_project_heads(x=queries.y, weight=projections.first);
+    read = dfly_sparse_latent(query=compressed_query.y, latent=keys.y, indices=indices);
+    read_heads = swap_axis<AXIS0=1, AXIS1=2>(x=read.y);
+    read_columns = unsqueeze<AXIS=4>(x=read_heads.y);
+    value_rows = permute<ORDER=(0, 2, 1, 4, 3)>(x=read_columns.y);
+    value_inputs = squeeze<AXIS=3>(x=value_rows.y);
+    value_weights = swap_axis<AXIS0=1, AXIS1=2>(x=projections.second);
+    values = dfly_project_heads(x=value_inputs.y, weight=value_weights.y);
+    rows = flatten<AXIS=2>(x=values.y);
+    output = fc<OUTPUT_DIM=D>(x=rows.y, y=y);
+}
