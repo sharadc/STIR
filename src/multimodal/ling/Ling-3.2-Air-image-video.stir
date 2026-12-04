@@ -1,0 +1,11 @@
+from ling_32_vision import ling_32_media_encoder;
+
+// Every span is one image or one video tubelet frame in merged-patch order.
+module ling_32_air_media<N>(in extent segments[], in extent boundaries[segments + 1],
+    in patches[N, 1536], in interp_indices[4, N], in interp_weights[4, N],
+    in cosine[N, 36], in sine[N, 36], out embeddings[exact_div(N, 4), 2560]) {
+    vision = ling_32_media_encoder<C=3, TP=2, PATCH=16, D=1152, FFN=4304, H=16,
+        LAYERS=27, TABLE=2304, MERGE=2, OUT=2560>(segments=segments, boundaries=boundaries,
+        patches=patches, interp_indices=interp_indices, interp_weights=interp_weights,
+        cosine=cosine, sine=sine, embeddings=embeddings);
+}

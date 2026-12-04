@@ -1,0 +1,37 @@
+---
+title: Ling 3.2 Air image and video encoder
+description: Encode prepared image and video patches with the BF16 vision tower and language projector.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/ling/Ling-3.2-Air-image-video.stir?raw';
+
+`ling_32_air_media<N>` takes `N` prepared BF16 patches and returns
+`[N / 4, 2560]` BF16 language embeddings. Each patch has 1,536 values for
+three channels, two frames, and a `16 × 16` spatial patch. Use the release's
+image and video processor to prepare patches in the order used by its
+`2 × 2` spatial merge. [Pinned Ling 3.2 Air release](https://huggingface.co/inclusionAI/Ling-3.2-air/tree/ff099487f6f57165e6fa9386ad61fddfafc78b76)
+
+## Supply patch metadata
+
+| Input | Shape | Contents |
+| --- | --- | --- |
+| `patches` | `[N, 1536]` | BF16 patch rows, packed by image or temporal patch frame. |
+| `segments`, `boundaries` | `[]`, `[segments + 1]` | One span per image or video time slice. Boundaries start at `0` and end at `N`. Each span contains whole `2 × 2` spatial groups. |
+| `interp_indices`, `interp_weights` | `[4, N]` each | INT64 table indices and BF16 bilinear weights in top-left, top-right, bottom-left, bottom-right order. Sampling spans the learned `48 × 48` table. |
+| `cosine`, `sine` | `[N, 36]` each | FP32 factors from the release's axial vision rotary calculation, in the same patch order. |
+
+For two images with `2 × 4` and `4 × 6` patch grids, use `N=32`, `segments=2`,
+and `boundaries=[0, 8, 32]`. The encoder returns eight embeddings in the same
+span order. The caller inserts these embeddings into the text input sequence.
+
+## BF16 validation
+
+The 27-layer vision tower attends within each span. A spatial merge combines
+every four patch features before the language projector. Reduced CPU FX checks
+cover packed images, video, and mixed media against the publisher's native
+forward path with bitwise BF16 output agreement. The full-size descriptor audit
+matches all 333 names in the release's unquantized vision and projector scope.
+The release's text projections use block FP8. [Publisher vision implementation](https://huggingface.co/inclusionAI/Ling-3.2-air/blob/ff099487f6f57165e6fa9386ad61fddfafc78b76/modeling_bailing_moe_v3_vl.py)
+
+<Code code={source} lang="stir" title="Ling-3.2-Air-image-video.stir" />

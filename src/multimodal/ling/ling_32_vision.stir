@@ -1,0 +1,106 @@
+from multimodal.qwen.packed_vision import packed_norm, rope_tensors, vision_rotate;
+from torch.binary_ops import add, mul, sub;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding, linear;
+from torch.reduction_ops import sum;
+from torch.shape_ops import cat, flatten, select, slice, slice_scatter, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu;
+from torch.vae_primitives import sdpa;
+from vision.common.transformer_ops import biased_fc;
+
+module ling_32_patch_projection<N, C, TP, PATCH, D>(
+    in patches[N, C * TP * PATCH * PATCH], out y[N, D]) {
+    const weight[D, C, TP, PATCH, PATCH];
+    const bias[D];
+    channels = flatten<AXIS=1>(x=weight);
+    rows = flatten<AXIS=1>(x=channels.y);
+    patch_weight = flatten<AXIS=1>(x=rows.y);
+    projected = linear(x=patches, weight=patch_weight.y, bias=bias, y=y);
+}
+
+module ling_32_position_lookup<N, D, TABLE>(in indices[4, N], in weights[4, N], out y[N, D]) {
+    const position_table[TABLE, D];
+    positions = embedding(indices=indices, weight=position_table);
+    coefficients = unsqueeze<AXIS=2>(x=weights);
+    weighted = mul(a=positions.y, b=coefficients.y);
+    interpolated = sum<AXIS=0, KEEPDIM=0>(x=weighted.y, y=y);
+}
+
+module ling_32_packed_sdpa<N, H, HD>(in extent segments[], in extent boundaries[segments + 1],
+    in q[N, H, HD], in k[N, H, HD], in v[N, H, HD], out y[N, H * HD]) {
+    query_heads = swap_axis<AXIS0=0, AXIS1=1>(x=q);
+    key_heads = swap_axis<AXIS0=0, AXIS1=1>(x=k);
+    value_heads = swap_axis<AXIS0=0, AXIS1=1>(x=v);
+    queries = unsqueeze<AXIS=0>(x=query_heads.y);
+    keys = unsqueeze<AXIS=0>(x=key_heads.y);
+    values = unsqueeze<AXIS=0>(x=value_heads.y);
+    initial = full_like(x=queries.y, value=0);
+    for spans[i in 0:segments; carry packed=initial.y] {
+        extent next_i = add(a=i, b=1);
+        extent start = select<AXIS=0, INDEX=i>(x=boundaries);
+        extent stop = select<AXIS=0, INDEX=next_i.y>(x=boundaries);
+        query = slice<AXIS=2, START=start.y, STOP=stop.y, STEP=1>(x=queries.y);
+        key = slice<AXIS=2, START=start.y, STOP=stop.y, STEP=1>(x=keys.y);
+        value = slice<AXIS=2, START=start.y, STOP=stop.y, STEP=1>(x=values.y);
+        attended = sdpa<CAUSAL=0>(query=query.y, key=key.y, value=value.y);
+        update = slice_scatter<AXIS=2, START=start.y, STOP=stop.y, STEP=1>(
+            x=packed, src=attended.y, y=next(packed));
+    }
+    heads = squeeze<AXIS=0>(x=packed);
+    patches = swap_axis<AXIS0=0, AXIS1=1>(x=heads.y);
+    ordered = contiguous(x=patches.y);
+    merged = flatten<AXIS=1>(x=ordered.y, y=y);
+}
+
+module ling_32_vision_attention<N, D, H>(in extent segments[], in extent boundaries[segments + 1],
+    in x[N, D], in rope: rope_tensors<N, exact_div(D, H)>, out y[N, D]) {
+    projection = biased_fc<OUTPUT=3 * D>(x=x);
+    qkv = unflatten<AXIS=1, FACTOR=3>(x=projection.y);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=qkv.y);
+    query = select<AXIS=1, INDEX=0>(x=heads.y);
+    key = select<AXIS=1, INDEX=1>(x=heads.y);
+    value = select<AXIS=1, INDEX=2>(x=heads.y);
+    rotated_query = vision_rotate(x=query.y, rope=rope);
+    rotated_key = vision_rotate(x=key.y, rope=rope);
+    values = contiguous(x=value.y);
+    attended = ling_32_packed_sdpa(segments=segments, boundaries=boundaries,
+        q=rotated_query.y, k=rotated_key.y, v=values.y);
+    output = biased_fc<OUTPUT=D>(x=attended.y, y=y);
+}
+
+module ling_32_vision_block<N, D, FFN, H>(in extent segments[], in extent boundaries[segments + 1],
+    in x[N, D], in rope: rope_tensors<N, exact_div(D, H)>, out y[N, D]) {
+    attention_norm = packed_norm(x=x);
+    attention = ling_32_vision_attention<H=H>(segments=segments, boundaries=boundaries,
+        x=attention_norm.y, rope=rope);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = packed_norm(x=residual.y);
+    up = biased_fc<OUTPUT=FFN>(x=mlp_norm.y);
+    activated = gelu<APPROXIMATE=1>(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    updated = add(a=residual.y, b=down.y, y=y);
+}
+
+module ling_32_media_encoder<N, C, TP, PATCH, D, FFN, H, LAYERS, TABLE, MERGE, OUT>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in patches[N, C * TP * PATCH * PATCH], in interp_indices[4, N], in interp_weights[4, N],
+    in cosine[N, exact_div(D, 2 * H)], in sine[N, exact_div(D, 2 * H)],
+    out embeddings[exact_div(N, MERGE * MERGE), OUT]) {
+    patch_projection = ling_32_patch_projection<C=C, TP=TP, PATCH=PATCH, D=D>(patches=patches);
+    positions = ling_32_position_lookup<TABLE=TABLE, D=D>(indices=interp_indices, weights=interp_weights);
+    positioned = add(a=patch_projection.y, b=positions.y);
+    cosines = cat<AXIS=1>(a=cosine, b=cosine);
+    sines = cat<AXIS=1>(a=sine, b=sine);
+    FOR blocks[i in 0:LAYERS] {
+        block = ling_32_vision_block<FFN=FFN, H=H>(segments=segments, boundaries=boundaries,
+            x=i == 0 ? positioned.y : blocks[i - 1].block.y,
+            rope.cosine=cosines.y, rope.sine=sines.y);
+    }
+    normalized = packed_norm(x=blocks[LAYERS - 1].block.y);
+    groups = unflatten<AXIS=0, FACTOR=exact_div(N, MERGE * MERGE)>(x=normalized.y);
+    merged = flatten<AXIS=1>(x=groups.y);
+    connector_up = biased_fc<OUTPUT=OUT>(x=merged.y);
+    connector_activated = gelu<APPROXIMATE=0>(x=connector_up.y);
+    connector_down = biased_fc<OUTPUT=OUT>(x=connector_activated.y, y=embeddings);
+}
