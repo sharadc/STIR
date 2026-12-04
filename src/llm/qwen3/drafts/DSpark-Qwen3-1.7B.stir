@@ -1,0 +1,19 @@
+from qwen_drafts import block_draft;
+from ops import markov_head, speculator_confidence;
+
+module dspark_qwen3_1_7b<B, Q, C>(in extent past[B], in token_ids[B * Q], in previous_tokens[B * Q],
+    in target_features[B, C, 8192], out logits[B, Q, 151936],
+    out hidden[B, Q, 2048], out confidence[B, Q]) {
+    static DRAFT_PLAN = [
+        {window: 2048, non_causal: 0},
+        {window: 2048, non_causal: 0},
+        {window: 2048, non_causal: 0},
+        {window: 0, non_causal: 1}
+    ];
+    draft = block_draft<
+        D=2048, FFN_DIM=6144, FEATURES=4, H=16, KV=8, HD=128, VOCAB=151936, DRAFT_VOCAB=151936,
+        MAX_T=40960, WINDOW=2048, NON_CAUSAL=0, KERNEL=0, GROUP_SIZE=1, PLAN=DRAFT_PLAN>(
+        past=past, token_ids=token_ids, target_features=target_features, hidden=hidden);
+    markov = markov_head<RANK=256>(token_ids=previous_tokens, x=draft.logits, y=logits);
+    confidence_head = speculator_confidence(x=hidden, previous=markov.previous.y, y=confidence);
+}

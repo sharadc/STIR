@@ -1,0 +1,13 @@
+from deepspec import diffusion_backbone;
+from ops import markov_head, confidence_head;
+
+module dspark_qwen3_30b_a3b<B, Q, C>(in extent past[B], in token_ids[B * Q],
+    in previous_tokens[B * Q], in target_features[B, C, 10240], out logits[B, Q, 151936],
+    out hidden[B, Q, 2048], out confidence[B, Q]) {
+    draft = diffusion_backbone<
+        D=2048, FFN_DIM=6144, FEATURES=5, H=32, KV=4, HD=128, LAYERS=5, VOCAB=151936, MAX_T=40960>(
+        past=past, token_ids=token_ids, target_features=target_features, hidden=hidden);
+    markov = markov_head<RANK=256>(token_ids=previous_tokens, x=draft.logits, y=logits);
+    confidence_head = confidence_head(
+        x=hidden, token_ids=previous_tokens, weight=markov.previous.weight, y=confidence);
+}

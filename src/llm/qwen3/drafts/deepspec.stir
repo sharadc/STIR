@@ -1,0 +1,48 @@
+from ops import fc, norm, ffn, parallel_attention;
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle rope_tensors_2<B, T, HD> {
+    cosine[B, T, HD];
+    sine[B, T, HD];
+}
+
+module diffusion_backbone<B, Q, C, D, FFN_DIM, FEATURES, H, KV, HD, LAYERS, VOCAB, MAX_T>(
+    in extent past[B], in token_ids[B * Q], in target_features[B, C, FEATURES * D],
+    out logits[B, Q, VOCAB], out hidden[B, Q, D]) {
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    feature_projection = fc<OUTPUT_DIM=D>(x=target_features);
+    feature_norm = norm(x=feature_projection.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=C + Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        block = diffusion_block<FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+            past=past, target=feature_norm.y, x=((i == 0) ? rows.y : layers[(i - 1)].block.y),
+            rope=tables.rope);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y, y=hidden);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=hidden, y=logits);
+}
+
+module diffusion_block<B, Q, C, D, FFN_DIM, H, KV, HD, MAX_T>(
+    in extent past[B],
+    in x[B, Q, D],
+    in target[B, C, D],
+    in rope: rope_tensors_2<B, (C + Q), HD>,
+    out y[B, Q, D]
+) {
+    attention_norm = norm(x=x);
+    attention = parallel_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, target=target, rope=rope);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = norm(x=residual.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    combined_ffn = add(a=residual.y, b=ffn.y, y=y);
+}

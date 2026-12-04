@@ -1,0 +1,26 @@
+from ops import fc, norm, draft_block;
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
+from torch.shape_ops import unflatten;
+
+module block_draft<B, Q, C, D, FFN_DIM, FEATURES, H, KV, HD, VOCAB, DRAFT_VOCAB, MAX_T, WINDOW,
+    NON_CAUSAL, KERNEL, GROUP_SIZE, static PLAN>(in extent past[B],
+    in token_ids[B * Q], in target_features[B, C, FEATURES * D],
+    out logits[B, Q, DRAFT_VOCAB], out hidden[B, Q, D]) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    feature_projection = fc<OUTPUT_DIM=D>(x=target_features);
+    feature_norm = norm(x=feature_projection.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=C + Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = draft_block<
+            FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, MAX_T=MAX_T, WINDOW=CFG.window,
+            NON_CAUSAL=CFG.non_causal, KERNEL=KERNEL, GROUP_SIZE=GROUP_SIZE>(
+            past=past, target=feature_norm.y, x=((i == 0) ? rows.y : layers[(i - 1)].block.y),
+            rope=tables.rope);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y, y=hidden);
+    output_projection = fc<OUTPUT_DIM=DRAFT_VOCAB>(x=hidden, y=logits);
+}

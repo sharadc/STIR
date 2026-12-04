@@ -1,0 +1,52 @@
+---
+title: Qwen3 DFlash2 and dSpark draft components
+description: Score draft proposals and carry committed target keys and values between calls.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/qwen3/drafts/DFlash2-Qwen3-1.7B.stir?raw';
+
+These draft entries consume prepared target features and proposal tokens.
+Each returns draft logits and hidden states. DFlash2 also returns the
+16 highest-ranked candidate IDs from the base logits and their
+transition-adjusted scores. Both dSpark entries return Markov-corrected
+logits and a confidence score for each draft row.
+
+## Choose the target and layer taps
+
+| Entry | Target | Zero-based layer taps | Feature width |
+| --- | --- | --- | ---: |
+| `dflash2_qwen3_1_7b` | Qwen3 1.7B | 2, 10, 18, 26 | 8,192 |
+| `dspark_qwen3_1_7b` | Qwen3 1.7B | 2, 10, 18, 26 | 8,192 |
+| `dspark_qwen3_30b_a3b` | Qwen3 30B-A3B | 1, 12, 23, 34, 45 | 10,240 |
+
+The 1.7B entries use the inputs to the listed target layers. Concatenate
+the features for each target token in the listed order. The 30B-A3B
+entry uses the layer features defined by its DeepSpec checkpoint.
+[DFlash2 model card](https://huggingface.co/rasyosef/Qwen3-1.7B-DFlash2)
+[1.7B dSpark model card](https://huggingface.co/rasyosef/Qwen3-1.7B-DSpark)
+[30B-A3B dSpark model card](https://huggingface.co/xf15/ssd-dspark-qwen3-30b-a3b)
+
+## Score proposals and continue
+
+Set `Q` to the proposal width and `C` to the number of new committed
+target tokens. Supply `token_ids` and `previous_tokens` in flattened
+batch order with `B * Q` elements each. Pass `target_features` with
+shape `[B, C, feature_width]` and the committed prefix lengths in `past`.
+
+Start with an empty cache and zero prefix lengths. Carry each layer's
+returned keys and values into the next call and add `C` to `past`. For
+example, if the first call commits three target rows, the next call uses
+`past=[3]` for a single request. Scoring `Q` proposals leaves the
+committed length unchanged.
+
+The 1.7B entries use three sliding-attention layers and one full-attention
+layer. Sliding layers read up to 2,048 committed rows. All DFlash2 layers
+can attend across the draft block, while the sliding dSpark layers use
+causal draft attention. The 30B-A3B entry uses five full-attention layers.
+
+Archived BF16 comparisons cover reduced prefill, decode, chunk, and cache
+handoff fixtures. The caller runs the target model, samples proposals,
+and decides which tokens to commit.
+
+<Code code={model} lang="stir" title="DFlash2-Qwen3-1.7B.stir" />
