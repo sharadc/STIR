@@ -1,6 +1,6 @@
 ---
-title: DeepSeek R1 text decoder
-description: Run DeepSeek R1 text prefill and absorbed-MLA continuation with explicit cache state.
+title: DeepSeek V3 and R1 text decoder
+description: Run DeepSeek V3, V3.1, and R1 text prefill and absorbed-MLA continuation.
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -23,10 +23,18 @@ each layer's 512-wide KV latent and its 64-wide rotary key. Both phases
 append to the same states. After a prefill with `Q=3`, pass the returned
 states and `past=3` for the next token.
 
+## Checkpoint entries
+
+DeepSeek V3, V3.1, and R1 use the same dimensions, attention composition
+and feed-forward schedule. The model map points all three checkpoints
+to `deepseek_r1`. V3 and V3.1 were independently checked against their
+own mirrored configurations. R1 0528 inherits the R1 verification
+through an exact configuration match.
+
 ## Verification scope
 
-Archived reduced BF16 checks cover prefill, decode, and cached chunks with
-synthetic weights. The expanded reference is the native Transformers decoder.
+Reduced BF16 checks cover prefill, decode, and cached chunks with
+synthetic weights. The R1 checks use archived evidence. The expanded reference is the native Transformers decoder.
 The single-token absorbed core also has a comparison against the publisher's
 MLA contraction. Checkpoint FP8 storage and multi-token prediction are
 outside the text decoder entry. [DeepSeek R1 release](https://huggingface.co/deepseek-ai/DeepSeek-R1)
