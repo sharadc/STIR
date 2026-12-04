@@ -1,0 +1,57 @@
+---
+title: DeepSeek V4.1 Flash text decoder
+description: Run the 40-layer text decoder with a sliding window, shared compressed history, and Engram memory.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/deepseek/v41/DeepSeek-V4.1-Flash-text.stir?raw';
+
+`deepseek_v41_flash_text<B, Q, LAST_ONLY>` accepts unpadded
+`token_ids[B, Q]` and a scalar `past` shared by the batch. The
+prefix and the current query can span up to 1,048,576 positions.
+Use `LAST_ONLY=0` for FP32 logits with shape `[B, Q, 129280]`.
+Use `LAST_ONLY=1` for `[B, 1, 129280]`. Both settings process all
+input tokens and return the same state updates.
+
+## Carry state across calls
+
+Start with `past=0`, empty KV and index histories, zero partial
+compression slots, and Engram history filled with `-1`. After each
+call, pass back the updated state and increase `past` by `Q`. For
+example, follow a five-token prefill with a one-token continuation
+using `past=5` and `Q=1`.
+
+| State | Fields | Contents |
+| --- | ---: | --- |
+| Sliding-window KV | 40 | BF16 history per layer, up to 127 preceding tokens |
+| Compressed KV and index keys | 8 | Two BF16 histories per sharing group, published by layers 2, 8, 14, and 20 |
+| Pending compression | 6 | FP32 latent and gate history for each ratio-two KV owner |
+| Engram token history | 1 | The last three compressed token IDs per sequence |
+
+## Layer operations
+
+The model carries four residual streams through all 40 layers. Each
+attention or feed-forward site calculates coefficients for mixing its
+output and supplies the collapse weights for the next site. The
+feed-forward block uses one shared expert and routes each token to six
+of 384 experts.
+
+The [compressed attention components](../deepseek-v41-compression/)
+handle shared KV and candidate selection. The [activation-rounding
+component](../deepseek-v41-rounding/) rounds live activations at the KV,
+indexer, and grouped output boundaries. [Engram](../deepseek-v41-engram/)
+adds conditional memory at layers 1 and 14.
+
+## Verification scope
+
+The source-size audit checks 55 state fields, 966 logical tensor
+bindings, and their corresponding checkpoint index entries. Reduced
+CPU comparisons verify shapes, FX operations, constants, and data types
+for prefill, cached chunks, single-token decode, and last-token logits.
+Six sequential calls match logits and cache values across the sliding
+window and compressed selection boundaries using synthetic BF16 tensors.
+Image inputs, DSpark drafting, and physical FP4 and FP8 checkpoint loading
+use separate execution paths.
+[Pinned DeepSeek V4.1 Flash release](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/314113f8a7dadb388215396ba5fbee2c610a04d6)
+
+<Code code={source} lang="stir" title="DeepSeek-V4.1-Flash-text.stir" />

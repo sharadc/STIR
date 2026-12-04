@@ -42,7 +42,7 @@ module deepseek_v41_visible_scores<B, Q>(
 }
 
 module deepseek_v41_select_groups<B, Q, TOP, REINDEX>(
-    in extent entries[], in scores[B, Q, entries], in candidates[B, Q, entries],
+    in extent entries[], in scores[B, Q, entries], in candidates[B, Q, (REINDEX ? entries : 0)],
     out indices[B, Q, minimum(entries, TOP)]) {
     const negative_infinity[];
     IF (REINDEX) {

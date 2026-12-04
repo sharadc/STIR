@@ -1,0 +1,90 @@
+from activation_rounding import deepseek_v41_block_round;
+from attention_core import deepseek_v41_index_scores, deepseek_v41_rope_tables, deepseek_v41_rotary;
+from cache import deepseek_v41_compressed_cache, deepseek_v41_visible_groups;
+from compression import deepseek_v41_compressor, total_groups;
+from index_selection import deepseek_v41_visible_scores;
+from llm.deepseek.v4_ops import norm;
+from torch.binary_ops import add, floor_divide, mul, remainder;
+from torch.nn_ops import linear, rms_norm;
+from torch.shape_ops import flatten, squeeze, swap_axis, unflatten, unsqueeze;
+
+module deepseek_v41_quantized_kv<B, HD, RD, FP8, SCALE_E4M3>(
+    in extent length[], in x[B, length, HD],
+    in cosine[B, length, exact_div(RD, 2)], in sine[B, length, exact_div(RD, 2)],
+    out y[B, length, HD]) {
+    single_head = unsqueeze<AXIS=2>(x=x);
+    placed = deepseek_v41_rotary<B=B, H=1, D=HD, RD=RD, INVERSE=0>(
+        length=length, x=single_head.y, cosine=cosine, sine=sine);
+    vectors = squeeze<AXIS=2>(x=placed.y);
+    rows = flatten<AXIS=0>(x=vectors.y);
+    extent count = mul(a=length, b=B);
+    rounded = deepseek_v41_block_round<D=HD, BLOCK=(SCALE_E4M3 ? 16 : 32), FP8=FP8, SCALE_E4M3=SCALE_E4M3>(
+        rows=count.y, x=rows.y);
+    by_batch = unflatten<AXIS=0, FACTOR=B>(x=rounded.y, y=y);
+}
+
+module deepseek_v41_window_projections<B, Q, D, HEADS, HD, RD, QR>(
+    in x[B, Q, D], in cosine[B, Q, exact_div(RD, 2)], in sine[B, Q, exact_div(RD, 2)],
+    out low_rank[B, Q, QR], out query[B, HEADS, Q, HD], out window[B, Q, HD]) {
+    const q_a_weight[QR, D];
+    const q_b_weight[HEADS * HD, QR];
+    const kv_weight[HD, D];
+    projected_q = linear(x=x, weight=q_a_weight);
+    low_rank_norm = norm(x=projected_q.y, y=low_rank);
+    expanded_q = linear(x=low_rank, weight=q_b_weight);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=expanded_q.y);
+    q_pos = deepseek_v41_rotary<B=B, H=HEADS, D=HD, RD=RD, INVERSE=0>(
+        length=Q, x=q_heads.y, cosine=cosine, sine=sine);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=q_pos.y, y=query);
+    projected_kv = linear(x=x, weight=kv_weight);
+    kv_norm = norm(x=projected_kv.y);
+    rounded = deepseek_v41_quantized_kv<B=B, HD=HD, RD=RD, FP8=1, SCALE_E4M3=0>(
+        length=Q, x=kv_norm.y, cosine=cosine, sine=sine, y=window);
+}
+
+module deepseek_v41_publish_groups<B, Q, D, HD, RD, ID, RATE, MAX_T>(
+    in extent past[], in x[B, Q, D], in inverse_frequency[exact_div(RD, 2)],
+    out kv_history[B, total_groups(past, Q, RATE), HD],
+    out index_history[B, total_groups(past, Q, RATE), ID]) {
+    const index_weight[ID, HD];
+    const index_norm_weight[ID];
+    const epsilon[];
+    compressed = deepseek_v41_compressor<B=B, Q=Q, D=D, HD=HD, RATE=RATE>(past=past, x=x);
+    extent partial = remainder(a=past, b=RATE);
+    extent available = add(a=partial.y, b=Q);
+    extent count = floor_divide(a=available.y, b=RATE);
+    tables = deepseek_v41_rope_tables<B=B, RD=RD>(
+        length=count.y, positions=compressed.positions, inverse_frequency=inverse_frequency);
+    projected = linear(x=compressed.latent, weight=index_weight);
+    normalized = rms_norm(x=projected.y, weight=index_norm_weight, epsilon=epsilon);
+    index_keys = deepseek_v41_quantized_kv<B=B, HD=ID, RD=RD, FP8=0, SCALE_E4M3=0>(
+        length=count.y, x=normalized.y, cosine=tables.cosine, sine=tables.sine);
+    kv_values = deepseek_v41_quantized_kv<B=B, HD=HD, RD=RD, FP8=0, SCALE_E4M3=1>(
+        length=count.y, x=compressed.latent, cosine=tables.cosine, sine=tables.sine);
+    index_cache = deepseek_v41_compressed_cache<B=B, Q=Q, HD=ID, RATE=RATE, MAX_T=MAX_T>(
+        past=past, current=index_keys.y, history=index_history);
+    kv_cache = deepseek_v41_compressed_cache<B=B, Q=Q, HD=HD, RATE=RATE, MAX_T=MAX_T>(
+        past=past, current=kv_values.y, history=kv_history);
+}
+
+module deepseek_v41_indexer<B, Q, D, QR, IH, ID, RD, RATE>(
+    in extent past[], in extent entries[], in x[B, Q, D], in low_rank[B, Q, QR], in keys[B, entries, ID],
+    in cosine[B, Q, exact_div(RD, 2)], in sine[B, Q, exact_div(RD, 2)],
+    out scores[B, Q, entries], out visible[B, Q, 1]) {
+    const q_weight[IH * ID, QR];
+    const head_weight[IH, D];
+    projected = linear(x=low_rank, weight=q_weight);
+    heads = unflatten<AXIS=2, FACTOR=IH>(x=projected.y);
+    rotary = deepseek_v41_rotary<B=B, H=IH, D=ID, RD=RD, INVERSE=0>(
+        length=Q, x=heads.y, cosine=cosine, sine=sine);
+    combined = flatten<AXIS=0>(x=rotary.y);
+    rows = flatten<AXIS=0>(x=combined.y);
+    rounded = deepseek_v41_block_round<D=ID, BLOCK=32, FP8=0, SCALE_E4M3=0>(rows=B * Q * IH, x=rows.y);
+    query_heads = unflatten<AXIS=0, FACTOR=B * Q>(x=rounded.y);
+    query = unflatten<AXIS=0, FACTOR=B>(x=query_heads.y);
+    weights = linear(x=x, weight=head_weight);
+    score = deepseek_v41_index_scores<B=B, Q=Q, H=IH, D=ID>(
+        entries=entries, q=query.y, keys=keys, weights=weights.y);
+    count = deepseek_v41_visible_groups<B=B, Q=Q, RATE=RATE>(past=past, counts=visible);
+    allowed = deepseek_v41_visible_scores<B=B, Q=Q>(entries=entries, scores=score.scores, visible=visible, y=scores);
+}

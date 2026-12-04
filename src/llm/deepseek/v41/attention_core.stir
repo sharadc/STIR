@@ -1,0 +1,144 @@
+from activation_rounding import deepseek_v41_block_round;
+from torch.binary_ops import add, mul, sub;
+from torch.linalg_ops import bmm, matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import amax, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, cos, neg, relu, sin;
+
+module deepseek_v41_rope_tables<B, RD>(
+    in extent length[], in positions[B, length], in inverse_frequency[exact_div(RD, 2)],
+    out cosine[B, length, exact_div(RD, 2)], out sine[B, length, exact_div(RD, 2)]) {
+    columns = unsqueeze<AXIS=2>(x=positions);
+    angles = mul(a=columns.y, b=inverse_frequency);
+    cosines = cos(x=angles.y, y=cosine);
+    sines = sin(x=angles.y, y=sine);
+}
+
+module deepseek_v41_rotary<B, H, D, RD, INVERSE>(
+    in extent length[], in x[B, length, H, D],
+    in cosine[B, length, exact_div(RD, 2)], in sine[B, length, exact_div(RD, 2)],
+    out y[B, length, H, D]) {
+    parts = split<AXIS=3, FIRST=D - RD>(x=x);
+    even = slice<AXIS=3, START=0, STOP=RD, STEP=2>(x=parts.second);
+    odd = slice<AXIS=3, START=1, STOP=RD, STEP=2>(x=parts.second);
+    cosines = unsqueeze<AXIS=2>(x=cosine);
+    IF (INVERSE) {
+        inverse = neg(x=sine);
+        signed_sine = inverse.y;
+    }
+    else {
+        signed_sine = sine;
+    }
+    sines = unsqueeze<AXIS=2>(x=signed_sine);
+    even_cosine = mul(a=even.y, b=cosines.y);
+    odd_sine = mul(a=odd.y, b=sines.y);
+    even_sine = mul(a=even.y, b=sines.y);
+    odd_cosine = mul(a=odd.y, b=cosines.y);
+    new_even = sub(a=even_cosine.y, b=odd_sine.y);
+    new_odd = add(a=even_sine.y, b=odd_cosine.y);
+    even_column = unsqueeze<AXIS=4>(x=new_even.y);
+    odd_column = unsqueeze<AXIS=4>(x=new_odd.y);
+    paired = cat<AXIS=4>(a=even_column.y, b=odd_column.y);
+    interleaved = flatten<AXIS=3>(x=paired.y);
+    output = cat<AXIS=3>(a=parts.first, b=interleaved.y, y=y);
+}
+
+module deepseek_v41_index_scores<B, Q, H, D>(
+    in extent entries[], in q[B, Q, H, D], in keys[B, entries, D], in weights[B, Q, H],
+    out scores[B, Q, entries]) {
+    const score_scale[];
+    const head_scale[];
+    flat_queries = flatten<AXIS=1>(x=q);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=keys);
+    product = bmm(a=flat_queries.y, b=transposed.y);
+    grouped = unflatten<AXIS=1, FACTOR=Q>(x=product.y);
+    positive = relu(x=grouped.y);
+    scaled = mul(a=positive.y, b=score_scale);
+    mixed = mul(a=weights, b=head_scale);
+    broadcast = unsqueeze<AXIS=3>(x=mixed.y);
+    weighted = mul(a=scaled.y, b=broadcast.y);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=scores);
+}
+
+module deepseek_v41_sparse_attention<B, Q, H, D, COMPRESSED>(
+    in extent window_size[], in extent picked_size[],
+    in q[B, H, Q, D], in window[B, window_size, D], in bias[B, 1, Q, window_size],
+    in picked[B, Q, picked_size, D], in picked_valid[B, Q, picked_size], out y[B, Q, H, D]) {
+    const sinks[H];
+    const scale[];
+    local_values = unsqueeze<AXIS=1>(x=window);
+    local_keys = swap_axis<AXIS0=2, AXIS1=3>(x=local_values.y);
+    window_dot = matmul(a=q, b=local_keys.y);
+    scaled_window = mul(a=window_dot.y, b=scale);
+    window_scores = add(a=scaled_window.y, b=bias);
+    IF (COMPRESSED) {
+        const negative_infinity[];
+        query_first = swap_axis<AXIS0=1, AXIS1=2>(x=q);
+        flat_queries = flatten<AXIS=0>(x=query_first.y);
+        flat_picked = flatten<AXIS=0>(x=picked);
+        picked_keys = swap_axis<AXIS0=1, AXIS1=2>(x=flat_picked.y);
+        flat_matches = bmm(a=flat_queries.y, b=picked_keys.y);
+        grouped = unflatten<AXIS=0, FACTOR=B>(x=flat_matches.y);
+        transposed = swap_axis<AXIS0=1, AXIS1=2>(x=grouped.y);
+        picked_scores = mul(a=transposed.y, b=scale);
+        valid = unsqueeze<AXIS=1>(x=picked_valid);
+        missing = bitwise_not(x=valid.y);
+        masked = where(condition=missing.y, a=negative_infinity, b=picked_scores.y);
+        combined = cat<AXIS=3>(a=window_scores.y, b=masked.y);
+        scores = combined.y;
+    }
+    else {
+        scores = window_scores.y;
+    }
+
+    sink_batch = unsqueeze<AXIS=0>(x=sinks);
+    sink_query = unsqueeze<AXIS=2>(x=sink_batch.y);
+    sink_entry = unsqueeze<AXIS=3>(x=sink_query.y);
+    all_batches = expand<AXIS=0, SIZE=B>(x=sink_entry.y);
+    all_queries = expand<AXIS=2, SIZE=Q>(x=all_batches.y);
+    with_sink = cat<AXIS=3>(a=scores, b=all_queries.y);
+    maxima = amax<AXIS=3, KEEPDIM=1>(x=with_sink.y);
+    shifted = sub(a=with_sink.y, b=maxima.y);
+    all_probs = softmax<AXIS=3>(x=shifted.y);
+    probabilities = slice<AXIS=3, START=0, STOP=window_size + (COMPRESSED ? picked_size : 0), STEP=1>(x=all_probs.y);
+    local_weights = slice<AXIS=3, START=0, STOP=window_size, STEP=1>(x=probabilities.y);
+    window_sum = matmul(a=local_weights.y, b=local_values.y);
+    IF (COMPRESSED) {
+        sparse_weights = slice<AXIS=3, START=window_size, STOP=window_size + picked_size, STEP=1>(
+            x=probabilities.y);
+        query_first_probs = swap_axis<AXIS0=1, AXIS1=2>(x=sparse_weights.y);
+        per_query = flatten<AXIS=0>(x=query_first_probs.y);
+        sparse_sum = bmm(a=per_query.y, b=flat_picked.y);
+        sparse_unflat = unflatten<AXIS=0, FACTOR=B>(x=sparse_sum.y);
+        sparse_heads = swap_axis<AXIS0=1, AXIS1=2>(x=sparse_unflat.y);
+        output = add(a=window_sum.y, b=sparse_heads.y);
+        heads = output.y;
+    }
+    else {
+        heads = window_sum.y;
+    }
+    by_query = swap_axis<AXIS0=1, AXIS1=2>(x=heads, y=y);
+}
+
+module deepseek_v41_grouped_output<B, Q, H, HD, D, GROUPS, RANK>(
+    in x[B, Q, H, HD], out y[B, Q, D]) {
+    static WIDTH = exact_div(H * HD, GROUPS);
+    const first_weight[GROUPS * RANK, WIDTH];
+    const second_weight[D, GROUPS * RANK];
+    heads = flatten<AXIS=2>(x=x);
+    grouped = unflatten<AXIS=2, FACTOR=GROUPS>(x=heads.y);
+    tokens = flatten<AXIS=0>(x=grouped.y);
+    groups = flatten<AXIS=0>(x=tokens.y);
+    rounded = deepseek_v41_block_round<BLOCK=32, FP8=1, SCALE_E4M3=0>(rows=B * Q * GROUPS, x=groups.y);
+    restored = unflatten<AXIS=0, FACTOR=B * Q>(x=rounded.y);
+    group_first = swap_axis<AXIS0=0, AXIS1=1>(x=restored.y);
+    weights = unflatten<AXIS=0, FACTOR=GROUPS>(x=first_weight);
+    matrices = swap_axis<AXIS0=1, AXIS1=2>(x=weights.y);
+    compressed = bmm(a=group_first.y, b=matrices.y);
+    joined = swap_axis<AXIS0=0, AXIS1=1>(x=compressed.y);
+    flattened = flatten<AXIS=1>(x=joined.y);
+    by_sequence = unflatten<AXIS=0, FACTOR=B>(x=flattened.y);
+    projected = linear(x=by_sequence.y, weight=second_weight, y=y);
+}

@@ -1,0 +1,53 @@
+from decoder import deepseek_v41_decoder;
+
+module deepseek_v41_flash_text<B, Q, LAST_ONLY>(in extent past[], in token_ids[B, Q], out logits[B,
+    (LAST_ONLY ? 1 : Q), 129280]) {
+    static PLAN = [
+        {rate: 0, kv: -1, index: -1, engram: -1},
+        {rate: 0, kv: -1, index: -1, engram: 0, rows: 384006168},
+        {rate: 2, kv: 2, index: 2, engram: -1},
+        {rate: 2, kv: 2, index: 2, engram: -1},
+        {rate: 2, kv: 2, index: 2, engram: -1},
+        {rate: 2, kv: 2, index: 2, engram: -1},
+        {rate: 2, kv: 2, index: 2, engram: -1},
+        {rate: 2, kv: 2, index: 2, engram: -1},
+        {rate: 2, kv: 8, index: 8, engram: -1},
+        {rate: 2, kv: 8, index: 8, engram: -1},
+        {rate: 2, kv: 8, index: 8, engram: -1},
+        {rate: 2, kv: 8, index: 8, engram: -1},
+        {rate: 2, kv: 8, index: 8, engram: -1},
+        {rate: 2, kv: 8, index: 8, engram: -1},
+        {rate: 2, kv: 14, index: 14, engram: 1, rows: 384016682},
+        {rate: 2, kv: 14, index: 14, engram: -1},
+        {rate: 2, kv: 14, index: 14, engram: -1},
+        {rate: 2, kv: 14, index: 14, engram: -1},
+        {rate: 2, kv: 14, index: 14, engram: -1},
+        {rate: 2, kv: 14, index: 14, engram: -1},
+        {rate: 1, kv: 20, index: 20, engram: -1},
+        {rate: 1, kv: 20, index: 20, engram: -1},
+        {rate: 1, kv: 20, index: 20, engram: -1},
+        {rate: 1, kv: 20, index: 20, engram: -1},
+        {rate: 1, kv: 20, index: 24, engram: -1},
+        {rate: 1, kv: 20, index: 24, engram: -1},
+        {rate: 1, kv: 20, index: 24, engram: -1},
+        {rate: 1, kv: 20, index: 24, engram: -1},
+        {rate: 1, kv: 20, index: 28, engram: -1},
+        {rate: 1, kv: 20, index: 28, engram: -1},
+        {rate: 1, kv: 20, index: 28, engram: -1},
+        {rate: 1, kv: 20, index: 28, engram: -1},
+        {rate: 1, kv: 20, index: 32, engram: -1},
+        {rate: 1, kv: 20, index: 32, engram: -1},
+        {rate: 1, kv: 20, index: 32, engram: -1},
+        {rate: 1, kv: 20, index: 32, engram: -1},
+        {rate: 1, kv: 20, index: 36, engram: -1},
+        {rate: 1, kv: 20, index: 36, engram: -1},
+        {rate: 1, kv: 20, index: 36, engram: -1},
+        {rate: 1, kv: 20, index: 36, engram: -1}
+    ];
+    text = deepseek_v41_decoder<
+        B=B, Q=Q, D=5120, V=129280, HEADS=64, HD=512, RD=64, QR=1280, GROUPS=8, RANK=1024, W=128,
+        HC=4, SINKHORN=20, FF=2304, EXPERTS=384, TOP=6, IH=32, ID=128, INDEX_TOP=512,
+        CANDIDATE_BLOCK=8, CANDIDATE_TOP=2048, CANDIDATE_SOURCE=20, MAX_T=1048576, ENGRAM_LAYERS=2,
+        NGRAM=4, ENGRAM_HEADS=8, ENGRAM_WIDTH=256, LAST_ONLY=LAST_ONLY, PLAN=PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

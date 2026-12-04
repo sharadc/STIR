@@ -35,8 +35,10 @@ visible. Layer 20 publishes a candidate mask using
 their best visible entry, keeps up to 2,048 blocks per query, and
 includes the block with the newest visible entry. Layers 24, 28, 32,
 and 36 rescore entries inside these blocks. Each query selects up to
-512 visible compressed positions. Until the first group completes, the
-selector returns an empty selection and attention uses the sliding window.
+512 visible compressed positions. Pass a zero-width `candidates` tensor
+when `REINDEX=0` to score every visible position. Until the first group
+completes, the selector returns an empty selection and attention uses the
+sliding window.
 
 The reduced offline comparisons cover the two compression rates,
 including a call that ends before its first group completes, and

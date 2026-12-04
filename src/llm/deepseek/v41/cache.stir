@@ -1,0 +1,65 @@
+from compression import new_groups, total_groups;
+from torch.binary_ops import add, bitwise_and, floor_divide, ge, le, minimum as tensor_minimum, sub;
+from torch.creation_ops import arange;
+from torch.selection_ops import index, where;
+from torch.shape_ops import cat, expand, slice, unsqueeze;
+from torch.unary_ops import clamp_min;
+
+paramfn window_history(P, W) = minimum(P, W - 1);
+
+module deepseek_v41_window_cache<B, Q, HD, W>(
+    in extent past[], in current[B, Q, HD], out window[B, window_history(past, W) + Q, HD]) {
+    state history[B, (window_history(past, W):W - 1), HD];
+    appended = cat<AXIS=1>(a=history, b=current, y=window);
+    tail = slice<AXIS=1, START=window_history(past, W) + Q - window_history(past + Q, W),
+        STOP=window_history(past, W) + Q, STEP=1>(x=window, y=next(history));
+}
+
+module deepseek_v41_window_bias<B, Q, W>(
+    in extent past[], out bias[B, 1, Q, window_history(past, W) + Q]) {
+    const zero[];
+    const masked[];
+    count = tensor_minimum(a=past, b=W - 1);
+    query_rows = arange<N=Q>();
+    query_positions = add(a=query_rows.y, b=count.y);
+    queries = unsqueeze<AXIS=1>(x=query_positions.y);
+    first = sub(a=queries.y, b=W - 1);
+    key_positions = arange<N=window_history(past, W) + Q>();
+    causal = le(a=key_positions.y, b=queries.y);
+    in_window = ge(a=key_positions.y, b=first.y);
+    visible = bitwise_and(a=causal.y, b=in_window.y);
+    scores = where(condition=visible.y, a=zero, b=masked);
+    by_head = unsqueeze<AXIS=0>(x=scores.y);
+    by_batch = unsqueeze<AXIS=0>(x=by_head.y);
+    repeated = expand<AXIS=0, SIZE=B>(x=by_batch.y, y=bias);
+}
+
+module deepseek_v41_compressed_cache<B, Q, HD, RATE, MAX_T>(
+    in extent past[], in current[B, new_groups(past, Q, RATE), HD],
+    out history[B, total_groups(past, Q, RATE), HD]) {
+    state groups[B, (floor_div(past, RATE):floor_div(MAX_T, RATE)), HD];
+    appended = cat<AXIS=1>(a=groups, b=current, y=history);
+    next(groups) = history;
+}
+
+module deepseek_v41_visible_groups<B, Q, RATE>(in extent past[], out counts[B, Q, 1]) {
+    steps = arange<N=Q>();
+    inclusive = add(a=steps.y, b=1);
+    absolute = add(a=inclusive.y, b=past);
+    groups = floor_divide(a=absolute.y, b=RATE);
+    columns = unsqueeze<AXIS=1>(x=groups.y);
+    row = unsqueeze<AXIS=0>(x=columns.y);
+    repeated = expand<AXIS=0, SIZE=B>(x=row.y, y=counts);
+}
+
+module deepseek_v41_pick_rows<B, Q, HD>(
+    in extent entries[], in extent picks[],
+    in history[B, entries, HD], in indices[B, Q, picks],
+    out picked[B, Q, picks, HD], out valid[B, Q, picks]) {
+    available = ge(a=indices, b=0, y=valid);
+    nonnegative = clamp_min(x=indices, minimum=0);
+    batches = arange<N=B>();
+    rows = unsqueeze<AXIS=1>(x=batches.y);
+    row_indices = unsqueeze<AXIS=2>(x=rows.y);
+    chosen = index(x=history, batch=row_indices.y, indices=nonnegative.y, y=picked);
+}

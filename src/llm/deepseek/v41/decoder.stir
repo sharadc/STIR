@@ -1,0 +1,146 @@
+from attention import deepseek_v41_indexer, deepseek_v41_publish_groups, deepseek_v41_window_projections;
+from attention_core import deepseek_v41_grouped_output, deepseek_v41_rope_tables;
+from attention_core import deepseek_v41_rotary, deepseek_v41_sparse_attention;
+from cache import deepseek_v41_pick_rows, deepseek_v41_window_bias, deepseek_v41_window_cache;
+from engram import deepseek_v41_engram, deepseek_v41_ngram_hashes;
+from experts import deepseek_v41_moe;
+from hyper_connections import deepseek_v41_collapse, deepseek_v41_hyper_connections;
+from index_selection import deepseek_v41_candidate_blocks, deepseek_v41_select_groups;
+from llm.deepseek.v4_ops import norm, stream_mix;
+from torch.binary_ops import add, floor_divide, minimum, remainder;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import expand, select, slice, unsqueeze;
+
+module deepseek_v41_decoder<B, Q, D, V, HEADS, HD, RD, QR, GROUPS, RANK, W, HC, SINKHORN, FF,
+    EXPERTS, TOP, IH, ID, INDEX_TOP, CANDIDATE_BLOCK, CANDIDATE_TOP, CANDIDATE_SOURCE,
+    MAX_T, ENGRAM_LAYERS, NGRAM, ENGRAM_HEADS, ENGRAM_WIDTH, LAST_ONLY, static PLAN>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), V]) {
+    const embed_weight[V, D];
+    const head_weight[V, D];
+    const main_inverse[exact_div(RD, 2)];
+    const compressed_inverse[exact_div(RD, 2)];
+    const identity_mix[HC];
+    const empty_candidates[B, Q, 0];
+    const empty_picked[B, Q, 0, HD];
+    tokens = embedding(indices=token_ids, weight=embed_weight);
+    first_stream = unsqueeze<AXIS=2>(x=tokens.y);
+    replicated = expand<AXIS=2, SIZE=HC>(x=first_stream.y);
+    seed = unsqueeze<AXIS=0>(x=identity_mix);
+    per_query = unsqueeze<AXIS=0>(x=seed.y);
+    batch_mix = expand<AXIS=0, SIZE=B>(x=per_query.y);
+    initial_mix = expand<AXIS=1, SIZE=Q>(x=batch_mix.y);
+
+    steps = arange<N=Q>();
+    positions = add(a=steps.y, b=past);
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    by_batch = expand<AXIS=0, SIZE=B>(x=row.y);
+    main_rope = deepseek_v41_rope_tables<B=B, RD=RD>(length=Q, positions=by_batch.y, inverse_frequency=main_inverse);
+    compress_rope = deepseek_v41_rope_tables<B=B, RD=RD>(
+        length=Q, positions=by_batch.y, inverse_frequency=compressed_inverse);
+    mask = deepseek_v41_window_bias<B=B, Q=Q, W=W>(past=past);
+    extent retained = minimum(a=past, b=W - 1);
+    extent window_size = add(a=retained.y, b=Q);
+    hashes = deepseek_v41_ngram_hashes<B=B, Q=Q, V=V, L=ENGRAM_LAYERS, N=NGRAM, H=ENGRAM_HEADS>(
+        token_ids=token_ids);
+
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        static RATE = CFG.rate;
+        previous = (i == 0) ? replicated.y : layers[i - 1].streams;
+        previous_pre = (i == 0) ? initial_mix.y : layers[i - 1].ffn_coefficients.pre;
+        IF (CFG.engram >= 0) {
+            local_hashes = select<AXIS=2, INDEX=CFG.engram>(x=hashes.ids);
+            memory = deepseek_v41_engram<B=B, Q=Q, HC=HC, D=D, COLS=(NGRAM - 1) * ENGRAM_HEADS,
+                HD=ENGRAM_WIDTH, ROWS=CFG.rows>(x=previous, ids=local_hashes.y);
+            residual = memory.y;
+        }
+        else {
+            residual = previous;
+        }
+        attention_coefficients = deepseek_v41_hyper_connections<B=B, Q=Q, HC=HC, D=D, ITERATIONS=SINKHORN>(
+            x=residual);
+        attention_input = deepseek_v41_collapse<B=B, Q=Q, HC=HC, D=D>(x=residual, pre=previous_pre);
+        attention_norm = norm(x=attention_input.y);
+        cosine = (RATE > 0) ? compress_rope.cosine : main_rope.cosine;
+        sine = (RATE > 0) ? compress_rope.sine : main_rope.sine;
+        window_projections = deepseek_v41_window_projections<B=B, Q=Q, D=D, HEADS=HEADS, HD=HD, RD=RD, QR=QR>(
+            x=attention_norm.y, cosine=cosine, sine=sine);
+        window_cache = deepseek_v41_window_cache<B=B, Q=Q, HD=HD, W=W>(
+            past=past, current=window_projections.window);
+
+        IF (RATE > 0) {
+            extent past_groups = floor_divide(a=past, b=RATE);
+            extent partial = remainder(a=past, b=RATE);
+            extent available = add(a=partial.y, b=Q);
+            extent added = floor_divide(a=available.y, b=RATE);
+            extent entries = add(a=past_groups.y, b=added.y);
+            extent selection_size = minimum(a=entries.y, b=INDEX_TOP);
+            IF (CFG.kv == i) {
+                published = deepseek_v41_publish_groups<B=B, Q=Q, D=D, HD=HD, RD=RD, ID=ID, RATE=RATE, MAX_T=MAX_T>(
+                    past=past, x=attention_norm.y, inverse_frequency=compressed_inverse);
+                shared_kv = published.kv_history;
+                shared_keys = published.index_history;
+            }
+            else {
+                shared_kv = layers[CFG.kv].published.kv_history;
+                shared_keys = layers[CFG.kv].published.index_history;
+            }
+            IF (CFG.index == i) {
+                indexer = deepseek_v41_indexer<B=B, Q=Q, D=D, QR=QR, IH=IH, ID=ID, RD=RD, RATE=RATE>(
+                    past=past, entries=entries.y, x=attention_norm.y, low_rank=window_projections.low_rank,
+                    keys=shared_keys, cosine=cosine, sine=sine);
+                IF (i == CANDIDATE_SOURCE) {
+                    published_candidates = deepseek_v41_candidate_blocks<B=B, Q=Q, BLOCK=CANDIDATE_BLOCK, LIMIT=CANDIDATE_TOP>(
+                        entries=entries.y, scores=indexer.scores, visible=indexer.visible);
+                }
+                candidate_mask = (i > CANDIDATE_SOURCE) ? layers[CANDIDATE_SOURCE].published_candidates.selected : empty_candidates;
+                ranked = deepseek_v41_select_groups<B=B, Q=Q, TOP=INDEX_TOP, REINDEX=(i > CANDIDATE_SOURCE)>(
+                    entries=entries.y, scores=indexer.scores, candidates=candidate_mask);
+                selected = ranked.indices;
+            }
+            else {
+                selected = layers[CFG.index].ranked.indices;
+            }
+            gathered = deepseek_v41_pick_rows<B=B, Q=Q, HD=HD>(
+                entries=entries.y, picks=selection_size.y, history=shared_kv, indices=selected);
+            picked = gathered.picked;
+            picked_valid = gathered.valid;
+            picked_size = selection_size.y;
+        }
+        else {
+            picked = empty_picked;
+            picked_valid = empty_candidates;
+            extent no_groups = add(a=0, b=0);
+            picked_size = no_groups.y;
+        }
+        attention = deepseek_v41_sparse_attention<B=B, Q=Q, H=HEADS, D=HD, COMPRESSED=(RATE > 0)>(
+            window_size=window_size.y, picked_size=picked_size, q=window_projections.query,
+            window=window_cache.window, bias=mask.bias, picked=picked, picked_valid=picked_valid);
+        inverse_rope = deepseek_v41_rotary<B=B, H=HEADS, D=HD, RD=RD, INVERSE=1>(
+            length=Q, x=attention.y, cosine=cosine, sine=sine);
+        attention_output = deepseek_v41_grouped_output<B=B, Q=Q, H=HEADS, HD=HD, D=D, GROUPS=GROUPS, RANK=RANK>(
+            x=inverse_rope.y);
+        after_attention = stream_mix<B=B, Q=Q, D=D, HC=HC>(
+            x=residual, branch=attention_output.y, post=attention_coefficients.post, comb=attention_coefficients.comb);
+        ffn_coefficients = deepseek_v41_hyper_connections<B=B, Q=Q, HC=HC, D=D, ITERATIONS=SINKHORN>(
+            x=after_attention.y);
+        ffn_input = deepseek_v41_collapse<B=B, Q=Q, HC=HC, D=D>(x=after_attention.y, pre=attention_coefficients.pre);
+        ffn_norm = norm(x=ffn_input.y);
+        ffn = deepseek_v41_moe<B=B, Q=Q, D=D, WIDTH=FF, EXPERTS=EXPERTS, TOP=TOP>(x=ffn_norm.y);
+        next_streams = stream_mix<B=B, Q=Q, D=D, HC=HC>(
+            x=after_attention.y, branch=ffn.y, post=ffn_coefficients.post, comb=ffn_coefficients.comb);
+        streams = next_streams.y;
+    }
+    last = deepseek_v41_collapse<B=B, Q=Q, HC=HC, D=D>(
+        x=layers[len(PLAN) - 1].streams, pre=layers[len(PLAN) - 1].ffn_coefficients.pre);
+    final_norm = norm(x=last.y);
+    IF (LAST_ONLY) {
+        latest = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        visible = latest.y;
+    }
+    else {
+        visible = final_norm.y;
+    }
+    output = linear(x=visible, weight=head_weight, y=logits);
+}

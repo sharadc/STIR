@@ -1,0 +1,64 @@
+from llm.deepseek.ops import expert_fc, routing_tensors_2;
+from llm.deepseek.v4_ops import shared_expert;
+from torch.binary_ops import add, div, minimum, mul;
+from torch.nn_ops import linear;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, topk;
+from torch.shape_ops import chunk, flatten, repeat_interleave, unflatten, unsqueeze;
+from torch.unary_ops import clamp, neg, silu, softplus, sqrt;
+
+module deepseek_v41_router<N, D, EXPERTS, TOP>(
+    in x[N, D], out routing: routing_tensors_2<N, TOP>) {
+    const router_weight[EXPERTS, D];
+    const correction[EXPERTS];
+    const temperature[];
+    const epsilon[];
+    const scale[];
+    projected = linear(x=x, weight=router_weight);
+    logits = div(a=projected.y, b=temperature);
+    softened = softplus(x=logits.y);
+    scores = sqrt(x=softened.y);
+    biased = add(a=scores.y, b=correction);
+    highest = topk<AXIS=1, K=TOP, SORTED=1>(x=biased.y, indices=routing.indices);
+    unbiased = gather<AXIS=1>(x=scores.y, indices=routing.indices);
+    IF (TOP > 1) {
+        total = sum<AXIS=1, KEEPDIM=1>(x=unbiased.y);
+        denominator = add(a=total.y, b=epsilon);
+        normalized = div(a=unbiased.y, b=denominator.y);
+        weights = normalized.y;
+    }
+    else {
+        weights = unbiased.y;
+    }
+    scaled = mul(a=weights, b=scale, y=routing.weights);
+}
+
+module deepseek_v41_routed_experts<N, D, WIDTH, EXPERTS, TOP>(
+    in x[N, D], in routing: routing_tensors_2<N, TOP>, out y[N, D]) {
+    const limit[];
+    rows = repeat_interleave<AXIS=0, REPEATS=TOP>(x=x);
+    ids = flatten<AXIS=0>(x=routing.indices);
+    packed = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * WIDTH>(x=rows.y, indices=ids.y);
+    inputs = chunk<AXIS=1>(x=packed.y);
+    lower = neg(x=limit);
+    gate = minimum(a=inputs.left, b=limit);
+    up = clamp(x=inputs.right, minimum=lower.y, maximum=limit);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    weights = flatten<AXIS=0>(x=routing.weights);
+    columns = unsqueeze<AXIS=1>(x=weights.y);
+    weighted = mul(a=product.y, b=columns.y);
+    down = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=weighted.y, indices=ids.y);
+    grouped = unflatten<AXIS=0, FACTOR=N>(x=down.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=grouped.y, y=y);
+}
+
+module deepseek_v41_moe<B, Q, D, WIDTH, EXPERTS, TOP>(in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    selected = deepseek_v41_router<N=B * Q, D=D, EXPERTS=EXPERTS, TOP=TOP>(x=rows.y);
+    routed = deepseek_v41_routed_experts<N=B * Q, D=D, WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(
+        x=rows.y, routing=selected.routing);
+    grouping = unflatten<AXIS=0, FACTOR=B>(x=routed.y);
+    shared = shared_expert<MOE_DIM=WIDTH>(x=x);
+    mixed = add(a=grouping.y, b=shared.y, y=y);
+}
