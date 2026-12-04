@@ -1,0 +1,70 @@
+from llm.granite.ops import embedding_scale, logits_scale, norm, residual_scale;
+from llm.nemotron.ops import attention, mamba_mixer;
+from llm.qwen3_5.ops import fc;
+from llm.qwen3_moe.ops import routed_experts, routing_tensors_2;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.selection_ops import topk;
+from torch.shape_ops import chunk, flatten, unflatten;
+from torch.unary_ops import silu;
+
+module granite_topk_router<N, D, EXPERTS, TOP_K>(in x[N, D], out routing: routing_tensors_2<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    projected = linear(x=x, weight=weight);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(x=projected.y, indices=routing.indices);
+    probabilities = softmax<AXIS=1>(x=selected.values, y=routing.weights);
+}
+
+module granite_shared_ffn<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    gate_up = fc<OUTPUT_DIM=2 * FFN>(x=x);
+    halves = chunk<AXIS=2>(x=gate_up.y);
+    activated = silu(x=halves.left);
+    weighted = mul(a=activated.y, b=halves.right);
+    down = fc<OUTPUT_DIM=D>(x=weighted.y, y=y);
+}
+
+module granite_hybrid_ffn<B, Q, D, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K>(in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = granite_topk_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y);
+    experts = routed_experts<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y, routing=router.routing);
+    routed = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+    shared = granite_shared_ffn<FFN=SHARED_DIM>(x=x);
+    combined = add(a=routed.y, b=shared.y, y=y);
+}
+
+module granite_hybrid_block<B, Q, D, H, KV, HD, MH, MP, GROUPS, STATE_DIM, KERNEL, CHUNK,
+    MAX_T, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, ATTENTION, CACHED>(in extent past[B], in x[B, Q, D],
+    out y[B, Q, D]) {
+    mixer_norm = norm(x=x);
+    IF (ATTENTION) {
+        mixer = attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(past=past, x=mixer_norm.y, y=mixed);
+    }
+    else {
+        mixer = mamba_mixer<MH=MH, MP=MP, GROUPS=GROUPS, STATE_DIM=STATE_DIM, KERNEL=KERNEL,
+            CHUNK=CHUNK, CACHED=CACHED>(past=past, x=mixer_norm.y, y=mixed);
+    }
+    scaled_mixer = residual_scale(x=mixed);
+    mixer_residual = add(a=x, b=scaled_mixer.y);
+    ffn_norm = norm(x=mixer_residual.y);
+    ffn = granite_hybrid_ffn<MOE_DIM=MOE_DIM, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(x=ffn_norm.y);
+    scaled_ffn = residual_scale(x=ffn.y);
+    ffn_residual = add(a=mixer_residual.y, b=scaled_ffn.y, y=y);
+}
+
+module granite_hybrid_decoder<B, Q, D, H, KV, HD, MH, MP, GROUPS, STATE_DIM, KERNEL, CHUNK,
+    MAX_T, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, VOCAB, CACHED, static PLAN>(in extent past[B],
+    in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    vectors = embedding(indices=token_ids, weight=token_weight);
+    scaled = embedding_scale(x=vectors.y);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = granite_hybrid_block<H=H, KV=KV, HD=HD, MH=MH, MP=MP, GROUPS=GROUPS, STATE_DIM=STATE_DIM,
+            KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T, MOE_DIM=MOE_DIM, SHARED_DIM=SHARED_DIM,
+            EXPERTS=EXPERTS, TOP_K=TOP_K, ATTENTION=CFG.attention, CACHED=CACHED>(
+            past=past, x=i == 0 ? scaled.y : layers[i - 1].block.y);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y);
+    output_projection = linear(x=final_norm.y, weight=token_weight);
+    divided = logits_scale(x=output_projection.y, y=logits);
+}

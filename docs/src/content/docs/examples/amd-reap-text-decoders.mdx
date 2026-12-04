@@ -1,25 +1,29 @@
 ---
 title: AMD REAP-50 text decoders
-description: Run three BF16 text decoders with AMD's released expert counts.
+description: Run BF16 text decoders with AMD's released expert counts.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import qwen3 from '../../../../../src/llm/qwen3_moe/Qwen3-30B-A3B-Instruct-2507-REAP-50.stir?raw';
+import granite from '../../../../../src/llm/granite/hybrid/Granite-4.0-H-Tiny-REAP-50.stir?raw';
 
-Each entry uses AMD's released expert count and routes each token to eight
-experts. The entries accept unpadded token IDs in batch order, a prefix length
-per batch row in `past[B]`, and the preceding call's state.
+Each entry uses AMD's released expert count. The entries accept unpadded
+token IDs in batch order, a prefix length per batch row in `past[B]`, and
+the preceding call's state.
 
-| Release | Routed experts per layer | Decoder layers | STIR entry |
-| --- | ---: | ---: | --- |
-| Qwen3-30B-A3B-Instruct-2507 REAP-50 | 64 | 48 | `qwen3_30b_a3b_reap_50` |
-| Qwen3.6-35B-A3B REAP-50 | 128 | 40 | `qwen3_6_35b_a3b_reap_50` |
-| Gemma 4 26B A4B IT REAP-50 | 64 | 30 | `gemma4_26b_a4b_reap_50` |
+| Release | Routed experts per layer | Experts per token | Decoder layers | STIR entry |
+| --- | ---: | ---: | ---: | --- |
+| Qwen3-30B-A3B-Instruct-2507 REAP-50 | 64 | 8 | 48 | `qwen3_30b_a3b_reap_50` |
+| Qwen3.6-35B-A3B REAP-50 | 128 | 8 | 40 | `qwen3_6_35b_a3b_reap_50` |
+| Gemma 4 26B A4B IT REAP-50 | 64 | 8 | 30 | `gemma4_26b_a4b_reap_50` |
+| Granite 4.0 H Tiny REAP-50 | 32 | 6 | 40 | `granite_4_0_h_tiny_reap_50` |
 
 Qwen3 uses full causal attention. Qwen3.6 uses three gated delta layers
 per full attention layer and retains a shared expert per layer. Gemma 4
-uses five 1,024-token sliding layers per full attention layer. The public
-Qwen3.6 and Gemma 4 entries cover text input. [AMD REAP-50 releases](https://huggingface.co/models?author=amd&other=reap-50)
+uses five 1,024-token sliding layers per full attention layer. Granite Hybrid
+uses 36 Mamba2 layers and four NoPE attention layers with tied token embeddings
+and a packed shared feed-forward network in every layer. The public Qwen3.6
+and Gemma 4 entries cover text input. [AMD REAP-50 releases](https://huggingface.co/models?author=amd&other=reap-50)
 
 ## Continue a prompt
 
@@ -29,12 +33,21 @@ For Qwen3.6, use `DECODE=0, CACHED=0` on the first call and
 `DECODE=1, CACHED=1` for a single-token continuation. Use
 `DECODE=0, CACHED=1` for a multi-token continuation.
 
+Granite uses `CACHED=0` on the first call and `CACHED=1` for continuations.
+Carry its BF16 convolution state and attention keys and values, and its FP32
+Mamba2 recurrent state, into the next call.
+
 ## BF16 verification
 
 Each entry passed reduced CPU FX prefill, decode, and chunk comparisons,
 plus continuous cache handoffs. Full-configuration descriptor checks used
 the published expert counts. The separate index audits matched 9,651 Qwen3,
-1,026 Qwen3.6, and 1,013 Gemma 4 checkpoint tensor names. The numerical cases
-used synthetic BF16 weights.
+1,026 Qwen3.6, and 1,013 Gemma 4 checkpoint tensor names. Granite's 586 learned
+tensors matched the release's total of 3,917,172,288 stored BF16 elements, and
+its full configuration exposes 80 state resources. A separate 257-token
+comparison matched logits and state outputs at Granite's released 256-token
+Mamba2 chunk size. The numerical cases used synthetic BF16 weights. [Granite REAP-50 release](https://huggingface.co/amd/granite-4.0-h-tiny-reap-50-llmcompressor/tree/764b74a894873fb741d47da6fd17403f01731829)
 
 <Code code={qwen3} lang="stir" title="Qwen3-30B-A3B-Instruct-2507-REAP-50.stir" />
+
+<Code code={granite} lang="stir" title="Granite-4.0-H-Tiny-REAP-50.stir" />
