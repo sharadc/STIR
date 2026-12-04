@@ -1,0 +1,58 @@
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.log_softmax_ops import log_softmax;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import cat, expand, slice, swap_axis, unsqueeze;
+from torch.unary_ops import exp, silu;
+
+module ubtree_token_factors<N, E, F, R>(in target_embeddings[N, E], out factors[N, R]) {
+    const input_weight[F, E];
+    const output_weight[R, F];
+    projected = linear(x=target_embeddings, weight=input_weight);
+    activated = silu(x=projected.y);
+    result = linear(x=activated.y, weight=output_weight, y=factors);
+}
+
+module ubtree_factor_tables<N, E, F, R>(in target_embeddings[N, E],
+    out predecessor_table[N, R], out successor_table[N, R]) {
+    predecessor = ubtree_token_factors<F=F, R=R>(
+        target_embeddings=target_embeddings, factors=predecessor_table);
+    successor = ubtree_token_factors<F=F, R=R>(
+        target_embeddings=target_embeddings, factors=successor_table);
+}
+
+module ubtree_edge_log_probs<B, T, H, K, V, R>(in hidden[B, T, H], in anchor[B],
+    in candidates[B, T, K], in unary_logits[B, T, K],
+    in predecessor_table[V, R], in successor_table[V, R], out edge_log_probs[B, T, K, K]) {
+    const hidden_weight[R, H];
+    const unary_log_scale[T];
+    const correction_log_scale[T];
+
+    anchor_row = unsqueeze<AXIS=1>(x=anchor);
+    first_column = unsqueeze<AXIS=2>(x=anchor_row.y);
+    first = expand<AXIS=2, SIZE=K>(x=first_column.y);
+    prior = slice<AXIS=1, START=0, STOP=T - 1, STEP=1>(x=candidates);
+    predecessor_ids = cat<AXIS=1>(a=first.y, b=prior.y);
+    predecessor_factors = embedding(indices=predecessor_ids.y, weight=predecessor_table);
+    successor_factors = embedding(indices=candidates, weight=successor_table);
+
+    projected = linear(x=hidden, weight=hidden_weight);
+    projected_rows = unsqueeze<AXIS=2>(x=projected.y);
+    states = mul(a=predecessor_factors.y, b=projected_rows.y);
+    successors = swap_axis<AXIS0=2, AXIS1=3>(x=successor_factors.y);
+    correction = matmul(a=states.y, b=successors.y);
+
+    alpha = exp(x=unary_log_scale);
+    alpha_depth = unsqueeze<AXIS=0>(x=alpha.y);
+    alpha_row = unsqueeze<AXIS=2>(x=alpha_depth.y);
+    alpha_edge = unsqueeze<AXIS=3>(x=alpha_row.y);
+    lambda = exp(x=correction_log_scale);
+    lambda_depth = unsqueeze<AXIS=0>(x=lambda.y);
+    lambda_row = unsqueeze<AXIS=2>(x=lambda_depth.y);
+    lambda_edge = unsqueeze<AXIS=3>(x=lambda_row.y);
+    unary_rows = unsqueeze<AXIS=2>(x=unary_logits);
+    scaled_unary = mul(a=alpha_edge.y, b=unary_rows.y);
+    scaled_correction = mul(a=lambda_edge.y, b=correction.y);
+    logits = add(a=scaled_unary.y, b=scaled_correction.y);
+    normalize = log_softmax<AXIS=3>(x=logits.y, y=edge_log_probs);
+}

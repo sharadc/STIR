@@ -1,0 +1,18 @@
+from llm.ubtree.qwen38_ubtree_selector import ubtree_factor_tables, ubtree_edge_log_probs;
+
+// Factorize any contiguous shard of the target embedding vocabulary.
+module qwen38_ubtree_factors<N>(in target_embeddings[N, 5120],
+    out predecessor_table[N, 256], out successor_table[N, 256]) {
+    selector = ubtree_factor_tables<F=512, R=256>(target_embeddings=target_embeddings,
+        predecessor_table=predecessor_table, successor_table=successor_table);
+}
+
+// Score the 15 proposal depths after the committed anchor.
+module qwen38_ubtree_edges<B>(in hidden[B, 15, 5120], in anchor[B],
+    in candidates[B, 15, 64], in unary_logits[B, 15, 64],
+    in predecessor_table[248320, 256], in successor_table[248320, 256],
+    out edge_log_probs[B, 15, 64, 64]) {
+    selector = ubtree_edge_log_probs(hidden=hidden, anchor=anchor, candidates=candidates,
+        unary_logits=unary_logits, predecessor_table=predecessor_table,
+        successor_table=successor_table, edge_log_probs=edge_log_probs);
+}

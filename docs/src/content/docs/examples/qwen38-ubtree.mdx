@@ -1,0 +1,39 @@
+---
+title: Qwen3.8-27B-UBTree selector
+description: Build vocabulary factors and score transitions between admitted draft tokens.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/ubtree/Qwen3.8-27B-UBTree.stir?raw';
+
+The UBTree selector scores transitions between candidate tokens in a
+speculative decoding block. The target supplies embeddings and unary scores.
+The draft supplies one hidden row for each of the 15 proposal depths.
+
+## Build the vocabulary tables
+
+Call `qwen38_ubtree_factors<N>` on a contiguous shard of target embeddings
+with shape `[N, 5120]`. Separate learned projections produce predecessor
+and successor tables of shape `[N, 256]`. Concatenate the shards in token
+ID order to form two `[248320, 256]` tables. Reuse them across proposal blocks
+that share the same embeddings and selector parameters.
+
+## Score a proposal block
+
+Call `qwen38_ubtree_edges<B>` with the factor tables, one committed anchor
+ID per row, the draft hidden rows, and 64 admitted token IDs and unary
+logits per depth. At the first depth every predecessor row uses the committed
+anchor. Later depths use the previous depth's admitted candidates. The
+selector adds a learned correction to the unary logits and normalizes over
+successors. The output contains FP32 log probabilities with shape
+`[B, 15, 64, 64]`.
+
+## Verification scope
+
+The BF16 comparison checks all seven learned selector tensors and compares
+both stages against the publisher's selector. The reference and STIR each
+build their own factor tables before the edge calculation. The DFlash draft,
+candidate admission, tree construction, and target cache updates are separate
+serving stages.
+
+<Code code={model} lang="stir" title="Qwen3.8-27B-UBTree.stir" />
