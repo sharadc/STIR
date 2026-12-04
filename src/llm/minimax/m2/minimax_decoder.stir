@@ -1,0 +1,81 @@
+from llm.llama.ops import embedding, fc, rms_norm, default_rope_frequencies, rope_tables;
+from llm.llama.ops import qk_scores, causal_mask;
+from llm.qwen3_5.ops import partial_rope;
+from ops import sparse_moe;
+from torch.binary_ops import add;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import flatten, swap_axis, cat, repeat_interleave, unflatten;
+
+bundle rope_tensors<B, Q, ROTARY> {
+    cosine[B, Q, ROTARY];
+    sine[B, Q, ROTARY];
+}
+
+bundle cache_tensors<B, T, MAX_T, KV, HD> {
+    keys[B, (T:MAX_T), KV, HD];
+    values[B, (T:MAX_T), KV, HD];
+}
+
+
+module minimax_decoder<B, Q, D, FFN_DIM, H, KV, HD, ROTARY, LAYERS, VOCAB, MAX_T,
+    EXPERTS, TOP_K>(in extent past[B], in token_ids[B * Q], out logits) {
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    frequencies = default_rope_frequencies<D=ROTARY>();
+    tables = rope_tables<Q=Q, D=ROTARY>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        block = minimax_block<
+            FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, MAX_T=MAX_T, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+            past=past, rope=tables.rope, x=((i == 0) ? embedded.y : layers[(i - 1)].block.y));
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module minimax_block<B, Q, D, FFN_DIM, H, KV, HD, ROTARY, MAX_T, EXPERTS, TOP_K>(in extent past[B],
+    in x[(B * Q), D], in rope: rope_tensors<B, Q, ROTARY>, out y[(B * Q), D]) {
+    attention_norm = rms_norm(x=x);
+    attention = minimax_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = rms_norm(x=attention_residual.y);
+    ffn = sparse_moe<FFN_DIM=FFN_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(x=ffn_norm.y);
+    residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module minimax_attention<B, Q, D, H, KV, HD, ROTARY, MAX_T>(in extent past[B], in x[(B * Q), D],
+    in rope: rope_tensors<B, Q, ROTARY>, out y[(B * Q), D]) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, jagged(past), MAX_T, KV, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_norm = rms_norm(x=q_projection.y);
+    k_norm = rms_norm(x=k_projection.y);
+    q_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=q_norm.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_heads_tokens.y);
+    k_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=k_norm.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_heads_tokens.y);
+    v_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=v_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_heads_tokens.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    q_rotary = partial_rope(x=q.y, rope=rope);
+    k_rotary = partial_rope(x=k.y, rope=rope);
+    cache_keys = swap_axis<AXIS0=1, AXIS1=2>(x=k_rotary.y);
+    append_k = cat<AXIS=1>(a=cache.keys, b=cache_keys.y, y=next(cache.keys));
+    append_v = cat<AXIS=1>(a=cache.values, b=v_heads.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=2, REPEATS=exact_div(H, KV)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=2, REPEATS=exact_div(H, KV)>(x=next(cache.values));
+    key_heads = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    value_heads = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=key_heads.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=value_heads.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    joined_heads = flatten<AXIS=2>(x=tokens.y);
+    rows = flatten<AXIS=0>(x=joined_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=rows.y, y=y);
+}

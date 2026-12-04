@@ -1,0 +1,33 @@
+---
+title: MiniMax M2 text decoder
+description: Run the MiniMax M2.5 and M2.1 architecture with grouped attention and routed experts.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/minimax/m2/MiniMax-M2.5.stir?raw';
+
+`minimax_m2_5` takes `B × Q` unpadded token IDs and one committed prefix
+length in `past[B]` for each batch row. It returns one logit row per input
+token. Both checkpoints map to this entry because their mirrored structural
+configurations and quantization declarations are identical.
+
+## Attention and routing
+
+The 62 blocks use 48 query heads and eight KV heads, with a 128-wide head.
+Queries and keys are normalized across their whole projection width. RoPE
+rotates the first 64 channels of each head. Each feed-forward block
+chooses eight of 256 routed experts using sigmoid scores with a selection
+bias and normalized expert weights.
+
+## Carry the KV cache
+
+Start prefill with empty key and value states and `past=0`. Advance each
+row's prefix length by `Q` and carry both state snapshots per layer.
+Full causal attention retains the complete prefix.
+
+The archived MiniMax M2.5 reduced BF16 comparisons cover prefill, decode,
+cached chunks, and state handoff with synthetic weights. MiniMax M2.1
+uses that architecture evidence through the Hugging Face model map.
+The published FP8 weights use a separate checkpoint execution path.
+
+<Code code={source} lang="stir" title="MiniMax-M2.5.stir" />
