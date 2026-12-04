@@ -1,0 +1,93 @@
+from glm4v_bicubic_vision import glm4v_bicubic_vision;
+from glm4v_text import glm4v_text_recompose, glm4v_text_layer;
+from llm.deepseek.v4_ops import fc, norm;
+from torch.binary_ops import add, eq, mul, sub;
+from torch.creation_ops import arange;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding;
+from torch.reduction_ops import amax;
+from torch.shape_ops import expand, slice, unsqueeze;
+from torch.unary_ops import cos, sin;
+
+bundle rope_tensors<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+module glm4v_media_rotary<B, Q, R, T_SECTION, H_SECTION, W_SECTION>(
+    in positions[3, B, Q], out rope: rope_tensors<B, Q, R>) {
+    const inv_freq[exact_div(R, 2)];
+    const attention_scale[];
+    columns = unsqueeze<AXIS=3>(x=positions);
+    angles = mul(a=columns.y, b=inv_freq);
+    sine = sin(x=angles.y);
+    cosine = cos(x=angles.y);
+    scaled_sin = mul(a=sine.y, b=attention_scale);
+    scaled_cos = mul(a=cosine.y, b=attention_scale);
+    sine_table = glm4v_text_recompose<T_SECTION=T_SECTION, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        x=scaled_sin.y, y=rope.sine);
+    cosine_table = glm4v_text_recompose<T_SECTION=T_SECTION, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        x=scaled_cos.y, y=rope.cosine);
+}
+
+module glm4v_media_decoder<B, Q, D, FFN, H, KV, HD, R, T_SECTION, H_SECTION, W_SECTION,
+    LAYERS, VOCAB, MAX_T, LAST_ONLY>(
+    in extent past[], in x[B, Q, D], in positions[3, B, Q], in bias[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    frequencies = glm4v_media_rotary<R=R, T_SECTION=T_SECTION, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = glm4v_text_layer<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+            past=past, x=(i == 0 ? x : layers[i - 1].block.y), rope=frequencies.rope, bias=bias);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY == 1) {
+        selected = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        head_input = selected.y;
+    }
+    else {
+        head_input = final_norm.y;
+    }
+    result = fc<OUTPUT_DIM=VOCAB>(x=head_input, y=logits);
+}
+
+module glm4v_media_prefill<B, Q, D, FFN, H, KV, HD, R, T_SECTION, H_SECTION, W_SECTION,
+    LAYERS, VOCAB, MAX_T, LAST_ONLY, N, C, TP, PATCH, VD, VH, VLAYERS, M, CONNECTOR_FFN, SIDE>(
+    in extent past[], in token_ids[B, Q], in position_ids[3, B, Q], in bias[B, 1, Q, past + Q],
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, C * TP * PATCH * PATCH], in vision_positions[N, 2], in grids[segments, 3],
+    out logits[B, (LAST_ONLY ? 1 : Q), VOCAB], out rope_delta[B, 1]) {
+    const token_weight[VOCAB, D];
+    const image_token_id[];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    vision = glm4v_bicubic_vision<D=VD, C=C, TP=TP, PATCH=PATCH, H=VH, LAYERS=VLAYERS, M=M,
+        OUT=D, CONNECTOR_FFN=CONNECTOR_FFN, SIDE=SIDE>(segments=segments, boundaries=boundaries,
+        pixels=pixels, positions=vision_positions, grids=grids);
+    mask = eq(a=token_ids, b=image_token_id);
+    rows = unsqueeze<AXIS=2>(x=mask.y);
+    inserted = masked_scatter(x=embedded.y, mask=rows.y, source=vision.features);
+    decoder = glm4v_media_decoder<FFN=FFN, H=H, KV=KV, HD=HD, R=R, T_SECTION=T_SECTION, H_SECTION=H_SECTION,
+        W_SECTION=W_SECTION, LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T, LAST_ONLY=LAST_ONLY>(
+        past=past, x=inserted.y, positions=position_ids, bias=bias, logits=logits);
+    maximum = amax<AXIS=(0, 2), KEEPDIM=0>(x=position_ids);
+    end = add(a=maximum.y, b=1);
+    shift = sub(a=end.y, b=Q);
+    delta = unsqueeze<AXIS=1>(x=shift.y, y=rope_delta);
+}
+
+module glm4v_media_continue<B, Q, D, FFN, H, KV, HD, R, T_SECTION, H_SECTION, W_SECTION,
+    LAYERS, VOCAB, MAX_T, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in rope_delta[B, 1], in bias[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    columns = arange<N=Q>();
+    absolute = add(a=columns.y, b=past);
+    row = unsqueeze<AXIS=0>(x=absolute.y);
+    shifted = add(a=row.y, b=rope_delta);
+    axis = unsqueeze<AXIS=0>(x=shifted.y);
+    positions = expand<AXIS=0, SIZE=3>(x=axis.y);
+    decoder = glm4v_media_decoder<FFN=FFN, H=H, KV=KV, HD=HD, R=R, T_SECTION=T_SECTION, H_SECTION=H_SECTION,
+        W_SECTION=W_SECTION, LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T, LAST_ONLY=LAST_ONLY>(
+        past=past, x=embedded.y, positions=positions.y, bias=bias, logits=logits);
+}

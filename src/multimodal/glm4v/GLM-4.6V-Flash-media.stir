@@ -1,0 +1,22 @@
+from glm4v_media import glm4v_media_prefill, glm4v_media_continue;
+
+module glm46v_flash_media_prefill<B, Q, N, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in position_ids[3, B, Q], in bias[B, 1, Q, past + Q],
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1176], in vision_positions[N, 2], in grids[segments, 3],
+    out logits[B, (LAST_ONLY ? 1 : Q), 151552], out rope_delta[B, 1]) {
+    decoder = glm4v_media_prefill<D=4096, FFN=13696, H=32, KV=2, HD=128, R=64,
+        T_SECTION=8, H_SECTION=12, W_SECTION=12, LAYERS=40, VOCAB=151552, MAX_T=131072,
+        LAST_ONLY=LAST_ONLY, C=3, TP=2, PATCH=14, VD=1536, VH=12, VLAYERS=24, M=2,
+        CONNECTOR_FFN=13696, SIDE=24>(past=past, token_ids=token_ids, position_ids=position_ids,
+        bias=bias, segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        grids=grids, logits=logits, rope_delta=rope_delta);
+}
+
+module glm46v_flash_media_continue<B, Q, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in rope_delta[B, 1], in bias[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), 151552]) {
+    decoder = glm4v_media_continue<D=4096, FFN=13696, H=32, KV=2, HD=128, R=64,
+        T_SECTION=8, H_SECTION=12, W_SECTION=12, LAYERS=40, VOCAB=151552, MAX_T=131072,
+        LAST_ONLY=LAST_ONLY>(past=past, token_ids=token_ids, rope_delta=rope_delta, bias=bias, logits=logits);
+}

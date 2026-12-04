@@ -1,0 +1,30 @@
+---
+title: GLM-4.6V-Flash image and video prompts
+description: Merge encoder features into image-only or video-only prompts and continue with BF16 text decoding.
+---
+
+import { base } from 'astro:config/client';
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/glm4v/GLM-4.6V-Flash-media.stir?raw';
+
+The media prefill entry runs the vision encoder and text decoder on a batch of unpadded image-only or video-only prompts. It replaces the placeholder token embeddings with 4,096-wide encoder features and returns vocabulary logits, BF16 key/value state and the integer `rope_delta` for each example.
+
+## Media prefill
+
+Pass block-major patches, their height and width coordinates, and `[1, height, width]` grids and cumulative boundaries for each frame. Use frame order for video and prompt placeholder order for images. Each group of four pixel patches supplies one replacement embedding. Put the shared image placeholder token at every replacement position, including video frame positions. [Vision inputs and packing]({base + '/examples/glm46v-flash-vision/'})
+
+Supply the processor-derived temporal, height and width position streams as `position_ids[3, B, Q]`. Start with `past=0` and empty caches. Provide an additive causal attention bias with shape `[B, 1, Q, Q]`. The input interface starts after tokenization, image or video decoding and patch preparation.
+
+## Text continuation
+
+Use `glm46v_flash_media_continue` with the returned key/value state, the carried `rope_delta[B, 1]`, and the number of cached **tokens** as `past`. The decoder adds `rope_delta` to the starting token position in each example and uses that shifted sequence for all three rotary streams. It still uses the physical `past` token count to index the cache and build the `[B, 1, Q, past + Q]` attention bias.
+
+For example, an image prompt with 10 tokens can return `rope_delta=-3`. A three-token continuation uses `past=10`, rotary positions `7, 8, 9`, and attention over 13 key positions. Every layer carries the key and value tensors with shape `[B, 2, past + Q, 128]` after continuation.
+
+Set `LAST_ONLY=1` to select just the final logit row. Use the text decoder for a text-only sequence started without a media prompt. [Text decoder]({base + '/examples/glm46v-flash-text/'})
+
+The offline BF16 comparison passes the returned state through a three-token continuation and then a single-token decode. Its independent stock reference computes the insertion mask, rotary positions and delta from the image or video grids. The comparison uses synthetic weights and prepared pixel patches.
+
+The media interface supports one modality per prefill. In the pinned Transformers implementation, both image and video insertion select the same input token ID. [Pinned model implementation](https://github.com/huggingface/transformers/blob/18329f1065382e54db698e242cf98bd3f3e5a766/src/transformers/models/glm4v/modeling_glm4v.py)
+
+<Code code={source} lang="stir" title="GLM-4.6V-Flash-media.stir" />
