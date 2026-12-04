@@ -1,0 +1,29 @@
+---
+title: DeepSeek V4.1 Flash activation rounding
+description: Apply the blockwise activation rounding used by DeepSeek V4.1 Flash attention.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/deepseek/v41/activation_rounding.stir?raw';
+
+`deepseek_v41_block_round` accepts BF16 rows `x[N, D]` and returns
+BF16 rows of the same shape. Each block of adjacent channels has its
+own scale. The intermediate calculation uses FP32.
+
+| Attention input | Values | Scale | Channels per block |
+| --- | --- | --- | ---: |
+| Sliding-window KV and grouped output | E4M3 | E8M0 | 32 |
+| Compressed KV | E2M1 | E4M3 | 16 |
+| Indexer queries and keys | E2M1 | E8M0 | 32 |
+
+For a 512-channel sliding-window KV row, call
+`deepseek_v41_block_round<N=1, D=512, BLOCK=32, FP8=1, SCALE_E4M3=0>`.
+For compressed KV, use `BLOCK=16, FP8=0, SCALE_E4M3=1`.
+
+The publisher applies these rounds inside the attention computation.
+Each operation returns dequantized values in the activation dtype.
+The CPU comparison uses synthetic BF16 inputs at the published widths
+of all four sites and checks the scale and E2M1 rounding boundaries directly.
+[Pinned publisher attention and rounding source](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/314113f8a7dadb388215396ba5fbee2c610a04d6/inference)
+
+<Code code={source} lang="stir" title="activation_rounding.stir" />
