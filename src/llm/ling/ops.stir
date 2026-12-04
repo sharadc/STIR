@@ -1,0 +1,176 @@
+from llm.qwen3_5.ops import fc, ffn, delta_conv_prefill;
+from llm.glm.flash.kda_ops import chunk_kda, recurrent_kda;
+from llm.deepseek.ops import r1_router, routed_experts, expand_kv, r1_rotary;
+from llm.deepseek.v4_ops import norm;
+from llm.llama.ops import qk_scores, causal_mask;
+from torch.nn_ops import softmax, conv1d, rms_norm;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import exp, sigmoid, silu;
+from torch.shape_ops import unflatten, flatten, cat, split, unsqueeze, swap_axis, slice, pad;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, RD> {
+    cosine[B, Q, RD];
+    sine[B, Q, RD];
+}
+
+bundle cache_tensors<B, T, MAX_T, LR, RD> {
+    keys[B, 1, (T:MAX_T), LR];
+    values[B, 1, (T:MAX_T), RD];
+}
+
+
+module forget_gate<B, Q, D, H, LD>(in x[B, Q, D], out y[B, Q, H, LD]) {
+    const A_log[H];
+    const dt_bias[H * LD];
+    const lower_bound[];
+    projection = fc<OUTPUT_DIM=H * LD>(x=x);
+    biased = add(a=projection.y, b=dt_bias);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=biased.y);
+    a_exp = exp(x=A_log);
+    columns = unsqueeze<AXIS=1>(x=a_exp.y);
+    decayed = mul(a=heads.y, b=columns.y);
+    activated = sigmoid(x=decayed.y);
+    bounded = mul(a=activated.y, b=lower_bound, y=y);
+}
+
+module kda_attention<B, Q, D, H, LD, KERNEL, CHUNK, CACHED>(in x[B, Q, D], out y[B, Q, D]) {
+    state recurrent_cache[B, H, LD, LD];
+    q_projection = fc<OUTPUT_DIM=H * LD>(x=x);
+    k_projection = fc<OUTPUT_DIM=H * LD>(x=x);
+    v_projection = fc<OUTPUT_DIM=H * LD>(x=x);
+    qk = cat<AXIS=2>(a=q_projection.y, b=k_projection.y);
+    qkv = cat<AXIS=2>(a=qk.y, b=v_projection.y);
+    convolution = delta_convolution<KERNEL=KERNEL, DECODE=(Q == 1 ? CACHED : 0), CACHED=CACHED>(
+        x=qkv.y);
+    parts = split<AXIS=2, FIRST=H * LD>(x=convolution.y);
+    kv = split<AXIS=2, FIRST=H * LD>(x=parts.second);
+    q = unflatten<AXIS=2, FACTOR=H>(x=parts.first);
+    k = unflatten<AXIS=2, FACTOR=H>(x=kv.first);
+    v = unflatten<AXIS=2, FACTOR=H>(x=kv.second);
+    forget_gate = forget_gate<H=H, LD=LD>(x=x);
+    beta_projection = fc<OUTPUT_DIM=H>(x=x);
+    beta = sigmoid(x=beta_projection.y);
+    core = chunk_kda<CHUNK=CHUNK, CACHED=CACHED>(
+        query=q.y, key=k.y, value=v.y, g=forget_gate.y, beta=beta.y, previous=recurrent_cache,
+        new_state=next(recurrent_cache));
+    IF (Q == 1) {
+        IF (CACHED > 0) {
+            replace core with recurrent_kda;
+        }
+    }
+    gate_projection = fc<OUTPUT_DIM=H * LD>(x=x);
+    gate = unflatten<AXIS=2, FACTOR=H>(x=gate_projection.y);
+    IF ((Q == 1 ? CACHED : 0) > 0) {
+        norm_input = core.y;
+    }
+    else {
+        // Materialize the BF16 chunk output before the gated normalization.
+        empty = slice<AXIS=1, START=0, STOP=0, STEP=1>(x=core.y);
+        collected = cat<AXIS=1>(a=core.y, b=empty.y, y=norm_input);
+    }
+    output_norm = gated_norm(x=norm_input, gate=gate.y);
+    merged = flatten<AXIS=2>(x=output_norm.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module mla_attention<B, Q, D, H, QR, LR, ND, RD, VD, MAX_T>(in extent past[B], in x[B, Q, D],
+    in rope: rope_tensors<B, Q, RD>, out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, jagged(past), MAX_T, LR, RD>;
+
+    q_a_projection = fc<OUTPUT_DIM=QR>(x=x);
+    q_norm = norm(x=q_a_projection.y);
+    q_b_projection = fc<OUTPUT_DIM=H * (ND + RD)>(x=q_norm.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_b_projection.y);
+    q_rows = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    query_parts = split<AXIS=3, FIRST=ND>(x=q_rows.y);
+    kv_a_projection = fc<OUTPUT_DIM=LR + RD>(x=x);
+    kv_parts = split<AXIS=2, FIRST=LR>(x=kv_a_projection.y);
+    kv_norm = norm(x=kv_parts.first);
+    latent = unsqueeze<AXIS=1>(x=kv_norm.y);
+    key_heads = unsqueeze<AXIS=1>(x=kv_parts.second);
+    q_rotary = r1_rotary(x=query_parts.second, rope=rope);
+    k_rotary = r1_rotary(x=key_heads.y, rope=rope);
+    save_k = cat<AXIS=2>(a=cache.keys, b=latent.y, y=next(cache.keys));
+    save_v = cat<AXIS=2>(a=cache.values, b=k_rotary.y, y=next(cache.values));
+    expanded = expand_kv<QUERY_HEADS=H, NOPE_DIM=ND, VALUE_DIM=VD>(
+        total=total.y, latent=next(cache.keys), rotary=next(cache.values));
+    query = cat<AXIS=3>(a=query_parts.first, b=q_rotary.y);
+    scores = qk_scores(total=total.y, q=query.y, k=expanded.cache.keys);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=expanded.cache.values);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    gate_projection = fc<OUTPUT_DIM=H>(x=x);
+    activated_gate = sigmoid(x=gate_projection.y);
+    gate_column = unsqueeze<AXIS=3>(x=activated_gate.y);
+    gated = mul(a=rows.y, b=gate_column.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module moe<B, Q, D, MOE_DIM, EXPERTS, TOP_K, SHARED, GROUPS, TOP_GROUPS>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(
+        x=rows.y);
+    experts = routed_experts<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    routed = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+    shared_expert = ffn<FFN_DIM=MOE_DIM * SHARED>(x=x);
+    combined = add(a=routed.y, b=shared_expert.y, y=y);
+}
+
+module delta_convolution<B, Q, C, KERNEL, DECODE, CACHED>(in x[B, Q, C], out y[B, Q, C]) {
+    const weight[C, 1, KERNEL];
+    state conv_cache[B, C, KERNEL];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    IF (CACHED > 0) {
+        joined = cat<AXIS=2>(a=conv_cache, b=channels.y, y=window);
+    }
+    else {
+        IF (Q < KERNEL) {
+            const zero[];
+            padded = pad<AXIS=2, LEFT=KERNEL - Q, RIGHT=0>(x=channels.y, value=zero, y=window);
+        }
+        else {
+            window = channels.y;
+        }
+    }
+    IF (DECODE > 0) {
+        filter = decode_convolution(x=window, weight=weight, cache=next(conv_cache));
+    }
+    else {
+        filter = delta_conv_prefill<Q=Q>(x=window, weight=weight);
+        IF (CACHED > 0) {
+            save = slice<AXIS=2, START=Q, STOP=KERNEL + Q, STEP=1>(x=window, y=next(conv_cache));
+        }
+        else {
+            IF (Q < KERNEL) {
+                next(conv_cache) = window;
+            }
+            else {
+                save = slice<AXIS=2, START=Q - KERNEL, STOP=Q, STEP=1>(
+                    x=window, y=next(conv_cache));
+            }
+        }
+    }
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=filter.y, y=y);
+}
+
+module decode_convolution<B, C, KERNEL>(in x[B, C, KERNEL + 1], in weight[C, 1, KERNEL],
+    out y[B, C, 1], out cache[B, C, KERNEL]) {
+    saved = slice<AXIS=2, START=1, STOP=KERNEL + 1, STEP=1>(x=x, y=cache);
+    filtered = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=C>(x=x, weight=weight);
+    current = slice<AXIS=2, START=1, STOP=2, STEP=1>(x=filtered.y);
+    activated = silu(x=current.y, y=y);
+}
+
+module gated_norm<B, Q, H, D>(in x[B, Q, H, D], in gate[B, Q, H, D], out y[B, Q, H, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon);
+    activated = sigmoid(x=gate);
+    gated = mul(a=normalized.y, b=activated.y, y=y);
+}

@@ -1,0 +1,37 @@
+---
+title: Ling 3.0 Tiny text decoder
+description: Decode with recurrent Kimi Delta Attention, gated latent attention, and grouped experts.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/ling/Ling-3.0-Tiny.stir?raw';
+
+`ling3_tiny<B, Q, CACHED>` takes `B * Q` unpadded token IDs in batch order
+and the committed prefix lengths in `past[B]`. It returns `B * Q` logit rows
+with 157,184 vocabulary entries each. [Pinned Ling 3.0 Tiny BF16 release](https://huggingface.co/inclusionAI/Ling-3.0-tiny/tree/9a98e35fe1c9ee255f78dd64771c7ae15a799481)
+
+## Mixer and expert schedule
+
+The 24-layer decoder repeats three Kimi Delta Attention layers followed by one
+head-gated multi-head latent attention layer. Each latent attention layer uses
+a rank-256 query projection and a rank-512 KV projection. The first layer has
+a dense feed-forward block. Each later layer adds a shared expert and eight
+routed experts chosen from 128.
+
+## Prefill and continue
+
+Start with `CACHED=0` and an empty prefix. Continue with `CACHED=1` and carry
+the state returned by the previous call. Each Kimi Delta Attention layer keeps
+its packed short-convolution history and an FP32 recurrent matrix. Each latent
+attention layer keeps the compressed KV latents and rotated shared keys. The
+model supports up to 131,072 positions.
+
+## BF16 validation
+
+The cache interface follows the native `BailingHybridForCausalLM` CPU path in
+Transformers 5.25.0. Reduced checks cover prefill, decode, multi-token chunks,
+and six produced-cache handoff steps. The published checkpoint index matches
+all 9,283 learned tensor names, including the separate low-rank query resources
+in each latent attention layer. [Transformers Ling 3 documentation](https://huggingface.co/docs/transformers/v5.25.0/en/model_doc/bailing_hybrid)
+
+<Code code={source} lang="stir" title="Ling-3.0-Tiny.stir" />

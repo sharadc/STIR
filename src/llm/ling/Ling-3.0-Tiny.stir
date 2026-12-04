@@ -1,0 +1,35 @@
+from ling_decoder import ling_decoder;
+
+module ling3_tiny<B,Q,CACHED>(in extent past[B],in token_ids[B*Q],out logits) {
+    static DECODER_PLAN = [
+        {mla: 0, dense: 1},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 1, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 1, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 1, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 1, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 1, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 0, dense: 0},
+        {mla: 1, dense: 0}
+    ];
+    decoder = ling_decoder<
+        D=1536, FFN_DIM=4608, MOE_DIM=512, EXPERTS=128, TOP_K=8, SHARED=1, GROUPS=8, TOP_GROUPS=4,
+        H=16, LD=128, QR=256, LR=512, ND=128, RD=64, VD=128, VOCAB=157184, KERNEL=4, MAX_T=131072, CHUNK=64,
+        CACHED=CACHED, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
