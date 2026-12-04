@@ -1,0 +1,9 @@
+from codegeex4_decoder import codegeex4_decoder;
+
+module codegeex4_all_9b<B, Q, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in blocked[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), 151552]) {
+    decoder = codegeex4_decoder<D=4096, H=32, KV=2, HD=128, R=64,
+        FFN=13696, LAYERS=40, VOCAB=151552, MAX_T=131072, LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, blocked=blocked, logits=logits);
+}

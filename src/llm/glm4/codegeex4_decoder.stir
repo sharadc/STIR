@@ -1,0 +1,118 @@
+from llm.deepseek.v4_ops import fc, norm;
+from llm.granite_swa.ops import shared_ffn;
+from torch.binary_ops import add, mul, sub;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, safe_softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not;
+
+module codegeex4_rotary<B, H, Q, HD, R>(
+    in x[B, H, Q, HD], in rope[1, 1, Q, exact_div(R, 2), 2], out y[B, H, Q, HD]) {
+    head = slice<AXIS=3, START=0, STOP=R, STEP=1>(x=x);
+    tail = slice<AXIS=3, START=R, STOP=HD, STEP=1>(x=x);
+    paired = unflatten<AXIS=3, FACTOR=exact_div(R, 2)>(x=head.y);
+    even = select<AXIS=4, INDEX=0>(x=paired.y);
+    odd = select<AXIS=4, INDEX=1>(x=paired.y);
+    cosine = select<AXIS=4, INDEX=0>(x=rope);
+    sine = select<AXIS=4, INDEX=1>(x=rope);
+    even_cos = mul(a=even.y, b=cosine.y);
+    odd_sin = mul(a=odd.y, b=sine.y);
+    odd_cos = mul(a=odd.y, b=cosine.y);
+    even_sin = mul(a=even.y, b=sine.y);
+    rotated_even = sub(a=even_cos.y, b=odd_sin.y);
+    rotated_odd = add(a=odd_cos.y, b=even_sin.y);
+    column_even = unsqueeze<AXIS=4>(x=rotated_even.y);
+    column_odd = unsqueeze<AXIS=4>(x=rotated_odd.y);
+    stacked = cat<AXIS=4>(a=column_even.y, b=column_odd.y);
+    rotated = flatten<AXIS=3>(x=stacked.y);
+    partial = cat<AXIS=3>(a=rotated.y, b=tail.y, y=y);
+}
+
+module codegeex4_repeat<B, KV, HD, GROUP>(
+    in extent total[], in x[B, KV, total, HD], out y[B, KV * GROUP, total, HD]) {
+    rows = unsqueeze<AXIS=2>(x=x);
+    copies = expand<AXIS=2, SIZE=GROUP>(x=rows.y);
+    packed = contiguous(x=copies.y);
+    merged = flatten<AXIS=1>(x=packed.y, y=y);
+}
+
+module codegeex4_attention<B, Q, D, H, KV, HD, R, MAX_T>(
+    in extent past[], in extent total[], in x[B, Q, D], in bias[B, 1, Q, total],
+    in rope[1, 1, Q, exact_div(R, 2), 2], out y[B, Q, D]) {
+    const qkv_weight[(H + 2 * KV) * HD, D];
+    const qkv_bias[(H + 2 * KV) * HD];
+    const sdpa_sqrt_scale[];
+    state keys[B, KV, (past:MAX_T), HD];
+    state values[B, KV, (past:MAX_T), HD];
+    qkv = linear(x=x, weight=qkv_weight, bias=qkv_bias);
+    query_rows = slice<AXIS=2, START=0, STOP=H * HD, STEP=1>(x=qkv.y);
+    key_rows = slice<AXIS=2, START=H * HD, STOP=(H + KV) * HD, STEP=1>(x=qkv.y);
+    value_rows = slice<AXIS=2, START=(H + KV) * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=qkv.y);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_rows.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key_rows.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value_rows.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotated_query = codegeex4_rotary<R=R>(x=query.y, rope=rope);
+    rotated_key = codegeex4_rotary<R=R>(x=key.y, rope=rope);
+    append_key = cat<AXIS=2>(a=keys, b=rotated_key.y, y=next(keys));
+    append_value = cat<AXIS=2>(a=values, b=value.y, y=next(values));
+    grouped_key = codegeex4_repeat<GROUP=exact_div(H, KV)>(total=total, x=next(keys));
+    grouped_value = codegeex4_repeat<GROUP=exact_div(H, KV)>(total=total, x=next(values));
+    scaled_query = mul(a=rotated_query.y, b=sdpa_sqrt_scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=grouped_key.y);
+    scaled_key = mul(a=columns.y, b=sdpa_sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_key.y);
+    masked = add(a=scores.y, b=bias);
+    probabilities = safe_softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=grouped_value.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    packed = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=packed.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module codegeex4_block<B, Q, D, H, KV, HD, R, FFN, MAX_T>(
+    in extent past[], in extent total[], in x[B, Q, D], in bias[B, 1, Q, total],
+    in rope[1, 1, Q, exact_div(R, 2), 2], out y[B, Q, D]) {
+    attention_input = norm(x=x);
+    attention = codegeex4_attention<H=H, KV=KV, HD=HD, R=R, MAX_T=MAX_T>(
+        past=past, total=total, x=attention_input.y, bias=bias, rope=rope);
+    residual = add(a=x, b=attention.y);
+    ffn_input = norm(x=residual.y);
+    ffn = shared_ffn<FFN_DIM=FFN>(x=ffn_input.y);
+    result = add(a=residual.y, b=ffn.y, y=y);
+}
+
+module codegeex4_decoder<B, Q, D, H, KV, HD, R, FFN, LAYERS, VOCAB, MAX_T, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in blocked[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    const rotary_table[MAX_T, exact_div(R, 2), 2];
+    const zero[];
+    const negative_infinity[];
+    words = embedding(indices=token_ids, weight=token_weight);
+    extent total = add(a=past, b=Q);
+    rotary_rows = slice<AXIS=0, START=past, STOP=total.y, STEP=1>(x=rotary_table);
+    batched = unsqueeze<AXIS=0>(x=rotary_rows.y);
+    rope = unsqueeze<AXIS=1>(x=batched.y);
+    allowed = bitwise_not(x=blocked);
+    bias = where(condition=allowed.y, a=zero, b=negative_infinity);
+    FOR layers[i in 0:LAYERS] {
+        block = codegeex4_block<H=H, KV=KV, HD=HD, R=R, FFN=FFN, MAX_T=MAX_T>(
+            past=past, total=total.y, x=(i == 0 ? words.y : layers[i - 1].block.y),
+            bias=bias.y, rope=rope.y);
+    }
+    normalized = norm(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY == 1) {
+        selected = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=normalized.y);
+        head_input = selected.y;
+    }
+    else {
+        head_input = normalized.y;
+    }
+    result = fc<OUTPUT_DIM=VOCAB>(x=head_input, y=logits);
+}

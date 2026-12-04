@@ -1,0 +1,25 @@
+---
+title: CodeGeeX4-All-9B decoder
+description: Run the CodeGeeX4 dense decoder with BF16 grouped-query attention and cached continuation.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/glm4/CodeGeeX4-All-9B.stir?raw';
+
+The CodeGeeX4 entry accepts unpadded token IDs, a cached token count `past`, and a Boolean causal mask `blocked[B, 1, Q, past + Q]`. In `blocked`, `true` excludes a key and `false` allows it. The decoder returns 151,552 logit values per token. Set `LAST_ONLY=1` to return just the final query row. [Pinned CodeGeeX4 release](https://huggingface.co/zai-org/codegeex4-all-9b/tree/6ee90cf42fbd24807825b5ff6bed9830a5a4cfb2)
+
+The original Hugging Face ID `THUDM/codegeex4-all-9b` redirects to `zai-org/codegeex4-all-9b`. [Hugging Face redirect](https://huggingface.co/THUDM/codegeex4-all-9b)
+
+## Decoder and rotary positions
+
+The model has 40 dense layers. A biased projection packs 32 query heads, two key heads and two value heads. Each layer applies RMS normalization before attention and before its SwiGLU network, and carries a residual connection around both. The feed-forward projection packs the gate before the up projection. The token embedding and final vocabulary projection have separate weights.
+
+Rotary positions use the base 5,000,000. The table is computed in FP32 and stored in BF16. Rotation combines adjacent pairs in the first 64 coordinates of each 128-coordinate query and key head. The remaining coordinates pass directly to attention.
+
+## Cache and comparison scope
+
+Start with `past=0` and empty key and value state. Each layer stores rotated BF16 keys and BF16 values, both with shape `[B, 2, past + Q, 128]` after a call. For example, after five prompt tokens, a three-token continuation uses `past=5`, positions 5 through 7, and an attention mask over eight key positions. The maximum context is 131,072 tokens.
+
+The comparison covers the publisher’s default SDPA tensor path using the stock PyTorch CPU math kernel. It uses synthetic BF16 parameters and checks cold prefill, cached chunks, single-token decode and final-row logits. [Publisher model source](https://huggingface.co/zai-org/codegeex4-all-9b/blob/6ee90cf42fbd24807825b5ff6bed9830a5a4cfb2/modeling_chatglm.py)
+
+<Code code={source} lang="stir" title="CodeGeeX4-All-9B.stir" />
