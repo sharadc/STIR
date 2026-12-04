@@ -1,0 +1,165 @@
+from llm.deepseek.v4_ops import fc, norm;
+from torch.binary_ops import add, bitwise_and, eq, ge, lt, mul, sub;
+from torch.creation_ops import arange, full_like;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import bmm, matmul;
+from torch.nn_ops import layer_norm, safe_softmax;
+from torch.selection_ops import index, topk, where;
+from torch.reduction_ops import sum;
+from torch.shape_ops import cat, expand, flatten, slice, slice_scatter, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, relu, sigmoid;
+
+module kimi_k31_indexer_prepare<B, Q, D, QR, IH, ID>(
+    in x[B, Q, D], in query_latent[B, Q, QR],
+    out query[B, Q, IH, ID], out key[B, Q, ID], out gates[B, Q, IH]) {
+    const key_norm_weight[ID];
+    const key_norm_bias[ID];
+    const key_norm_epsilon[];
+    const gate_scale[];
+    index_query = fc<OUTPUT_DIM=IH * ID>(x=query_latent);
+    head_query = unflatten<AXIS=2, FACTOR=IH>(x=index_query.y, y=query);
+    index_key = fc<OUTPUT_DIM=ID>(x=x);
+    normalized_key = layer_norm(x=index_key.y, weight=key_norm_weight, bias=key_norm_bias,
+        epsilon=key_norm_epsilon, y=key);
+    gate = fc<OUTPUT_DIM=IH>(x=x);
+    scaled = mul(a=gate.y, b=gate_scale, y=gates);
+}
+
+module kimi_k31_index_score<B, Q, IH, ID>(
+    in extent past[], in query[B, Q, IH, ID], in keys[B, past + Q, ID],
+    in gates[B, Q, IH], out y[B, Q, past + Q]) {
+    const dot_scale[];
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=keys);
+    key_columns = unsqueeze<AXIS=1>(x=transposed.y);
+    dot = matmul(a=query, b=key_columns.y);
+    positive = relu(x=dot.y);
+    scaled = mul(a=gates, b=dot_scale);
+    gate_columns = unsqueeze<AXIS=3>(x=scaled.y);
+    weighted = mul(a=positive.y, b=gate_columns.y);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=y);
+}
+
+module kimi_k31_select<B, Q, TOP>(
+    in extent past[], in scores[B, Q, past + Q], out selected[B, Q, TOP]) {
+    const excluded[];
+    const invalid[];
+    const zero_index[];
+    columns = arange<N=Q>();
+    positions = add(a=columns.y, b=past);
+    end = add(a=positions.y, b=1);
+    end_row = unsqueeze<AXIS=0>(x=end.y);
+    batched_end = expand<AXIS=0, SIZE=B>(x=end_row.y);
+    lengths = flatten<AXIS=0>(x=batched_end.y);
+    offsets = full_like(x=lengths.y, value=zero_index);
+    origin = unsqueeze<AXIS=1>(x=offsets.y);
+    query_limits = unsqueeze<AXIS=1>(x=lengths.y);
+    stored = arange<N=past + Q>();
+    key_ids = unsqueeze<AXIS=0>(x=stored.y);
+    at_or_after_origin = ge(a=key_ids.y, b=origin.y);
+    before_limit = lt(a=key_ids.y, b=query_limits.y);
+    valid = bitwise_and(a=at_or_after_origin.y, b=before_limit.y);
+    hidden = bitwise_not(x=valid.y);
+    rows = flatten<AXIS=0>(x=scores);
+    causal = where(condition=hidden.y, a=excluded, b=rows.y);
+    top = topk<AXIS=1, K=minimum(past + Q, TOP), SORTED=1>(x=causal.y);
+    local = sub(a=top.indices, b=origin.y);
+    missing = eq(a=top.values, b=excluded);
+    marked = where(condition=missing.y, a=invalid, b=local.y);
+    slots = arange<N=TOP>();
+    prototype_row = unsqueeze<AXIS=0>(x=slots.y);
+    prototype = expand<AXIS=0, SIZE=B * Q>(x=prototype_row.y);
+    empty = full_like(x=prototype.y, value=invalid);
+    placed = slice_scatter<AXIS=1, START=0, STOP=minimum(past + Q, TOP), STEP=1>(
+        x=empty.y, src=marked.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=placed.y, y=selected);
+}
+
+module kimi_k31_indexer<B, Q, D, QR, IH, ID, TOP, MAX_T>(
+    in extent past[], in x[B, Q, D], in query_latent[B, Q, QR], out selected[B, Q, TOP]) {
+    state index_keys[B, (past:MAX_T), ID];
+    prepared = kimi_k31_indexer_prepare<IH=IH, ID=ID>(x=x, query_latent=query_latent);
+    updated = cat<AXIS=1>(a=index_keys, b=prepared.key, y=next(index_keys));
+    scored = kimi_k31_index_score(past=past, query=prepared.query, keys=updated.y, gates=prepared.gates);
+    selection = kimi_k31_select<TOP=TOP>(past=past, scores=scored.y, selected=selected);
+}
+
+module kimi_k31_mla_latents<B, Q, D, QR, LR, SUFFIX>(
+    in x[B, Q, D], out query_latent[B, Q, QR], out kv[B, Q, LR + SUFFIX]) {
+    q_a = fc<OUTPUT_DIM=QR>(x=x);
+    query_norm = norm(x=q_a.y, y=query_latent);
+    kv_a = fc<OUTPUT_DIM=LR + SUFFIX>(x=x);
+    low_rank = split<AXIS=2, FIRST=LR>(x=kv_a.y);
+    kv_norm = norm(x=low_rank.first);
+    // The suffix is learned but has no positional transform.
+    joined = cat<AXIS=2>(a=kv_norm.y, b=low_rank.second, y=kv);
+}
+
+module kimi_k31_sparse_latent<B, Q, H, LR, SUFFIX, TOP>(
+    in extent past[], in q[B, Q, H, LR + SUFFIX], in cache[B, past + Q, LR + SUFFIX],
+    in selected[B, Q, TOP], out y[B, Q, H, LR]) {
+    const excluded[];
+    const zero_index[];
+    const scale[];
+    absent = lt(a=selected, b=zero_index);
+    bounded = where(condition=absent.y, a=zero_index, b=selected);
+    batches = arange<N=B>();
+    batch_rows = unsqueeze<AXIS=1>(x=batches.y);
+    batch_slots = unsqueeze<AXIS=2>(x=batch_rows.y);
+    picked = index(x=cache, batch=batch_slots.y, indices=bounded.y);
+    key = swap_axis<AXIS0=2, AXIS1=3>(x=picked.y);
+    scores = matmul(a=q, b=key.y);
+    scaled = mul(a=scores.y, b=scale);
+    mask = unsqueeze<AXIS=2>(x=absent.y);
+    masked = where(condition=mask.y, a=excluded, b=scaled.y);
+    probabilities = safe_softmax<AXIS=3>(x=masked.y);
+    values = slice<AXIS=3, START=0, STOP=LR, STEP=1>(x=picked.y);
+    mixed = matmul(a=probabilities.y, b=values.y, y=y);
+}
+
+module kimi_k31_mla<B, Q, D, H, QR, LR, NOPE, SUFFIX, V, TOP, MAX_T>(
+    in extent past[], in x[B, Q, D], in query_latent[B, Q, QR], in kv[B, Q, LR + SUFFIX],
+    in selected[B, Q, TOP], out y[B, Q, D]) {
+    const kv_b_weight[H * (NOPE + V), LR];
+    state latent_cache[B, (past:MAX_T), LR + SUFFIX];
+    packed_kv_weight = unflatten<AXIS=0, FACTOR=H>(x=kv_b_weight);
+    kv_projections = split<AXIS=1, FIRST=NOPE>(x=packed_kv_weight.y);
+    key_weight_t = swap_axis<AXIS0=1, AXIS1=2>(x=kv_projections.first);
+    key_layout = contiguous(x=key_weight_t.y);
+    key_weight = swap_axis<AXIS0=1, AXIS1=2>(x=key_layout.y);
+    value_layout = contiguous(x=kv_projections.second);
+    value_weight = swap_axis<AXIS0=1, AXIS1=2>(x=value_layout.y);
+
+    q_b = fc<OUTPUT_DIM=H * (NOPE + SUFFIX)>(x=query_latent);
+    projected = unflatten<AXIS=2, FACTOR=H>(x=q_b.y);
+    split_query = split<AXIS=3, FIRST=NOPE>(x=projected.y);
+    rows = flatten<AXIS=0>(x=split_query.first);
+    channels = swap_axis<AXIS0=0, AXIS1=1>(x=rows.y);
+    absorbed = bmm(a=channels.y, b=key_weight.y);
+    token_first = swap_axis<AXIS0=0, AXIS1=1>(x=absorbed.y);
+    tokenize = unflatten<AXIS=0, FACTOR=B>(x=token_first.y);
+    q = cat<AXIS=3>(a=tokenize.y, b=split_query.second);
+
+    updated = cat<AXIS=1>(a=latent_cache, b=kv, y=next(latent_cache));
+    sparse = kimi_k31_sparse_latent<LR=LR, SUFFIX=SUFFIX>(
+        past=past, q=q.y, cache=updated.y, selected=selected);
+    context_rows = flatten<AXIS=0>(x=sparse.y);
+    head_first = swap_axis<AXIS0=0, AXIS1=1>(x=context_rows.y);
+    recovered = bmm(a=head_first.y, b=value_weight.y);
+    recovered_tokens = swap_axis<AXIS0=0, AXIS1=1>(x=recovered.y);
+    contiguous_values = contiguous(x=recovered_tokens.y);
+    flat_values = flatten<AXIS=1>(x=contiguous_values.y);
+    values = unflatten<AXIS=0, FACTOR=B>(x=flat_values.y);
+    gate_proj = fc<OUTPUT_DIM=H * V>(x=x);
+    gate = sigmoid(x=gate_proj.y);
+    gated = mul(a=values.y, b=gate.y);
+    output = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module kimi_k31_indexed_mla<B, Q, D, H, QR, LR, NOPE, SUFFIX, V, IH, ID, TOP, MAX_T>(
+    in extent past[], in x[B, Q, D], out selected[B, Q, TOP], out y[B, Q, D]) {
+    latents = kimi_k31_mla_latents<QR=QR, LR=LR, SUFFIX=SUFFIX>(x=x);
+    indexer = kimi_k31_indexer<IH=IH, ID=ID, TOP=TOP, MAX_T=MAX_T>(
+        past=past, x=x, query_latent=latents.query_latent, selected=selected);
+    mla = kimi_k31_mla<H=H, NOPE=NOPE, SUFFIX=SUFFIX, V=V, MAX_T=MAX_T>(
+        past=past, x=x, query_latent=latents.query_latent, kv=latents.kv, selected=selected, y=y);
+}

@@ -1,0 +1,20 @@
+from kimi_k31_indexed_mla import kimi_k31_indexed_mla, kimi_k31_indexer, kimi_k31_mla, kimi_k31_mla_latents;
+
+module kimi_k31_logical_indexer<B, Q>(
+    in extent past[], in x[B, Q, 7168], in query_latent[B, Q, 1536], out selected[B, Q, 2048]) {
+    indexer = kimi_k31_indexer<IH=32, ID=128, TOP=2048, MAX_T=1048576>(
+        past=past, x=x, query_latent=query_latent, selected=selected);
+}
+
+module kimi_k31_sparse_gated_mla<B, Q>(
+    in extent past[], in x[B, Q, 7168], in selected[B, Q, 2048], out y[B, Q, 7168]) {
+    latents = kimi_k31_mla_latents<QR=1536, LR=512, SUFFIX=64>(x=x);
+    mla = kimi_k31_mla<H=96, NOPE=128, SUFFIX=64, V=128, MAX_T=1048576>(
+        past=past, x=x, query_latent=latents.query_latent, kv=latents.kv, selected=selected, y=y);
+}
+
+module kimi_k31_indexed_gated_mla<B, Q>(
+    in extent past[], in x[B, Q, 7168], out selected[B, Q, 2048], out y[B, Q, 7168]) {
+    attention = kimi_k31_indexed_mla<H=96, QR=1536, LR=512, NOPE=128, SUFFIX=64, V=128,
+        IH=32, ID=128, TOP=2048, MAX_T=1048576>(past=past, x=x, selected=selected, y=y);
+}

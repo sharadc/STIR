@@ -1,0 +1,46 @@
+---
+title: Kimi-K3.1 Pro indexed attention
+description: Run the unpacked logical NoPE indexer and sparse gated MLA with BF16 states.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import entry from '../../../../../src/llm/kimi/k31/Kimi-K3.1-Pro-indexed-mla.stir?raw';
+import source from '../../../../../src/llm/kimi/k31/kimi_k31_indexed_mla.stir?raw';
+
+`kimi_k31_indexed_gated_mla` runs the indexed attention component used
+in 24 Kimi-K3.1 Pro decoder layers. Pass BF16 text activations
+`x[B, Q, 7168]` and an integer `past` shared across the batch. Each
+query returns up to 2,048 visible key positions in
+`selected[B, Q, 2048]` and a BF16 activation in `y[B, Q, 7168]`.
+The index output uses int32 and fills unused slots with `-1`.
+
+## Use the indexer and attention separately
+
+`kimi_k31_logical_indexer` takes the same activations and the prepared
+`query_latent[B, Q, 1536]`. It forms 32 score heads, normalizes the
+128-channel index key, and ranks visible positions with weighted
+ReLU scores. `kimi_k31_sparse_gated_mla` takes prepared positions
+together with the original activations. The 96 MLA heads attend
+only to the selected latents, then apply the per-token output gate.
+
+The 64 learned suffix channels in the MLA latent pass through
+without a positional transform. The indexer also uses unrotated
+queries and keys. Start from empty caches and advance `past` by
+`Q` after each successful call.
+
+| Logical cache | Shape at entry | Datatype |
+| --- | --- | --- |
+| Index keys | `[B, past, 128]` | BF16 |
+| Normalized MLA latent and suffix | `[B, past, 576]` | BF16 |
+
+## Precision scope
+
+This component follows the pinned SGLang tensor arithmetic before
+physical cache packing. The offline fixture uses synthetic learned
+parameters and unpacked BF16 cache tensors. Released serving paths
+apply their own FP8 or FP4 cache packing and kernels.
+[Pinned release](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/tree/80aff651e9b2d2f5b9f70f92a0a7a77054418e16) · [Pinned SGLang support](https://github.com/sgl-project/sglang/pull/48414)
+
+<Code code={entry} lang="stir" title="Kimi-K3.1-Pro-indexed-mla.stir" />
+
+<Code code={source} lang="stir" title="kimi_k31_indexed_mla.stir" />
