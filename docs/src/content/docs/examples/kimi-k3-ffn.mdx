@@ -1,0 +1,35 @@
+---
+title: Kimi-K3 feed-forward blocks
+description: Run Kimi-K3's dense Situ FFN and latent mixture of experts with prepared activations.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/kimi/k3/kimi_k3_ffn.stir?raw';
+
+The first Kimi-K3 decoder layer uses `kimi_k3_text_dense`. This entry
+takes BF16 rows `x[N, 7168]` and returns `y[N, 7168]`. The gate and
+up projections produce 33,792 channels. Situ evaluates the gate and
+up transformations in FP32 and casts their product to BF16 before
+the down projection.
+
+## Latent mixture of experts
+
+The other 92 layers use `kimi_k3_text_latent_moe`. This entry takes
+`x[B, Q, 7168]` and returns the same activation shape. It routes each
+token to 16 of 896 experts with FP32 sigmoid scores. A learned bias
+changes the expert choices. The selected original sigmoid scores then
+supply the normalized mixing weights.
+
+The routed path projects to 3,584 latent channels. Each expert projects
+through 3,072 Situ channels, and the weighted expert outputs combine in
+FP32. The block casts the combined latent back to BF16, normalizes it,
+projects to the original hidden width, and adds the shared 6,144-channel
+Situ FFN.
+
+The offline comparison used synthetic BF16 expert matrices and checked
+the packed fixture against the publisher's per-expert implementation.
+The released checkpoint stores the routed expert matrices as MXFP4
+values and scales.
+[Pinned Kimi-K3 release](https://huggingface.co/moonshotai/Kimi-K3/tree/f831ab66814297da540d832a5235f8e904f29d06)
+
+<Code code={source} lang="stir" title="kimi_k3_ffn.stir" />

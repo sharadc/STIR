@@ -1,0 +1,91 @@
+from llm.deepseek.ops import expert_fc, routing_tensors_2;
+from torch.binary_ops import add, div, mul;
+from torch.nn_ops import linear, rms_norm;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, topk;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid, tanh;
+
+module kimi_k3_situ<N, F>(in x[N, 2 * F], out y[N, F]) {
+    const beta[];
+    const up_beta[];
+    gate = slice<AXIS=1, START=0, STOP=F, STEP=1>(x=x);
+    up = slice<AXIS=1, START=F, STOP=2 * F, STEP=1>(x=x);
+    gate_scaled = div(a=gate.y, b=beta);
+    gate_tanh = tanh(x=gate_scaled.y);
+    gate_saturated = mul(a=beta, b=gate_tanh.y);
+    gate_sigmoid = sigmoid(x=gate.y);
+    gated = mul(a=gate_saturated.y, b=gate_sigmoid.y);
+    up_scaled = div(a=up.y, b=up_beta);
+    up_tanh = tanh(x=up_scaled.y);
+    up_saturated = mul(a=up_beta, b=up_tanh.y);
+    product = mul(a=gated.y, b=up_saturated.y, y=y);
+}
+
+module kimi_k3_dense<N, D, F>(in x[N, D], out y[N, D]) {
+    const gate_weight[F, D];
+    const up_weight[F, D];
+    const down_weight[D, F];
+    gate = linear(x=x, weight=gate_weight);
+    up = linear(x=x, weight=up_weight);
+    joined = cat<AXIS=1>(a=gate.y, b=up.y);
+    activation = kimi_k3_situ<F=F>(x=joined.y);
+    down = linear(x=activation.y, weight=down_weight, y=y);
+}
+
+module kimi_k3_router<N, D, E, TOP>(in x[N, D], out routing: routing_tensors_2<N, TOP>) {
+    const weight[E, D];
+    const correction_bias[E];
+    const epsilon[];
+    const scale[];
+    logits = linear(x=x, weight=weight);
+    scores = sigmoid(x=logits.y);
+    correction = unsqueeze<AXIS=0>(x=correction_bias);
+    corrected = add(a=scores.y, b=correction.y);
+    selected = topk<AXIS=1, K=TOP, SORTED=0>(x=corrected.y, indices=routing.indices);
+    original = gather<AXIS=1>(x=scores.y, indices=routing.indices);
+    total = sum<AXIS=1, KEEPDIM=1>(x=original.y);
+    denominator = add(a=total.y, b=epsilon);
+    normalized = div(a=original.y, b=denominator.y);
+    scaled = mul(a=normalized.y, b=scale, y=routing.weights);
+}
+
+module kimi_k3_routed_experts<N, D, F, E, TOP>(
+    in x[N, D], in routing: routing_tensors_2<N, TOP>, out y[N, D]) {
+    rows = repeat_interleave<AXIS=0, REPEATS=TOP>(x=x);
+    ids = flatten<AXIS=0>(x=routing.indices);
+    gate = expert_fc<EXPERTS=E, OUTPUT_DIM=F>(x=rows.y, indices=ids.y);
+    up = expert_fc<EXPERTS=E, OUTPUT_DIM=F>(x=rows.y, indices=ids.y);
+    joined = cat<AXIS=1>(a=gate.y, b=up.y);
+    activation = kimi_k3_situ<F=F>(x=joined.y);
+    down = expert_fc<EXPERTS=E, OUTPUT_DIM=D>(x=activation.y, indices=ids.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=down.y);
+    weights = unsqueeze<AXIS=2>(x=routing.weights);
+    weighted = mul(a=choices.y, b=weights.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=weighted.y, y=y);
+}
+
+module kimi_k3_latent_moe<B, Q, D, L, F, SHARED, E, TOP>(in x[B, Q, D], out y[B, Q, D]) {
+    const latent_down_weight[L, D];
+    const latent_up_weight[D, L];
+    const norm_weight[L];
+    const epsilon[];
+    rows = flatten<AXIS=0>(x=x);
+    router = kimi_k3_router<E=E, TOP=TOP>(x=rows.y);
+    latent = linear(x=rows.y, weight=latent_down_weight);
+    experts = kimi_k3_routed_experts<F=F, E=E, TOP=TOP>(x=latent.y, routing=router.routing);
+    normalized = rms_norm(x=experts.y, weight=norm_weight, epsilon=epsilon);
+    projected = linear(x=normalized.y, weight=latent_up_weight);
+    shared = kimi_k3_dense<F=F * SHARED>(x=rows.y);
+    routed_output = unflatten<AXIS=0, FACTOR=B>(x=projected.y);
+    shared_output = unflatten<AXIS=0, FACTOR=B>(x=shared.y);
+    updated = add(a=routed_output.y, b=shared_output.y, y=y);
+}
+
+module kimi_k3_text_dense<N>(in x[N, 7168], out y[N, 7168]) {
+    ffn = kimi_k3_dense<F=33792>(x=x, y=y);
+}
+
+module kimi_k3_text_latent_moe<B, Q>(in x[B, Q, 7168], out y[B, Q, 7168]) {
+    ffn = kimi_k3_latent_moe<L=3584, F=3072, SHARED=2, E=896, TOP=16>(x=x, y=y);
+}
