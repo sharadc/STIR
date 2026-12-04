@@ -7,7 +7,8 @@ import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/glm/flash/GLM-5.3-Flash-BF16.stir?raw';
 
 This 45-layer text decoder implements the architecture used by
-GLM-5.3-Flash-BF16 and Sage-S2.1-Flash. It uses four residual streams. The first three
+GLM-5.3-Flash, GLM-5.3-Flash-BF16, and Sage-S2.1-Flash. It uses four
+residual streams. The first three
 layers combine Kimi Delta Attention (KDA) with dense feed-forward blocks.
 The later layers use routed experts and a shared expert. Every fourth
 layer uses pooled sparse attention over position-free latent keys.
@@ -35,7 +36,9 @@ pools compete for selection, and the visible tail is included directly.
 This entry covers text generation. Image and video processing and the
 optional multi-token prediction head have their own boundaries.
 
-Archived comparisons with seeded synthetic weights cover BF16 prefill,
-single-token decode, chunked decode, and cache handoff.
+The BF16 release’s archived comparisons cover prefill, single-token
+decode, chunked decode, and cache handoff. GLM-5.3-Flash stores selected
+learned weights in block FP8. Its separate verification profile checks
+the text decoder with seeded synthetic BF16 resources. [GLM-5.3-Flash model card](https://huggingface.co/zai-org/GLM-5.3-Flash)
 
 <Code code={model} lang="stir" title="GLM-5.3-Flash-BF16.stir" />
