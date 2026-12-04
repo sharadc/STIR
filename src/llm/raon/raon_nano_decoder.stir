@@ -1,0 +1,91 @@
+from raon_attention import raon_rda, raon_mla;
+from raon_mhc import raon_mhc, raon_mix, mhc_basis;
+from llm.qwen3_5.ops import ffn;
+from llm.lfm2.ops import norm, head_norm;
+from torch.nn_ops import embedding, linear;
+from torch.binary_ops import add, mul;
+from torch.reduction_ops import mean;
+from torch.shape_ops import unsqueeze, expand, flatten, unflatten, select;
+from torch.unary_ops import gelu;
+
+module per_layer_inputs<B, Q, LAYERS, WIDTH, D, VOCAB>(
+    in ids[B, Q], in token_embedding[B, Q, D], out y[B, Q, LAYERS, WIDTH]) {
+    const table[VOCAB, LAYERS * WIDTH];
+    const projection[LAYERS * WIDTH, D];
+    const table_scale[];
+    const combined_scale[];
+    raw_projection = linear(x=token_embedding, weight=projection);
+    projected_layers = unflatten<AXIS=2, FACTOR=LAYERS>(x=raw_projection.y);
+    projected = head_norm(x=projected_layers.y);
+    selected = embedding(indices=ids, weight=table);
+    layer_rows = unflatten<AXIS=2, FACTOR=LAYERS>(x=selected.y);
+    scaled_rows = mul(a=layer_rows.y, b=table_scale);
+    combined = add(a=projected.y, b=scaled_rows.y);
+    balanced = mul(a=combined.y, b=combined_scale, y=y);
+}
+
+module per_layer_gate<B, Q, S, D, WIDTH>(
+    in stream[B, Q, S, D], in layer_input[B, Q, WIDTH], out y[B, Q, S, D]) {
+    const gate[WIDTH, D];
+    const projection[D, WIDTH];
+    hidden = mean<AXIS=2, KEEPDIM=0>(x=stream);
+    gate_logits = linear(x=hidden.y, weight=gate);
+    gate_values = gelu<APPROXIMATE=1>(x=gate_logits.y);
+    gated = mul(a=gate_values.y, b=layer_input);
+    projected = linear(x=gated.y, weight=projection);
+    normalized = norm(x=projected.y);
+    broadcast = unsqueeze<AXIS=2>(x=normalized.y);
+    update = add(a=stream, b=broadcast.y, y=y);
+}
+
+module raon_nano_layer<B, Q, D, S, MH, RH, HD, RATE_RANK, KERNEL, NOPE, EXTRA, VD, QR, KR,
+    MAX_T, DENSE, WIDTH, RDA, CACHED>(in extent past[B], in x[B, Q, S, D],
+    in layer_input[B, Q, WIDTH], in tables: mhc_basis<S>, out y[B, Q, S, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    attention_mhc = raon_mhc(x=rows.y, tables=tables);
+    attention_rows = unflatten<AXIS=0, FACTOR=B>(x=attention_mhc.branch);
+    attention_norm = norm(x=attention_rows.y);
+    IF (RDA) {
+        attention = raon_rda<H=RH, HD=HD, DECAY_RANK=RATE_RANK, KERNEL=KERNEL, CACHED=CACHED>(
+            x=attention_norm.y, y=attended);
+    }
+    else {
+        attention = raon_mla<H=MH, NOPE=NOPE, EXTRA=EXTRA, VD=VD, QR=QR, KR=KR, MAX_T=MAX_T>(
+            past=past, x=attention_norm.y, y=attended);
+    }
+    after_attention = flatten<AXIS=0>(x=attended);
+    mixed = raon_mix(x=rows.y, branch=after_attention.y, routes=attention_mhc.routes);
+    mlp_mhc = raon_mhc(x=mixed.y, tables=tables);
+    ffn_rows = unflatten<AXIS=0, FACTOR=B>(x=mlp_mhc.branch);
+    ffn_norm = norm(x=ffn_rows.y);
+    projection = ffn<FFN_DIM=DENSE>(x=ffn_norm.y);
+    feed_forward = flatten<AXIS=0>(x=projection.y);
+    output = raon_mix(x=mixed.y, branch=feed_forward.y, routes=mlp_mhc.routes);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=output.y);
+    injected = per_layer_gate(stream=restored.y, layer_input=layer_input, y=y);
+}
+
+module raon_nano_decoder<B, Q, D, S, MH, RH, HD, RATE_RANK, KERNEL, NOPE, EXTRA, VD, QR, KR,
+    MAX_T, DENSE, WIDTH, VOCAB, CACHED, static PLAN>(
+    in extent past[B], in ids[B, Q], out logits[B, Q, VOCAB]) {
+    const embedding_weight[VOCAB, D];
+    const tables: mhc_basis<S>;
+    embedding_rows = embedding(indices=ids, weight=embedding_weight);
+    inputs = per_layer_inputs<LAYERS=len(PLAN), WIDTH=WIDTH, VOCAB=VOCAB>(
+        ids=ids, token_embedding=embedding_rows.y);
+    one_stream = unsqueeze<AXIS=2>(x=embedding_rows.y);
+    streams = expand<AXIS=2, SIZE=S>(x=one_stream.y);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        layer_input = select<AXIS=2, INDEX=i>(x=inputs.y);
+        block = raon_nano_layer<MH=MH, RH=RH, HD=HD, RATE_RANK=RATE_RANK, KERNEL=KERNEL,
+            NOPE=NOPE, EXTRA=EXTRA, VD=VD, QR=QR, KR=KR, MAX_T=MAX_T, DENSE=DENSE, WIDTH=WIDTH,
+            RDA=CFG.rda, CACHED=CACHED>(
+            past=past, x=(i == 0 ? streams.y : layers[i - 1].block.y), tables=tables,
+            layer_input=layer_input.y);
+    }
+    averaged = mean<AXIS=2, KEEPDIM=0>(x=layers[len(PLAN) - 1].block.y);
+    final_norm = norm(x=averaged.y);
+    // The same learned matrix serves input embedding lookup and output logits.
+    head = linear(x=final_norm.y, weight=embedding_weight, y=logits);
+}

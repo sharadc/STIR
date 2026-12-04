@@ -1,0 +1,204 @@
+from llm.qwen3_5.ops import fc;
+from llm.lfm2.ops import norm, head_norm;
+from llm.llama.ops import causal_mask;
+from torch.binary_ops import add, sub, mul, div, minimum;
+from torch.creation_ops import full_like;
+from torch.linalg_ops import matmul;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import conv1d, safe_softmax;
+from torch.reduction_ops import norm as vector_norm;
+from torch.shape_ops import unsqueeze, squeeze, expand, flatten, unflatten, swap_axis;
+from torch.shape_ops import cat, slice, split, select;
+from torch.unary_ops import silu, sigmoid, exp, neg, abs, log1p, clamp_min;
+
+module raon_short_conv<B, Q, C, KERNEL, CACHED>(in x[B, Q, C], out y[B, Q, C]) {
+    const weight[C, KERNEL];
+    state history[B, C, KERNEL - 1];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    IF (CACHED) {
+        initial = history;
+    }
+    else {
+        const zero[];
+        empty = full_like(x=history, value=zero, y=initial);
+    }
+    signal = cat<AXIS=2>(a=initial, b=channels.y);
+    kernel = unsqueeze<AXIS=1>(x=weight);
+    filtered = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=C>(x=signal.y, weight=kernel.y);
+    activated = silu(x=filtered.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y, y=y);
+    tail = slice<AXIS=2, START=Q, STOP=Q + KERNEL - 1, STEP=1>(x=signal.y, y=next(history));
+}
+
+module raon_unit<B, Q, H, D>(in x[B, Q, H, D], out y[B, Q, H, D]) {
+    const epsilon[];
+    magnitude = vector_norm<AXIS=3, KEEPDIM=1>(x=x);
+    floor_norm = clamp_min(x=magnitude.y, minimum=epsilon);
+    denominator = expand<AXIS=3, SIZE=D>(x=floor_norm.y);
+    normal = div(a=x, b=denominator.y, y=y);
+}
+
+module stable_log_sigmoid<B, Q, H>(in x[B, Q, H], out y[B, Q, H]) {
+    const zero[];
+    lower = minimum(a=zero, b=x);
+    absolute = abs(x=x);
+    negative = neg(x=absolute.y);
+    exponent = exp(x=negative.y);
+    residual = log1p(x=exponent.y);
+    result = sub(a=lower.y, b=residual.y, y=y);
+}
+
+module raon_rda_step<B, H, K, V>(
+    in memory[B, H, V, K], in q[B, H, K], in k[B, H, K], in v[B, H, V],
+    in alpha[B, H, K], in beta[B, H], out next_memory[B, H, V, K], out output[B, H, V]) {
+    decay = exp(x=alpha);
+    decay_rows = unsqueeze<AXIS=2>(x=decay.y);
+    decayed = mul(a=memory, b=decay_rows.y);
+    key_row = unsqueeze<AXIS=2>(x=k);
+    memory_keys = swap_axis<AXIS0=2, AXIS1=3>(x=decayed.y);
+    predicted_row = matmul(a=key_row.y, b=memory_keys.y);
+    predicted = squeeze<AXIS=2>(x=predicted_row.y);
+    error = sub(a=v, b=predicted.y);
+    value_error = unsqueeze<AXIS=3>(x=error.y);
+    update = mul(a=value_error.y, b=key_row.y);
+    beta_row = unsqueeze<AXIS=2>(x=beta);
+    beta_matrix = unsqueeze<AXIS=3>(x=beta_row.y);
+    weighted = mul(a=beta_matrix.y, b=update.y);
+    updated = add(a=decayed.y, b=weighted.y, y=next_memory);
+    query_row = unsqueeze<AXIS=2>(x=q);
+    updated_keys = swap_axis<AXIS0=2, AXIS1=3>(x=updated.y);
+    read = matmul(a=query_row.y, b=updated_keys.y);
+    token = squeeze<AXIS=2>(x=read.y, y=output);
+}
+
+module raon_rda_scan<B, Q, H, K, V, CACHED>(
+    in q[B, Q, H, K], in k[B, Q, H, K], in v[B, Q, H, V],
+    in alpha[B, Q, H, K], in beta[B, Q, H], out y[B, Q, H, V]) {
+    const zero[];
+    state memory[B, H, V, K];
+    IF (CACHED) {
+        initial = memory;
+    }
+    else {
+        empty = full_like(x=memory, value=zero, y=initial);
+    }
+    FOR steps[i in 0:Q] {
+        query = select<AXIS=1, INDEX=i>(x=q);
+        key = select<AXIS=1, INDEX=i>(x=k);
+        value = select<AXIS=1, INDEX=i>(x=v);
+        decay = select<AXIS=1, INDEX=i>(x=alpha);
+        erase = select<AXIS=1, INDEX=i>(x=beta);
+        step = raon_rda_step(
+            memory=(i == 0 ? initial : steps[i - 1].step.next_memory),
+            q=query.y, k=key.y, v=value.y, alpha=decay.y, beta=erase.y);
+        row = unsqueeze<AXIS=1>(x=step.output);
+        IF (i == 0) {
+            rows = row.y;
+        }
+        else {
+            assembled = cat<AXIS=1>(a=steps[i - 1].rows, b=row.y, y=rows);
+        }
+    }
+    next(memory) = steps[Q - 1].step.next_memory;
+    y = steps[Q - 1].rows;
+}
+
+module raon_rda<B, Q, D, H, HD, DECAY_RANK, KERNEL, CACHED>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    const A_log[H];
+    const dt_bias[H * HD];
+    const decay_lower_bound[];
+    const query_scale[];
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    q_conv = raon_short_conv<KERNEL=KERNEL, CACHED=CACHED>(x=q_projection.y);
+    k_conv = raon_short_conv<KERNEL=KERNEL, CACHED=CACHED>(x=k_projection.y);
+    v_conv = raon_short_conv<KERNEL=KERNEL, CACHED=CACHED>(x=v_projection.y);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q_conv.y);
+    keys = unflatten<AXIS=2, FACTOR=H>(x=k_conv.y);
+    values = unflatten<AXIS=2, FACTOR=H>(x=v_conv.y);
+    q_unit = raon_unit(x=queries.y);
+    k_unit = raon_unit(x=keys.y);
+    scaled_query = mul(a=q_unit.y, b=query_scale);
+
+    decay_a = fc<OUTPUT_DIM=DECAY_RANK>(x=x);
+    decay_b = fc<OUTPUT_DIM=H * HD>(x=decay_a.y);
+    decay_vector = unflatten<AXIS=2, FACTOR=H>(x=decay_b.y);
+    dt = unflatten<AXIS=0, FACTOR=H>(x=dt_bias);
+    shifted = add(a=decay_vector.y, b=dt.y);
+    A = exp(x=A_log);
+    A_column = unsqueeze<AXIS=1>(x=A.y);
+    scaled_decay = mul(a=A_column.y, b=shifted.y);
+    decay_gate = sigmoid(x=scaled_decay.y);
+    log_alpha = mul(a=decay_gate.y, b=decay_lower_bound);
+
+    erase_projection = fc<OUTPUT_DIM=H>(x=x);
+    delta_projection = fc<OUTPUT_DIM=H>(x=x);
+    beta = sigmoid(x=erase_projection.y);
+    write_logits = add(a=erase_projection.y, b=delta_projection.y);
+    log_write = stable_log_sigmoid(x=write_logits.y);
+    log_erase = stable_log_sigmoid(x=erase_projection.y);
+    log_ratio = sub(a=log_write.y, b=log_erase.y);
+    ratio = exp(x=log_ratio.y);
+    ratio_column = unsqueeze<AXIS=3>(x=ratio.y);
+    scaled_value = mul(a=values.y, b=ratio_column.y);
+
+    core = raon_rda_scan<CACHED=CACHED>(
+        q=scaled_query.y, k=k_unit.y, v=scaled_value.y, alpha=log_alpha.y, beta=beta.y);
+    o_norm = head_norm(x=core.y);
+    gate_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    gate_heads = unflatten<AXIS=2, FACTOR=H>(x=gate_projection.y);
+    gate = sigmoid(x=gate_heads.y);
+    gated = mul(a=o_norm.y, b=gate.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module raon_mla<B, Q, D, H, NOPE, EXTRA, VD, QR, KR, MAX_T>(
+    in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    const sqrt_scale[];
+    extent total = add(a=past, b=Q);
+    state keys[B, H, (jagged(past):MAX_T), NOPE + EXTRA];
+    state values[B, H, (jagged(past):MAX_T), VD];
+
+    q_a = fc<OUTPUT_DIM=QR>(x=x);
+    q_norm = norm(x=q_a.y);
+    q_b = fc<OUTPUT_DIM=H * (NOPE + EXTRA)>(x=q_norm.y);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q_b.y);
+    kv_a = fc<OUTPUT_DIM=KR + EXTRA>(x=x);
+    compressed = split<AXIS=2, FIRST=KR>(x=kv_a.y);
+    kv_norm = norm(x=compressed.first);
+    kv_b = fc<OUTPUT_DIM=H * (NOPE + VD)>(x=kv_norm.y);
+    expanded = unflatten<AXIS=2, FACTOR=H>(x=kv_b.y);
+    kv = split<AXIS=3, FIRST=NOPE>(x=expanded.y);
+    extra = unsqueeze<AXIS=2>(x=compressed.second);
+    shared = expand<AXIS=2, SIZE=H>(x=extra.y);
+    // The extra key channels are shared across heads and use no positional rotation.
+    complete_key = cat<AXIS=3>(a=kv.first, b=shared.y);
+
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=queries.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=complete_key.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=kv.second);
+    saved_k = cat<AXIS=2>(a=keys, b=key.y, y=next(keys));
+    saved_v = cat<AXIS=2>(a=values, b=value.y, y=next(values));
+    scaled_query = mul(a=query.y, b=sqrt_scale);
+    attention_keys = contiguous(x=next(keys));
+    key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=attention_keys.y);
+    scaled_key = mul(a=key_columns.y, b=sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_key.y);
+    IF (Q > 1) {
+        mask = causal_mask(past=past, total=total.y, scores=scores.y, y=attention_scores);
+    }
+    else {
+        attention_scores = scores.y;
+    }
+    probabilities = safe_softmax<AXIS=3>(x=attention_scores);
+    context = matmul(a=probabilities.y, b=next(values));
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_projection = fc<OUTPUT_DIM=H * VD>(x=x);
+    gate = sigmoid(x=gate_projection.y);
+    gated = mul(a=merged.y, b=gate.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}

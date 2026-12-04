@@ -1,0 +1,98 @@
+from torch.binary_ops import add, sub, mul, div, pow;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear;
+from torch.reduction_ops import amax, mean;
+from torch.shape_ops import unsqueeze, squeeze, flatten, unflatten, split, cat, swap_axis;
+from torch.unary_ops import sigmoid, rsqrt, neg, clamp_min;
+
+bundle mhc_basis<S> {
+    helmert[S, S - 1];
+    identity[S, S];
+    base[S, S];
+}
+
+bundle mhc_routes<N, S> {
+    pre[N, S];
+    post[N, S];
+    residual[N, S, S];
+}
+
+module raon_mhc<N, S, D>(in x[N, S, D], in tables: mhc_basis<S>,
+    out branch[N, D], out routes: mhc_routes<N, S>) {
+    const phi_pre[S, S * D];
+    const phi_post[S, S * D];
+    const phi_z[(S - 1) * (S - 1), S * D];
+    const alpha_pre[];
+    const alpha_post[];
+    const alpha_z[];
+    const b_pre[S];
+    const b_post[S];
+    const b_z[(S - 1) * (S - 1)];
+    const eta[];
+    const epsilon[];
+    const post_factor[];
+    const zero[];
+    const one[];
+
+    flat = flatten<AXIS=1>(x=x);
+    selectors = cat<AXIS=0>(a=phi_pre, b=phi_post);
+    selector_table = cat<AXIS=0>(a=selectors.y, b=phi_z);
+    projected = linear(x=flat.y, weight=selector_table.y);
+    squared = pow(a=flat.y, b=2);
+    average = mean<AXIS=1, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=average.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    z = mul(a=projected.y, b=inverse.y);
+
+    selection = split<AXIS=1, FIRST=S>(x=z.y);
+    writing = split<AXIS=1, FIRST=S>(x=selection.second);
+    scaled_pre = mul(a=alpha_pre, b=selection.first);
+    scaled_post = mul(a=alpha_post, b=writing.first);
+    scaled_z = mul(a=alpha_z, b=writing.second);
+    prior = add(a=scaled_pre.y, b=b_pre);
+    posterior = add(a=scaled_post.y, b=b_post);
+    chart = add(a=scaled_z.y, b=b_z);
+    chosen = sigmoid(x=prior.y, y=routes.pre);
+    write_gate = sigmoid(x=posterior.y);
+    post = mul(a=post_factor, b=write_gate.y, y=routes.post);
+
+    matrix = unflatten<AXIS=1, FACTOR=S - 1>(x=chart.y);
+    chart_columns = swap_axis<AXIS0=0, AXIS1=1>(x=matrix.y);
+    chart_table = flatten<AXIS=1>(x=chart_columns.y);
+    left = matmul(a=tables.helmert, b=chart_table.y);
+    left_split = unflatten<AXIS=1, FACTOR=N>(x=left.y);
+    left_batches = swap_axis<AXIS0=0, AXIS1=1>(x=left_split.y);
+    left_rows = flatten<AXIS=0>(x=left_batches.y);
+    left_columns = swap_axis<AXIS0=0, AXIS1=1>(x=left_rows.y);
+    right = matmul(a=tables.helmert, b=left_columns.y);
+    centered_rows = swap_axis<AXIS0=0, AXIS1=1>(x=right.y);
+    centered = unflatten<AXIS=0, FACTOR=N>(x=centered_rows.y);
+    negative = neg(x=centered.y);
+    relative = div(a=negative.y, b=tables.base);
+    flat_relative = flatten<AXIS=1>(x=relative.y);
+    highest = amax<AXIS=1, KEEPDIM=0>(x=flat_relative.y);
+    rho = clamp_min(x=highest.y, minimum=zero);
+    scale = add(a=one, b=rho.y);
+    scale_row = unsqueeze<AXIS=1>(x=scale.y);
+    denominator = unsqueeze<AXIS=2>(x=scale_row.y);
+    scaled_chart = div(a=centered.y, b=denominator.y);
+    moved = add(a=tables.base, b=scaled_chart.y);
+    gamma = sigmoid(x=eta);
+    retain = sub(a=one, b=gamma.y);
+    identity = mul(a=retain.y, b=tables.identity);
+    movement = mul(a=gamma.y, b=moved.y);
+    mixing = add(a=identity.y, b=movement.y, y=routes.residual);
+
+    pre_row = unsqueeze<AXIS=1>(x=routes.pre);
+    aggregate = matmul(a=pre_row.y, b=x);
+    branch_rows = squeeze<AXIS=1>(x=aggregate.y, y=branch);
+}
+
+module raon_mix<N, S, D>(in x[N, S, D], in branch[N, D], in routes: mhc_routes<N, S>,
+    out y[N, S, D]) {
+    mixed = matmul(a=routes.residual, b=x);
+    write = unsqueeze<AXIS=2>(x=routes.post);
+    update = unsqueeze<AXIS=1>(x=branch);
+    weighted = mul(a=write.y, b=update.y);
+    result = add(a=mixed.y, b=weighted.y, y=y);
+}

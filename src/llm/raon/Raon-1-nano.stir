@@ -1,0 +1,36 @@
+// KRAFTON Raon-1-nano ordinary unpadded causal text.
+from raon_nano_decoder import raon_nano_decoder;
+
+static PLAN = [
+    {rda: 1},
+    {rda: 1},
+    {rda: 1},
+    {rda: 0},
+    {rda: 1},
+    {rda: 1},
+    {rda: 1},
+    {rda: 0},
+    {rda: 1},
+    {rda: 1},
+    {rda: 1},
+    {rda: 0},
+    {rda: 1},
+    {rda: 1},
+    {rda: 1},
+    {rda: 0},
+    {rda: 1},
+    {rda: 1},
+    {rda: 1},
+    {rda: 0},
+    {rda: 1},
+    {rda: 1},
+    {rda: 1},
+    {rda: 0}
+];
+
+module raon_1_nano<B, Q, CACHED>(in extent past[B], in ids[B, Q], out logits[B, Q, 259840]) {
+    model = raon_nano_decoder<
+        D=1536, S=4, MH=32, RH=16, HD=128, RATE_RANK=128, KERNEL=4,
+        NOPE=128, EXTRA=64, VD=128, QR=512, KR=512, MAX_T=262144, DENSE=6144,
+        WIDTH=256, VOCAB=259840, CACHED=CACHED, PLAN=PLAN>(past=past, ids=ids, logits=logits);
+}

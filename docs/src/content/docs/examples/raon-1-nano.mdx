@@ -1,0 +1,36 @@
+---
+title: Raon-1 Nano
+description: Run unpadded text through the Raon-1 Nano attention and recurrent cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/raon/Raon-1-nano.stir?raw';
+
+Raon-1 Nano has six groups of four layers. In each group, three layers
+use recurrent delta attention (RDA) and the fourth uses gated
+multi-head latent attention (MLA). The decoder mixes four residual streams
+and adds a separate token embedding contribution at each layer. The input
+embedding and the vocabulary projection use the same learned matrix.
+
+## Prefill and continue
+
+Call `raon_1_nano<B, Q, CACHED>` with token IDs shaped `[B, Q]` and one
+committed prefix length per request. The output has 259,840 logits per
+token. Use `CACHED=0` with an empty prefix and `CACHED=1` when passing
+the previous call's states.
+
+| Call | `past` | `Q` | `CACHED` |
+| --- | --- | ---: | ---: |
+| Prefill a three-token prompt | `[0]` | 3 | 0 |
+| Continue by one token | `[3]` | 1 | 1 |
+| Continue with two tokens | `[4]` | 2 | 1 |
+
+## Carry the two cache types
+
+Each RDA layer returns three BF16 convolution tails and an FP32 recurrent
+state. Each MLA layer appends BF16 key and value rows. Pass all 84 state
+tensors to the next call. The MLA layers use causal visibility without
+position rotation. The entry covers ordinary text inference. Generation
+policies and speculative draft prediction run outside this interface.
+
+<Code code={model} lang="stir" title="Raon-1-nano.stir" />
