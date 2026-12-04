@@ -1,11 +1,12 @@
 ---
 title: Qwen4-35B-A3B text and vision
-description: Run Qwen4's text decoder and packed image and video encoder in BF16.
+description: Run Qwen4's BF16 text decoder, packed vision tower, or media embedding insertion.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/qwen4/Qwen4-35B-A3B.stir?raw';
 import vision from '../../../../../src/multimodal/qwen4/Qwen4-35B-A3B-Vision.stir?raw';
+import media from '../../../../../src/multimodal/qwen4/Qwen4-35B-A3B-Media.stir?raw';
 
 The `qwen4_35b_a3b_text` entry takes `B` as a structural parameter and
 `queries` and `past` as runtime extents. Supply `B × queries` token IDs
@@ -55,10 +56,10 @@ and weights per patch, and cumulative attention span boundaries. Each
 temporal grid attends within its span. Keep each spatial `2 × 2` merge
 group contiguous in the packed inputs.
 
-For a batch with one `2 × 4` image grid and two `4 × 6` video grids,
+For a pack with one `2 × 4` image grid and two `4 × 6` temporal video grids,
 set `N=56`, `segments=3`, and `boundaries=[0, 8, 32, 56]`. The tower
-returns `encoded[56, 1152]` and `merged[14, 2048]`. Assemble the merged
-rows and the text prompt in the calling pipeline.
+returns `encoded[56, 1152]` and `merged[14, 2048]`. To encode patches
+and insert the merged rows in a single call, use the entry below.
 
 The released tower has 27 layers. The full-size metadata audit matched
 all 333 learned tensor names in the checkpoint index. Reduced BF16 FX
@@ -67,3 +68,32 @@ spans. They also checked that changing one span leaves all other spans
 bitwise unchanged.
 
 <Code code={vision} lang="stir" title="Qwen4-35B-A3B-Vision.stir" />
+
+## Replace media placeholders
+
+`qwen4_35b_a3b_media<B, Q, NI, NV>` accepts token IDs `ids[B, Q]` and
+their base BF16 embeddings `x[B, Q, 2048]`. Supply prepared image and
+video patch inputs in separate streams with `NI` and `NV` rows. Each
+stream uses the packed vision tower and shares the same learned weights.
+
+The image stream supplies one merged row for each image placeholder
+`248056`. The video stream supplies one for each video placeholder
+`248057`. The counts must equal `NI / 4` and `NV / 4` for the streams
+you supply. Each kind is consumed in batch-major token order. The
+returned `embedded[B, Q, 2048]` preserves all other rows.
+
+For `NI=8` and `NV=16`, place exactly two image placeholders and four
+video placeholders in the prompt. For a single-modality call, set the
+other patch count and span count to zero, pass its boundaries as `[0]`,
+and supply zero-row tensors for its patch metadata.
+
+The entry returns the assembled embeddings for a downstream decoder that
+accepts them. The text entry above takes token IDs. The caller prepares
+multimodal positions and runs the decoder separately.
+
+Reduced BF16 FX checks matched the pinned Transformers media path for
+image-only, video-only, and mixed inputs. They checked row-major
+replacement order and verified that both streams share the same
+vision parameters. The native reference rejects mismatched counts.
+
+<Code code={media} lang="stir" title="Qwen4-35B-A3B-Media.stir" />

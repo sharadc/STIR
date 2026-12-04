@@ -1,0 +1,35 @@
+from multimodal.qwen3_5.qwen35_media import qwen35_insert_media;
+
+module qwen4_media_embeddings<B, Q, NI, NV, static VISION>(
+    in ids[B, Q], in x[B, Q, VISION.OUTPUT],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in image_positions[NI, 2], in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in video_positions[NV, 2], in video_indices[NV, 4], in video_weights[NV, 4],
+    out embedded[B, Q, VISION.OUTPUT]) {
+    IF (NI > 0) {
+        image = qwen35_insert_media<
+            VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D, VFFN=VISION.FFN,
+            VHEADS=VISION.H, VLAYERS=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+            segments=image_segments, boundaries=image_boundaries, pixels=image_pixels,
+            vision_positions=image_positions, interp_indices=image_indices, interp_weights=image_weights,
+            ids=ids, x=x);
+        after_image = image.y;
+    }
+    else {
+        after_image = x;
+    }
+    IF (NV > 0) {
+        video = qwen35_insert_media<
+            VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D, VFFN=VISION.FFN,
+            VHEADS=VISION.H, VLAYERS=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+            segments=video_segments, boundaries=video_boundaries, pixels=video_pixels,
+            vision_positions=video_positions, interp_indices=video_indices, interp_weights=video_weights,
+            ids=ids, x=after_image, y=embedded);
+    }
+    else {
+        embedded = after_image;
+    }
+}

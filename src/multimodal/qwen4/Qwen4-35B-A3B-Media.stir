@@ -1,0 +1,19 @@
+from qwen4_media_embeddings import qwen4_media_embeddings;
+
+module qwen4_35b_a3b_media<B, Q, NI, NV>(
+    in ids[B, Q], in x[B, Q, 2048],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, 1536], in image_positions[NI, 2], in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2], in video_indices[NV, 4], in video_weights[NV, 4],
+    out embedded[B, Q, 2048]) {
+    static VISION = {C: 3, TP: 2, PATCH: 16, D: 1152, FFN: 4304, H: 16, L: 27,
+        TABLE: 2304, MERGE: 2, OUTPUT: 2048};
+    insertion = qwen4_media_embeddings<VISION=VISION>(
+        ids=ids, x=x,
+        image_segments=image_segments, image_boundaries=image_boundaries, image_pixels=image_pixels,
+        image_positions=image_positions, image_indices=image_indices, image_weights=image_weights,
+        video_segments=video_segments, video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights,
+        embedded=embedded);
+}
