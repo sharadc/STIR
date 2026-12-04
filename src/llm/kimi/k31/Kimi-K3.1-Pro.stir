@@ -1,0 +1,25 @@
+from kimi_k31_decoder import kimi_k31_text_decoder;
+
+module kimi_k31_text<B, Q, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), 163840]) {
+    // Indexed MLA in every fourth layer and the final layer, counted from one.
+    static INDEXED = [
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1},
+        {mla: 0}, {mla: 0}, {mla: 0}, {mla: 1}, {mla: 1}
+    ];
+    decoder = kimi_k31_text_decoder<
+        D=7168, VOCAB=163840, H=96, HD=128, KERNEL=4, CHUNK=64, QR=1536, LR=512,
+        NOPE=128, SUFFIX=64, V=128, IH=32, ID=128, INDEX_TOP=2048, FF=33792, L=3584,
+        F=3072, SHARED=2, E=896, TOP=16, BLOCK=12, MAX_T=1048576,
+        LAST_ONLY=LAST_ONLY, DENSE_PREFIX=1, INDEXED=INDEXED>(past=past, token_ids=token_ids, logits=logits);
+}

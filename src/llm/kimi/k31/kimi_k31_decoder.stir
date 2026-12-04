@@ -1,0 +1,180 @@
+from kimi_k31_indexed_mla import kimi_k31_indexed_mla;
+from llm.deepseek.ops import routing_tensors_2;
+from llm.deepseek.v4_ops import fc;
+from llm.glm.flash.ops import forget_gate;
+from llm.glm.flash.kda_ops import chunk_kda, recurrent_kda;
+from llm.kimi.k3.kimi_k3_attn_res import kimi_k3_before_attention, kimi_k3_before_ffn, kimi_k3_attn_res_final;
+from llm.kimi.k3.kimi_k3_ffn import kimi_k3_routed_experts, kimi_k3_situ;
+from llm.kimi.k3.kimi_k3_kda import kimi_k3_chunk_l2, kimi_k3_kda_output_gate;
+from torch.binary_ops import add, div, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import conv1d, embedding, linear, rms_norm, softmax;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, topk;
+from torch.shape_ops import cat, flatten, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import sigmoid, silu;
+
+module kimi_k31_bank_read<T, D, S>(
+    in prefix[T, D], in completed[T, S, D], out y[T, D]) {
+    const norm_weight[D];
+    const query_weight[1, D];
+    const epsilon[];
+    current = unsqueeze<AXIS=1>(x=prefix);
+    values = cat<AXIS=1>(a=completed, b=current.y);
+    rows = flatten<AXIS=0>(x=values.y);
+    normalized = rms_norm(x=rows.y, weight=norm_weight, epsilon=epsilon);
+    score = linear(x=normalized.y, weight=query_weight);
+    scalar = squeeze<AXIS=1>(x=score.y);
+    scores = unflatten<AXIS=0, FACTOR=T>(x=scalar.y);
+    probs = softmax<AXIS=1>(x=scores.y);
+    weights = unsqueeze<AXIS=2>(x=probs.y);
+    mixed = mul(a=weights.y, b=values.y);
+    reduced = sum<AXIS=1, KEEPDIM=0>(x=mixed.y, y=y);
+}
+
+module kimi_k31_kda<B, Q, D, H, HD, KERNEL, CHUNK>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    static P = H * HD;
+    const conv_weight[3 * P, 1, KERNEL];
+    state conv_cache[B, KERNEL - 1, 3 * P];
+    state recurrent[B, H, HD, HD];
+    projected = fc<OUTPUT_DIM=4 * P>(x=x);
+    front = split<AXIS=2, FIRST=3 * P>(x=projected.y);
+    window = cat<AXIS=1>(a=conv_cache, b=front.first);
+    history = slice<AXIS=1, START=Q, STOP=KERNEL - 1 + Q, STEP=1>(
+        x=window.y, y=next(conv_cache));
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=window.y);
+    filtered = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=3 * P>(
+        x=channels.y, weight=conv_weight);
+    activated = silu(x=filtered.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y);
+    first = split<AXIS=2, FIRST=P>(x=tokens.y);
+    rest = split<AXIS=2, FIRST=P>(x=first.second);
+    query = unflatten<AXIS=2, FACTOR=H>(x=first.first);
+    key = unflatten<AXIS=2, FACTOR=H>(x=rest.first);
+    value = unflatten<AXIS=2, FACTOR=H>(x=rest.second);
+    decay = forget_gate<LH=H, LD=HD>(x=x);
+    beta_proj = fc<OUTPUT_DIM=H>(x=x);
+    beta = sigmoid(x=beta_proj.y);
+    previous = swap_axis<AXIS0=2, AXIS1=3>(x=recurrent);
+    core = chunk_kda<CHUNK=CHUNK, CACHED=1>(
+        query=query.y, key=key.y, value=value.y, g=decay.y, beta=beta.y, previous=previous.y);
+    IF (Q == 1) {
+        replace core with recurrent_kda;
+    }
+    else {
+        replace core.q_norm with kimi_k3_chunk_l2;
+        replace core.k_norm with kimi_k3_chunk_l2;
+    }
+    saved = swap_axis<AXIS0=2, AXIS1=3>(x=core.new_state, y=next(recurrent));
+    gate = unflatten<AXIS=2, FACTOR=H>(x=front.second);
+    gated = kimi_k3_kda_output_gate(x=core.y, gate=gate.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module kimi_k31_dense<N, D, F>(in x[N, D], out y[N, D]) {
+    const gate_up_weight[2 * F, D];
+    const down_weight[D, F];
+    gate_up = linear(x=x, weight=gate_up_weight);
+    activated = kimi_k3_situ<F=F>(x=gate_up.y);
+    down = linear(x=activated.y, weight=down_weight, y=y);
+}
+
+module kimi_k31_router<N, D, E, TOP>(in x[N, D], out routing: routing_tensors_2<N, TOP>) {
+    const weight[E, D];
+    const correction_bias[E];
+    const epsilon[];
+    logits = linear(x=x, weight=weight);
+    scores = sigmoid(x=logits.y);
+    correction = unsqueeze<AXIS=0>(x=correction_bias);
+    corrected = add(a=scores.y, b=correction.y);
+    selected = topk<AXIS=1, K=TOP, SORTED=0>(x=corrected.y);
+    original = gather<AXIS=1>(x=scores.y, indices=selected.indices);
+    total = sum<AXIS=1, KEEPDIM=1>(x=original.y);
+    denominator = add(a=total.y, b=epsilon);
+    normalized = div(a=original.y, b=denominator.y, y=routing.weights);
+    indices = to_index(x=selected.indices, y=routing.indices);
+}
+
+module kimi_k31_latent_moe<N, D, L, F, SHARED, E, TOP>(in x[N, D], out y[N, D]) {
+    const latent_down_weight[L, D];
+    const latent_up_weight[D, L];
+    const norm_weight[L];
+    const epsilon[];
+    router = kimi_k31_router<E=E, TOP=TOP>(x=x);
+    latent = linear(x=x, weight=latent_down_weight);
+    experts = kimi_k3_routed_experts<F=F, E=E, TOP=TOP>(x=latent.y, routing=router.routing);
+    normalized = rms_norm(x=experts.y, weight=norm_weight, epsilon=epsilon);
+    projected = linear(x=normalized.y, weight=latent_up_weight);
+    shared = kimi_k31_dense<F=F * SHARED>(x=x);
+    combined = add(a=projected.y, b=shared.y, y=y);
+}
+
+module kimi_k31_text_block<B, Q, D, H, HD, KERNEL, CHUNK, QR, LR, NOPE, SUFFIX, V,
+    IH, ID, INDEX_TOP, FF, L, F, SHARED, E, TOP, S, RESET, MAX_T, INDEXED, SPARSE>(
+    in extent past[], in prefix[B, Q, D], in completed[B * Q, S, D],
+    out next_prefix[B, Q, D], out next_completed[B * Q, S + RESET, D]) {
+    attention = kimi_k3_before_attention(prefix=prefix, completed=completed);
+    IF (S > 0) {
+        replace attention.read with kimi_k31_bank_read;
+    }
+    IF (INDEXED == 1) {
+        mixer = kimi_k31_indexed_mla<H=H, QR=QR, LR=LR, NOPE=NOPE, SUFFIX=SUFFIX, V=V,
+            IH=IH, ID=ID, TOP=INDEX_TOP, MAX_T=MAX_T>(past=past, x=attention.y);
+    }
+    else {
+        mixer = kimi_k31_kda<H=H, HD=HD, KERNEL=KERNEL, CHUNK=CHUNK>(x=attention.y);
+    }
+    ffn = kimi_k3_before_ffn<RESET=RESET>(
+        prefix=prefix, completed=completed, attended=mixer.y, next_completed=next_completed);
+    replace ffn.read with kimi_k31_bank_read;
+    rows = flatten<AXIS=0>(x=ffn.y);
+    IF (SPARSE == 1) {
+        sparse = kimi_k31_latent_moe<L=L, F=F, SHARED=SHARED, E=E, TOP=TOP>(x=rows.y);
+        processed = unflatten<AXIS=0, FACTOR=B>(x=sparse.y);
+        updated = add(a=processed.y, b=ffn.partial, y=next_prefix);
+    }
+    else {
+        dense = kimi_k31_dense<F=FF>(x=rows.y);
+        processed = unflatten<AXIS=0, FACTOR=B>(x=dense.y);
+        updated = add(a=ffn.partial, b=processed.y, y=next_prefix);
+    }
+}
+
+module kimi_k31_text_decoder<B, Q, D, VOCAB, H, HD, KERNEL, CHUNK, QR, LR, NOPE, SUFFIX, V,
+    IH, ID, INDEX_TOP, FF, L, F, SHARED, E, TOP, BLOCK, MAX_T, LAST_ONLY, DENSE_PREFIX, static INDEXED>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    const output_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    token_rows = flatten<AXIS=0>(x=embedded.y);
+    first_prefix = unsqueeze<AXIS=1>(x=token_rows.y);
+    empty_completed = slice<AXIS=1, START=0, STOP=0, STEP=1>(x=first_prefix.y);
+    FOR layers[i in 0:len(INDEXED)] {
+        static COUNT = floor_div(i + BLOCK - 1, BLOCK);
+        static RESET = (i % BLOCK == 0 ? 1 : 0);
+        block = kimi_k31_text_block<
+            H=H, HD=HD, KERNEL=KERNEL, CHUNK=CHUNK, QR=QR, LR=LR, NOPE=NOPE, SUFFIX=SUFFIX, V=V,
+            IH=IH, ID=ID, INDEX_TOP=INDEX_TOP, FF=FF, L=L, F=F, SHARED=SHARED, E=E, TOP=TOP,
+            S=COUNT, RESET=RESET, MAX_T=MAX_T, INDEXED=INDEXED[i].mla, SPARSE=(i < DENSE_PREFIX ? 0 : 1)>(
+            past=past, prefix=(i == 0 ? embedded.y : layers[i - 1].block.next_prefix),
+            completed=(i == 0 ? empty_completed.y : layers[i - 1].block.next_completed));
+    }
+    static LAST_LAYER = len(INDEXED) - 1;
+    final = kimi_k3_attn_res_final(
+        prefix=layers[LAST_LAYER].block.next_prefix, completed=layers[LAST_LAYER].block.next_completed);
+    replace final.read with kimi_k31_bank_read;
+    IF (LAST_ONLY == 1) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final.y);
+        selected = last.y;
+    }
+    else {
+        selected = final.y;
+    }
+    rows = flatten<AXIS=0>(x=selected);
+    columns = swap_axis<AXIS0=0, AXIS1=1>(x=output_weight);
+    head = matmul(a=rows.y, b=columns.y);
+    result = unflatten<AXIS=0, FACTOR=B>(x=head.y, y=logits);
+}

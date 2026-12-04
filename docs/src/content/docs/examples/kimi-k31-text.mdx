@@ -1,0 +1,39 @@
+---
+title: Kimi K3.1 Pro text decoder
+description: Trace the KDA and indexed MLA text layers, persistent state, and latent expert paths.
+---
+
+import { base } from 'astro:config/client';
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/kimi/k31/Kimi-K3.1-Pro.stir?raw';
+
+The Kimi K3.1 Pro text entry accepts a contiguous, unpadded batch of token IDs and the length of its existing context. It returns vocabulary logits and advances the cache at each layer. Use `LAST_ONLY=0` to return logits for every input position or `LAST_ONLY=1` to return the final row for each batch item.
+
+[Kimi-K3.1-Pro.stir](https://github.com/sharadc/STIR/blob/main/src/llm/kimi/k31/Kimi-K3.1-Pro.stir) · [Kimi K3.1 Pro release](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/tree/80aff651e9b2d2f5b9f70f92a0a7a77054418e16)
+
+## Layer structure
+
+The decoder uses 69 Kimi Delta Attention layers and 24 indexed MLA layers. Indexed MLA appears in every fourth layer and in layer 93. Each indexed layer selects its own 2,048 causal key positions. The selector uses the retained NoPE suffix and two cache tensors. [Indexed MLA guide]({base + '/examples/kimi-k31-indexed-mla/'})
+
+The first layer uses a dense feed-forward network. The remaining 92 layers route each token to 16 of 896 experts in the 3,584-wide latent space. The routed result is reduced before its RMS normalization and expansion. The shared experts process the original hidden width. Attention residuals read the current running prefix and the completed block snapshots at each attention and feed-forward boundary. The text stack saves one snapshot per 12 layers, including the embedding at the first boundary.
+
+## Persistent state
+
+| Layer | Per-layer state | Datatype |
+| --- | --- | --- |
+| Kimi Delta Attention | Three projected token rows across all 36,864 packed Q/K/V channels | BF16 |
+| Kimi Delta Attention | 96 recurrent matrices of shape 128 × 128, with value before key | FP32 |
+| Indexed MLA | One 128-wide index key per cached token | BF16 |
+| Indexed MLA | One 576-wide logical MLA latent per cached token | BF16 |
+
+Every layer keeps its own state. A cold call uses `past=0`, empty indexed caches and zero KDA histories. Pass the returned state and advanced context length to the next call. For example, after a two-token prefill, pass the caches with `past=2` and `Q=1` to decode one more token. One-token calls use the recurrent decode path, including cold decode. Multi-token calls use the chunk path. Attention-residual snapshots are local to each token evaluation.
+
+## Precision scope
+
+The logical decoder uses synthetic BF16 learned tensors, FP32 routing and recurrent computation, and FP32 vocabulary logits after the BF16 language-head projection. The attention-residual reference uses the pinned SGLang eager path. Each score projection rounds to BF16 before FP32 softmax and accumulation. RMS normalization applies the learned affine weight in FP32 before casting back to BF16.
+
+The offline checks use one CPU worker and an unpadded text batch. They cover prefill, cached chunks, decode, and last-token logits. The full-size source audit checks all 186 logical state fields and 2,416 parameter slots against the published configuration and checkpoint index. The checkpoint stores routed experts in MXFP4, and SGLang serving kernels can use compressed caches.
+
+[Pinned SGLang implementation](https://github.com/sgl-project/sglang/blob/6321f714ddd9c5da511b0cfefa0ebabc4277cf36/python/sglang/srt/models/kimi_k3.py) · [Attention-residual Torch reference](https://github.com/sgl-project/sglang/blob/6321f714ddd9c5da511b0cfefa0ebabc4277cf36/python/sglang/srt/layers/attn_residual.py)
+
+<Code code={source} lang="stir" title="Kimi-K3.1-Pro.stir" />
