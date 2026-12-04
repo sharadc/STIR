@@ -1,0 +1,82 @@
+from llm.qwen3_5.ops import fc;
+from multimodal.nemotron_rerank.encoder import rerank_block, rerank_norm, rotary_tables;
+from torch.binary_ops import eq, mul;
+from torch.cnn_primitives import conv2d;
+from torch.nn_ops import embedding;
+from torch.selection_ops import index_select, where;
+from torch.shape_ops import cat, chunk, flatten, permute, select, squeeze, swap_axis, unsqueeze;
+from torch.unary_ops import cos, gelu, sin;
+
+module pixtral_patch_conv<I, C, PH, PW, P, D>(
+    in pixels[I, C, PH * P, PW * P], out x[I * PH * PW, D]) {
+    const weight[D, C, P, P];
+    conv = conv2d<SH=P, SW=P, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(x=pixels, weight=weight);
+    patch_rows = permute<ORDER=(0, 2, 3, 1)>(x=conv.y);
+    image_rows = flatten<AXIS=0>(x=patch_rows.y);
+    patches = flatten<AXIS=0>(x=image_rows.y, y=x);
+}
+
+module pixtral_recompose<N, HALF>(in x[N, 2, HALF], out y[1, N, 2 * HALF]) {
+    parts = chunk<AXIS=2>(x=x);
+    h = select<AXIS=1, INDEX=0>(x=parts.left);
+    w = select<AXIS=1, INDEX=1>(x=parts.right);
+    axes = cat<AXIS=1>(a=h.y, b=w.y);
+    repeated = cat<AXIS=1>(a=axes.y, b=axes.y);
+    rows = unsqueeze<AXIS=0>(x=repeated.y, y=y);
+}
+
+module pixtral_positions<N, HD>(in positions[N, 2], out rotary: rotary_tables<1, N, HD>,
+    out row_index[1, N]) {
+    const inv_freq[exact_div(HD, 2)];
+    height = select<AXIS=1, INDEX=0>(x=positions);
+    rows = unsqueeze<AXIS=0>(x=height.y, y=row_index);
+    columns = unsqueeze<AXIS=2>(x=positions);
+    phases = mul(a=columns.y, b=inv_freq);
+    cosine = cos(x=phases.y);
+    sine = sin(x=phases.y);
+    scaled_cosine = mul(a=cosine.y, b=1);
+    scaled_sine = mul(a=sine.y, b=1);
+    cosine_batch = pixtral_recompose(x=scaled_cosine.y, y=rotary.cosine);
+    sine_batch = pixtral_recompose(x=scaled_sine.y, y=rotary.sine);
+}
+
+module pixtral_mask<N>(in image_ids[N], out bias[1, 1, N, N]) {
+    const minimum[];
+    column = unsqueeze<AXIS=1>(x=image_ids);
+    row = unsqueeze<AXIS=0>(x=image_ids);
+    same_image = eq(a=column.y, b=row.y);
+    values = where(condition=same_image.y, a=0, b=minimum);
+    batches = unsqueeze<AXIS=0>(x=values.y);
+    heads = unsqueeze<AXIS=1>(x=batches.y, y=bias);
+}
+
+module rerank_pixtral<I, C, PH, PW, P, N, D, H, HD, F, L>(
+    in pixels[I, C, PH * P, PW * P], in packed_indices[N], in positions[N, 2], in image_ids[N],
+    out features[1, N, D]) {
+    projection = pixtral_patch_conv<P=P, D=D>(pixels=pixels);
+    packed = index_select<AXIS=0>(x=projection.x, indices=packed_indices);
+    rows = unsqueeze<AXIS=0>(x=packed.y);
+    pre_norm = rerank_norm(x=rows.y);
+    tables = pixtral_positions<HD=HD>(positions=positions);
+    mask = pixtral_mask(image_ids=image_ids);
+    FOR layers[i in 0:L] {
+        block = rerank_block<B=1, Q=N, D=D, H=H, KV=H, HD=HD, F=F, QUERY_SCALE=0>(
+            x=i == 0 ? pre_norm.y : layers[i - 1].block.y, bias=mask.bias,
+            rotary=tables.rotary, query_scale=tables.row_index);
+    }
+    features = layers[L - 1].block.y;
+}
+
+module rerank_projector<N, D, MERGE, OUT>(
+    in x[1, N, D], in merge_indices[exact_div(N, MERGE * MERGE), MERGE * MERGE],
+    out features[exact_div(N, MERGE * MERGE), OUT]) {
+    normalize = rerank_norm(x=x);
+    patches = squeeze<AXIS=0>(x=normalize.y);
+    neighborhoods = embedding(indices=merge_indices, weight=patches.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=neighborhoods.y);
+    groups = flatten<AXIS=1>(x=channels.y);
+    merge = fc<OUTPUT_DIM=D>(x=groups.y);
+    up = fc<OUTPUT_DIM=OUT>(x=merge.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = fc<OUTPUT_DIM=OUT>(x=activated.y, y=features);
+}

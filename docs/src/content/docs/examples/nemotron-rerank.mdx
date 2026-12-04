@@ -1,0 +1,46 @@
+---
+title: Nemotron 3.5 Rerank 1B BF16
+description: Score queries paired with text documents, page images, or mixed documents.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/nemotron_rerank/Nemotron-3.5-Rerank-1B-BF16.stir?raw';
+
+The reranker returns an FP32 relevance logit for each query–document pair.
+Both entries process a complete batch and carry zero cache state.
+
+| Document | STIR entry |
+| --- | --- |
+| Text | `nemotron35_rerank_text<B, Q>` |
+| Images or images with text | `nemotron35_rerank_visual<B, Q, I, PH, PW, N>` |
+
+## Score a text pair
+
+Use the checkpoint processor to format and tokenize each pair. Pass token IDs,
+positions, and a validity mask as `[B, Q]` tensors. Use `1` for prompt tokens and
+`0` for padding. Each row needs at least one valid token. All 16 text layers use
+bidirectional attention. The scorer averages the final hidden rows over valid
+tokens before applying the FP32 linear head.
+
+## Score images with a text query
+
+Use the same text inputs and provide the processed pixel batch. The vision
+entry runs a stride-14 patch convolution and a 24-layer Pixtral encoder.
+The following inputs describe the unpadded patch grids in the pixel batch.
+
+| Input | Meaning |
+| --- | --- |
+| `pixels[I, 3, PH * 14, PW * 14]` | Processed images on a common padded grid |
+| `packed_indices[N]` | Patch rows to keep, ordered by image and then row and column |
+| `patch_positions[N, 2]` | Row and column coordinates within each image |
+| `image_ids[N]` | Image ownership for each packed patch |
+| `merge_indices[N / 4, 4]` | Packed indices for each 2 × 2 block, in row-major order |
+
+For images with 2 × 4 and 4 × 4 patch grids, use `I=2`, `PH=4`, `PW=4`, and
+`N=24`. The first image uses patch rows 0 through 7 in the flattened padded grid.
+The second uses rows 16 through 31. The merger emits two features for the first
+image and four for the second. Place that many image tokens in the corresponding
+prompts in feature order. The text decoder scores the prompts after the projected
+features replace those tokens.
+
+<Code code={model} lang="stir" title="Nemotron-3.5-Rerank-1B-BF16.stir" />

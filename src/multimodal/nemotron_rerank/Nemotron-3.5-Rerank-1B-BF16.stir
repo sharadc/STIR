@@ -1,0 +1,48 @@
+from multimodal.nemotron_rerank.encoder import rerank_mistral;
+from multimodal.nemotron_rerank.pixtral import rerank_pixtral, rerank_projector;
+from torch.binary_ops import eq;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding;
+from torch.shape_ops import unsqueeze;
+
+module nemotron_rerank_text<B, Q, VOCAB, D, H, KV, HD, F, L>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out scores[B, 1]) {
+    const token_weight[VOCAB, D];
+    tokens = embedding(indices=ids, weight=token_weight);
+    text = rerank_mistral<D=D, H=H, KV=KV, HD=HD, F=F, L=L>(
+        x=tokens.y, valid=valid, positions=positions, scores=scores);
+}
+
+module nemotron_rerank_visual<B, Q, I, PH, PW, N, VOCAB, D, H, KV, HD, F, L,
+    C, PATCH, VD, VH, VHD, VF, VL, MERGE, IMAGE_ID>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q],
+    in pixels[I, C, PH * PATCH, PW * PATCH], in packed_indices[N],
+    in patch_positions[N, 2], in image_ids[N], in merge_indices[exact_div(N, MERGE * MERGE), MERGE * MERGE],
+    out scores[B, 1]) {
+    const token_weight[VOCAB, D];
+    vision = rerank_pixtral<P=PATCH, D=VD, H=VH, HD=VHD, F=VF, L=VL>(
+        pixels=pixels, packed_indices=packed_indices, positions=patch_positions, image_ids=image_ids);
+    projector = rerank_projector<MERGE=MERGE, OUT=D>(x=vision.features, merge_indices=merge_indices);
+    tokens = embedding(indices=ids, weight=token_weight);
+    placeholders = eq(a=ids, b=IMAGE_ID);
+    mask = unsqueeze<AXIS=2>(x=placeholders.y);
+    with_images = masked_scatter(x=tokens.y, mask=mask.y, source=projector.features);
+    text = rerank_mistral<D=D, H=H, KV=KV, HD=HD, F=F, L=L>(
+        x=with_images.y, valid=valid, positions=positions, scores=scores);
+}
+
+module nemotron35_rerank_text<B, Q>(in ids[B, Q], in valid[B, Q], in positions[B, Q], out scores[B, 1]) {
+    model = nemotron_rerank_text<VOCAB=131072, D=2048, H=24, KV=8, HD=128, F=6144, L=16>(
+        ids=ids, valid=valid, positions=positions, scores=scores);
+}
+
+module nemotron35_rerank_visual<B, Q, I, PH, PW, N>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q],
+    in pixels[I, 3, PH * 14, PW * 14], in packed_indices[N],
+    in patch_positions[N, 2], in image_ids[N], in merge_indices[exact_div(N, 4), 4],
+    out scores[B, 1]) {
+    model = nemotron_rerank_visual<VOCAB=131072, D=2048, H=24, KV=8, HD=128, F=6144, L=16,
+        C=3, PATCH=14, VD=1024, VH=16, VHD=64, VF=4096, VL=24, MERGE=2, IMAGE_ID=10>(
+        ids=ids, valid=valid, positions=positions, pixels=pixels, packed_indices=packed_indices,
+        patch_positions=patch_positions, image_ids=image_ids, merge_indices=merge_indices, scores=scores);
+}

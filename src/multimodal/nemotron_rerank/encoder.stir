@@ -1,0 +1,135 @@
+from llm.bert.bert_ops import padding_keys;
+from llm.llama.ops import apply_rope;
+from llm.deepseek.ops import yarn_rope_frequencies;
+from llm.qwen3_5.ops import fc, ffn;
+from torch.nn_ops import linear, rms_norm, softmax;
+from torch.binary_ops import add, bitwise_and, div, ge, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.reduction_ops import sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, repeat_interleave, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import bitwise_not, cos, floor, log, sin;
+
+bundle rotary_tables<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+module rerank_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalize = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module rerank_text_positions<B, Q, HD>(in positions[B, Q],
+    out rotary: rotary_tables<B, Q, HD>, out query_scale[B, Q]) {
+    const original_context[];
+    const beta[];
+    const attention_factor[];
+    frequencies = yarn_rope_frequencies<D=HD>();
+    coordinates = unsqueeze<AXIS=2>(x=positions);
+    angles = mul(a=coordinates.y, b=frequencies.inv_freq);
+    embedding = cat<AXIS=2>(a=angles.y, b=angles.y);
+    cosine = cos(x=embedding.y);
+    sine = sin(x=embedding.y);
+    scaled_cosine = mul(a=cosine.y, b=attention_factor, y=rotary.cosine);
+    scaled_sine = mul(a=sine.y, b=attention_factor, y=rotary.sine);
+
+    ratio = div(a=positions, b=original_context);
+    group = floor(x=ratio.y);
+    shifted = add(a=group.y, b=1);
+    growth = log(x=shifted.y);
+    scaled = mul(a=growth.y, b=beta);
+    gain = add(a=scaled.y, b=1, y=query_scale);
+}
+
+module rerank_text_mask<B, Q>(in valid[B, Q], out bias[B, 1, Q, Q]) {
+    const minimum[];
+    live = to_mask(x=valid);
+    keys = padding_keys(mask=live.y);
+    positions = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    head = unsqueeze<AXIS=0>(x=row.y);
+    column = unsqueeze<AXIS=3>(x=head.y);
+    visible_queries = ge(a=column.y, b=0);
+    visibility = bitwise_and(a=visible_queries.y, b=keys.y);
+    scores = where(condition=visibility.y, a=0, b=minimum, y=bias);
+}
+
+module rerank_attention<B, Q, D, H, KV, HD, MASK_Q, QUERY_SCALE>(
+    in x[B, Q, D], in bias[B, 1, MASK_Q, Q], in rotary: rotary_tables<B, Q, HD>,
+    in query_scale[B, Q], out y[B, Q, D]) {
+    const scale[];
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotated_q = apply_rope(x=q.y, rope=rotary);
+    rotated_k = apply_rope(x=k.y, rope=rotary);
+    IF (QUERY_SCALE > 0) {
+        scale_heads = unsqueeze<AXIS=1>(x=query_scale);
+        scale_features = unsqueeze<AXIS=3>(x=scale_heads.y);
+        query_gain = mul(a=rotated_q.y, b=scale_features.y, y=query);
+    }
+    else {
+        query = rotated_q.y;
+    }
+    IF (H != KV) {
+        repeat_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=rotated_k.y, y=keys);
+        repeat_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y, y=values);
+    }
+    else {
+        keys = rotated_k.y;
+        values = v.y;
+    }
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
+    scores = matmul(a=query, b=columns.y);
+    scaled = mul(a=scores.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    mixed = matmul(a=probabilities.y, b=values);
+    token_heads = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    tokens = flatten<AXIS=2>(x=token_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=tokens.y, y=y);
+}
+
+module rerank_block<B, Q, D, H, KV, HD, F, MASK_Q, QUERY_SCALE>(
+    in x[B, Q, D], in bias[B, 1, MASK_Q, Q], in rotary: rotary_tables<B, Q, HD>,
+    in query_scale[B, Q], out y[B, Q, D]) {
+    attention_norm = rerank_norm(x=x);
+    attention = rerank_attention<H=H, KV=KV, QUERY_SCALE=QUERY_SCALE>(
+        x=attention_norm.y, bias=bias, rotary=rotary, query_scale=query_scale);
+    attended = add(a=x, b=attention.y);
+    ffn_norm = rerank_norm(x=attended.y);
+    ffn = ffn<FFN_DIM=F>(x=ffn_norm.y);
+    residual = add(a=attended.y, b=ffn.y, y=y);
+}
+
+module rerank_mistral<B, Q, D, H, KV, HD, F, L>(
+    in x[B, Q, D], in valid[B, Q], in positions[B, Q], out scores[B, 1]) {
+    const score_weight[1, D];
+    tables = rerank_text_positions<HD=HD>(positions=positions);
+    mask = rerank_text_mask(valid=valid);
+    FOR layers[i in 0:L] {
+        block = rerank_block<B=B, Q=Q, D=D, H=H, KV=KV, HD=HD, F=F, QUERY_SCALE=1>(
+            x=i == 0 ? x : layers[i - 1].block.y, bias=mask.bias,
+            rotary=tables.rotary, query_scale=tables.query_scale);
+    }
+    final_norm = rerank_norm(x=layers[L - 1].block.y);
+    feature_mask = unsqueeze<AXIS=2>(x=valid);
+    include = to_mask(x=feature_mask.y);
+    excluded = bitwise_not(x=include.y);
+    masked = where(condition=excluded.y, a=0, b=final_norm.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=masked.y);
+    count = sum<AXIS=1, KEEPDIM=0>(x=valid);
+    denominator = unsqueeze<AXIS=1>(x=count.y);
+    average = div(a=total.y, b=denominator.y);
+    projection = linear(x=average.y, weight=score_weight, y=scores);
+}
