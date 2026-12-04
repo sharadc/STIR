@@ -5,7 +5,8 @@ from torch.unary_ops import abs, ceil_power_of_two, clamp, clamp_min, round_e2m1
 
 // Floating outputs retain the input dtype after an explicit quantize-dequantize round.
 // FP8 uses E8M0 scales over 32 channels. FP4 uses E8M0 over 32 channels or E4M3 over 16.
-module deepseek_v41_block_round<N, D, BLOCK, FP8, SCALE_E4M3>(in x[N, D], out y[N, D]) {
+module deepseek_v41_block_round<D, BLOCK, FP8, SCALE_E4M3>(
+    in extent rows[], in x[rows, D], out y[rows, D]) {
     static MAXIMUM = FP8 ? 448 : 6;
     const minimum_amax[];
     blocks = unflatten<AXIS=1, FACTOR=exact_div(D, BLOCK)>(x=x);

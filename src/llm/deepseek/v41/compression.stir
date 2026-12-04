@@ -1,20 +1,21 @@
-from llm.deepseek.v4_ops import norm;
-from torch.binary_ops import add, mul;
+from torch.binary_ops import add, mul, remainder, sub;
 from torch.creation_ops import arange;
-from torch.nn_ops import linear, softmax;
+from torch.nn_ops import linear, rms_norm, softmax;
 from torch.reduction_ops import sum;
-from torch.shape_ops import cat, expand, pad, slice, unflatten, unsqueeze;
+from torch.shape_ops import cat, expand, pad, reshape, slice, unsqueeze;
 
-// Pool only completed groups. P is the uniform prefix length before this call.
-module deepseek_v41_compressor<B, Q, P, D, HD, RATE>(
-    in x[B, Q, D],
-    out latent[B, floor_div((P % RATE) + Q, RATE), HD],
-    out positions[B, floor_div((P % RATE) + Q, RATE)]) {
-    static REMAINDER = P % RATE;
-    static GROUPS = floor_div(REMAINDER + Q, RATE);
-    static USED = GROUPS * RATE;
-    static NEXT_REMAINDER = (P + Q) % RATE;
+paramfn new_groups(P, Q, RATE) = floor_div((P % RATE) + Q, RATE);
+paramfn total_groups(P, Q, RATE) = floor_div(P, RATE) + new_groups(P, Q, RATE);
+paramfn new_tail(P, Q, RATE) = (P % RATE) + Q - new_groups(P, Q, RATE) * RATE;
+
+// Pool only completed groups from an unpadded batch with a uniform prefix.
+module deepseek_v41_compressor<B, Q, D, HD, RATE>(
+    in extent past[], in x[B, Q, D],
+    out latent[B, new_groups(past, Q, RATE), HD],
+    out positions[B, new_groups(past, Q, RATE)]) {
     const kv_weight[HD, D];
+    const norm_weight[HD];
+    const epsilon[];
     IF (RATE == 1) {
         projection = linear(x=x, weight=kv_weight);
         pooled = projection.y;
@@ -25,32 +26,33 @@ module deepseek_v41_compressor<B, Q, P, D, HD, RATE>(
         state pending_gate[B, RATE - 1, HD];
         projected_values = linear(x=x, weight=kv_weight);
         gating = linear(x=x, weight=gate_weight);
-        past_kv = slice<AXIS=1, START=0, STOP=REMAINDER, STEP=1>(x=pending_kv);
-        past_gate = slice<AXIS=1, START=0, STOP=REMAINDER, STEP=1>(x=pending_gate);
+        past_kv = slice<AXIS=1, START=0, STOP=past % RATE, STEP=1>(x=pending_kv);
+        past_gate = slice<AXIS=1, START=0, STOP=past % RATE, STEP=1>(x=pending_gate);
         projected = cat<AXIS=1>(a=past_kv.y, b=projected_values.y);
         gates = cat<AXIS=1>(a=past_gate.y, b=gating.y);
-        tail_kv = slice<AXIS=1, START=USED, STOP=REMAINDER + Q, STEP=1>(x=projected.y);
-        tail_gate = slice<AXIS=1, START=USED, STOP=REMAINDER + Q, STEP=1>(x=gates.y);
-        save_kv = pad<AXIS=1, LEFT=0, RIGHT=RATE - 1 - NEXT_REMAINDER>(x=tail_kv.y, value=0, y=next(pending_kv));
-        save_gate = pad<AXIS=1, LEFT=0, RIGHT=RATE - 1 - NEXT_REMAINDER>(x=tail_gate.y, value=0, y=next(pending_gate));
-        used_values = slice<AXIS=1, START=0, STOP=USED, STEP=1>(x=projected.y);
-        IF (GROUPS > 0) {
-            used_gates = slice<AXIS=1, START=0, STOP=USED, STEP=1>(x=gates.y);
-            grouped_values = unflatten<AXIS=1, FACTOR=GROUPS>(x=used_values.y);
-            grouped_gates = unflatten<AXIS=1, FACTOR=GROUPS>(x=used_gates.y);
-            mix = softmax<AXIS=2>(x=grouped_gates.y);
-            weighted = mul(a=grouped_values.y, b=mix.y);
-            combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y);
-            pooled = combined.y;
-        }
-        else {
-            pooled = used_values.y;
-        }
+        tail_kv = slice<AXIS=1, START=new_groups(past, Q, RATE) * RATE, STOP=(past % RATE) + Q, STEP=1>(
+            x=projected.y);
+        tail_gate = slice<AXIS=1, START=new_groups(past, Q, RATE) * RATE, STOP=(past % RATE) + Q, STEP=1>(
+            x=gates.y);
+        save_kv = pad<AXIS=1, LEFT=0, RIGHT=RATE - 1 - new_tail(past, Q, RATE)>(
+            x=tail_kv.y, value=0, y=next(pending_kv));
+        save_gate = pad<AXIS=1, LEFT=0, RIGHT=RATE - 1 - new_tail(past, Q, RATE)>(
+            x=tail_gate.y, value=0, y=next(pending_gate));
+        used_values = slice<AXIS=1, START=0, STOP=new_groups(past, Q, RATE) * RATE, STEP=1>(x=projected.y);
+        used_gates = slice<AXIS=1, START=0, STOP=new_groups(past, Q, RATE) * RATE, STEP=1>(x=gates.y);
+        grouped_values = reshape<BLOCK=RATE>(x=used_values.y);
+        grouped_gates = reshape<BLOCK=RATE>(x=used_gates.y);
+        mix = softmax<AXIS=2>(x=grouped_gates.y);
+        weighted = mul(a=grouped_values.y, b=mix.y);
+        combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y);
+        pooled = combined.y;
     }
-    normalized = norm(x=pooled, y=latent);
-    groups = arange<N=GROUPS>();
+    normalized = rms_norm(x=pooled, weight=norm_weight, epsilon=epsilon, y=latent);
+    groups = arange<N=new_groups(past, Q, RATE)>();
     group_offsets = mul(a=groups.y, b=RATE);
-    first_positions = add(a=group_offsets.y, b=P - REMAINDER);
+    partial = remainder(a=past, b=RATE);
+    start = sub(a=past, b=partial.y);
+    first_positions = add(a=group_offsets.y, b=start.y);
     one_batch = unsqueeze<AXIS=0>(x=first_positions.y);
     aligned = expand<AXIS=0, SIZE=B>(x=one_batch.y, y=positions);
 }

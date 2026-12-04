@@ -2,41 +2,48 @@ from torch.binary_ops import eq, floor_divide, ge, gt, sub;
 from torch.creation_ops import arange, full_like;
 from torch.reduction_ops import amax;
 from torch.selection_ops import scatter, topk, where;
-from torch.shape_ops import pad, repeat_interleave, slice, unflatten;
+from torch.shape_ops import flatten, pad, repeat_interleave, reshape, slice, squeeze, unflatten, unsqueeze;
 from torch.unary_ops import bitwise_not;
 
+paramfn block_count(T, BLOCK) = floor_div(T + BLOCK - 1, BLOCK);
+
 // Keep the most recent reachable block even if an older block scores higher.
-module deepseek_v41_candidate_blocks<B, Q, T, BLOCK, LIMIT>(
-    in scores[B, Q, T], in visible[B, Q, 1], out selected[B, Q, T]) {
-    static COUNT = floor_div(T + BLOCK - 1, BLOCK);
+module deepseek_v41_candidate_blocks<B, Q, BLOCK, LIMIT>(
+    in extent entries[], in scores[B, Q, entries], in visible[B, Q, 1], out selected[B, Q, entries]) {
     const negative_infinity[];
     const positive_infinity[];
-    padded = pad<AXIS=2, LEFT=0, RIGHT=COUNT * BLOCK - T>(x=scores, value=negative_infinity);
-    blocks = unflatten<AXIS=2, FACTOR=COUNT>(x=padded.y);
-    block_maxima = amax<AXIS=3, KEEPDIM=0>(x=blocks.y);
+    padded = pad<AXIS=2, LEFT=0, RIGHT=block_count(entries, BLOCK) * BLOCK - entries>(
+        x=scores, value=negative_infinity);
+    rows = flatten<AXIS=0>(x=padded.y);
+    columns = unsqueeze<AXIS=2>(x=rows.y);
+    blocks = reshape<BLOCK=BLOCK>(x=columns.y);
+    flat_scores = squeeze<AXIS=3>(x=blocks.y);
+    maxima = amax<AXIS=2, KEEPDIM=0>(x=flat_scores.y);
+    block_maxima = unflatten<AXIS=0, FACTOR=B>(x=maxima.y);
     newest_position = sub(a=visible, b=1);
     latest_block = floor_divide(a=newest_position.y, b=BLOCK);
-    indices = arange<N=COUNT>();
+    indices = arange<N=block_count(entries, BLOCK)>();
     is_latest = eq(a=indices.y, b=latest_block.y);
     block_scores = where(condition=is_latest.y, a=positive_infinity, b=block_maxima.y);
-    best_blocks = topk<AXIS=2, K=minimum(LIMIT, COUNT), SORTED=1>(x=block_scores.y);
+    best_blocks = topk<AXIS=2, K=minimum(LIMIT, block_count(entries, BLOCK)), SORTED=1>(x=block_scores.y);
     valid = gt(a=best_blocks.values, b=negative_infinity);
     blank = full_like(x=block_scores.y, value=0);
     kept_blocks = scatter<AXIS=2>(x=blank.y, indices=best_blocks.indices, values=valid.y);
     repeated = repeat_interleave<AXIS=2, REPEATS=BLOCK>(x=kept_blocks.y);
-    clipped = slice<AXIS=2, START=0, STOP=T, STEP=1>(x=repeated.y, y=selected);
+    clipped = slice<AXIS=2, START=0, STOP=entries, STEP=1>(x=repeated.y, y=selected);
 }
 
-module deepseek_v41_visible_scores<B, Q, T>(
-    in scores[B, Q, T], in visible[B, Q, 1], out y[B, Q, T]) {
+module deepseek_v41_visible_scores<B, Q>(
+    in extent entries[], in scores[B, Q, entries], in visible[B, Q, 1], out y[B, Q, entries]) {
     const negative_infinity[];
-    indices = arange<N=T>();
+    indices = arange<N=entries>();
     future = ge(a=indices.y, b=visible);
     masked = where(condition=future.y, a=negative_infinity, b=scores, y=y);
 }
 
-module deepseek_v41_select_groups<B, Q, T, TOP, REINDEX>(
-    in scores[B, Q, T], in candidates[B, Q, T], out indices[B, Q, minimum(T, TOP)]) {
+module deepseek_v41_select_groups<B, Q, TOP, REINDEX>(
+    in extent entries[], in scores[B, Q, entries], in candidates[B, Q, entries],
+    out indices[B, Q, minimum(entries, TOP)]) {
     const negative_infinity[];
     IF (REINDEX) {
         excluded = bitwise_not(x=candidates);
@@ -46,7 +53,7 @@ module deepseek_v41_select_groups<B, Q, T, TOP, REINDEX>(
     else {
         allowed = scores;
     }
-    chosen = topk<AXIS=2, K=minimum(T, TOP), SORTED=0>(x=allowed);
+    chosen = topk<AXIS=2, K=minimum(entries, TOP), SORTED=0>(x=allowed);
     reachable = gt(a=chosen.values, b=negative_infinity);
     selected = where(condition=reachable.y, a=chosen.indices, b=-1, y=indices);
 }
