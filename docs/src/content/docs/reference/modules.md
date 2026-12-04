@@ -16,6 +16,8 @@ A module declares named input and output ports. `in x[B, D]` declares a rank-two
 
 An abstract or primitive declaration can end with a semicolon or have a body that declares constants and selects them with structural `IF` blocks. Constant resources belong to each instance. Tensor connections and state declarations belong in concrete modules.
 
+For fixed-rank declarations, generic shape captures, and backend operation boundaries, see [Primitives](../primitives/).
+
 Declare a port as a bundle to pass related tensors together by their field names. [Bundles](../bundles/)
 
 ## Connections and producers
@@ -84,7 +86,7 @@ module scale_sequence(in extent count[], in x[count], in factor[], out y)
 }
 ```
 
-Here the call could omit `N=count` because the input shape determines `N`. A parameter marked `static` in a primitive declaration requires a compile-time integer, even when it has no bearing on the shape. [Generic primitives](../shape-functions/#generic-primitive-contracts) also accept fixed-length tuple parameters.
+Here the call could omit `N=count` because the input shape determines `N`. A parameter marked `static` in a primitive declaration requires a compile-time integer, even when it has no bearing on the shape. Generic primitives also accept fixed-length tuple parameters. [Primitive parameters](../primitives/#pass-shape-metadata-and-operation-controls)
 
 If a runtime-produced value supplies a primitive parameter, its producer must run before the primitive. This dependency applies even to a primitive with no input ports.
 

@@ -6,6 +6,15 @@ description: Compute integer dimensions with paramfn and whole output shapes wit
 import { Code } from '@astrojs/starlight/components';
 import optionalHalf from '../../../../../example/optional_half.stir?raw';
 
+Both kinds of function operate on shape metadata. Choose the declaration by the value the caller needs.
+
+| Declaration | Result | Typical use |
+| --- | --- | --- |
+| `paramfn` | An integer extent expression, which can carry per-row lengths. | Calculate a head width or an extent used in a port shape. |
+| `dimfn` | A complete dimension tuple with a fixed length. | Calculate the whole output shape of a generic primitive. |
+
+Use a primitive when the computation needs a tensor operation supplied by a backend. [Primitives](../primitives/)
+
 ## Parameter functions
 
 A `paramfn` computes an integer expression from its arguments in the scope where it is defined. Use it to name a dimension calculation.
@@ -22,7 +31,7 @@ module head_view<MODEL_DIM, HEADS>(
 }
 ```
 
-Parameter functions take positional arguments and can be imported or aliased. They evaluate forward once their arguments are resolved. An observed head width alone cannot infer the arguments to `head_dim`.
+Parameter functions take positional arguments and can be imported or aliased. They evaluate forward once their arguments are resolved. An observed head width alone cannot infer the arguments to `head_dim`. For example, `head_dim(16, 4)` evaluates to `4`, so the input shape is `[4, 4]` when `MODEL_DIM=16` and `HEADS=4`.
 
 | Expression | Requirements and result |
 | --- | --- |
@@ -72,7 +81,7 @@ generic primitive module negate(in x&, out y&x.dim);
 
 `x.dim` reads local input shape metadata, including bounds and jagged descriptors. It requires only the tensor's shape. Each elaborated instance still has fixed input and output ranks. Its input shapes must resolve from producers or independent graph contracts.
 
-Generic primitives may accept fixed-length tuples as parameters. A `static` tuple contains integers, as in `ORDER=(2, 0, 1)`. An unmarked tuple can include eligible scalar extents, as in `REPEATS=(1, n, 1)`. Tuple parameters have a static length and serve as shape metadata or operation controls.
+Generic primitives may accept fixed-length tuples as parameters. A `static` tuple contains integers, as in `ORDER=(2, 0, 1)`. An unmarked tuple can include eligible scalar extents, as in `REPEATS=(1, n, 1)`. Tuple parameters have a static length and serve as shape metadata or operation controls. [Primitive parameters](../primitives/#pass-shape-metadata-and-operation-controls)
 
 ## Dimension functions
 
@@ -98,7 +107,7 @@ Tuples include `()`, `(N,)`, and `(B, Q, D)`. Tuple `+` concatenates. Indexing a
 
 A block permits local assignments, `require(predicate);`, structural `IF` and `FOR`, and `return`. Arguments and tuple elements are immutable. Local variables can be reassigned. Branches, loop bounds, indices, and tuple lengths resolve during elaboration. Use `?` for conditional selection inside a dimension function. Individual extents can remain symbolic, and a scalar or per-row requirement that remains unresolved becomes a runtime guard in the caller's region. A false requirement fails checking. Arithmetic and tuple transformations preserve dependencies and derive bounds where possible. A removed axis can still carry a guard that must be satisfied.
 
-Dimension functions use ordinary imports, aliases, and forward declarations. Calls must be acyclic. They manipulate shape metadata, with tensor operations declared separately.
+Dimension functions take positional metadata arguments. They use ordinary imports, aliases, and forward declarations, and calls must be acyclic. A trailing variadic argument such as `...REST` in `dimfn bcast(A, B, ...REST)` collects additional arguments into a fixed-length tuple at each call. This lets the same function broadcast two or more input shapes. [Torch dimension functions](https://github.com/sharadc/STIR/blob/main/src/torch/dimensions.stir)
 
 ### Common shape contracts
 

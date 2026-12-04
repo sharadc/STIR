@@ -14,6 +14,7 @@ STIR can express graphs whose tensor sizes vary between calls. For example, an a
 Use the language reference when writing a contract or composing a model.
 
 - Describe module interfaces, parameters, and connections. [Modules](./reference/modules/)
+- Declare backend operations and use their shape contracts. [Primitives](./reference/primitives/)
 - Group related tensors into ports, constants, and state. [Bundles](./reference/bundles/)
 - Express runtime sizes, capacity bounds, and per-row lengths. [Shapes and extents](./reference/shapes/)
 - Calculate dimensions from scalar values and whole shapes. [Shape functions](./reference/shape-functions/)

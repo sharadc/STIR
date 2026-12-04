@@ -30,6 +30,7 @@ export default defineConfig({
           label: 'Language reference',
           items: [
             { slug: 'reference/modules' },
+            { slug: 'reference/primitives' },
             { slug: 'reference/bundles' },
             { slug: 'reference/shapes' },
             { slug: 'reference/shape-functions' },
