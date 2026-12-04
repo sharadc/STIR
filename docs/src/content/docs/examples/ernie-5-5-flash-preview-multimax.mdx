@@ -1,0 +1,13 @@
+---
+title: ERNIE 5.5 Flash Preview MultiMax
+description: Apply the release's four learned corrections to prepared FP32 vocabulary logits.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import entry from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Preview-BF16-multimax.stir?raw';
+
+`ernie_55_flash_preview_bf16_multimax<N>` takes FP32 logits `[N, 201216]` from the text vocabulary projection and returns corrected FP32 logits of the same shape. Flatten the token axes into `N` rows before calling it. [Pinned ERNIE 5.5 Flash Preview BF16 release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-BF16/tree/33a9925b17506c5ff57accac2b31a6520c951c4e)
+
+Each logit receives two linear and two quadratic corrections. Bind the four thresholds from `model.lm_head.multimax_ranges` and the four scales from `model.lm_head.multimax_ts` as FP32 controls. Bind `square_exponent` to the fixed scalar 2. The caller applies its generation or sampling policy to the resulting logits. [Publisher vLLM tensor implementation](https://github.com/baidu/vLLM-ERNIE/blob/ba322a5634f91d3e6f96ae711df72ddaf3c38b6e/src/vllm_ernie/models/ernie5_5/nvidia/model.py)
+
+<Code code={entry} lang="stir" title="ERNIE-5.5-Flash-Preview-BF16-multimax.stir" />

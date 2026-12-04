@@ -1,0 +1,34 @@
+from torch.binary_ops import add, mul, pow, sub;
+from torch.shape_ops import select;
+from torch.unary_ops import relu;
+
+module ernie_55_multimax<N, V>(in logits[N, V], out y[N, V]) {
+    const ranges[4];
+    const scales[4];
+    const square_exponent[];
+
+    // Each correction uses the input logits. Accumulate in the publisher's order.
+    FOR corrections[i in 0:4] {
+        threshold = select<AXIS=0, INDEX=i>(x=ranges);
+        scale = select<AXIS=0, INDEX=i>(x=scales);
+        IF (i % 2 == 0) {
+            left = sub(a=threshold.y, b=logits);
+            distance = left.y;
+        }
+        else {
+            right = sub(a=logits, b=threshold.y);
+            distance = right.y;
+        }
+        hinge = relu(x=distance);
+        IF (i >= 2) {
+            squared = pow(a=hinge.y, b=square_exponent);
+            response = squared.y;
+        }
+        else {
+            response = hinge.y;
+        }
+        weighted = mul(a=scale.y, b=response);
+        accumulated = add(a=(i == 0 ? logits : corrections[i - 1].accumulated.y), b=weighted.y);
+    }
+    y = corrections[3].accumulated.y;
+}
