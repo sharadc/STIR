@@ -1,0 +1,38 @@
+from compass_decoder import compass_decoder;
+
+module north_micro_vision_text<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    static DECODER_PLAN = [
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0}
+    ];
+    decoder = compass_decoder<
+        D=2048, FFN_DIM=6144, H=16, KV=8, HD=128, VOCAB=262144, WINDOW=4096, MAX_T=500000,
+        MROPE_H=24, MROPE_W=20, MROPE_T=20, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

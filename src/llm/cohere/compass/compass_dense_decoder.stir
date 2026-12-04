@@ -1,0 +1,55 @@
+from llm.llama.ops import embedding, default_rope_frequencies;
+from llm.qwen3_5.ops import fc, ffn;
+from llm.cohere.ops import layer_norm, rope_tables, logit_scale;
+from llm.cohere.cohere_decoder import cohere_attention;
+from torch.binary_ops import add, minimum;
+from torch.shape_ops import unflatten, flatten;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+
+module cohere_dense_decoder<B, Q, D, FFN_DIM, H, KV, HD, VOCAB, WINDOW, MAX_T, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    extent local_past = minimum(a=past, b=WINDOW - 1);
+    extent local_total = add(a=local_past.y, b=Q);
+    extent local_keep = minimum(a=local_total.y, b=WINDOW - 1);
+    extent global_total = add(a=past, b=Q);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = cohere_dense_block<
+            FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=CFG.local>(
+            past=(CFG.local ? local_past.y : past),
+            total=(CFG.local ? local_total.y : global_total.y),
+            keep=(CFG.local ? local_keep.y : global_total.y),
+            x=((i == 0) ? rows.y : layers[(i - 1)].block.y), rope=tables.rope);
+    }
+    final_norm = layer_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    scaled = logit_scale(x=output_projection.y);
+    flat = flatten<AXIS=0>(x=scaled.y, y=logits);
+}
+
+module cohere_dense_block<B, Q, D, FFN_DIM, H, KV, HD, WINDOW, MAX_T, LOCAL>(
+    in extent past[B],
+    in extent total[B],
+    in extent keep[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>,
+    out y[B, Q, D]
+) {
+    attention_norm = layer_norm(x=x);
+    attention = cohere_attention<
+        H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=LOCAL, ROTARY=LOCAL>(
+        past=past, total=total, keep=keep, x=attention_norm.y, rope=rope);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=attention_norm.y);
+    attention_residual = add(a=x, b=attention.y);
+    result = add(a=attention_residual.y, b=ffn.y, y=y);
+}

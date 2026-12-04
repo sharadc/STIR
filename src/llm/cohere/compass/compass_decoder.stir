@@ -1,0 +1,22 @@
+from compass_dense_decoder import cohere_dense_decoder;
+from llm.llama.ops import apply_rope as half_rope;
+from ops import compass_frequencies, compass_tables;
+
+module compass_decoder<B, Q, D, FFN_DIM, H, KV, HD, VOCAB, WINDOW, MAX_T, MROPE_H, MROPE_W,
+    MROPE_T, static PLAN>(in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    trunk = cohere_dense_decoder<
+        D=D, FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, VOCAB=VOCAB, WINDOW=WINDOW, MAX_T=MAX_T,
+        PLAN=PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+    replace trunk.frequencies with compass_frequencies<D=HD, T_SECTION=MROPE_T>;
+    replace trunk.tables with compass_tables<
+        Q=Q, D=HD, H_SECTION=MROPE_H, W_SECTION=MROPE_W, T_SECTION=MROPE_T>;
+    FOR (i in 0:len(PLAN)) {
+        static CFG = PLAN[i];
+        IF (CFG.local) {
+            replace trunk.layers[i].block.attention.q_rotary with half_rope;
+            replace trunk.layers[i].block.attention.k_rotary with half_rope;
+        }
+    }
+}

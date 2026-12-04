@@ -1,0 +1,34 @@
+---
+title: North Micro Vision text decoder
+description: Run the text path with alternating windowed rotary and global attention.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/cohere/compass/North-Micro-Vision-Text.stir?raw';
+
+Call `north_micro_vision_text<B, Q>` with `B * Q` text token IDs in
+flattened batch order and the committed prefix length `past[B]`. The
+decoder returns vocabulary logits and updated keys and values. The
+2,048-wide text backbone ties the token table to the output projection.
+[Cohere model card](https://huggingface.co/CohereLabs/North-Micro-Vision-Instruct)
+
+## Attention schedule
+
+Each four-layer group contains three local layers with multimodal rotary
+positions and one global layer without rotary position encoding. In the
+text entry, the height, width, and time positions all equal the token's
+absolute position. The 28 layers use 16 query heads and eight key/value
+heads.
+
+## Carry keys and values
+
+Start with zero past lengths and empty caches. Reuse the returned keys
+and values on the next call and advance each `past` by `Q`. Local layers
+retain up to 4,095 committed positions for their 4,096-position window.
+Global layers retain all committed positions.
+
+The archived BF16 comparison covers prefill, single-token continuation,
+chunked continuation, and a produced-cache handoff. Image preprocessing,
+image embeddings, and DeepStack injection are outside this text entry.
+
+<Code code={model} lang="stir" title="North-Micro-Vision-Text.stir" />
