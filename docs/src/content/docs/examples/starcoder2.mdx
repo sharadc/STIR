@@ -1,0 +1,33 @@
+---
+title: StarCoder2 15B
+description: Run the 40-layer code decoder and carry its sliding-window cache across calls.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/starcoder2/StarCoder2-15B.stir?raw';
+
+`starcoder2_15b<B, Q, LAST_ONLY>` accepts `token_ids[B, Q]` and
+the shared prefix length `past`. Use `LAST_ONLY=0` for logits with
+shape `[B, Q, 49152]` or `LAST_ONLY=1` for `[B, 1, 49152]`.
+
+## Sliding-window cache
+
+Each of the 40 layers uses 48 query heads and four key/value heads.
+A query can see up to 4,096 positions, including its own token. Each
+layer stores the latest 4,095 positions as rotated keys and unrotated
+values. The two caches each have shape `[B, 4, min(past, 4095), 128]`.
+
+Start with `past=0` and empty caches. Pass the returned caches into
+the next call and increase `past` by the query length. For example,
+after 4,096 prompt tokens, use `past=4096` with one new token and
+4,095 cached positions. The absolute prefix length still supplies the
+rotary position when the cache reaches its maximum size.
+
+## Verification
+
+The source-size audit checks 80 cache fields and 644 learned tensor
+bindings. Reduced BF16 comparisons cover prefill, chunks that cross
+the cache boundary, single-token decode, and last-token logits.
+[Pinned release](https://huggingface.co/bigcode/starcoder2-15b/tree/46d44742909c03ac8cee08eb03fdebce02e193ec)
+
+<Code code={source} lang="stir" title="StarCoder2-15B.stir" />

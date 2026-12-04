@@ -1,0 +1,149 @@
+from llm.llama.ops import rope_tensors;
+from torch.binary_ops import add, bitwise_and, ge, le, minimum as tensor_minimum, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, layer_norm, linear, softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, expand, flatten, repeat_interleave, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, gelu, neg, sin;
+
+paramfn window_tokens(P, WINDOW) = minimum(P, WINDOW - 1);
+
+module starcoder2_decoder<B, Q, D, FF, H, KV, HD, LAYERS, VOCAB, WINDOW, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const embed_weight[VOCAB, D];
+    const lm_head[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=embed_weight);
+    rotary = starcoder2_rope<Q=Q, HD=HD>(past=past);
+    mask = starcoder2_window_bias<B=B, Q=Q, WINDOW=WINDOW>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = starcoder2_block<D=D, FF=FF, H=H, KV=KV, HD=HD, WINDOW=WINDOW>(
+            past=past, rope=rotary.rope, bias=mask.bias);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+    }
+    final_norm = starcoder2_norm(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        visible = last.y;
+    }
+    else {
+        visible = final_norm.y;
+    }
+    output = linear(x=visible, weight=lm_head, y=logits);
+}
+
+module starcoder2_rope<Q, HD>(in extent past[], out rope: rope_tensors<1, Q, HD>) {
+    const inverse_frequency[exact_div(HD, 2)];
+    offsets = arange<N=Q>();
+    positions = add(a=offsets.y, b=past);
+    columns = unsqueeze<AXIS=1>(x=positions.y);
+    angles = mul(a=columns.y, b=inverse_frequency);
+    doubled = cat<AXIS=1>(a=angles.y, b=angles.y);
+    cosines = cos(x=doubled.y);
+    sines = sin(x=doubled.y);
+    one_cosine = unsqueeze<AXIS=0>(x=cosines.y, y=rope.cosine);
+    one_sine = unsqueeze<AXIS=0>(x=sines.y, y=rope.sine);
+}
+
+module starcoder2_apply_rope<B, H, Q, HD>(
+    in x[B, H, Q, HD], in rope: rope_tensors<1, Q, HD>, out y[B, H, Q, HD]) {
+    cosine = unsqueeze<AXIS=1>(x=rope.cosine);
+    sine = unsqueeze<AXIS=1>(x=rope.sine);
+    halves = chunk<AXIS=3>(x=x);
+    negative = neg(x=halves.right);
+    rotated = cat<AXIS=3>(a=negative.y, b=halves.left);
+    first = mul(a=x, b=cosine.y);
+    second = mul(a=rotated.y, b=sine.y);
+    output = add(a=first.y, b=second.y, y=y);
+}
+
+module starcoder2_window_bias<B, Q, WINDOW>(
+    in extent past[], out bias[B, 1, Q, window_tokens(past, WINDOW) + Q]) {
+    const zero[];
+    const masked[];
+    extent history = tensor_minimum(a=past, b=WINDOW - 1);
+    offsets = arange<N=Q>();
+    positions = add(a=offsets.y, b=history.y);
+    row = unsqueeze<AXIS=1>(x=positions.y);
+    start = sub(a=row.y, b=WINDOW - 1);
+    keys = arange<N=window_tokens(past, WINDOW) + Q>();
+    causal = le(a=keys.y, b=row.y);
+    recent = ge(a=keys.y, b=start.y);
+    visible = bitwise_and(a=causal.y, b=recent.y);
+    scores = where(condition=visible.y, a=zero, b=masked);
+    head = unsqueeze<AXIS=0>(x=scores.y);
+    batch = unsqueeze<AXIS=0>(x=head.y);
+    repeated = expand<AXIS=0, SIZE=B>(x=batch.y, y=bias);
+}
+
+module starcoder2_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    normalized = layer_norm(x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module starcoder2_block<B, Q, D, FF, H, KV, HD, WINDOW>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<1, Q, HD>,
+    in bias[B, 1, Q, window_tokens(past, WINDOW) + Q], out y[B, Q, D]) {
+    const expand_weight[FF, D];
+    const expand_bias[FF];
+    const contract_weight[D, FF];
+    const contract_bias[D];
+    attention_norm = starcoder2_norm(x=x);
+    attention = starcoder2_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias);
+    hidden = add(a=x, b=attention.y);
+    ffn_norm = starcoder2_norm(x=hidden.y);
+    expanded = linear(x=ffn_norm.y, weight=expand_weight, bias=expand_bias);
+    activated = gelu<APPROXIMATE=1>(x=expanded.y);
+    contracted = linear(x=activated.y, weight=contract_weight, bias=contract_bias);
+    output = add(a=hidden.y, b=contracted.y, y=y);
+}
+
+module starcoder2_attention<B, Q, D, H, KV, HD, WINDOW>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<1, Q, HD>,
+    in bias[B, 1, Q, window_tokens(past, WINDOW) + Q], out y[B, Q, D]) {
+    const query_weight[H * HD, D];
+    const query_bias[H * HD];
+    const key_weight[KV * HD, D];
+    const key_bias[KV * HD];
+    const value_weight[KV * HD, D];
+    const value_bias[KV * HD];
+    const output_weight[D, H * HD];
+    const output_bias[D];
+    const scale[];
+    state keys[B, KV, (window_tokens(past, WINDOW):WINDOW - 1), HD];
+    state values[B, KV, (window_tokens(past, WINDOW):WINDOW - 1), HD];
+
+    query = linear(x=x, weight=query_weight, bias=query_bias);
+    key = linear(x=x, weight=key_weight, bias=key_bias);
+    value = linear(x=x, weight=value_weight, bias=value_bias);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    query_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    key_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    value_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    query_rotary = starcoder2_apply_rope(x=query_head_first.y, rope=rope);
+    key_rotary = starcoder2_apply_rope(x=key_head_first.y, rope=rope);
+
+    all_keys = cat<AXIS=2>(a=keys, b=key_rotary.y);
+    all_values = cat<AXIS=2>(a=values, b=value_head_first.y);
+    saved_keys = slice<AXIS=2, START=window_tokens(past, WINDOW) + Q - window_tokens(past + Q, WINDOW),
+        STOP=window_tokens(past, WINDOW) + Q, STEP=1>(x=all_keys.y, y=next(keys));
+    saved_values = slice<AXIS=2, START=window_tokens(past, WINDOW) + Q - window_tokens(past + Q, WINDOW),
+        STOP=window_tokens(past, WINDOW) + Q, STEP=1>(x=all_values.y, y=next(values));
+
+    expanded_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=all_keys.y);
+    expanded_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=all_values.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=expanded_keys.y);
+    dots = matmul(a=query_rotary.y, b=transposed.y);
+    scaled = mul(a=dots.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probability = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probability.y, b=expanded_values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    projected = linear(x=merged.y, weight=output_weight, bias=output_bias, y=y);
+}
