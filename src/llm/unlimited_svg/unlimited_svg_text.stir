@@ -1,0 +1,78 @@
+from llm.deepseek.deepseek_decoder import deepseek_moe;
+from llm.llama.llama_decoder import llama_ffn;
+from llm.llama.ops import apply_rope, rope_tensors, rms_norm, fc, embedding;
+from torch.binary_ops import add, div;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import cat, flatten, swap_axis, unflatten;
+
+module unlimited_svg_mha<B, Q, D, H, HD, MAX_T>(
+    in extent past[], in x[B * Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, past + Q], out y[B * Q, D]) {
+    const divisor[];
+    state keys[B, H, (past:MAX_T), HD];
+    state values[B, H, (past:MAX_T), HD];
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    q_rows = unflatten<AXIS=0, FACTOR=B>(x=q_projection.y);
+    k_rows = unflatten<AXIS=0, FACTOR=B>(x=k_projection.y);
+    v_rows = unflatten<AXIS=0, FACTOR=B>(x=v_projection.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_rows.y);
+    k_heads = unflatten<AXIS=2, FACTOR=H>(x=k_rows.y);
+    v_heads = unflatten<AXIS=2, FACTOR=H>(x=v_rows.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    query = apply_rope(x=q.y, rope=rope);
+    key = apply_rope(x=k.y, rope=rope);
+    key_history = cat<AXIS=2>(a=keys, b=key.y, y=next(keys));
+    value_history = cat<AXIS=2>(a=values, b=v.y, y=next(values));
+    key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=key_history.y);
+    scores = matmul(a=query.y, b=key_columns.y);
+    scaled = div(a=scores.y, b=divisor);
+    IF (Q > 1) {
+        masked = add(a=scaled.y, b=bias);
+        visible = masked.y;
+    } else {
+        visible = scaled.y;
+    }
+    probabilities = softmax<AXIS=3>(x=visible);
+    attended = matmul(a=probabilities.y, b=value_history.y);
+    token_order = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged_heads = flatten<AXIS=2>(x=token_order.y);
+    merged = flatten<AXIS=0>(x=merged_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module unlimited_svg_block<B, Q, D, H, HD, FFN, MAX_T>(
+    in extent past[], in x[B * Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, past + Q], out y[B * Q, D]) {
+    attention_norm = rms_norm(x=x);
+    attention = unlimited_svg_mha<H=H, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = rms_norm(x=attention_residual.y);
+    ffn = llama_ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    ffn_residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module unlimited_svg_text<B, Q, D, H, HD, FFN, MOE_DIM, EXPERTS, TOP_K, SHARED,
+    LAYERS, VOCAB, MAX_T>(
+    in extent past[], in token_ids[B, Q], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, past + Q], out logits[B, Q, VOCAB]) {
+    rows = flatten<AXIS=0>(x=token_ids);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=rows.y);
+    FOR layers[i in 0:LAYERS] {
+        block = unlimited_svg_block<H=H, HD=HD, FFN=FFN, MAX_T=MAX_T>(
+            past=past, rope=rope, bias=bias, x=((i == 0) ? embedded.y : layers[i - 1].block.y));
+        IF (i > 0) {
+            replace block.ffn with deepseek_moe<
+                MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED>;
+        }
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    readout = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = unflatten<AXIS=0, FACTOR=B>(x=readout.y, y=logits);
+}

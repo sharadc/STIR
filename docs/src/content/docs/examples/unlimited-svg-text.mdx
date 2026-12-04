@@ -1,0 +1,41 @@
+---
+title: Unlimited-SVG text decoder
+description: Generate SVG token logits from unpadded text with Baidu's BF16 decoder.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/unlimited_svg/Unlimited-SVG-text.stir?raw';
+
+`unlimited_svg<B, Q>` returns FP32 logits of shape `[B, Q, 129280]` from
+`Q` new token IDs per batch row. It covers the text path of Baidu's
+Unlimited-SVG model. The release's image encoder and embedding insertion
+are separate paths. [Pinned Unlimited-SVG release](https://huggingface.co/baidu/Unlimited-SVG/tree/b639846504cd82058351bd2db65da17c4a848b6c)
+
+## Prepare a prompt or continuation
+
+Pass a common prefix length `past` for the whole unpadded batch. Prepare
+BF16 rotary cosine and sine tables of shape `[B, Q, 128]` at positions
+`past` through `past + Q - 1`, using base 10,000. The BF16 causal bias
+has shape `[B, 1, Q, past + Q]`. Fill visible entries with zero and
+future entries with the minimum finite BF16 value.
+
+Start with `past=0` and empty key and value tensors for each layer.
+Carry the returned keys and values into the next call and increase `past`
+by `Q`. For example, after a five-token prompt, a three-token
+continuation uses `past=5` and a bias of shape `[B, 1, 3, 8]`. Each
+returned BF16 cache tensor has shape `[B, 10, 8, 128]`.
+
+## Decoder and verification
+
+The first of the 12 layers uses a dense SwiGLU feed-forward block. Each
+remaining layer combines two shared experts with six of 64 routed
+experts per token. The router keeps the original probabilities for the
+six selected experts. All layers use full causal attention with ten
+query heads, ten key/value heads, and a maximum context of 32,768 tokens.
+
+Four reduced CPU FX cases matched the publisher with synthetic BF16
+weights, including a cold single token and a prompt-to-chunk-to-decode
+cache handoff. The full geometry audit matched all 2,234 text checkpoint
+tensors and 24 attention cache tensors.
+
+<Code code={source} lang="stir" title="Unlimited-SVG-text.stir" />

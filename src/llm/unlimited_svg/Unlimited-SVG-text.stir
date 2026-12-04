@@ -1,0 +1,11 @@
+// Unlimited-SVG's text decoder for unpadded token IDs and prepared rotary and causal tables.
+from llm.llama.ops import rope_tensors;
+from unlimited_svg_text import unlimited_svg_text;
+
+module unlimited_svg<B, Q>(
+    in extent past[], in token_ids[B, Q], in rope: rope_tensors<B, Q, 128>,
+    in bias[B, 1, Q, past + Q], out logits[B, Q, 129280]) {
+    decoder = unlimited_svg_text<D=1280, H=10, HD=128, FFN=6848, MOE_DIM=896,
+        EXPERTS=64, TOP_K=6, SHARED=2, LAYERS=12, VOCAB=129280, MAX_T=32768>(
+        past=past, token_ids=token_ids, rope=rope, bias=bias, logits=logits);
+}
