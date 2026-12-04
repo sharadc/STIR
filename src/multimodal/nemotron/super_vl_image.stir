@@ -1,0 +1,38 @@
+from torch.binary_ops import pow;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import linear, rms_norm;
+from torch.shape_ops import flatten, swap_axis, unflatten;
+from torch.unary_ops import relu;
+from vision.radio.radio_encoder import radio_image_encoder, radio_layer_norm;
+
+module nemotron_super_image_projector<B, H, W, D, MID, OUT>(in features[B, H * W, D],
+    out embeddings[B, exact_div(H, 2) * exact_div(W, 2), OUT]) {
+    const norm_weight[4 * D];
+    const norm_epsilon[];
+    const up_weight[MID, 4 * D];
+    const down_weight[OUT, MID];
+    final_norm = radio_layer_norm(x=features);
+    grid = unflatten<AXIS=1, FACTOR=H>(x=final_norm.y);
+    split_columns = unflatten<AXIS=2, FACTOR=exact_div(W, 2)>(x=grid.y);
+    column_pairs = flatten<AXIS=3>(x=split_columns.y);
+    column_first = swap_axis<AXIS0=1, AXIS1=2>(x=column_pairs.y);
+    ordered_columns = contiguous(x=column_first.y);
+    split_rows = unflatten<AXIS=2, FACTOR=exact_div(H, 2)>(x=ordered_columns.y);
+    cells = flatten<AXIS=3>(x=split_rows.y);
+    row_first = swap_axis<AXIS0=1, AXIS1=2>(x=cells.y);
+    ordered_rows = contiguous(x=row_first.y);
+    rows = flatten<AXIS=1>(x=ordered_rows.y);
+    normalized = rms_norm(x=rows.y, weight=norm_weight, epsilon=norm_epsilon);
+    hidden = linear(x=normalized.y, weight=up_weight);
+    positive = relu(x=hidden.y);
+    activated = pow(a=positive.y, b=2);
+    projected = linear(x=activated.y, weight=down_weight, y=embeddings);
+}
+
+module nemotron_super_image_encoder<B, H, W, PATCH_DIM, D, HEADS, FFN, LAYERS, PREFIX, MAX_GRID, MID, OUT>(
+    in patches[B, H * W, PATCH_DIM], out embeddings[B, exact_div(H, 2) * exact_div(W, 2), OUT]) {
+    encoder = radio_image_encoder<H=H, W=W, D=D, HEADS=HEADS, FFN=FFN, LAYERS=LAYERS,
+        PREFIX=PREFIX, MAX_GRID=MAX_GRID>(patches=patches);
+    projector = nemotron_super_image_projector<H=H, W=W, MID=MID, OUT=OUT>(features=encoder.features,
+        embeddings=embeddings);
+}

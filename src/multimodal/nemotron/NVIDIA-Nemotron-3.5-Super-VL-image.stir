@@ -1,0 +1,8 @@
+from super_vl_image import nemotron_super_image_encoder;
+
+// Channel-major patches are normalized by the image processor before this call.
+module nemotron3_5_super_vl_image_features<B, H, W>(in patches[B, H * W, 768],
+    out embeddings[B, exact_div(H, 2) * exact_div(W, 2), 4096]) {
+    image = nemotron_super_image_encoder<H=H, W=W, D=1280, HEADS=16, FFN=5120, LAYERS=32,
+        PREFIX=10, MAX_GRID=128, MID=20480, OUT=4096>(patches=patches, embeddings=embeddings);
+}

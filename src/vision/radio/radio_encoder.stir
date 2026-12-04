@@ -1,0 +1,102 @@
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import layer_norm, linear, softmax;
+from torch.shape_ops import cat, expand, flatten, permute, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu;
+from torch.interpolation.vision_primitives import interpolate2d;
+
+module radio_position_crop<H, W, SIDE, D>(in x[1, D, SIDE, SIDE], out y[1, D, H, W]) {
+    IF (H < SIDE) {
+        rows = slice<AXIS=2, START=0, STOP=H, STEP=1>(x=x, y=y);
+    }
+    else {
+        IF (W < SIDE) {
+            columns = slice<AXIS=3, START=0, STOP=W, STEP=1>(x=x, y=y);
+        }
+        else {
+            y = x;
+        }
+    }
+}
+
+module radio_position_table<H, W, D, MAX_GRID>(out y[1, H * W, D]) {
+    static SIDE = H > W ? H : W;
+    const position_embedding[1, MAX_GRID * MAX_GRID, D];
+    grid = unflatten<AXIS=1, FACTOR=MAX_GRID>(x=position_embedding);
+    channels = permute<ORDER=(0, 3, 1, 2)>(x=grid.y);
+    resized = interpolate2d<OH=SIDE, OW=SIDE, MODE=1>(x=channels.y);
+    crop = radio_position_crop<H=H, W=W>(x=resized.y);
+    ordered = flatten<AXIS=2>(x=crop.y);
+    patches = swap_axis<AXIS0=1, AXIS1=2>(x=ordered.y, y=y);
+}
+
+module radio_layer_norm<B, N, D>(in x[B, N, D], out y[B, N, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    normalized = layer_norm(x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module radio_attention<B, N, D, HEADS>(in x[B, N, D], out y[B, N, D]) {
+    const query_weight[D, D];
+    const query_bias[D];
+    const key_weight[D, D];
+    const key_bias[D];
+    const value_weight[D, D];
+    const value_bias[D];
+    const output_weight[D, D];
+    const output_bias[D];
+    const scale[];
+    query = linear(x=x, weight=query_weight, bias=query_bias);
+    key = linear(x=x, weight=key_weight, bias=key_bias);
+    value = linear(x=x, weight=value_weight, bias=value_bias);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    pairs = matmul(a=queries.y, b=columns.y);
+    scaled = mul(a=pairs.y, b=scale);
+    probabilities = softmax<AXIS=3>(x=scaled.y);
+    attended = matmul(a=probabilities.y, b=values.y);
+    by_patch = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    ordered = contiguous(x=by_patch.y);
+    merged = flatten<AXIS=2>(x=ordered.y);
+    projected = linear(x=merged.y, weight=output_weight, bias=output_bias, y=y);
+}
+
+module radio_block<B, N, D, HEADS, FFN>(in x[B, N, D], out y[B, N, D]) {
+    const up_weight[FFN, D];
+    const up_bias[FFN];
+    const down_weight[D, FFN];
+    const down_bias[D];
+    attention_norm = radio_layer_norm(x=x);
+    attention = radio_attention<HEADS=HEADS>(x=attention_norm.y);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = radio_layer_norm(x=residual.y);
+    up = linear(x=mlp_norm.y, weight=up_weight, bias=up_bias);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = linear(x=activated.y, weight=down_weight, bias=down_bias);
+    updated = add(a=residual.y, b=down.y, y=y);
+}
+
+module radio_image_encoder<B, H, W, PATCH_DIM, D, HEADS, FFN, LAYERS, PREFIX, MAX_GRID>(
+    in patches[B, H * W, PATCH_DIM], out features[B, H * W, D]) {
+    const patch_weight[D, PATCH_DIM];
+    const prefix_tokens[PREFIX, D];
+    projected = linear(x=patches, weight=patch_weight);
+    position_table = radio_position_table<H=H, W=W, D=D, MAX_GRID=MAX_GRID>();
+    positioned = add(a=projected.y, b=position_table.y);
+    prefix = unsqueeze<AXIS=0>(x=prefix_tokens);
+    prefixes = expand<AXIS=0, SIZE=B>(x=prefix.y);
+    sequence = cat<AXIS=1>(a=prefixes.y, b=positioned.y);
+    FOR layers[i in 0:LAYERS] {
+        input = (i == 0) ? sequence.y : layers[i - 1].block.y;
+        block = radio_block<HEADS=HEADS, FFN=FFN>(x=input);
+    }
+    spatial = slice<AXIS=1, START=PREFIX, STOP=PREFIX + H * W, STEP=1>(
+        x=layers[LAYERS - 1].block.y, y=features);
+}

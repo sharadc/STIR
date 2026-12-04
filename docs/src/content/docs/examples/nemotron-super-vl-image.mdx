@@ -1,0 +1,39 @@
+---
+title: Nemotron 3.5 Super VL image encoder
+description: Convert prepared image patches to the embeddings consumed by the Super VL decoder.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/nemotron/NVIDIA-Nemotron-3.5-Super-VL-image.stir?raw';
+
+`nemotron3_5_super_vl_image_features<B, H, W>` takes BF16 patches of shape
+`[B, H * W, 768]`. Use the release's image processor to normalize the image and
+pack its `16 × 16` RGB patches in row-major order with channels first within
+each patch. `H` and `W` are positive even patch counts. Batch images with the
+same patch grid together. [Pinned Nemotron 3.5 Super VL BF16 release](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/tree/1f8953f7f0935358e3605150d22bc15df062061c)
+
+## Encode and project image patches
+
+The C-RADIO tower interpolates its learned position table to the larger patch
+axis, crops it to the image grid, and prepends three class tokens and seven
+register tokens. Each image attends within its own sequence through all 32
+blocks.
+
+The projector discards the prefix tokens, normalizes the spatial features, and
+combines each `2 × 2` group into one language embedding. Its output shape is
+`[B, (H / 2) * (W / 2), 4096]`. For a processed `512 × 512` image, set `H=32`
+and `W=32` to obtain 256 embeddings. The caller handles their insertion into
+the language model's input sequence.
+
+## BF16 validation
+
+The FX comparison uses synthetic BF16 resources and matches the native packed
+image path bit for bit for square, wider, and taller grids. Multi-image cases
+also check that changing one image leaves the other image's embeddings intact.
+The source-size descriptor audit covers all 32 blocks and matches 392 image
+checkpoint names, including the packed QKV projections. [Transformers image implementation](https://github.com/huggingface/transformers/blob/100a003cfc8854ef2d743c259304ae05d4b97b1e/src/transformers/models/nemotron_h_omni/modeling_nemotron_h_omni.py)
+
+See the [text decoder guide](../nemotron-super-vl-text/) for attention and
+recurrent state.
+
+<Code code={source} lang="stir" title="NVIDIA-Nemotron-3.5-Super-VL-image.stir" />
