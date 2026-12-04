@@ -1,0 +1,27 @@
+---
+title: GLM-4.6V-Flash text decoder
+description: Run the text layers with adjacent-pair rotary positions and BF16 KV continuation.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/glm4v/GLM-4.6V-Flash-text.stir?raw';
+
+The text entry for GLM-4.6V-Flash accepts a batch of unpadded text token IDs, the cached context length, and an additive causal attention bias. Set `LAST_ONLY=0` to return logits at every input position or `LAST_ONLY=1` to return the final row of each batch item.
+
+[GLM-4.6V-Flash-text.stir](https://github.com/sharadc/STIR/blob/main/src/multimodal/glm4v/GLM-4.6V-Flash-text.stir) · [GLM-4.6V-Flash release](https://huggingface.co/zai-org/GLM-4.6V-Flash/tree/411bb4d77144a3f03accbf4b780f5acb8b7cde4e)
+
+## Decoder
+
+Each of the 40 layers uses a biased query, key and value projection, followed by grouped-query causal attention with 32 query heads and two key/value heads. RMS normalization runs before attention, after attention, before the SwiGLU feed-forward network and after that network. The token embedding and vocabulary projection have separate weights.
+
+Rotary positions use three identical streams for unpadded text. The temporal, height and width frequency sections have widths 8, 12 and 12. Adjacent-pair rotation covers the first 64 features of each 128-feature query and key head.
+
+## Cache and precision
+
+Start prefill with `past=0` and empty key and value caches. Pass the returned state and the advanced context length into each continuation. For example, after a three-token prefill, a two-token continuation uses `past=3`, `Q=2`, and an attention bias with five key positions. Each layer stores rotated keys and unrotated values with shape `[batch, 2, past, 128]` up to a context length of 131,072 tokens.
+
+The comparison uses synthetic BF16 weights and cache tensors, with FP32 rotary phases, RMS statistics and softmax. Reduced comparisons cover prefill, cached chunks, single-token decode, and last-token logits. The full-size source audit checks all 80 cache fields and 523 text parameter bindings.
+
+[Pinned Transformers implementation](https://github.com/huggingface/transformers/blob/18329f1065382e54db698e242cf98bd3f3e5a766/src/transformers/models/glm4v/modeling_glm4v.py)
+
+<Code code={source} lang="stir" title="GLM-4.6V-Flash-text.stir" />
