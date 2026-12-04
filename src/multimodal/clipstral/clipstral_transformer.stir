@@ -1,0 +1,81 @@
+from torch.binary_ops import add, div, mul, pow, polar;
+from torch.creation_ops import arange;
+from torch.nn_ops import linear, rms_norm;
+from torch.shape_ops import flatten, swap_axis, unflatten, unsqueeze, view_as_complex, view_as_real;
+from torch.unary_ops import ones_like, silu;
+from torch.vae_primitives import sdpa;
+
+module clipstral_linear<B, Q, D, OUT>(in x[B, Q, D], out y[B, Q, OUT]) {
+    const weight[OUT, D];
+    projected = linear(x=x, weight=weight, y=y);
+}
+
+module clipstral_rms<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    scaled = mul(a=normalized.y, b=weight, y=y);
+}
+
+module clipstral_inverse_frequencies<HD>(out y[exact_div(HD, 2)]) {
+    const theta[];
+    coordinates = arange<N=exact_div(HD, 2)>();
+    even = mul(a=coordinates.y, b=2);
+    exponents = div(a=even.y, b=HD);
+    scales = pow(a=theta, b=exponents.y);
+    inverse = div(a=1, b=scales.y, y=y);
+}
+
+module clipstral_rope_1d<Q, HD>(out y[Q, exact_div(HD, 2)]) {
+    inverse = clipstral_inverse_frequencies<HD=HD>();
+    tokens = arange<N=Q>();
+    positions = unsqueeze<AXIS=1>(x=tokens.y);
+    frequencies = unsqueeze<AXIS=0>(x=inverse.y);
+    angles = mul(a=positions.y, b=frequencies.y);
+    radii = ones_like(x=angles.y);
+    table = polar(a=radii.y, b=angles.y, y=y);
+}
+
+module clipstral_rotate<B, Q, H, HD>(in x[B, Q, H, HD],
+    in table[Q, exact_div(HD, 2)], out y[B, Q, H, HD]) {
+    pairs = unflatten<AXIS=3, FACTOR=exact_div(HD, 2)>(x=x);
+    complex = view_as_complex(x=pairs.y);
+    row = unsqueeze<AXIS=0>(x=table);
+    heads = unsqueeze<AXIS=2>(x=row.y);
+    rotated = mul(a=complex.y, b=heads.y);
+    components = view_as_real(x=rotated.y);
+    merged = flatten<AXIS=3>(x=components.y, y=y);
+}
+
+module clipstral_attention<B, Q, D, H, HD, CAUSAL>(in x[B, Q, D],
+    in table[Q, exact_div(HD, 2)], out y[B, Q, D]) {
+    query = clipstral_linear<OUT=H * HD>(x=x);
+    key = clipstral_linear<OUT=H * HD>(x=x);
+    value = clipstral_linear<OUT=H * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    k_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    v_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    q_rope = clipstral_rotate<HD=HD>(x=q_heads.y, table=table);
+    k_rope = clipstral_rotate<HD=HD>(x=k_heads.y, table=table);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_rope.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_rope.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    attention = sdpa<CAUSAL=CAUSAL>(query=q.y, key=k.y, value=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = clipstral_linear<OUT=D>(x=merged.y, y=y);
+}
+
+module clipstral_block<B, Q, D, H, HD, FFN, CAUSAL>(in x[B, Q, D],
+    in table[Q, exact_div(HD, 2)], out y[B, Q, D]) {
+    attention_norm = clipstral_rms(x=x);
+    attention = clipstral_attention<H=H, HD=HD, CAUSAL=CAUSAL>(x=attention_norm.y, table=table);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = clipstral_rms(x=residual.y);
+    gate = clipstral_linear<OUT=FFN>(x=ffn_norm.y);
+    up = clipstral_linear<OUT=FFN>(x=ffn_norm.y);
+    active = silu(x=gate.y);
+    product = mul(a=active.y, b=up.y);
+    down = clipstral_linear<OUT=D>(x=product.y);
+    result = add(a=residual.y, b=down.y, y=y);
+}

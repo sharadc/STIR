@@ -1,0 +1,47 @@
+from clipstral_transformer import clipstral_block, clipstral_rms, clipstral_rope_1d;
+from torch.binary_ops import div, eq;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, linear;
+from torch.reduction_ops import argmax, norm;
+from torch.shape_ops import expand;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import clamp_min;
+from torch.vision_primitives import index2d;
+
+module clipstral_first_eos<B, Q, D>(in ids[B, Q], in x[B, Q, D], out y[B, D]) {
+    const eos[];
+    matches = eq(a=ids, b=eos);
+    indices = to_index(x=matches.y);
+    first = argmax<AXIS=1, KEEPDIM=0>(x=indices.y);
+    batches = arange<N=B>();
+    pooled = index2d(x=x, rows=batches.y, columns=first.y, y=y);
+}
+
+module clipstral_unit_vectors<B, D>(in x[B, D], out y[B, D]) {
+    const epsilon[];
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=x);
+    safe = clamp_min(x=magnitude.y, minimum=epsilon);
+    denominator = expand<AXIS=1, SIZE=D>(x=safe.y);
+    normalized = div(a=x, b=denominator.y, y=y);
+}
+
+module clipstral_text_encoder<B, Q, D, H, HD, FFN, LAYERS, VOCAB, OUT, NORMALIZE>(
+    in ids[B, Q], out vectors[B, OUT]) {
+    const tokens[VOCAB, D];
+    const projection[OUT, D];
+    embedded = embedding(indices=ids, weight=tokens);
+    table = clipstral_rope_1d<Q=Q, HD=HD>();
+    FOR layers[i in 0:LAYERS] {
+        block = clipstral_block<H=H, HD=HD, FFN=FFN, CAUSAL=1>(
+            x=i == 0 ? embedded.y : layers[i - 1].block.y, table=table.y);
+    }
+    final = clipstral_rms(x=layers[LAYERS - 1].block.y);
+    pooled = clipstral_first_eos(ids=ids, x=final.y);
+    projected = linear(x=pooled.y, weight=projection);
+    IF (NORMALIZE) {
+        normalized = clipstral_unit_vectors(x=projected.y, y=vectors);
+    }
+    else {
+        vectors = projected.y;
+    }
+}

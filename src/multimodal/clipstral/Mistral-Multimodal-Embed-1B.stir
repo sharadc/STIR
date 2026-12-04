@@ -1,0 +1,7 @@
+from clipstral_text import clipstral_text_encoder;
+
+// Every unpadded row contains an EOS token. The encoder pools its first EOS.
+module mistral_multimodal_embed_1b_text<B, Q, NORMALIZE>(in ids[B, Q], out vectors[B, 1024]) {
+    text = clipstral_text_encoder<D=1792, H=14, HD=128, FFN=4864, LAYERS=14,
+        VOCAB=131072, OUT=1024, NORMALIZE=NORMALIZE>(ids=ids, vectors=vectors);
+}
