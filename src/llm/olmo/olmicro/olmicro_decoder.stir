@@ -1,0 +1,162 @@
+from llm.granite.ops import norm;
+from llm.llama.ops import embedding, qk_scores, causal_mask;
+from llm.qwen3_5.ops import fc, ffn, gated_norm;
+from olmicro_delta_core import chunk_delta, recurrent_delta;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import conv1d, softmax;
+from torch.shape_ops import cat, flatten, pad, repeat_interleave, slice, swap_axis, unflatten;
+from torch.unary_ops import exp, neg, sigmoid, silu, softplus;
+
+bundle attention_cache<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module olmicro_attention<B, Q, D, H, KV, HD, MAX_T>(
+    in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: attention_cache<B, KV, jagged(past), MAX_T, HD>;
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_norm = norm(x=query.y);
+    k_norm = norm(x=key.y);
+    append_keys = cat<AXIS=2>(a=cache.keys, b=k_norm.y, y=next(cache.keys));
+    append_values = cat<AXIS=2>(a=cache.values, b=value.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.values));
+    scores = qk_scores(total=total.y, q=q_norm.y, k=keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    gate = sigmoid(x=gate_projection.y);
+    gated = mul(a=merged.y, b=gate.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module olmicro_convolution<B, Q, C, KERNEL, CACHED>(in x[B, Q, C], out y[B, Q, C]) {
+    static HISTORY = KERNEL - 1;
+    const weight[C, 1, KERNEL];
+    state conv_cache[B, C, HISTORY];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    IF (CACHED > 0) {
+        joined = cat<AXIS=2>(a=conv_cache, b=channels.y);
+        IF (Q == 1) {
+            save = slice<AXIS=2, START=1, STOP=HISTORY + 1, STEP=1>(
+                x=joined.y, y=next(conv_cache));
+            single = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=C>(
+                x=joined.y, weight=weight, y=current);
+        } else {
+            padded = conv1d<STRIDE=1, PADDING=HISTORY, DILATION=1, GROUPS=C>(
+                x=joined.y, weight=weight);
+            prefix = slice<AXIS=2, START=0, STOP=HISTORY + Q, STEP=1>(x=padded.y);
+            save = slice<AXIS=2, START=Q, STOP=HISTORY + Q, STEP=1>(
+                x=joined.y, y=next(conv_cache));
+            suffix = slice<AXIS=2, START=HISTORY, STOP=HISTORY + Q, STEP=1>(
+                x=prefix.y, y=current);
+        }
+    } else {
+        padded = conv1d<STRIDE=1, PADDING=HISTORY, DILATION=1, GROUPS=C>(
+            x=channels.y, weight=weight);
+        prefix = slice<AXIS=2, START=0, STOP=Q, STEP=1>(x=padded.y, y=current);
+        IF (Q < HISTORY) {
+            const zero[];
+            save = pad<AXIS=2, LEFT=HISTORY - Q, RIGHT=0>(
+                x=channels.y, value=zero, y=next(conv_cache));
+        } else {
+            save = slice<AXIS=2, START=Q - HISTORY, STOP=Q, STEP=1>(
+                x=channels.y, y=next(conv_cache));
+        }
+    }
+    activated = silu(x=current);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y, y=y);
+}
+
+module olmicro_delta<B, Q, D, HEADS, KD, VD, KERNEL, CHUNK, DECODE, CACHED>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    const A_log[HEADS];
+    const dt_bias[HEADS];
+    const two[];
+    state recurrent_cache[B, HEADS, KD, VD];
+    q_projection = fc<OUTPUT_DIM=HEADS * KD>(x=x);
+    k_projection = fc<OUTPUT_DIM=HEADS * KD>(x=x);
+    v_projection = fc<OUTPUT_DIM=HEADS * VD>(x=x);
+    q_convolution = olmicro_convolution<KERNEL=KERNEL, CACHED=CACHED>(x=q_projection.y);
+    k_convolution = olmicro_convolution<KERNEL=KERNEL, CACHED=CACHED>(x=k_projection.y);
+    v_convolution = olmicro_convolution<KERNEL=KERNEL, CACHED=CACHED>(x=v_projection.y);
+    queries = unflatten<AXIS=2, FACTOR=HEADS>(x=q_convolution.y);
+    keys = unflatten<AXIS=2, FACTOR=HEADS>(x=k_convolution.y);
+    values = unflatten<AXIS=2, FACTOR=HEADS>(x=v_convolution.y);
+    a_projection = fc<OUTPUT_DIM=HEADS>(x=x);
+    b_projection = fc<OUTPUT_DIM=HEADS>(x=x);
+    beta = sigmoid(x=b_projection.y);
+    scaled_beta = mul(a=beta.y, b=two);
+    A_exp = exp(x=A_log);
+    negative_A = neg(x=A_exp.y);
+    shifted_a = add(a=a_projection.y, b=dt_bias);
+    smooth_a = softplus(x=shifted_a.y);
+    g = mul(a=negative_A.y, b=smooth_a.y);
+    core = chunk_delta<CACHED=CACHED, CHUNK=CHUNK>(
+        query=queries.y, key=keys.y, value=values.y, g=g.y, beta=scaled_beta.y,
+        previous=recurrent_cache, new_state=next(recurrent_cache));
+    IF (DECODE > 0) {
+        IF (CACHED > 0) {
+            replace core with recurrent_delta;
+        }
+    }
+    gate_projection = fc<OUTPUT_DIM=HEADS * VD>(x=x);
+    gate_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=gate_projection.y);
+    core_rows = flatten<AXIS=0>(x=core.y);
+    core_flat = flatten<AXIS=0>(x=core_rows.y);
+    gate_rows = flatten<AXIS=0>(x=gate_heads.y);
+    gate_flat = flatten<AXIS=0>(x=gate_rows.y);
+    gated = gated_norm(x=core_flat.y, gate=gate_flat.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=gated.y);
+    tokens = unflatten<AXIS=1, FACTOR=Q>(x=batches.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module olmicro_block<B, Q, D, FFN, H, KV, HD, LH, KD, VD, KERNEL, CHUNK, MAX_T,
+    DECODE, CACHED, ATTENTION>(in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    input_norm = norm(x=x);
+    IF (ATTENTION) {
+        attention = olmicro_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(past=past, x=input_norm.y, y=mixed);
+    } else {
+        delta = olmicro_delta<HEADS=LH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK,
+            DECODE=DECODE, CACHED=CACHED>(x=input_norm.y, y=mixed);
+    }
+    output_norm = norm(x=mixed);
+    residual = add(a=x, b=output_norm.y);
+    ffn_norm = norm(x=residual.y);
+    feed_forward = ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    ffn_output_norm = norm(x=feed_forward.y);
+    output = add(a=residual.y, b=ffn_output_norm.y, y=y);
+}
+
+module olmicro_decoder<B, Q, D, FFN, H, KV, HD, LH, KD, VD, KERNEL, CHUNK, MAX_T,
+    VOCAB, DECODE, CACHED, static PLAN>(in extent past[B], in token_ids[B * Q], out logits) {
+    const embedding_scale[];
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    scaled = mul(a=rows.y, b=embedding_scale);
+    embedding_norm = norm(x=scaled.y);
+    FOR layers[i in 0:len(PLAN)] {
+        block = olmicro_block<FFN=FFN, H=H, KV=KV, HD=HD, LH=LH, KD=KD, VD=VD,
+            KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T, DECODE=DECODE, CACHED=CACHED,
+            ATTENTION=PLAN[i].attention>(past=past, x=i == 0 ? embedding_norm.y : layers[i - 1].block.y);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y);
+    projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    output = flatten<AXIS=0>(x=projection.y, y=logits);
+}

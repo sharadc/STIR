@@ -1,0 +1,34 @@
+---
+title: Ai2 Olmicro
+description: Run Olmicro 275M on unpadded prefixes with Gated DeltaNet and full attention.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/olmo/olmicro/Olmicro-275M-Base.stir?raw';
+
+Use `olmicro_275m_base<B, Q, DECODE, CACHED>` with a batch of `B`
+unpadded sequences and `Q` new tokens per row. Supply their batch-major
+token IDs as `token_ids[B * Q]` and the number of previously processed
+tokens in each row as `past[B]`.
+
+The ten-layer plan has eight Gated DeltaNet blocks and two full-attention
+blocks. The model scales and normalizes token embeddings and applies
+RMS normalization before and after its mixing and feed-forward blocks.
+The full-attention blocks use learned query and key norms and an output
+gate. The embedding and output projection have separate weights.
+
+## Prefill and continuation
+
+For prefill, use `DECODE=0` and `CACHED=0`, with empty key/value state
+and zero convolution and recurrent state. For continuation, pass the
+returned state and use `CACHED=1`. Set `DECODE=1` for a single token
+and `DECODE=0` for a chunk.
+
+## Cache state
+
+Each linear-attention layer carries separate query, key, and value
+convolution windows and a recurrent matrix. Full-attention layers carry
+the complete key/value history. Advance `past[B]` by `Q` and carry the
+new snapshots into the next call.
+
+<Code code={model} lang="stir" title="Olmicro-275M-Base.stir" />
