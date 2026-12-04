@@ -1,0 +1,7 @@
+from llm.llama.llama_decoder import llama_gqa_decoder;
+
+module smollm_135m<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 49152]) {
+    model = llama_gqa_decoder<
+        D=576, FFN_DIM=1536, QUERY_HEADS=9, KV_HEADS=3, LAYERS=30, VOCAB=49152, MAX_T=2048>(
+        past=past, token_ids=token_ids, logits=logits);
+}
