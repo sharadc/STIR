@@ -1,0 +1,135 @@
+from llm.llama.ops import apply_rope, qk_scores, rope_tables, rope_tensors;
+from llm.cohere_dense.ops import attention_mask;
+from llm.granite_swa.ops import cache_tensors;
+from llm.lfm2.moe.ops import packed_experts, routing_tensors_2;
+from llm.lfm2.ops import head_norm, norm;
+from llm.qwen3_5.ops import fc, ffn;
+from torch.binary_ops import add, div, minimum, sub;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.reduction_ops import sum;
+from torch.selection_ops import topk;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+module flint_attention_weights<B, H, Q>(in extent total[B], in x[B, H, Q, jagged(total)],
+    in sinks[H], out y[B, H, Q, jagged(total)]) {
+    heads = unsqueeze<AXIS=0>(x=sinks);
+    queries = unsqueeze<AXIS=2>(x=heads.y);
+    columns = unsqueeze<AXIS=3>(x=queries.y);
+    batch = expand<AXIS=0, SIZE=B>(x=columns.y);
+    query_rows = expand<AXIS=2, SIZE=Q>(x=batch.y);
+    with_sink = cat<AXIS=3>(a=x, b=query_rows.y);
+    probabilities = softmax<AXIS=3>(x=with_sink.y);
+    // The learned sink contributes to the denominator and has no value row.
+    tokens = slice<AXIS=3, START=0, STOP=jagged(total), STEP=1>(x=probabilities.y, y=y);
+}
+
+module flint_attention<B, Q, D, H, KV, HD, WINDOW, MAX_T, LOCAL>(in extent past[B], in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    const sinks[H];
+    IF (LOCAL) {
+        extent retained = minimum(a=past, b=WINDOW - 1, y=history);
+    }
+    else {
+        history = past;
+    }
+    extent total = add(a=history, b=Q);
+    state cache: cache_tensors<B, KV, jagged(history), MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = head_norm(x=q_heads.y);
+    k_norm = head_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    IF (LOCAL) {
+        rotate_query = apply_rope(x=q.y, rope=rope, y=query);
+        rotate_key = apply_rope(x=k.y, rope=rope, y=key);
+    }
+    else {
+        query = q.y;
+        key = k.y;
+    }
+    append_k = cat<AXIS=2>(a=cache.keys, b=key);
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y);
+    IF (LOCAL) {
+        extent keep = minimum(a=total.y, b=WINDOW - 1);
+        extent discard = sub(a=total.y, b=keep.y);
+        save_k = slice<AXIS=2, START=jagged(discard.y), STOP=jagged(total.y), STEP=1>(
+            x=append_k.y, y=next(cache.keys));
+        save_v = slice<AXIS=2, START=jagged(discard.y), STOP=jagged(total.y), STEP=1>(
+            x=append_v.y, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = append_k.y;
+        next(cache.values) = append_v.y;
+    }
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    score = qk_scores(total=total.y, q=query, k=keys.y);
+    mask = attention_mask<WINDOW=WINDOW, SLIDING=LOCAL>(past=history, total=total.y, x=score.scores);
+    weights = flint_attention_weights(total=total.y, x=mask.y, sinks=sinks);
+    context = matmul(a=weights.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    joined = flatten<AXIS=2>(x=tokens.y);
+    output = fc<OUTPUT_DIM=D>(x=joined.y, y=y);
+}
+
+module flint_router<N, D, EXPERTS, TOP_K>(in x[N, D], out routing: routing_tensors_2<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    logits = linear(x=x, weight=weight);
+    scores = sigmoid(x=logits.y);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(x=scores.y, indices=routing.indices);
+    total = sum<AXIS=1, KEEPDIM=1>(x=selected.values);
+    normalized = div(a=selected.values, b=total.y, y=routing.weights);
+}
+
+module flint_sparse_ffn<B, Q, D, FFN, SHARED, EXPERTS, TOP_K>(in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = flint_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y);
+    routed = packed_experts<FFN_DIM=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y, routing=router.routing);
+    shared_expert = ffn<FFN_DIM=SHARED>(x=rows.y);
+    merged = add(a=routed.y, b=shared_expert.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=merged.y, y=y);
+}
+
+module flint_block<B, Q, D, H, KV, HD, DENSE_FFN, MOE_FFN, SHARED, EXPERTS, TOP_K,
+    WINDOW, MAX_T, LOCAL, SPARSE>(in extent past[B], in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    attention_norm = norm(x=x);
+    attention = flint_attention<H=H, KV=KV, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=LOCAL>(
+        past=past, x=attention_norm.y, rope=rope);
+    attended = add(a=x, b=attention.y);
+    ffn_norm = norm(x=attended.y);
+    IF (SPARSE) {
+        experts = flint_sparse_ffn<FFN=MOE_FFN, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+            x=ffn_norm.y, y=transformed);
+    }
+    else {
+        dense = ffn<FFN_DIM=DENSE_FFN>(x=ffn_norm.y, y=transformed);
+    }
+    residual = add(a=attended.y, b=transformed, y=y);
+}
+
+module flint_decoder<B, Q, VOCAB, D, H, KV, HD, DENSE_FFN, MOE_FFN, SHARED, EXPERTS, TOP_K,
+    WINDOW, MAX_T, static PLAN>(in extent past[B], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    const inv_freq[exact_div(HD, 2)];
+    tokens = embedding(indices=token_ids, weight=token_weight);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = flint_block<H=H, KV=KV, DENSE_FFN=DENSE_FFN, MOE_FFN=MOE_FFN,
+            SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K, WINDOW=WINDOW, MAX_T=MAX_T,
+            LOCAL=CFG.local, SPARSE=CFG.sparse>(past=past, rope=tables.rope,
+            x=i == 0 ? tokens.y : layers[i - 1].block.y);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y);
+    lm_head = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}

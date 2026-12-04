@@ -1,0 +1,23 @@
+from llm.flint.flint_decoder import flint_decoder;
+
+static PLAN = [
+    {local: 0, sparse: 0}, {local: 0, sparse: 0}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 0, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 0, sparse: 1}
+];
+
+module flint_1_1<B, Q>(in extent past[B], in token_ids[B, Q], out logits[B, Q, 150144]) {
+    model = flint_decoder<
+        VOCAB=150144, D=2048, H=32, KV=4, HD=128, DENSE_FFN=6144,
+        MOE_FFN=512, SHARED=1024, EXPERTS=256, TOP_K=6, WINDOW=513, MAX_T=262144, PLAN=PLAN>(past=past, token_ids=token_ids, logits=logits);
+}

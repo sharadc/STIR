@@ -1,0 +1,37 @@
+---
+title: Flint and Flint 1.1
+description: Run Flint text generation with local and global attention caches.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/flint/Flint-1.1.stir?raw';
+
+Flint and Flint 1.1 share the `flint_1_1<B, Q>` entry. Both releases
+use 49 decoder layers. The 35 local-attention layers apply rotary
+position encoding and see a window of 513 tokens including the current
+one. The 14 full-attention layers use the whole prefix without rotary
+position encoding.
+
+A learned sink per query head contributes to the attention softmax
+denominator. The first two feed-forward blocks are dense. Each later
+block selects six of 256 routed experts using normalized sigmoid scores
+and adds the shared expert's full output.
+
+## Advance the cache
+
+Pass token IDs as `token_ids[B, Q]` and the total prefix length of each
+row as `past[B]`. The entry returns `logits[B, Q, 150144]` and 98 next-state
+tensors. Local layers retain up to 512 keys and values per row, while
+full-attention layers retain the entire processed prefix.
+
+For a single 514-token prompt, start with `past=[0]` and empty caches.
+The local caches retain the last 512 tokens and the full-attention caches
+retain all 514. Pass `past=[514]` with the resulting state to continue by
+one token. The next full-attention caches contain 515 tokens, while the
+local caches retain the last 512.
+
+The BF16 execution uses FP32 for attention logits, the learned sinks,
+and the expert router. The output of attention softmax is rounded to
+BF16 after dropping the sink column.
+
+<Code code={model} lang="stir" title="Flint-1.1.stir" />
