@@ -1,0 +1,20 @@
+from torch.binary_ops import eq, bitwise_or;
+from torch.selection_ops import where;
+from torch.nn_ops import embedding;
+
+module kimi_embedding<N, ROWS, D>(in indices[N], out y[N, D]) {
+    const weight[ROWS, D];
+    const image_id[];
+    const video_id[];
+    const zero[];
+    image = eq(a=indices, b=image_id);
+    video = eq(a=indices, b=video_id);
+    multimodal = bitwise_or(a=image.y, b=video.y);
+    text_ids = where(condition=multimodal.y, a=zero, b=indices);
+    lookup = embedding(indices=text_ids.y, weight=weight, y=y);
+}
+
+module unscaled_queries<B, H, Q, D>(in extent past[B], in x[B, H, Q, D],
+    out y[B, H, Q, D]) {
+    y = x;
+}

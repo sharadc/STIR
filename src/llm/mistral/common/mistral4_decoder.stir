@@ -1,0 +1,97 @@
+from llm.llama.ops import embedding, fc, rms_norm, rope_tables, qk_scores;
+from llm.deepseek.ops import yarn_rope_frequencies, latent_norm, r1_rotary, expand_kv;
+from llm.qwen3_5.ops import fc as batched_fc;
+from llm.glm.ops import causal_bias;
+from ops import mistral_moe, query_temperature;
+from torch.binary_ops import add;
+from torch.shape_ops import flatten, unflatten, swap_axis, split, cat, unsqueeze;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+bundle cache_tensors<B, T, MAX_T, LATENT, R> {
+    latent[B, 1, (T:MAX_T), LATENT];
+    rotary[B, 1, (T:MAX_T), R];
+}
+
+module mistral4_decoder<B, Q, D, LAYERS, VOCAB, H, LATENT, QRANK, NOPE, R, V,
+    MOE_DIM, SHARED, EXPERTS, TOP_K, GROUPS, TOP_GROUPS, MAX_T>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    frequencies = yarn_rope_frequencies<D=R>();
+    tables = rope_tables<Q=Q, D=R>(past=past, inv_freq=frequencies.inv_freq);
+    bias = causal_bias<Q=Q>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = mistral4_block<
+            H=H, LATENT=LATENT, QRANK=QRANK, NOPE=NOPE, V=V, MOE_DIM=MOE_DIM, SHARED=SHARED,
+            EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS, MAX_T=MAX_T>(
+            past=past, rope=tables.rope, bias=bias.y,
+            x=((i == 0) ? embedded.y : layers[(i - 1)].block.y));
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module mistral4_block<B, Q, D, H, LATENT, QRANK, NOPE, R, V, MOE_DIM, SHARED,
+    EXPERTS, TOP_K, GROUPS, TOP_GROUPS, MAX_T>(
+    in extent past[B],
+    in x[(B * Q), D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out y[(B * Q), D]
+) {
+    attention_norm = rms_norm(x=x);
+    attention = mistral4_attention<H=H, LATENT=LATENT, QRANK=QRANK, NOPE=NOPE, V=V, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = rms_norm(x=attention_residual.y);
+    ffn = mistral_moe<
+        MOE_DIM=MOE_DIM, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS,
+        TOP_GROUPS=TOP_GROUPS>(
+        x=ffn_norm.y);
+    residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module mistral4_attention<B, Q, D, H, LATENT, QRANK, NOPE, R, V, MAX_T>(
+    in extent past[B],
+    in x[(B * Q), D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out y[(B * Q), D]
+) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, jagged(past), MAX_T, LATENT, R>;
+
+    rows = unflatten<AXIS=0, FACTOR=B>(x=x);
+    q_a_projection = batched_fc<OUTPUT_DIM=QRANK>(x=rows.y);
+    q_a_norm = latent_norm(x=q_a_projection.y);
+    q_b_projection = batched_fc<OUTPUT_DIM=H *(NOPE + R)>(x=q_a_norm.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_b_projection.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    query_parts = split<AXIS=3, FIRST=NOPE>(x=query.y);
+    kv_a_projection = batched_fc<OUTPUT_DIM=LATENT + R>(x=rows.y);
+    latent_parts = split<AXIS=2, FIRST=LATENT>(x=kv_a_projection.y);
+    kv_norm = latent_norm(x=latent_parts.first);
+    latent = unsqueeze<AXIS=1>(x=kv_norm.y);
+    rotary = unsqueeze<AXIS=1>(x=latent_parts.second);
+    q_rotary = r1_rotary(x=query_parts.second, rope=rope);
+    k_rotary = r1_rotary(x=rotary.y, rope=rope);
+    latent_append = cat<AXIS=2>(a=cache.latent, b=latent.y, y=next(cache.latent));
+    rotary_append = cat<AXIS=2>(a=cache.rotary, b=k_rotary.y, y=next(cache.rotary));
+    expanded = expand_kv<QUERY_HEADS=H, NOPE_DIM=NOPE, VALUE_DIM=V>(
+        total=total.y, latent=next(cache.latent), rotary=next(cache.rotary));
+    queries = cat<AXIS=3>(a=query_parts.first, b=q_rotary.y);
+    temperature = query_temperature(past=past, x=queries.y);
+    scores = qk_scores(total=total.y, q=temperature.y, k=expanded.cache.keys);
+    masked = add(a=scores.scores, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=expanded.cache.values);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    flat = flatten<AXIS=0>(x=merged.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=flat.y, y=y);
+}

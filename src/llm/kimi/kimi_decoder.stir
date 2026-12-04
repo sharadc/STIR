@@ -1,0 +1,27 @@
+from llm.mistral.common.mistral4_decoder import mistral4_decoder;
+from llm.llama.llama_decoder import llama_ffn;
+from llm.deepseek.ops import r1_router;
+from ops import unscaled_queries, kimi_embedding;
+
+module kimi_decoder<B, Q, D, VOCAB, H, LATENT, QRANK, NOPE, R, V, FFN_DIM, MOE_DIM, SHARED,
+    EXPERTS, TOP_K, GROUPS, TOP_GROUPS, MAX_T, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    stack = mistral4_decoder<
+        D=D, LAYERS=LAYERS, VOCAB=VOCAB, H=H, LATENT=LATENT, QRANK=QRANK, NOPE=NOPE, R=R, V=V,
+        MOE_DIM=MOE_DIM, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS,
+        TOP_GROUPS=TOP_GROUPS, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    replace stack.embedded with kimi_embedding<ROWS=VOCAB, D=D>;
+    FOR (i in 0:len(PLAN)) {
+        static CFG = PLAN[i];
+        replace stack.layers[i].block.attention.temperature with unscaled_queries;
+        IF (CFG.dense_ffn) {
+            replace stack.layers[i].block.ffn with llama_ffn<FFN_DIM=FFN_DIM>;
+        }
+        else {
+            replace stack.layers[i].block.ffn.router with r1_router<
+                EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>;
+        }
+    }
+}

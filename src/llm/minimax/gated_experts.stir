@@ -1,0 +1,31 @@
+from torch.binary_ops import mul;
+from torch.unary_ops import silu;
+from torch.reduction_ops import sum;
+from torch.shape_ops import flatten, unflatten, repeat_interleave, unsqueeze, chunk;
+from llm.deepseek.ops import expert_fc;
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+bundle routing_tensors_2<N, TOP_K> {
+    indices[N, TOP_K];
+    weights[N, TOP_K];
+}
+
+module packed_experts<N, D, FFN_DIM, EXPERTS, TOP_K>(in x[N, D], in routing: routing_tensors_2<N,
+    TOP_K>, out y[N, D]) {
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    ids = flatten<AXIS=0>(x=routing.indices);
+    gate_up = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * FFN_DIM>(x=repeated.y, indices=ids.y);
+    parts = chunk<AXIS=1>(x=gate_up.y);
+    activated = silu(x=parts.left);
+    product = mul(a=activated.y, b=parts.right);
+    down = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=product.y, indices=ids.y);
+    flat_weights = flatten<AXIS=0>(x=routing.weights);
+    column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down.y, b=column.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=choices.y, y=y);
+}

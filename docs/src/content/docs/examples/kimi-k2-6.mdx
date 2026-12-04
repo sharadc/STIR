@@ -1,0 +1,34 @@
+---
+title: Kimi K2.6 text decoder
+description: Run the Kimi K2.6 language decoder with expanded MLA and compressed KV state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/kimi/Kimi-K2.6.stir?raw';
+
+`kimi_k2_6` takes `B × Q` text token IDs in batch order and the committed
+prefix lengths `past[B]`. It returns a 163,840-element logit row for each
+input token.
+
+## Attention and experts
+
+The 61 layers use multi-head latent attention with 64 query heads.
+Layer 0 has a dense feed-forward block. Each remaining layer chooses
+eight of 384 routed experts and also applies one shared expert.
+Routing uses normalized sigmoid scores with a correction bias for
+expert selection.
+
+## Carry the compressed cache
+
+Set `past=0` and supply empty states for prefill. Carry each layer's
+512-wide KV latent and 64-wide rotary key into the next call. Advance
+each prefix length by the number of consumed tokens. The same
+expanded attention composition serves prefill, single-token decode,
+and cached chunks.
+
+Archived BF16 checks cover those three phases and cache handoff using
+synthetic weights. The released checkpoint uses compressed expert
+weights. This entry covers the language decoder.
+[Kimi K2.6 release](https://huggingface.co/moonshotai/Kimi-K2.6)
+
+<Code code={model} lang="stir" title="Kimi-K2.6.stir" />

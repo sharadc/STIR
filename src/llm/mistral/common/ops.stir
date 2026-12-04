@@ -1,0 +1,75 @@
+from llm.llama.llama_decoder import llama_ffn;
+from llm.minimax.gated_experts import packed_experts;
+from torch.nn_ops import linear, softmax;
+from torch.binary_ops import add, mul, div;
+from torch.unary_ops import floor, log, bitwise_not;
+from torch.reduction_ops import sum;
+from torch.creation_ops import arange, full_like;
+from torch.selection_ops import topk, scatter, gather, where;
+from torch.shape_ops import unflatten, flatten, unsqueeze, squeeze, expand;
+
+bundle routing_tensors<N, TOP_K> {
+    weights[N, TOP_K];
+    indices[N, TOP_K];
+}
+
+module query_temperature<B, H, Q, D>(in extent past[B], in x[B, H, Q, D],
+    out y[B, H, Q, D]) {
+    const original_max[];
+    const beta[];
+    const one[];
+    indices = arange<N=Q>();
+    prefix = unsqueeze<AXIS=1>(x=past);
+    tokens = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=prefix.y, b=tokens.y);
+    ratio = div(a=positions.y, b=original_max);
+    floored = floor(x=ratio.y);
+    shifted = add(a=floored.y, b=one);
+    logarithm = log(x=shifted.y);
+    weighted = mul(a=logarithm.y, b=beta);
+    scale = add(a=weighted.y, b=one);
+    heads = unsqueeze<AXIS=1>(x=scale.y);
+    column = unsqueeze<AXIS=3>(x=heads.y);
+    scaled = mul(a=x, b=column.y, y=y);
+}
+
+module mistral_router<N, D, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(in x[N, D], out logits[N, EXPERTS],
+    out routing: routing_tensors<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    const scale[];
+    const epsilon[];
+    const zero[];
+    const one[];
+    projection = linear(x=x, weight=weight, y=logits);
+    probabilities = softmax<AXIS=1>(x=projection.y);
+    grouped = unflatten<AXIS=1, FACTOR=GROUPS>(x=probabilities.y);
+    group_top = topk<AXIS=2, K=2, SORTED=1>(x=grouped.y);
+    group_scores = sum<AXIS=2, KEEPDIM=0>(x=group_top.values);
+    groups = topk<AXIS=1, K=TOP_GROUPS, SORTED=0>(x=group_scores.y);
+    empty = full_like(x=group_scores.y, value=zero);
+    selected_ones = full_like(x=groups.values, value=one);
+    group_mask = scatter<AXIS=1>(x=empty.y, indices=groups.indices, values=selected_ones.y);
+    group_column = unsqueeze<AXIS=2>(x=group_mask.y);
+    group_batch = unsqueeze<AXIS=1>(x=group_column.y);
+    expanded = expand<AXIS=3, SIZE=exact_div(EXPERTS, GROUPS)>(x=group_batch.y);
+    joined = flatten<AXIS=2>(x=expanded.y);
+    mask = squeeze<AXIS=1>(x=joined.y);
+    excluded = bitwise_not(x=mask.y);
+    choices = where(condition=excluded.y, a=zero, b=probabilities.y);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=0>(x=choices.y, indices=routing.indices);
+    original_scores = gather<AXIS=1>(x=probabilities.y, indices=selected.indices);
+    denominator = sum<AXIS=1, KEEPDIM=1>(x=original_scores.y);
+    stabilized = add(a=denominator.y, b=epsilon);
+    normalized = div(a=original_scores.y, b=stabilized.y);
+    scaled = mul(a=normalized.y, b=scale, y=routing.weights);
+}
+
+module mistral_moe<N, D, MOE_DIM, SHARED, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(
+    in x[N, D], out y[N, D]) {
+    router = mistral_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(
+        x=x);
+    experts = packed_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=x, routing=router.routing);
+    shared_expert = llama_ffn<FFN_DIM=MOE_DIM * SHARED>(x=x);
+    combined = add(a=experts.y, b=shared_expert.y, y=y);
+}
