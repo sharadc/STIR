@@ -1,0 +1,95 @@
+from llm.llama.ops import rope_tensors;
+from llm.phi.phi4_mini_decoder import phi4_mini_norm as normalized_features;
+from llm.starcoder2.starcoder2_decoder import starcoder2_rope as rope_tables;
+from llm.starcoder2.starcoder2_decoder import starcoder2_apply_rope as apply_rope;
+from torch.binary_ops import add, div, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.shape_ops import cat, flatten, repeat_interleave, swap_axis, unflatten;
+from torch.unary_ops import silu;
+
+module decilm_decoder<B, Q, D, H, KV, HD, VOCAB, MAX_T, static PLAN>(in extent past[],
+    in token_ids[B, Q], in bias[B, 1, Q, past + Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    const vocabulary_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    rotary = rope_tables<Q=Q, HD=HD>(past=past);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = decilm_block<H=H, KV=KV, HD=HD, MAX_T=MAX_T, ATTENTION=CFG.attention, FFN=CFG.ffn>(
+            past=past, rope=rotary.rope, bias=bias);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+    }
+    norm = normalized_features(x=layers[len(PLAN) - 1].block.y);
+    output = linear(x=norm.y, weight=vocabulary_weight, y=logits);
+}
+
+module decilm_block<B, Q, D, H, KV, HD, MAX_T, ATTENTION, FFN>(in extent past[],
+    in x[B, Q, D], in rope: rope_tensors<1, Q, HD>, in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    IF (ATTENTION) {
+        attention_norm = normalized_features(x=x);
+        attention = decilm_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+            past=past, x=attention_norm.y, rope=rope, bias=bias);
+        attention_residual = add(a=x, b=attention.y);
+        hidden = attention_residual.y;
+    }
+    else {
+        hidden = x;
+    }
+    IF (FFN > 0) {
+        ffn_norm = normalized_features(x=hidden);
+        ffn = decilm_ffn<F=FFN>(x=ffn_norm.y);
+        ffn_residual = add(a=hidden, b=ffn.y);
+        y = ffn_residual.y;
+    }
+    else {
+        y = hidden;
+    }
+}
+
+module decilm_ffn<B, Q, D, F>(in x[B, Q, D], out y[B, Q, D]) {
+    const gate_weight[F, D];
+    const up_weight[F, D];
+    const down_weight[D, F];
+    gate = linear(x=x, weight=gate_weight);
+    up = linear(x=x, weight=up_weight);
+    activated = silu(x=gate.y);
+    routed = mul(a=activated.y, b=up.y);
+    down = linear(x=routed.y, weight=down_weight, y=y);
+}
+
+module decilm_attention<B, Q, D, H, KV, HD, MAX_T>(in extent past[], in x[B, Q, D],
+    in rope: rope_tensors<1, Q, HD>, in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const query_weight[H * HD, D];
+    const key_weight[KV * HD, D];
+    const value_weight[KV * HD, D];
+    const output_weight[D, H * HD];
+    const divisor[];
+    state keys[B, KV, (past:MAX_T), HD];
+    state values[B, KV, (past:MAX_T), HD];
+
+    query = linear(x=x, weight=query_weight);
+    key = linear(x=x, weight=key_weight);
+    value = linear(x=x, weight=value_weight);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    query_tokens = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    key_tokens = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    value_tokens = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotated_query = apply_rope(x=query_tokens.y, rope=rope);
+    rotated_key = apply_rope(x=key_tokens.y, rope=rope);
+    save_keys = cat<AXIS=2>(a=keys, b=rotated_key.y, y=next(keys));
+    save_values = cat<AXIS=2>(a=values, b=value_tokens.y, y=next(values));
+    all_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(keys));
+    all_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(values));
+    key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=all_keys.y);
+    scores = matmul(a=rotated_query.y, b=key_columns.y);
+    scaled = div(a=scores.y, b=divisor);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=all_values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output = linear(x=merged.y, weight=output_weight, y=y);
+}

@@ -1,0 +1,35 @@
+---
+title: Llama 3.1 Nemotron Ultra 253B
+description: Run the NVIDIA decoder with its per-layer attention and feed-forward schedule.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/nemotron/nas/Llama-3.1-Nemotron-Ultra-253B-v1.stir?raw';
+
+`llama31_nemotron_ultra_253b` encodes the checkpoint's 162-position layer
+schedule. Attention and feed-forward subblocks are selected independently
+at each position. The schedule contains 64 attention subblocks and 81
+SwiGLU subblocks, with the checkpoint's rounded intermediate width at
+each feed-forward position. Positions with neither subblock pass their
+input through.
+
+## Prefill and continuation
+
+Pass `token_ids[B, Q]` and a BF16 additive causal bias of shape
+`[B, 1, Q, past + Q]` for an unpadded batch with a shared prefix length.
+Use zero for visible positions and the minimum finite BF16 value for
+future positions. Start with zero `past` and empty cache state, then
+reuse the returned state and advance `past` by `Q` after each call.
+
+Each active attention layer uses 128 query heads and eight key/value
+heads. It returns rotated keys and unrotated values, each with shape
+`[B, 8, past + Q, 128]`. Llama 3 rotary scaling supports up to 131,072
+tokens. The vocabulary projection computes in BF16 and returns FP32
+logits with shape `[B, Q, 128256]`.
+
+The source-size audit checks the entire layer schedule, 647 learned
+tensors and 128 cache fields. Reduced BF16 verification covers prefill,
+cached chunks and single-token decode. The cache handoff matches the
+publisher's variable cache across these calls.
+
+<Code code={source} lang="stir" title="Llama-3.1-Nemotron-Ultra-253B-v1.stir" />
