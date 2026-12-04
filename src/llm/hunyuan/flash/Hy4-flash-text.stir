@@ -1,0 +1,64 @@
+from decoder import hy4_flash_text_decoder;
+
+module hy4_flash_released_text<B, Q, LAST, FP8_READ>(in extent past[], in token_ids[B, Q],
+    out logits[B, (LAST ? 1 : Q), 120832]) {
+    static PLAN = [
+        {sliding: 0, sparse: 0, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 164994380},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 164999008},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 165004086},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 165008942},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 1, sparse: 1, engram_rows: 0},
+        {sliding: 0, sparse: 1, engram_rows: 0}
+    ];
+    decoder = hy4_flash_text_decoder<
+        D=3072, HC=4, VOCAB=120832, GLOBAL_HEADS=32, LOCAL_HEADS=64, LR=512, QR=1024, NOPE=192, R=64, V=256,
+        INDEX_HEADS=16, INDEX_DIM=128, INDEX_WIDTH=4, INDEX_TOP=2048, WINDOW=512, MAX_T=1048576,
+        DENSE_DIM=13824, EXPERT_LATENT=1536, EXPERT_DIM=1536, EXPERTS=512, EXPERT_TOP=16, SHARED=1, NGRAM=3,
+        HASH_HEADS=8, TABLE_DIM=96, LOOKUP_SIZE=120818, FP8_READ=FP8_READ,
+        PAD=120002, IMAGE=120120, VIDEO=120124, LAST=LAST,
+        PLAN=PLAN>(past=past, token_ids=token_ids, logits=logits);
+}
+
+module hy4_flash_text<B, Q, LAST>(in extent past[], in token_ids[B, Q], out logits[B, (LAST ? 1 : Q), 120832]) {
+    text = hy4_flash_released_text<FP8_READ=0, LAST=LAST>(past=past, token_ids=token_ids, logits=logits);
+}
+
+module hy4_flash_base_text<B, Q, LAST>(in extent past[], in token_ids[B, Q], out logits[B, (LAST ? 1 : Q), 120832]) {
+    text = hy4_flash_released_text<FP8_READ=1, LAST=LAST>(past=past, token_ids=token_ids, logits=logits);
+}

@@ -1,0 +1,170 @@
+from torch.binary_ops import add, bitwise_xor, div, lt, minimum, mul, remainder, sub;
+from torch.nn_ops import embedding, linear, rms_norm;
+from torch.reduction_ops import amax, sum;
+from torch.selection_ops import index_lookup, where;
+from torch.shape_ops import cat, flatten, select, slice, unflatten, unsqueeze;
+from torch.unary_ops import abs, bitwise_not, clamp, clamp_min, round_e4m3fn, sign, sigmoid, sqrt;
+
+// Seed the history with the tokenizer pad ID on the first invocation.
+module hy4_flash_ngram_tokens<B, Q, N>(in token_ids[B, Q], out ngrams[B, Q, N]) {
+    state prefix[B, N - 1];
+    history = cat<AXIS=1>(a=prefix, b=token_ids);
+    save = slice<AXIS=1, START=Q, STOP=Q + N - 1, STEP=1>(x=history.y, y=next(prefix));
+    FOR offsets[i in 0:N] {
+        shifted = slice<AXIS=1, START=N - 1 - i, STOP=N - 1 + Q - i, STEP=1>(x=history.y);
+        column = unsqueeze<AXIS=2>(x=shifted.y);
+        IF (i == 0) {
+            columns = column.y;
+        }
+        else {
+            combine = cat<AXIS=2>(a=offsets[i - 1].columns, b=column.y);
+            columns = combine.y;
+        }
+    }
+    ngrams = offsets[N - 1].columns;
+}
+
+module hy4_flash_engram_hash<B, Q, N, HEADS, LOOKUP_SIZE, PAD>(
+    in ngram_tokens[B, Q, N], out hashes[B, Q, (N - 1) * HEADS]) {
+    const lookup_table[LOOKUP_SIZE];
+    const multipliers[N];
+    const moduli[(N - 1) * HEADS];
+    flat = flatten<AXIS=1>(x=ngram_tokens);
+    safe = minimum(a=flat.y, b=LOOKUP_SIZE - 1);
+    mapped = index_lookup(x=lookup_table, indices=safe.y);
+    padding = select<AXIS=0, INDEX=PAD>(x=lookup_table);
+    known = lt(a=flat.y, b=LOOKUP_SIZE);
+    compressed = where(condition=known.y, a=mapped.y, b=padding.y);
+    rows = unflatten<AXIS=1, FACTOR=Q>(x=compressed.y);
+    multiplied = mul(a=rows.y, b=multipliers);
+    newest = select<AXIS=2, INDEX=0>(x=multiplied.y);
+    FOR orders[i in 1:N] {
+        older = select<AXIS=2, INDEX=i>(x=multiplied.y);
+        mixed = bitwise_xor(a=((i == 1) ? newest.y : orders[i - 1].mixed.y), b=older.y);
+        column = unsqueeze<AXIS=2>(x=mixed.y);
+        sizes = slice<AXIS=0, START=(i - 1) * HEADS, STOP=i * HEADS, STEP=1>(x=moduli);
+        buckets = remainder(a=column.y, b=sizes.y);
+        IF (i == 1) {
+            columns = buckets.y;
+        }
+        else {
+            join = cat<AXIS=2>(a=orders[i - 1].columns, b=buckets.y);
+            columns = join.y;
+        }
+    }
+    hashes = orders[N - 1].columns;
+}
+
+module hy4_flash_engram_rows<B, Q, COLS, HD, ROWS>(in hashes[B, Q, COLS], out rows[B, Q, COLS, HD]) {
+    const offsets[COLS];
+    const table[ROWS, HD];
+    nonnegative = clamp_min(x=hashes, minimum=0);
+    indices = add(a=nonnegative.y, b=offsets);
+    lookup = embedding(indices=indices.y, weight=table);
+    missing = lt(a=hashes, b=0);
+    missing_column = unsqueeze<AXIS=3>(x=missing.y);
+    mask = where(condition=missing_column.y, a=0, b=lookup.y, y=rows);
+}
+
+module hy4_flash_engram_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module hy4_flash_engram_projection<B, Q, D, E>(in x[B, Q, E], out y[B, Q, D]) {
+    const weight[D, E];
+    const bias[D];
+    projected = linear(x=x, weight=weight, bias=bias, y=y);
+}
+
+module hy4_flash_rounded_memory<B, Q, COLS, HD>(in x[B, Q, COLS, HD], out y[B, Q, COLS, HD]) {
+    const minimum_peak[];
+    magnitude = abs(x=x);
+    peak = amax<AXIS=3, KEEPDIM=1>(x=magnitude.y);
+    bounded_peak = clamp_min(x=peak.y, minimum=minimum_peak);
+    scale = div(a=bounded_peak.y, b=448);
+    normalized = div(a=x, b=scale.y);
+    clipped = clamp(x=normalized.y, minimum=-448, maximum=448);
+    rounded = round_e4m3fn(x=clipped.y);
+    rescaled = mul(a=rounded.y, b=scale.y);
+    difference = sub(a=rescaled.y, b=x);
+    restored = add(a=x, b=difference.y, y=y);
+}
+
+module hy4_flash_engram_read<B, Q, D, HC, COLS, HD, ROWS, FP8_READ>(
+    in x[B, Q, HC, D], in hashes[B, Q, COLS], in active[B, Q], out memory[B, Q, HC, D]) {
+    const magnitude_floor[];
+    const dot_scale[];
+    const value_epsilon[];
+    const value_scale[D];
+    looked_up = hy4_flash_engram_rows<HD=HD, ROWS=ROWS>(hashes=hashes);
+    IF (FP8_READ) {
+        rounded = hy4_flash_rounded_memory(x=looked_up.rows);
+        vectors = rounded.y;
+    }
+    else {
+        vectors = looked_up.rows;
+    }
+    FOR lookup_heads[i in 0:COLS] {
+        rows = select<AXIS=2, INDEX=i>(x=vectors);
+        norm = hy4_flash_engram_norm(x=rows.y);
+        column = unsqueeze<AXIS=2>(x=norm.y);
+        IF (i == 0) {
+            columns = column.y;
+        }
+        else {
+            combine = cat<AXIS=2>(a=lookup_heads[i - 1].columns, b=column.y);
+            columns = combine.y;
+        }
+    }
+    features = flatten<AXIS=2>(x=lookup_heads[COLS - 1].columns);
+    projected_value = hy4_flash_engram_projection<D=D>(x=features.y);
+    normalized_value = rms_norm(x=projected_value.y, epsilon=value_epsilon);
+    shared_value = mul(a=value_scale, b=normalized_value.y);
+
+    FOR streams[i in 0:HC] {
+        const branch_scale[D];
+        projected_key = hy4_flash_engram_projection<D=D>(x=features.y);
+        key = hy4_flash_engram_norm(x=projected_key.y);
+        hidden_stream = select<AXIS=2, INDEX=i>(x=x);
+        query = hy4_flash_engram_norm(x=hidden_stream.y);
+        pairs = mul(a=key.y, b=query.y);
+        dot = sum<AXIS=2, KEEPDIM=0>(x=pairs.y);
+        scaled = mul(a=dot.y, b=dot_scale);
+        magnitude = abs(x=scaled.y);
+        clamped = clamp_min(x=magnitude.y, minimum=magnitude_floor);
+        rooted = sqrt(x=clamped.y);
+        direction = sign(x=scaled.y);
+        signed = mul(a=rooted.y, b=direction.y);
+        gate = sigmoid(x=signed.y);
+        gate_column = unsqueeze<AXIS=2>(x=gate.y);
+        branch = mul(a=branch_scale, b=shared_value.y);
+        branch_column = unsqueeze<AXIS=2>(x=branch.y);
+        IF (i == 0) {
+            gates = gate_column.y;
+            branches = branch_column.y;
+        }
+        else {
+            joined_gates = cat<AXIS=2>(a=streams[i - 1].gates, b=gate_column.y);
+            joined_branches = cat<AXIS=2>(a=streams[i - 1].branches, b=branch_column.y);
+            gates = joined_gates.y;
+            branches = joined_branches.y;
+        }
+    }
+    gates = unsqueeze<AXIS=3>(x=streams[HC - 1].gates);
+    values = unsqueeze<AXIS=2>(x=shared_value.y);
+    gated = mul(a=gates.y, b=values.y);
+    output = add(a=gated.y, b=streams[HC - 1].branches);
+    active_column = unsqueeze<AXIS=2>(x=active);
+    active_signal = unsqueeze<AXIS=3>(x=active_column.y);
+    inactive = bitwise_not(x=active_signal.y);
+    mask = where(condition=inactive.y, a=0, b=output.y, y=memory);
+}
+
+module hy4_flash_engram<B, Q, D, HC, N, HEADS, LOOKUP_SIZE, PAD, HD, ROWS, FP8_READ>(
+    in x[B, Q, HC, D], in ngram_tokens[B, Q, N], in active[B, Q], out y[B, Q, HC, D]) {
+    hash = hy4_flash_engram_hash<N=N, HEADS=HEADS, LOOKUP_SIZE=LOOKUP_SIZE, PAD=PAD>(ngram_tokens=ngram_tokens);
+    read = hy4_flash_engram_read<HD=HD, ROWS=ROWS, FP8_READ=FP8_READ>(x=x, hashes=hash.hashes, active=active);
+    residual = add(a=x, b=read.memory, y=y);
+}

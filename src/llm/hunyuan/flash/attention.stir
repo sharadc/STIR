@@ -1,0 +1,152 @@
+from indexer import hy4_flash_compressed_indexer;
+from rope import hy4_flash_rope_tables, hy4_flash_rotary;
+from llm.granite.ops import norm;
+from torch.binary_ops import add, bitwise_and, ge, le, minimum as min_tensor, mul, sub;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import amax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+paramfn hy4_flash_retained(P, WINDOW, SLIDING) = SLIDING ? minimum(P, WINDOW - 1) : P;
+paramfn hy4_flash_capacity(MAX_T, WINDOW, SLIDING) = SLIDING ? WINDOW - 1 : MAX_T;
+
+module hy4_flash_attention_bias<B, Q, WINDOW, SLIDING>(in extent past[],
+    out bias[B, 1, Q, hy4_flash_retained(past, WINDOW, SLIDING) + Q]) {
+    const zero[];
+    const masked[];
+    IF (SLIDING) {
+        retained = min_tensor(a=past, b=WINDOW - 1);
+        offset = retained.y;
+    }
+    else {
+        offset = past;
+    }
+    query = arange<N=Q>();
+    positions = add(a=query.y, b=offset);
+    query_positions = unsqueeze<AXIS=1>(x=positions.y);
+    key_positions = arange<N=hy4_flash_retained(past, WINDOW, SLIDING) + Q>();
+    ordered = le(a=key_positions.y, b=query_positions.y);
+    IF (SLIDING) {
+        first_position = sub(a=query_positions.y, b=WINDOW - 1);
+        recent = ge(a=key_positions.y, b=first_position.y);
+        within_window = bitwise_and(a=ordered.y, b=recent.y);
+        visible = within_window.y;
+    }
+    else {
+        visible = ordered.y;
+    }
+    by_query = where(condition=visible, a=zero, b=masked);
+    heads = unsqueeze<AXIS=0>(x=by_query.y);
+    batch = unsqueeze<AXIS=0>(x=heads.y);
+    broadcast = expand<AXIS=0, SIZE=B>(x=batch.y, y=bias);
+}
+
+module hy4_flash_mla_cache<B, Q, LR, R, SLIDING, WINDOW, MAX_T>(in extent past[],
+    in latent[B, 1, Q, LR], in rotary[B, 1, Q, R],
+    out all_latent[B, 1, hy4_flash_retained(past, WINDOW, SLIDING) + Q, LR],
+    out all_rotary[B, 1, hy4_flash_retained(past, WINDOW, SLIDING) + Q, R]) {
+    state latent_history[B, 1, (hy4_flash_retained(past, WINDOW, SLIDING):hy4_flash_capacity(MAX_T, WINDOW, SLIDING)), LR];
+    state rotary_history[B, 1, (hy4_flash_retained(past, WINDOW, SLIDING):hy4_flash_capacity(MAX_T, WINDOW, SLIDING)), R];
+    append_latent = cat<AXIS=2>(a=latent_history, b=latent, y=all_latent);
+    append_rotary = cat<AXIS=2>(a=rotary_history, b=rotary, y=all_rotary);
+    IF (SLIDING) {
+        save_latent = slice<AXIS=2,
+            START=hy4_flash_retained(past, WINDOW, SLIDING) + Q - hy4_flash_retained(past + Q, WINDOW, SLIDING),
+            STOP=hy4_flash_retained(past, WINDOW, SLIDING) + Q, STEP=1>(x=all_latent, y=next(latent_history));
+        save_rotary = slice<AXIS=2,
+            START=hy4_flash_retained(past, WINDOW, SLIDING) + Q - hy4_flash_retained(past + Q, WINDOW, SLIDING),
+            STOP=hy4_flash_retained(past, WINDOW, SLIDING) + Q, STEP=1>(x=all_rotary, y=next(rotary_history));
+    }
+    else {
+        next(latent_history) = all_latent;
+        next(rotary_history) = all_rotary;
+    }
+}
+
+module hy4_flash_attention_output<B, Q, D, H, K, V>(in extent entries[], in x[B, Q, D],
+    in q[B, H, Q, K], in k[B, H, entries, K], in v[B, H, entries, V],
+    in bias[B, 1, Q, entries], out y[B, Q, D]) {
+    const sink[H];
+    const scale[];
+    const gate_weight[H * V, D];
+    const output_weight[D, H * V];
+    key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    products = matmul(a=q, b=key_columns.y);
+    scaled = mul(a=products.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    sink_batch = unsqueeze<AXIS=0>(x=sink);
+    sink_query = unsqueeze<AXIS=2>(x=sink_batch.y);
+    sink_column = unsqueeze<AXIS=3>(x=sink_query.y);
+    sink_batches = expand<AXIS=0, SIZE=B>(x=sink_column.y);
+    sink_queries = expand<AXIS=2, SIZE=Q>(x=sink_batches.y);
+    with_sink = cat<AXIS=3>(a=masked.y, b=sink_queries.y);
+    peak = amax<AXIS=3, KEEPDIM=1>(x=with_sink.y);
+    stable = sub(a=with_sink.y, b=peak.y);
+    probabilities = softmax<AXIS=3>(x=stable.y);
+    token_weights = slice<AXIS=3, START=0, STOP=entries, STEP=1>(x=probabilities.y);
+    attended = matmul(a=token_weights.y, b=v);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    ordered = contiguous(x=rows.y);
+    gates = linear(x=x, weight=gate_weight);
+    by_head = unflatten<AXIS=2, FACTOR=H>(x=gates.y);
+    opened = sigmoid(x=by_head.y);
+    gated = mul(a=ordered.y, b=opened.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    projected = linear(x=merged.y, weight=output_weight, y=y);
+}
+
+module hy4_flash_attention<B, Q, D, H, LR, QR, NOPE, R, V, IH, ID, INDEX_WIDTH, INDEX_TOP,
+    SLIDING, WINDOW, MAX_T>(in extent past[], in x[B, Q, D], in rope: hy4_flash_rope_tables<B, Q, R>,
+    in causal[B, 1, Q, hy4_flash_retained(past, WINDOW, SLIDING) + Q], out y[B, Q, D]) {
+    const query_a[QR, D];
+    const query_b[H * (NOPE + R), QR];
+    const key_value_a[LR + R, D];
+    const key_value_b[H * (NOPE + V), LR];
+    IF (SLIDING) {
+        extent retained = min_tensor(a=past, b=WINDOW - 1);
+        offset = retained.y;
+    }
+    else {
+        offset = past;
+    }
+    extent entries = add(a=offset, b=Q);
+    query_low = linear(x=x, weight=query_a);
+    query_norm = norm(x=query_low.y);
+    query_full = linear(x=query_norm.y, weight=query_b);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_full.y);
+    head_first = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    query_rotated = hy4_flash_rotary<B=B, H=H, D=NOPE + R, R=R, HEAD_FIRST=1>(
+        entries=Q, x=head_first.y, tables=rope);
+
+    projected = linear(x=x, weight=key_value_a);
+    key_parts = split<AXIS=2, FIRST=LR>(x=projected.y);
+    latent_norm = norm(x=key_parts.first);
+    latent = unsqueeze<AXIS=1>(x=latent_norm.y);
+    rotary_head = unsqueeze<AXIS=1>(x=key_parts.second);
+    key_rotated = hy4_flash_rotary<B=B, H=1, D=R, R=R, HEAD_FIRST=1>(
+        entries=Q, x=rotary_head.y, tables=rope);
+    history = hy4_flash_mla_cache<SLIDING=SLIDING, WINDOW=WINDOW, MAX_T=MAX_T>(past=past,
+        latent=latent.y, rotary=key_rotated.y);
+    stored_tokens = squeeze<AXIS=1>(x=history.all_latent);
+    expanded = linear(x=stored_tokens.y, weight=key_value_b);
+    by_head = unflatten<AXIS=2, FACTOR=H>(x=expanded.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=by_head.y);
+    content = split<AXIS=3, FIRST=NOPE>(x=transposed.y);
+    positional = expand<AXIS=1, SIZE=H>(x=history.all_rotary);
+    full_key = cat<AXIS=3>(a=content.first, b=positional.y);
+
+    IF (SLIDING) {
+        bias = causal;
+    }
+    else {
+        indexed = hy4_flash_compressed_indexer<R=R, IH=IH, ID=ID, WIDTH=INDEX_WIDTH, TOP=INDEX_TOP, MAX_T=MAX_T>(
+            past=past, x=x, low_rank=query_norm.y, query_rope=rope, causal=causal);
+        bias = indexed.bias;
+    }
+    output = hy4_flash_attention_output(entries=entries.y, x=x, q=query_rotated.y, k=full_key.y, v=content.second,
+        bias=bias, y=y);
+}

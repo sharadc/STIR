@@ -1,0 +1,61 @@
+from llm.deepseek.ops import expert_fc, r1_router, routing_tensors;
+from llm.granite.ops import norm;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add, minimum, mul;
+from torch.creation_ops import full_like;
+from torch.nn_ops import linear;
+from torch.selection_ops import gather, topk;
+from torch.shape_ops import chunk, flatten, repeat_interleave, select, unflatten, unsqueeze;
+from torch.unary_ops import clamp, neg, silu;
+
+module hy4_flash_ordered_experts<N, D, WIDTH, EXPERTS, TOP>(
+    in x[N, D], in routing: routing_tensors<N, TOP>, out y[N, D]) {
+    const limit[];
+    const negative_limit[];
+    reversed = neg(x=routing.indices);
+    order = topk<AXIS=1, K=TOP, SORTED=1>(x=reversed.y);
+    ordered_ids = gather<AXIS=1>(x=routing.indices, indices=order.indices);
+    ordered_weights = gather<AXIS=1>(x=routing.weights, indices=order.indices);
+    duplicated = repeat_interleave<AXIS=0, REPEATS=TOP>(x=x);
+    ids = flatten<AXIS=0>(x=ordered_ids.y);
+    gate_up = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * WIDTH>(x=duplicated.y, indices=ids.y);
+    parts = chunk<AXIS=1>(x=gate_up.y);
+    gate = minimum(a=parts.left, b=limit);
+    up = clamp(x=parts.right, minimum=negative_limit, maximum=limit);
+    activation = silu(x=gate.y);
+    products = mul(a=activation.y, b=up.y);
+    down = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=products.y, indices=ids.y);
+    flat_weights = flatten<AXIS=0>(x=ordered_weights.y);
+    columns = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down.y, b=columns.y);
+    streams = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+
+    // Accumulate each token's BF16 expert contributions in the publisher's expert ID order.
+    FOR picks[i in 0:TOP] {
+        contribution = select<AXIS=1, INDEX=i>(x=streams.y);
+        IF (i == 0) {
+            initial = full_like(x=contribution.y, value=0);
+            prior = initial.y;
+        }
+        else {
+            prior = picks[i - 1].total.y;
+        }
+        total = add(a=prior, b=contribution.y);
+    }
+    y = picks[TOP - 1].total.y;
+}
+
+module hy4_flash_latent_moe<B, Q, D, LATENT, WIDTH, EXPERTS, TOP, SHARED>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    const pre_weight[LATENT, D];
+    const post_weight[D, LATENT];
+    tokens = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP, GROUPS=1, TOP_GROUPS=1>(x=tokens.y);
+    latent = linear(x=tokens.y, weight=pre_weight);
+    experts = hy4_flash_ordered_experts<WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(x=latent.y, routing=router.routing);
+    expanded = linear(x=experts.y, weight=post_weight);
+    routed = unflatten<AXIS=0, FACTOR=B>(x=expanded.y);
+    shared = ffn<FFN_DIM=WIDTH * SHARED>(x=x);
+    combined = add(a=routed.y, b=shared.y);
+    normalized = norm(x=combined.y, y=y);
+}

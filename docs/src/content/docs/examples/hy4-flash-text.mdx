@@ -1,0 +1,37 @@
+---
+title: Hy4-flash text decoders
+description: Run Hy4-flash and Hy4-flash Base with compressed sparse attention and Engram state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/hunyuan/flash/Hy4-flash-text.stir?raw';
+
+Both entries accept unpadded token IDs shaped `[B, Q]` and the uniform cached prefix length `past`. Each returns FP32 logits for a 120,832-token vocabulary. Set `LAST=1` to project the final query row. The text context supports up to 1,048,576 tokens.
+
+| Model | Entry | Engram memory read |
+| --- | --- | --- |
+| Hy4-flash | `hy4_flash_text` | BF16 lookup vectors |
+| Hy4-flash Base | `hy4_flash_base_text` | BF16 lookup vectors with a per-vector E4M3 round trip |
+
+[Hy4-flash release](https://huggingface.co/tencent/Hy4-flash/tree/1e3e4005da28b6ef7f53c1298b09c8e00bfc659e) · [Hy4-flash Base release](https://huggingface.co/tencent/Hy4-flash-base/tree/92ea759bac93e6eda1837d474d180b368dcb69a8)
+
+## Sliding and indexed attention
+
+The 42-layer decoder has 30 sliding layers with 64 query heads and 12 indexed layers with 32 query heads. Both use gated multi-head latent attention. Sliding layers attend over 512 recent positions including the current token. Indexed layers use full causal attention when `past + Q` is at most 2,048. With a longer context, each query keeps its own four-token group and ranks up to 511 earlier complete groups using FP32 pooled keys.
+
+The decoder keeps four residual streams. Engram layers at one-based positions 2, 12, 22, and 32 hash the current token with up to two earlier tokens and use the resulting memory to update those streams. After the first dense layer, each feed-forward block selects 16 of 512 routed experts and combines them with a shared expert. [Pinned reference source](https://github.com/ManaEstras/transformers/blob/0522432a32b2e89b0020fe28e8ffed350992b561/src/transformers/models/hy_v4_flash/modeling_hy_v4_flash.py)
+
+## Continue a text sequence
+
+Start with `past=0`, empty attention snapshots, and an n-gram history of two padding IDs (`120002`) per sequence. For a four-token prefill followed by a one-token decode, use `Q=4` on the first call and `past=4, Q=1` on the next. Supply the returned state with the next input.
+
+| State | Shape after a call |
+| --- | --- |
+| Sliding latent and rotary cache | `[B, 1, min(past + Q, 511), 512]` and `[B, 1, min(past + Q, 511), 64]` per sliding layer |
+| Indexed latent and rotary cache | `[B, 1, past + Q, 512]` and `[B, 1, past + Q, 64]` per indexed layer |
+| Indexer token keys | `[B, past + Q, 128]` per indexed layer |
+| Engram token history | `[B, 2]` for the decoder |
+
+The attention and indexer state uses BF16. The token history stores integer token IDs. Both text entries passed reduced BF16 prefill, cached chunk, decode, and final-row projection checks against the pinned publisher reference.
+
+<Code code={source} lang="stir" title="Hy4-flash-text.stir" />

@@ -1,0 +1,49 @@
+from llm.deepseek.v41.attention_core import deepseek_v41_rope_tables;
+from llm.llama.ops import default_rope_frequencies;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, slice, split, unsqueeze;
+from torch.unary_ops import neg;
+
+bundle hy4_flash_rope_tables<B, T, R> {
+    cosine[B, T, exact_div(R, 2)];
+    sine[B, T, exact_div(R, 2)];
+}
+
+// Text visits the same position on all three native M-RoPE axes.
+module hy4_flash_text_rope<B, R, STEP>(in extent start[], in extent entries[],
+    out tables: hy4_flash_rope_tables<B, entries, R>) {
+    const attention_factor[];
+    inverse = default_rope_frequencies<D=R>();
+    ordinal = arange<N=entries>();
+    spacing = mul(a=ordinal.y, b=STEP);
+    offsets = add(a=spacing.y, b=start);
+    row = unsqueeze<AXIS=0>(x=offsets.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    phased = deepseek_v41_rope_tables<RD=R>(length=entries, positions=positions.y, inverse_frequency=inverse.inv_freq);
+    cosine = mul(a=phased.cosine, b=attention_factor, y=tables.cosine);
+    sine = mul(a=phased.sine, b=attention_factor, y=tables.sine);
+}
+
+module hy4_flash_rotary<B, H, D, R, HEAD_FIRST>(in extent entries[],
+    in x[B, (HEAD_FIRST ? H : entries), (HEAD_FIRST ? entries : H), D],
+    in tables: hy4_flash_rope_tables<B, entries, R>,
+    out y[B, (HEAD_FIRST ? H : entries), (HEAD_FIRST ? entries : H), D]) {
+    static HEAD_AXIS = HEAD_FIRST ? 1 : 2;
+    parts = split<AXIS=3, FIRST=D - R>(x=x);
+    even = slice<AXIS=3, START=0, STOP=R, STEP=2>(x=parts.second);
+    odd = slice<AXIS=3, START=1, STOP=R, STEP=2>(x=parts.second);
+    negative = neg(x=odd.y);
+    next_even = unsqueeze<AXIS=4>(x=negative.y);
+    next_odd = unsqueeze<AXIS=4>(x=even.y);
+    pairs = cat<AXIS=4>(a=next_even.y, b=next_odd.y);
+    rotated = flatten<AXIS=3>(x=pairs.y);
+    cos_axis = unsqueeze<AXIS=HEAD_AXIS>(x=tables.cosine);
+    sin_axis = unsqueeze<AXIS=HEAD_AXIS>(x=tables.sine);
+    cosine = repeat_interleave<AXIS=3, REPEATS=2>(x=cos_axis.y);
+    sine = repeat_interleave<AXIS=3, REPEATS=2>(x=sin_axis.y);
+    direct = mul(a=parts.second, b=cosine.y);
+    turned = mul(a=rotated.y, b=sine.y);
+    position = add(a=direct.y, b=turned.y);
+    output = cat<AXIS=3>(a=parts.first, b=position.y, y=y);
+}

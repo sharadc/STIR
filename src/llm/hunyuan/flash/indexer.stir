@@ -1,0 +1,102 @@
+from rope import hy4_flash_rope_tables, hy4_flash_rotary, hy4_flash_text_rope;
+from llm.granite.ops import norm;
+from torch.binary_ops import add, floor_divide, ge, minimum as min_tensor, mul, sub;
+from torch.creation_ops import arange, full_like;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, rms_norm, softmax;
+from torch.reduction_ops import sum;
+from torch.selection_ops import scatter, topk, where;
+from torch.shape_ops import cat, expand, flatten, slice, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import relu;
+
+module hy4_flash_pool_groups<B, ID, WIDTH>(in extent groups[], in extent entries[],
+    in tokens[B, entries, ID], out keys[B, groups, ID]) {
+    const value_weight[ID, ID];
+    const gate_weight[ID, ID];
+    const group_bias[WIDTH, ID];
+    const norm_weight[ID];
+    const norm_epsilon[];
+    complete = slice<AXIS=1, START=0, STOP=groups * WIDTH, STEP=1>(x=tokens);
+    grouped = unflatten<AXIS=1, FACTOR=groups>(x=complete.y);
+    values = linear(x=grouped.y, weight=value_weight);
+    logits = linear(x=grouped.y, weight=gate_weight);
+    shifted = add(a=logits.y, b=group_bias);
+    weights = softmax<AXIS=2>(x=shifted.y);
+    weighted = mul(a=values.y, b=weights.y);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y);
+    normalized = rms_norm(x=combined.y, weight=norm_weight, epsilon=norm_epsilon, y=keys);
+}
+
+module hy4_flash_recall_groups<B, Q, WIDTH, TOP>(in extent past[], in extent entries[], in extent groups[],
+    in scores[B, Q, groups], in causal[B, 1, Q, entries], out bias[B, 1, Q, entries]) {
+    const negative_infinity[];
+    const masked[];
+    slots = arange<N=Q>();
+    absolute = add(a=slots.y, b=past);
+    query_groups = floor_divide(a=absolute.y, b=WIDTH);
+    query_rows = unsqueeze<AXIS=0>(x=query_groups.y);
+    broadcast = expand<AXIS=0, SIZE=B>(x=query_rows.y);
+    own_group = unsqueeze<AXIS=2>(x=broadcast.y);
+    numbers = arange<N=groups>();
+    incomplete = ge(a=numbers.y, b=own_group.y);
+    eligible = where(condition=incomplete.y, a=negative_infinity, b=scores);
+    recalled = topk<AXIS=2, K=minimum(TOP - 1, groups), SORTED=1>(x=eligible.y);
+    selected_groups = cat<AXIS=2>(a=recalled.indices, b=own_group.y);
+    group_starts = mul(a=selected_groups.y, b=WIDTH);
+    group_columns = unsqueeze<AXIS=3>(x=group_starts.y);
+    offsets = arange<N=WIDTH>();
+    slots_in_groups = add(a=group_columns.y, b=offsets.y);
+    slots_flat = flatten<AXIS=2>(x=slots_in_groups.y);
+    last = sub(a=entries, b=1);
+    clipped = min_tensor(a=slots_flat.y, b=last.y);
+
+    shape = squeeze<AXIS=1>(x=causal);
+    missing = full_like(x=shape.y, value=1);
+    present = full_like(x=clipped.y, value=0);
+    unselected = scatter<AXIS=2>(x=missing.y, indices=clipped.y, values=present.y);
+    unselected_heads = unsqueeze<AXIS=1>(x=unselected.y);
+    final = where(condition=unselected_heads.y, a=masked, b=causal, y=bias);
+}
+
+module hy4_flash_compressed_indexer<B, Q, D, QR, R, IH, ID, WIDTH, TOP, MAX_T>(
+    in extent past[], in x[B, Q, D], in low_rank[B, Q, QR],
+    in query_rope: hy4_flash_rope_tables<B, Q, R>, in causal[B, 1, Q, past + Q],
+    out bias[B, 1, Q, past + Q]) {
+    const key_weight[ID, D];
+    const query_weight[IH * ID, QR];
+    const head_weight[IH, D];
+    const score_scale[];
+    state token_keys[B, (past:MAX_T), ID];
+    extent entries = add(a=past, b=Q);
+    projected = linear(x=x, weight=key_weight);
+    normalized = norm(x=projected.y);
+    all_keys = cat<AXIS=1>(a=token_keys, b=normalized.y);
+    next(token_keys) = all_keys.y;
+    if (entries.y > TOP) {
+        extent groups = floor_divide(a=entries.y, b=WIDTH);
+        pool = hy4_flash_pool_groups<WIDTH=WIDTH>(groups=groups.y, entries=entries.y, tokens=all_keys.y);
+        group_rope = hy4_flash_text_rope<B=B, R=R, STEP=WIDTH>(start=0, entries=groups.y);
+        k_head = unsqueeze<AXIS=2>(x=pool.keys);
+        rotated_k = hy4_flash_rotary<B=B, H=1, D=ID, R=R, HEAD_FIRST=0>(
+            entries=groups.y, x=k_head.y, tables=group_rope.tables);
+        keys = squeeze<AXIS=2>(x=rotated_k.y);
+        columns = unsqueeze<AXIS=1>(x=keys.y);
+        transposed = swap_axis<AXIS0=2, AXIS1=3>(x=columns.y);
+        query_projection = linear(x=low_rank, weight=query_weight);
+        query_heads = unflatten<AXIS=2, FACTOR=IH>(x=query_projection.y);
+        rotated_q = hy4_flash_rotary<B=B, H=IH, D=ID, R=R, HEAD_FIRST=0>(
+            entries=Q, x=query_heads.y, tables=query_rope);
+        dot = matmul(a=rotated_q.y, b=transposed.y);
+        positive = relu(x=dot.y);
+        head_projection = linear(x=x, weight=head_weight);
+        head_scores = mul(a=head_projection.y, b=score_scale);
+        head_columns = unsqueeze<AXIS=2>(x=head_scores.y);
+        weighted = matmul(a=head_columns.y, b=positive.y);
+        scores = squeeze<AXIS=2>(x=weighted.y);
+        chosen = hy4_flash_recall_groups<WIDTH=WIDTH, TOP=exact_div(TOP, WIDTH)>(
+            past=past, entries=entries.y, groups=groups.y, scores=scores.y, causal=causal, bias=bias);
+    }
+    else {
+        bias = causal;
+    }
+}
