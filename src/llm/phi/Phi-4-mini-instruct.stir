@@ -1,0 +1,8 @@
+from phi4_mini_decoder import phi4_mini_decoder;
+
+module phi4_mini_instruct<B, Q, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), 200064]) {
+    decoder = phi4_mini_decoder<D=3072, FF=8192, H=24, KV=8, HD=128, RD=96,
+        LAYERS=32, VOCAB=200064, ORIGINAL=4096, MAX_T=131072, LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+}

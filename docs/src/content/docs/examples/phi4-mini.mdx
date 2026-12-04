@@ -1,0 +1,32 @@
+---
+title: Phi-4 Mini with LongRoPE
+description: Run Phi-4 Mini and refresh the cache when generation crosses the LongRoPE threshold.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import mini from '../../../../../src/llm/phi/Phi-4-mini-instruct.stir?raw';
+
+`phi4_mini_instruct` runs the 32-layer Phi-4 Mini text decoder. Each layer
+uses 24 query heads and eight key/value heads, with rotary embeddings on
+96 of the 128 dimensions in each head. The input embedding and output
+projection share a weight and produce 200,064 logits per token.
+
+Start with `past = 0` and an empty BF16 key and value state for each layer.
+Feed `token_ids[B, Q]` and carry the returned states and updated `past`
+into each continuation. Choose `LAST_ONLY=1` to return one logit vector
+per sequence. All sequences in one call share the same prefix length.
+
+The decoder uses the short LongRoPE frequencies through position length
+4,096 and the long frequencies when `past + Q > 4096`. To match the
+checkpoint's generation behavior when first crossing that threshold,
+feed the complete token prefix with empty states and `past = 0`. Continue
+from the refreshed cache on subsequent calls. Direct forward calls use
+the input cache as supplied. The entry supports a total length of 131,072
+tokens.
+
+Source-size checks covered the tied weight and all cache descriptors.
+Reduced BF16 checks covered prefill, the threshold, a chunk crossing the
+threshold, decode, and last-token logits. The generation cache refresh
+was checked against the native generation helper.
+
+<Code code={mini} lang="stir" title="Phi-4-mini-instruct.stir" />

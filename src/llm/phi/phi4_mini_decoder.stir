@@ -1,0 +1,129 @@
+from phi4_decoder import phi4_ffn;
+from llm.llama.ops import rope_tensors;
+from llm.starcoder2.starcoder2_decoder import starcoder2_apply_rope as apply_split_half_rope;
+from torch.binary_ops import add, gt, le, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, rms_norm, softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, sin;
+
+module phi4_mini_decoder<B, Q, D, FF, H, KV, HD, RD, LAYERS, VOCAB, ORIGINAL, MAX_T, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    frequencies = phi4_mini_longrope<Q=Q, RD=RD, ORIGINAL=ORIGINAL>(past=past);
+    mask = phi4_mini_causal_bias<B=B, Q=Q>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = phi4_mini_block<D=D, FF=FF, H=H, KV=KV, HD=HD, RD=RD, MAX_T=MAX_T>(
+            past=past, rope=frequencies.rope, bias=mask.bias);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+    }
+    final_norm = phi4_mini_norm(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        visible = last.y;
+    }
+    else {
+        visible = final_norm.y;
+    }
+    output = linear(x=visible, weight=token_weight, y=logits);
+}
+
+module phi4_mini_longrope<Q, RD, ORIGINAL>(in extent past[], out rope: rope_tensors<1, Q, RD>) {
+    const short_frequency[exact_div(RD, 2)];
+    const long_frequency[exact_div(RD, 2)];
+    const attention_scale[];
+    extent end = add(a=past, b=Q);
+    extended = gt(a=end.y, b=ORIGINAL);
+    frequency = where(condition=extended.y, a=long_frequency, b=short_frequency);
+    query_positions = arange<N=Q>();
+    absolute = add(a=query_positions.y, b=past);
+    columns = unsqueeze<AXIS=1>(x=absolute.y);
+    angles = mul(a=columns.y, b=frequency.y);
+    doubled = cat<AXIS=1>(a=angles.y, b=angles.y);
+    cosine = cos(x=doubled.y);
+    sine = sin(x=doubled.y);
+    scaled_cosine = mul(a=cosine.y, b=attention_scale);
+    scaled_sine = mul(a=sine.y, b=attention_scale);
+    cosine_batch = unsqueeze<AXIS=0>(x=scaled_cosine.y, y=rope.cosine);
+    sine_batch = unsqueeze<AXIS=0>(x=scaled_sine.y, y=rope.sine);
+}
+
+module phi4_mini_causal_bias<B, Q>(in extent past[], out bias[B, 1, Q, past + Q]) {
+    const zero[];
+    const masked[];
+    keys = arange<N=past + Q>();
+    queries = arange<N=Q>();
+    positions = add(a=queries.y, b=past);
+    rows = unsqueeze<AXIS=1>(x=positions.y);
+    visible = le(a=keys.y, b=rows.y);
+    scores = where(condition=visible.y, a=zero, b=masked);
+    head = unsqueeze<AXIS=0>(x=scores.y);
+    batch = unsqueeze<AXIS=0>(x=head.y);
+    repeated = expand<AXIS=0, SIZE=B>(x=batch.y, y=bias);
+}
+
+module phi4_mini_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module phi4_mini_block<B, Q, D, FF, H, KV, HD, RD, MAX_T>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<1, Q, RD>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    attention_norm = phi4_mini_norm(x=x);
+    attention = phi4_mini_attention<H=H, KV=KV, HD=HD, RD=RD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = phi4_mini_norm(x=residual.y);
+    tokens = flatten<AXIS=0>(x=ffn_norm.y);
+    ffn = phi4_ffn<B=B, Q=Q, FFN_DIM=FF>(x=tokens.y);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=ffn.y);
+    output = add(a=residual.y, b=restored.y, y=y);
+}
+
+module phi4_mini_partial_rope<B, H, Q, HD, RD>(
+    in x[B, H, Q, HD], in rope: rope_tensors<1, Q, RD>, out y[B, H, Q, HD]) {
+    parts = split<AXIS=3, FIRST=RD>(x=x);
+    rotated = apply_split_half_rope(x=parts.first, rope=rope);
+    output = cat<AXIS=3>(a=rotated.y, b=parts.second, y=y);
+}
+
+module phi4_mini_attention<B, Q, D, H, KV, HD, RD, MAX_T>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<1, Q, RD>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const qkv_weight[(H + 2 * KV) * HD, D];
+    const output_weight[D, H * HD];
+    const scale[];
+    state keys[B, KV, (past:MAX_T), HD];
+    state values[B, KV, (past:MAX_T), HD];
+
+    qkv = linear(x=x, weight=qkv_weight);
+    query_parts = split<AXIS=2, FIRST=H * HD>(x=qkv.y);
+    key_value_parts = split<AXIS=2, FIRST=KV * HD>(x=query_parts.second);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_parts.first);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key_value_parts.first);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=key_value_parts.second);
+    query_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    key_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    value_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    query_rotary = phi4_mini_partial_rope(x=query_head_first.y, rope=rope);
+    key_rotary = phi4_mini_partial_rope(x=key_head_first.y, rope=rope);
+
+    save_keys = cat<AXIS=2>(a=keys, b=key_rotary.y, y=next(keys));
+    save_values = cat<AXIS=2>(a=values, b=value_head_first.y, y=next(values));
+    expanded_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(keys));
+    expanded_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(values));
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=expanded_keys.y);
+    dots = matmul(a=query_rotary.y, b=transposed.y);
+    scaled = mul(a=dots.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=expanded_values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    projected = linear(x=merged.y, weight=output_weight, y=y);
+}
