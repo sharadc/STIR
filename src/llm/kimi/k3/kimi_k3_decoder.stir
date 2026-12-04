@@ -1,0 +1,69 @@
+from kimi_k3_mla import kimi_k3_mla_session;
+from kimi_k3_kda import kimi_k3_kda_mixer;
+from kimi_k3_attn_res import kimi_k3_before_attention, kimi_k3_before_ffn, kimi_k3_attn_res_final;
+from kimi_k3_ffn import kimi_k3_dense, kimi_k3_latent_moe;
+from torch.binary_ops import add;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import flatten, slice, unflatten, unsqueeze;
+
+module kimi_k3_text_decoder<B, Q, D, VOCAB, H, HD, KERNEL, CHUNK, QR, LR, NOPE, SUFFIX, V,
+    FF, L, F, SHARED, E, TOP, BLOCK, MAX_T, LAST_ONLY, static PLAN>(
+    in extent past[], in token_ids[B, Q], in bias[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    const output_weight[VOCAB, D];
+    static LAYERS = len(PLAN);
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    token_rows = flatten<AXIS=0>(x=embedded.y);
+    first_prefix = unsqueeze<AXIS=1>(x=token_rows.y);
+    empty_completed = slice<AXIS=1, START=0, STOP=0, STEP=1>(x=first_prefix.y);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        static COUNT = floor_div(i + BLOCK - 1, BLOCK);
+        static RESET = (i % BLOCK == 0 ? 1 : 0);
+        block = kimi_k3_text_block<
+            H=H, HD=HD, KERNEL=KERNEL, CHUNK=CHUNK, QR=QR, LR=LR, NOPE=NOPE, SUFFIX=SUFFIX, V=V,
+            FF=FF, L=L, F=F, SHARED=SHARED, E=E, TOP=TOP, S=COUNT, RESET=RESET, MAX_T=MAX_T,
+            MLA=CFG.mla, SPARSE=CFG.sparse>(
+            past=past, bias=bias, prefix=(i == 0 ? embedded.y : layers[i - 1].block.next_prefix),
+            completed=(i == 0 ? empty_completed.y : layers[i - 1].block.next_completed));
+    }
+    final = kimi_k3_attn_res_final(
+        prefix=layers[LAYERS - 1].block.next_prefix,
+        completed=layers[LAYERS - 1].block.next_completed);
+    IF (LAST_ONLY == 1) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final.y);
+        head_input = last.y;
+    }
+    else {
+        head_input = final.y;
+    }
+    head = linear(x=head_input, weight=output_weight, y=logits);
+}
+
+module kimi_k3_text_block<B, Q, D, H, HD, KERNEL, CHUNK, QR, LR, NOPE, SUFFIX, V, FF, L, F,
+    SHARED, E, TOP, S, RESET, MAX_T, MLA, SPARSE>(
+    in extent past[], in bias[B, 1, Q, past + Q], in prefix[B, Q, D], in completed[B * Q, S, D],
+    out next_prefix[B, Q, D], out next_completed[B * Q, S + RESET, D]) {
+    attention = kimi_k3_before_attention(prefix=prefix, completed=completed);
+    IF (MLA == 1) {
+        mixer = kimi_k3_mla_session<H=H, QR=QR, LR=LR, NOPE=NOPE, SUFFIX=SUFFIX, V=V, MAX_T=MAX_T>(
+            past=past, x=attention.y, bias=bias);
+    }
+    else {
+        mixer = kimi_k3_kda_mixer<H=H, HD=HD, KERNEL=KERNEL, CHUNK=CHUNK>(x=attention.y);
+    }
+    ffn = kimi_k3_before_ffn<RESET=RESET>(
+        prefix=prefix, completed=completed, attended=mixer.y, next_completed=next_completed);
+    IF (SPARSE == 1) {
+        sparse = kimi_k3_latent_moe<L=L, F=F, SHARED=SHARED, E=E, TOP=TOP>(x=ffn.y);
+        processed = sparse.y;
+    }
+    else {
+        rows = flatten<AXIS=0>(x=ffn.y);
+        dense = kimi_k3_dense<F=FF>(x=rows.y);
+        expanded = unflatten<AXIS=0, FACTOR=B>(x=dense.y);
+        processed = expanded.y;
+    }
+    finished = add(a=ffn.partial, b=processed, y=next_prefix);
+}

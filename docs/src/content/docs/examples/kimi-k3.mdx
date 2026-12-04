@@ -1,0 +1,48 @@
+---
+title: Kimi-K3 text decoder
+description: Run Kimi-K3's unpadded text decoder with explicit causal bias and typed mixer state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/kimi/k3/Kimi-K3.stir?raw';
+
+`kimi_k3_text` runs the 93-layer text decoder. Pass `token_ids[B, Q]`
+as integers and the scalar `past` as the number of cached positions
+shared by the batch. Use a BF16 additive causal bias
+`bias[B, 1, Q, past + Q]`. Its entries are zero for visible positions and
+the smallest finite BF16 value for masked positions.
+
+Set `LAST_ONLY=0` to get BF16 logits `[B, Q, 163840]`. Set `LAST_ONLY=1`
+to project only the final token into `[B, 1, 163840]`. Both settings
+process all `Q` tokens and commit the same cache updates.
+
+## Continue generation
+
+Initialize `past=0`. Start the 24 [gated MLA](../kimi-k3-mla/) layers
+with empty expanded BF16 keys and values. Start the 69
+[Kimi Delta Attention](../kimi-k3-kda/) layers with zero BF16 projection
+histories and FP32 recurrent matrices. The table shows the cache shape
+at the start of each call.
+
+| Mixer state | Shape | Datatype |
+| --- | --- | --- |
+| MLA keys | `[B, 96, past, 192]` | BF16 |
+| MLA values | `[B, 96, past, 128]` | BF16 |
+| Each KDA Q, K, and V history | `[B, 12288, 4]` | BF16 |
+| KDA recurrence, value dimension first | `[B, 96, 128, 128]` | FP32 |
+
+For the next call, carry each mixer's returned state and advance
+`past` by `Q`. The full wrapper supports up to 1,048,576 positions.
+[Attention residuals](../kimi-k3-attention-residual/) carry prefixes
+between layers within a call. They start fresh on the next call.
+
+## Parameter precision
+
+The BF16 review uses synthetic unpacked expert matrices, the verified
+[Situ and latent MoE blocks](../kimi-k3-ffn/), and the publisher's text
+tensor methods. The released checkpoint represents routed expert weights
+with MXFP4 packed data and matching scales. Reading that storage and
+running media inputs require separate bindings.
+[Pinned Kimi-K3 release](https://huggingface.co/moonshotai/Kimi-K3/tree/f831ab66814297da540d832a5235f8e904f29d06)
+
+<Code code={source} lang="stir" title="Kimi-K3.stir" />
