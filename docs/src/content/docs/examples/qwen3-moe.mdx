@@ -1,12 +1,12 @@
 ---
 title: Qwen3 mixture of experts
-description: Follow Qwen3-30B-A3B's routed feed-forward layers and attention cache.
+description: Run Qwen3 and Qwen3-Coder routed text decoders with persistent attention caches.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/qwen3_moe/Qwen3-30B-A3B.stir?raw';
 
-The Qwen3-30B-A3B entry sets the decoder geometry. It reuses the
+Each entry sets the decoder geometry. The models reuse the
 [Qwen3 attention and cache](../qwen3/) and replaces the feed-forward
 module in every decoder block. Each replacement binds an expert width,
 expert count and routing count.
@@ -17,4 +17,15 @@ Each token selects eight of 128 experts. The router normalizes the
 selected probabilities. The selected experts apply their own SwiGLU
 weights, and the block sums their outputs using those routing weights.
 
-The [public model catalog](../../models/) links to the model source and entry.
+## Model geometry
+
+| Model | Layers | Query / KV heads | Context tokens | Entry |
+| --- | ---: | ---: | ---: | --- |
+| Qwen3-30B-A3B | 48 | 32 / 4 | 40,960 | `qwen3_30b_a3b` |
+| Qwen3-235B-A22B | 94 | 64 / 4 | 40,960 | `qwen3_235b_a22b` |
+| Qwen3-Coder-30B-A3B-Instruct | 48 | 32 / 4 | 262,144 | `qwen3_coder_30b_a3b` |
+
+The Coder entry uses a rotary base of 10,000,000, compared with
+1,000,000 for the two general-purpose entries. The 235B and Coder
+checks independently cover source-size resources and reduced BF16
+prefill, decode, cached chunks, and six continuous cache handoffs.
