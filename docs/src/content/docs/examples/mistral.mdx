@@ -29,3 +29,28 @@ eligible prefix using default rotary positions.
 Both entries use the same full causal attention composition, with an
 independent key and value state per layer. Each passed source-size
 resource checks and reduced BF16 prefill, decode, chunk, and cache handoff.
+
+## NeMo, Small 3.2, Devstral, and Ministral
+
+These entries implement full causal text attention with independently
+configured query head widths and a separate KV cache per layer.
+They accept the same flattened token IDs and per-sequence prefix lengths.
+
+| Model | Layers | Query / KV heads | Head width | Context tokens | Entry |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Mistral NeMo Instruct 2407 | 40 | 32 / 8 | 128 | 131,072 | `mistral_full_nemo` |
+| Mistral Small 3.2 Instruct 2506 | 40 | 32 / 8 | 128 | 131,072 | `mistral_full_small32` |
+| Devstral 2 Instruct 2512 | 88 | 96 / 8 | 128 | 262,144 | `mistral_full_devstral2` |
+| Devstral Small 2 Instruct 2512 | 40 | 32 / 8 | 128 | 393,216 | `mistral_full_devstral_small2` |
+| Ministral 3 8B Instruct 2512 | 34 | 32 / 8 | 128 | 262,144 | `mistral_full_ministral_8b` |
+| Ministral 3 3B Instruct 2512 | 26 | 32 / 8 | 128 | 262,144 | `mistral_full_ministral_3b` |
+
+NeMo and Small 3.2 use default rotary positions. Devstral and Ministral use
+YaRN with each checkpoint's position-dependent query scale. Devstral 2's
+query-scale coefficient is zero. Ministral 3 3B ties its embedding and
+output projection weights.
+
+Each decoder passed source-size resource checks and reduced BF16 prefill,
+decode, cached chunks, and cache handoff. The YaRN fixtures cross the
+configured scaling boundary. The media interfaces and published FP8
+checkpoint loading require separate verification.

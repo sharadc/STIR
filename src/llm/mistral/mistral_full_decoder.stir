@@ -1,0 +1,33 @@
+from llm.qwen3.qwen3_decoder import qwen3_decoder;
+from llm.deepseek.ops import yarn_rope_frequencies;
+from llm.llama.ops import qk_scores;
+from common.ops import query_temperature;
+from torch.binary_ops import sub;
+
+module mistral_full_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, LAYERS, VOCAB, MAX_T,
+    YARN>(in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = qwen3_decoder<
+        D=D, FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+        LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T>(past=past, token_ids=token_ids, logits=logits);
+    IF (YARN) {
+        replace decoder.frequencies with yarn_rope_frequencies<D=HEAD_DIM>;
+    }
+    FOR (i in 0:LAYERS) {
+        replace decoder.layers[i].block.attention.q_norm with unnormalized_heads;
+        replace decoder.layers[i].block.attention.k_norm with unnormalized_heads;
+        IF (YARN) {
+            replace decoder.layers[i].block.attention.scores with position_scaled_scores;
+        }
+    }
+}
+
+module unnormalized_heads<B, Q, H, D>(in x[B, Q, H, D], out y[B, Q, H, D]) {
+    y = x;
+}
+
+module position_scaled_scores<B, Q, H, D>(in extent total[B],
+    in q[B, H, Q, D], in k[B, H, jagged(total), D], out scores[B, H, Q, jagged(total)]) {
+    extent past = sub(a=total, b=Q);
+    scaled_queries = query_temperature(past=past.y, x=q);
+    product = qk_scores(total=total, q=scaled_queries.y, k=k, scores=scores);
+}
