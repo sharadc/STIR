@@ -1,0 +1,8 @@
+from glm4_moe_decoder import glm4_moe_decoder;
+
+module glm_4_7<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 151552]) {
+    decoder = glm4_moe_decoder<
+        D=5120, FFN=12288, MOE_DIM=1536, SHARED=1, EXPERTS=160, TOP_K=8, H=96, KV=8, HD=128,
+        ROTARY=64, LAYERS=92, DENSE_LAYERS=3, VOCAB=151552, MAX_T=202752>(
+        past=past, token_ids=token_ids, logits=logits);
+}
