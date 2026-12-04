@@ -1,0 +1,33 @@
+---
+title: Falcon-180B
+description: Run the 80-layer Falcon decoder with grouped projections and native BF16 cache layout.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/falcon/Falcon-180B.stir?raw';
+
+`falcon_180b<B, Q, LAST_ONLY>` runs 80 decoder layers. Each layer
+projects eight groups with 29 query heads and one key/value pair per
+group. Separate LayerNorms feed attention and the GELU feed-forward
+network in parallel. The embedding and vocabulary projection share one
+weight and produce 65,024 logits per token.
+
+## Expanded cache
+
+The native eager decoder expands each projected key/value pair across
+its 29 query heads. The STIR entry carries that same expanded layout.
+Each layer returns BF16 keys and values of shape `[B, 232, past + Q, 64]`,
+with rotary embeddings applied to the keys.
+
+Start with `past=0` and empty state for every layer. Pass `token_ids[B, Q]`
+for an unpadded batch with one shared prefix length. Increase `past` by
+`Q` and reuse the returned state in the next call. The entry supports
+up to 2,048 positions. Set `LAST_ONLY=1` to return the last logit row
+for each sequence.
+
+The source audit covers 160 cache fields and 643 unique learned tensors.
+The BF16 review compared prefill, cached chunks, single-token decode, and
+last-token logits with the native eager reference. The cache comparison
+also checked that every group expands its key and value consistently.
+
+<Code code={source} lang="stir" title="Falcon-180B.stir" />

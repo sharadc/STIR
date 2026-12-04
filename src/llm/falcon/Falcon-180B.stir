@@ -1,0 +1,7 @@
+from falcon_decoder import falcon_decoder;
+
+module falcon_180b<B, Q, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), 65024]) {
+    decoder = falcon_decoder<D=14848, FF=59392, H=232, KV=8, HD=64, LAYERS=80,
+        VOCAB=65024, MAX_T=2048, LAST_ONLY=LAST_ONLY>(past=past, token_ids=token_ids, logits=logits);
+}
