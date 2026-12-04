@@ -1,0 +1,101 @@
+from llm.llama.ops import embedding, rope_tensors, rope_tables, apply_rope, qk_scores, causal_mask;
+from llm.cohere_dense.ops import fc, ffn;
+from llm.deepseek.ops import r1_router;
+from llm.lfm2.moe.ops import packed_experts;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import rms_norm, softmax;
+from torch.shape_ops import cat, chunk, flatten, repeat_interleave, swap_axis, unflatten;
+from torch.unary_ops import sigmoid;
+
+bundle minicpm5_moe_cache<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module minicpm5_moe_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module minicpm5_gated_attention<B, Q, D, H, KV, HD, MAX_T>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: minicpm5_moe_cache<B, KV, jagged(past), MAX_T, HD>;
+    key = fc<OUTPUT_DIM=KV * HD>(x=x);
+    value = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_gate = fc<OUTPUT_DIM=2 * H * HD>(x=x);
+    // The checkpoint stores query and gate together inside each head.
+    pairs = unflatten<AXIS=2, FACTOR=H>(x=query_gate.y);
+    split = chunk<AXIS=3>(x=pairs.y);
+    query_heads = swap_axis<AXIS0=1, AXIS1=2>(x=split.left);
+    key_tokens = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_tokens = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    key_heads = swap_axis<AXIS0=1, AXIS1=2>(x=key_tokens.y);
+    value_heads = swap_axis<AXIS0=1, AXIS1=2>(x=value_tokens.y);
+    rotated_query = apply_rope(x=query_heads.y, rope=rope);
+    rotated_key = apply_rope(x=key_heads.y, rope=rope);
+    key_entry = cat<AXIS=2>(a=cache.keys, b=rotated_key.y, y=next(cache.keys));
+    value_entry = cat<AXIS=2>(a=cache.values, b=value_heads.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=key_entry.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=value_entry.y);
+    scores = qk_scores(total=total.y, q=rotated_query.y, k=keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    context_tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=context_tokens.y);
+    gate = flatten<AXIS=2>(x=split.right);
+    signal = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=signal.y);
+    output = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module minicpm5_moe_ffn<B, Q, D, MOE_FFN, SHARED_FFN, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(x=rows.y);
+    routed = packed_experts<FFN_DIM=MOE_FFN, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=rows.y, routing=router.routing);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=routed.y);
+    shared = ffn<FFN_DIM=SHARED_FFN>(x=x);
+    combined = add(a=tokens.y, b=shared.y, y=y);
+}
+
+module minicpm5_moe_block<B, Q, D, H, KV, HD, MAX_T, DENSE_FFN, MOE_FFN, SHARED_FFN,
+    EXPERTS, TOP_K, GROUPS, TOP_GROUPS, DENSE>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    attention_norm = minicpm5_moe_norm(x=x);
+    attention = minicpm5_gated_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = minicpm5_moe_norm(x=residual.y);
+    IF (DENSE) {
+        dense = ffn<FFN_DIM=DENSE_FFN>(x=ffn_norm.y);
+        branch = dense.y;
+    }
+    else {
+        sparse = minicpm5_moe_ffn<MOE_FFN=MOE_FFN, SHARED_FFN=SHARED_FFN, EXPERTS=EXPERTS,
+            TOP_K=TOP_K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(x=ffn_norm.y);
+        branch = sparse.y;
+    }
+    result = add(a=residual.y, b=branch, y=y);
+}
+
+module minicpm5_moe_decoder<B, Q, D, H, KV, HD, MAX_T, VOCAB, DENSE_FFN, MOE_FFN, SHARED_FFN,
+    EXPERTS, TOP_K, GROUPS, TOP_GROUPS, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits[B, Q, VOCAB]) {
+    const inv_freq[exact_div(HD, 2)];
+    tokens = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=tokens.y);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        block = minicpm5_moe_block<H=H, KV=KV, HD=HD, MAX_T=MAX_T, DENSE_FFN=DENSE_FFN,
+            MOE_FFN=MOE_FFN, SHARED_FFN=SHARED_FFN, EXPERTS=EXPERTS, TOP_K=TOP_K,
+            GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS, DENSE=PLAN[i].dense>(
+            past=past, x=(i == 0 ? rows.y : layers[i - 1].block.y), rope=tables.rope);
+    }
+    final_norm = minicpm5_moe_norm(x=layers[len(PLAN) - 1].block.y);
+    lm_head = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}

@@ -1,0 +1,32 @@
+---
+title: MiniCPM5-15B-A2.5B
+description: Prefill and continue text with MiniCPM5's gated attention and routed experts.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/minicpm/MiniCPM5-15B-A2.5B.stir?raw';
+
+MiniCPM5-15B-A2.5B has one dense feed-forward block followed by 27
+routed blocks. Each routed block selects 16 of 160 experts and also
+runs one shared expert. The attention projection packs each query
+head beside its sigmoid gate, which scales the attended output before
+the output projection.
+
+## Prefill and continue
+
+`minicpm5_15b_a2_5b<B, Q>` accepts flattened `token_ids[B * Q]`
+and one prefix length per batch row. It returns logits with shape
+`[B, Q, 130560]` and 56 next-state tensors.
+
+| Call | `past` | `Q` |
+| --- | --- | ---: |
+| Prefill a five-token prompt | `[0]` | 5 |
+| Continue by one token | `[5]` | 1 |
+| Continue with three tokens | `[6]` | 3 |
+
+Pass the preceding call's key and value snapshots into each
+continuation. The decoder keeps the full BF16 prefix. Rotary positions
+use the absolute prefix length. The Base, SFT, and Midtrain checkpoints
+share this inference entry.
+
+<Code code={model} lang="stir" title="MiniCPM5-15B-A2.5B.stir" />

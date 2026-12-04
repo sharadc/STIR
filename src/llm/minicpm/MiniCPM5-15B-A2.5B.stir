@@ -1,0 +1,39 @@
+from minicpm5_moe_decoder import minicpm5_moe_decoder;
+
+static PLAN = [
+    {dense: 1},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0},
+    {dense: 0}
+];
+
+module minicpm5_15b_a2_5b<B, Q>(
+    in extent past[B], in token_ids[B * Q], out logits[B, Q, 130560]) {
+    model = minicpm5_moe_decoder<D=2048, H=32, KV=2, HD=128, MAX_T=524288, VOCAB=130560,
+        DENSE_FFN=8192, MOE_FFN=512, SHARED_FFN=512, EXPERTS=160, TOP_K=16,
+        GROUPS=1, TOP_GROUPS=1, PLAN=PLAN>(past=past, token_ids=token_ids, logits=logits);
+}
