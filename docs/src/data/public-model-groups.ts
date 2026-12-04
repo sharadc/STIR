@@ -36,20 +36,26 @@ const publisher = (id: string) => id.split('/')[0];
 const providerLabels = new Map(models.map(({ id, developer }) => [publisher(id), developer]));
 const mappings = models.flatMap(({ id, aliases, entry, source, family }) =>
   [id, ...(aliases ?? [])].map((modelId) => ({
-    id: modelId, entry, source, family, provider: providerLabels.get(publisher(modelId)) ?? publisher(modelId),
+    id: modelId, entry, source, family, isAlias: modelId !== id,
+    provider: providerLabels.get(publisher(modelId)) ?? publisher(modelId),
   })),
 );
 
 export const huggingFaceProviders = groupSections(mappings, ({ provider }) => provider)
-  .map(({ label: name, slug, models }) => ({
-    name,
-    slug,
-    mappedCount: models.length,
-    families: groupSections(models, ({ family }) => family).map(({ label, slug, models }) => ({
-      name: label,
-      id: `family-${slug}`,
-      mappings: models,
-    })),
-  }));
+  .map(({ label: name, slug, models }) => {
+    const aliasCount = models.filter(({ isAlias }) => isAlias).length;
+    return {
+      name,
+      slug,
+      mappedCount: models.length,
+      directCount: models.length - aliasCount,
+      aliasCount,
+      families: groupSections(models, ({ family }) => family).map(({ label, slug, models }) => ({
+        name: label,
+        id: `family-${slug}`,
+        mappings: models,
+      })),
+    };
+  });
 
 export type { HuggingFaceMapping };
