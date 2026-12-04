@@ -1,0 +1,17 @@
+from ergo_dspark import ergo_dspark;
+
+// Seven draft rows cover an eight-token verifier block with the initial anchor.
+module ergo_dspark_3b<B, C>(
+    in extent committed_before[B], in target_features[B, C, 40960],
+    in proposal_embeddings[B, 7, 8192], in target_lm_head[262144, 8192],
+    in previous_tokens[B, 7], in confidence_temperatures[7],
+    out hidden[B, 7, 8192], out base_logits[B, 7, 262144], out corrected_logits[B, 7, 262144],
+    out confidence_raw[B, 7], out confidence[B, 7]) {
+    draft = ergo_dspark<D=8192, FFN=16384, FEATURES=5, H=64, KV=8, HD=128,
+        LAYERS=5, V=262144, R=256, WINDOW=32768, MAX_T=1048576>(
+        committed_before=committed_before, target_features=target_features,
+        proposal_embeddings=proposal_embeddings, target_lm_head=target_lm_head,
+        previous_tokens=previous_tokens, confidence_temperatures=confidence_temperatures,
+        hidden=hidden, base_logits=base_logits, corrected_logits=corrected_logits,
+        confidence_raw=confidence_raw, confidence=confidence);
+}

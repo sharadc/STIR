@@ -1,0 +1,51 @@
+---
+title: Ergo dSpark draft block
+description: Build the seven proposal rows and carry committed target state across draft blocks.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/ergo/Ergo-dspark.stir?raw';
+
+Ergo dSpark supplies proposals to the Amazon Ergo target. Its five layers use
+64 query heads and eight key/value heads with a causal 32,768-token sliding
+window. The draft uses the target's embedding and vocabulary projection.
+[Amazon Ergo dSpark model card](https://huggingface.co/Amazon-FMR/Ergo-dspark/tree/dd6ea892381880c614a3b6167efb37ebd6dc781f)
+
+## Prepare a block
+
+Select `ergo_dspark_3b<B,C>` for a batch of `B` rows and `C` newly
+committed target tokens per row. Concatenate the five target features in
+the runtime's configured capture order. The configured target layer IDs are
+`1`, `16`, `31`, `46`, and `61`. Supply BF16 target embeddings for the
+anchor followed by six mask tokens with ID `4`. The seven draft rows
+produce seven proposals, so the verifier receives eight tokens including
+the anchor. [SGLang draft block preparation](https://github.com/sgl-project/sglang/blob/5a6176f672412b4eef3f0b7d5cfef599e4293258/python/sglang/srt/speculative/dspark_components/dspark_draft.py)
+
+Pass the target's unsharded vocabulary head. The base logits come from
+the normalized draft hidden states. For each row, supply the previous
+token used to look up the vanilla Markov correction. The first previous
+token is the anchor. Each later position uses the preceding proposed
+token. The caller can replay a chosen proposal chain through this interface.
+The confidence output applies a sigmoid to the FP32 confidence logit divided
+by its positive temperature. A vector of ones applies the default calibration.
+
+## Carry the committed cache
+
+Start with empty key and value states and set `committed_before[B]` to zero
+for each row. Advance it by `C` after each call. Pass the produced key and value
+states into the next call. The returned states contain up to 32,767 rows per layer,
+sourced from committed target features. Draft queries participate in attention
+during the call. Only target commits advance the absolute position and persist
+across blocks.
+
+With `committed_before=[0]` and `C=3`, the state contains three positions.
+Pass that state to a call with `committed_before=[3]` and `C=2` to append two
+accepted target positions. Use `C=0` to score another proposal while keeping
+the committed state. The serving runtime owns token sampling, target acceptance,
+and the physical cache layout.
+
+The BF16 check compares the five draft outputs and ten cache tensors against
+the corresponding SGLang CPU operations. The sequence covers a cold start,
+cache eviction, continuation after eviction, and a call with no new commits.
+
+<Code code={model} lang="stir" title="Ergo-dspark.stir" />

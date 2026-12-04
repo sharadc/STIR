@@ -1,0 +1,242 @@
+from llm.llama.ops import default_rope_frequencies;
+from llm.cohere_dense.ops import fc;
+from torch.binary_ops import add, bitwise_and, div, ge, le, minimum, mul, sub;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, rms_norm, safe_softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, flatten, repeat_interleave, slice, squeeze, swap_axis,
+    unflatten, unsqueeze;
+from torch.unary_ops import cos, sigmoid, silu, sin;
+
+bundle dspark_rope<B, Q, HD> {
+    cosine[B, Q, exact_div(HD, 2)];
+    sine[B, Q, exact_div(HD, 2)];
+}
+
+bundle dspark_cache<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module dspark_rope_tables<B, Q, HD>(
+    in extent past[B], in inv_freq[exact_div(HD, 2)], out rope: dspark_rope<B, Q, HD>) {
+    increments = arange<N=Q>();
+    origins = unsqueeze<AXIS=1>(x=past);
+    offsets = unsqueeze<AXIS=0>(x=increments.y);
+    positions = add(a=origins.y, b=offsets.y);
+    column = unsqueeze<AXIS=2>(x=positions.y);
+    phases = mul(a=column.y, b=inv_freq);
+    cosines = cos(x=phases.y, y=rope.cosine);
+    sines = sin(x=phases.y, y=rope.sine);
+}
+
+module dspark_rotate<B, Q, H, HD>(
+    in x[B, Q, H, HD], in rope: dspark_rope<B, Q, HD>, out y[B, Q, H, HD]) {
+    halves = chunk<AXIS=3>(x=x);
+    cosine = unsqueeze<AXIS=2>(x=rope.cosine);
+    sine = unsqueeze<AXIS=2>(x=rope.sine);
+    left_cos = mul(a=halves.left, b=cosine.y);
+    right_sin = mul(a=halves.right, b=sine.y);
+    right_cos = mul(a=halves.right, b=cosine.y);
+    left_sin = mul(a=halves.left, b=sine.y);
+    left = sub(a=left_cos.y, b=right_sin.y);
+    right = add(a=right_cos.y, b=left_sin.y);
+    combined = cat<AXIS=3>(a=left.y, b=right.y, y=y);
+}
+
+module dspark_rms<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    norm = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module dspark_residual_norm<B, Q, D>(in branch[B, Q, D], in carried[B, Q, D],
+    out y[B, Q, D], out residual[B, Q, D]) {
+    combined = add(a=branch, b=carried);
+    // Native RMSNorm consumes the full sum and returns a separately rounded residual.
+    stored = contiguous(x=combined.y, y=residual);
+    norm = dspark_rms(x=combined.y, y=y);
+}
+
+module dspark_qk_norm<B, Q, H, HD>(in x[B, Q, H * HD], in weight[HD], out y[B, Q, H, HD]) {
+    const epsilon[];
+    heads = unflatten<AXIS=2, FACTOR=H>(x=x);
+    norm = rms_norm(x=heads.y, weight=weight, epsilon=epsilon, y=y);
+}
+
+module dspark_window_attention<B, Q, H, KV, HD, WINDOW>(
+    in extent prefix[B], in extent total[B], in query[B, H, Q, HD],
+    in key[B, KV, jagged(total), HD], in value[B, KV, jagged(total), HD],
+    out y[B, Q, H * HD]) {
+    const sdpa_sqrt_scale[];
+    const zero[];
+    const negative_infinity[];
+    positions = arange<N=Q>();
+    offsets = unsqueeze<AXIS=0>(x=positions.y);
+    prefix_column = unsqueeze<AXIS=1>(x=prefix);
+    relative_query = add(a=prefix_column.y, b=offsets.y);
+    query_axis = unsqueeze<AXIS=2>(x=relative_query.y);
+    key_positions = arange(lengths=total);
+    key_axis = unsqueeze<AXIS=1>(x=key_positions.y);
+    lower = sub(a=query_axis.y, b=WINDOW - 1);
+    causal = le(a=key_axis.y, b=query_axis.y);
+    in_window = ge(a=key_axis.y, b=lower.y);
+    visible = bitwise_and(a=causal.y, b=in_window.y);
+    bias = where(condition=visible.y, a=zero, b=negative_infinity);
+    head_bias = unsqueeze<AXIS=1>(x=bias.y);
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=key);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=value);
+    scaled_query = mul(a=query, b=sdpa_sqrt_scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scaled_keys = mul(a=columns.y, b=sdpa_sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_keys.y);
+    masked = add(a=scores.y, b=head_bias.y);
+    probabilities = safe_softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merge = flatten<AXIS=2>(x=rows.y, y=y);
+}
+
+module dspark_attention<B, C, Q, D, H, KV, HD, WINDOW>(
+    in extent past[B], in extent prefix[B], in extent total[B], in extent keep[B],
+    in x[B, Q, D], in context[B, C, D], in context_rope: dspark_rope<B, C, HD>,
+    in draft_rope: dspark_rope<B, Q, HD>, out y[B, Q, D]) {
+    const q_weight[H * HD, D];
+    const k_weight[KV * HD, D];
+    const v_weight[KV * HD, D];
+    const q_norm_weight[HD];
+    const k_norm_weight[HD];
+    state committed: dspark_cache<B, KV, jagged(past), WINDOW - 1, HD>;
+    kv_weight = cat<AXIS=0>(a=k_weight, b=v_weight);
+    qkv_weight = cat<AXIS=0>(a=q_weight, b=kv_weight.y);
+    qkv = linear(x=x, weight=qkv_weight.y);
+    query = slice<AXIS=2, START=0, STOP=H * HD, STEP=1>(x=qkv.y);
+    draft_k = slice<AXIS=2, START=H * HD, STOP=(H + KV) * HD, STEP=1>(x=qkv.y);
+    draft_v = slice<AXIS=2, START=(H + KV) * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=qkv.y);
+    q = dspark_qk_norm<H=H, HD=HD>(x=query.y, weight=q_norm_weight);
+    query_rows = dspark_rotate(x=q.y, rope=draft_rope);
+    rotated_query = swap_axis<AXIS0=1, AXIS1=2>(x=query_rows.y);
+    draft_keys = dspark_qk_norm<H=KV, HD=HD>(x=draft_k.y, weight=k_norm_weight);
+    draft_v_heads = unflatten<AXIS=2, FACTOR=KV>(x=draft_v.y);
+    draft_values = swap_axis<AXIS0=1, AXIS1=2>(x=draft_v_heads.y);
+    draft_rows = dspark_rotate(x=draft_keys.y, rope=draft_rope);
+    rotated_draft = swap_axis<AXIS0=1, AXIS1=2>(x=draft_rows.y);
+
+    IF (C > 0) {
+        // The committed target features use the K/V rows of the same packed projection.
+        context_weight = slice<AXIS=0, START=H * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=qkv_weight.y);
+        context_kv = linear(x=context, weight=context_weight.y);
+        context_parts = chunk<AXIS=2>(x=context_kv.y);
+        context_keys = dspark_qk_norm<H=KV, HD=HD>(x=context_parts.left, weight=k_norm_weight);
+        context_v_heads = unflatten<AXIS=2, FACTOR=KV>(x=context_parts.right);
+        context_values = swap_axis<AXIS0=1, AXIS1=2>(x=context_v_heads.y);
+        context_rows = dspark_rotate(x=context_keys.y, rope=context_rope);
+        rotated_context = swap_axis<AXIS0=1, AXIS1=2>(x=context_rows.y);
+
+        append_keys = cat<AXIS=2>(a=committed.keys, b=rotated_context.y, y=accepted_keys);
+        append_values = cat<AXIS=2>(a=committed.values, b=context_values.y, y=accepted_values);
+    }
+    else {
+        accepted_keys = committed.keys;
+        accepted_values = committed.values;
+    }
+    extent first_kept = sub(a=prefix, b=keep);
+    retain_keys = slice<AXIS=2, START=jagged(first_kept.y), STOP=jagged(prefix), STEP=1>(
+        x=accepted_keys, y=next(committed.keys));
+    retain_values = slice<AXIS=2, START=jagged(first_kept.y), STOP=jagged(prefix), STEP=1>(
+        x=accepted_values, y=next(committed.values));
+
+    attention_keys = cat<AXIS=2>(a=accepted_keys, b=rotated_draft.y);
+    attention_values = cat<AXIS=2>(a=accepted_values, b=draft_values.y);
+    attend = dspark_window_attention<WINDOW=WINDOW>(prefix=prefix, total=total, query=rotated_query.y,
+        key=attention_keys.y, value=attention_values.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=attend.y, y=y);
+}
+
+module dspark_ffn<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    const gate_weight[FFN, D];
+    const up_weight[FFN, D];
+    const down_weight[D, FFN];
+    gate_up_weight = cat<AXIS=0>(a=gate_weight, b=up_weight);
+    gate_up = linear(x=x, weight=gate_up_weight.y);
+    parts = chunk<AXIS=2>(x=gate_up.y);
+    activation = silu(x=parts.left);
+    combined = mul(a=activation.y, b=parts.right);
+    output = linear(x=combined.y, weight=down_weight, y=y);
+}
+
+module dspark_block<B, C, Q, D, FFN, H, KV, HD, WINDOW, FIRST>(
+    in extent past[B], in extent prefix[B], in extent total[B], in extent keep[B],
+    in x[B, Q, D], in carried[B, Q, D], in context[B, C, D],
+    in context_rope: dspark_rope<B, C, HD>, in draft_rope: dspark_rope<B, Q, HD>,
+    out branch[B, Q, D], out residual[B, Q, D]) {
+    IF (FIRST) {
+        initial = dspark_rms(x=x);
+        normalized = initial.y;
+        before_attention = x;
+    }
+    else {
+        input_norm = dspark_residual_norm(branch=x, carried=carried);
+        normalized = input_norm.y;
+        before_attention = input_norm.residual;
+    }
+    attention = dspark_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW>(
+        past=past, prefix=prefix, total=total, keep=keep, x=normalized, context=context,
+        context_rope=context_rope, draft_rope=draft_rope);
+    ffn_norm = dspark_residual_norm(branch=attention.y, carried=before_attention, residual=residual);
+    mlp = dspark_ffn<FFN=FFN>(x=ffn_norm.y, y=branch);
+}
+
+module dspark_readout<B, Q, D, V, R>(
+    in hidden[B, Q, D], in base_logits[B, Q, V], in previous_tokens[B, Q],
+    in confidence_temperatures[Q], out corrected_logits[B, Q, V], out confidence_raw[B, Q],
+    out confidence[B, Q]) {
+    const markov_w1[V, R];
+    const markov_w2[V, R];
+    const confidence_weight[1, D + R];
+    const confidence_bias[1];
+    previous = embedding(indices=previous_tokens, weight=markov_w1);
+    correction = linear(x=previous.y, weight=markov_w2);
+    correct = add(a=base_logits, b=correction.y);
+    // Native sampling widens the rounded scores before writing BF16 logits.
+    score_workspace = contiguous(x=correct.y);
+    store_logits = contiguous(x=score_workspace.y, y=corrected_logits);
+    features = cat<AXIS=2>(a=hidden, b=previous.y);
+    projection = linear(x=features.y, weight=confidence_weight, bias=confidence_bias);
+    raw = squeeze<AXIS=2>(x=projection.y, y=confidence_raw);
+    scaled = div(a=confidence_raw, b=confidence_temperatures);
+    probability = sigmoid(x=scaled.y, y=confidence);
+}
+
+module ergo_dspark<B, C, Q, D, FFN, FEATURES, H, KV, HD, LAYERS, V, R, WINDOW, MAX_T>(
+    in extent committed_before[B], in target_features[B, (C:MAX_T), FEATURES * D],
+    in proposal_embeddings[B, Q, D], in target_lm_head[V, D], in previous_tokens[B, Q],
+    in confidence_temperatures[Q], out hidden[B, Q, D], out base_logits[B, Q, V],
+    out corrected_logits[B, Q, V], out confidence_raw[B, Q], out confidence[B, Q]) {
+    feature_projection = fc<OUTPUT_DIM=D>(x=target_features);
+    feature_norm = dspark_rms(x=feature_projection.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    context_rope = dspark_rope_tables<Q=C, HD=HD>(past=committed_before, inv_freq=frequencies.inv_freq);
+    extent proposal_start = add(a=committed_before, b=C);
+    draft_rope = dspark_rope_tables<Q=Q, HD=HD>(past=proposal_start.y, inv_freq=frequencies.inv_freq);
+    extent past = minimum(a=committed_before, b=WINDOW - 1);
+    extent prefix = add(a=past.y, b=C);
+    extent total = add(a=prefix.y, b=Q);
+    extent keep = minimum(a=prefix.y, b=WINDOW - 1);
+    FOR layers[i in 0:LAYERS] {
+        block = dspark_block<FFN=FFN, H=H, KV=KV, HD=HD, WINDOW=WINDOW, FIRST=(i == 0)>(
+            past=past.y, prefix=prefix.y, total=total.y, keep=keep.y,
+            x=(i == 0 ? proposal_embeddings : layers[i - 1].block.branch),
+            carried=(i == 0 ? proposal_embeddings : layers[i - 1].block.residual),
+            context=feature_norm.y, context_rope=context_rope.rope, draft_rope=draft_rope.rope);
+    }
+    final_sum = add(a=layers[LAYERS - 1].block.branch, b=layers[LAYERS - 1].block.residual);
+    final_norm = dspark_rms(x=final_sum.y, y=hidden);
+    head_transposed = swap_axis<AXIS0=0, AXIS1=1>(x=target_lm_head);
+    readout = matmul(a=hidden, b=head_transposed.y, y=base_logits);
+    heads = dspark_readout<R=R>(hidden=hidden, base_logits=base_logits, previous_tokens=previous_tokens,
+        confidence_temperatures=confidence_temperatures, corrected_logits=corrected_logits,
+        confidence_raw=confidence_raw, confidence=confidence);
+}
