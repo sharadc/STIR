@@ -1,0 +1,25 @@
+from llm.olmo.olmicro.olmicro_decoder import olmicro_decoder;
+
+module olmicro_450m_base<B,Q,DECODE,CACHED>(in extent past[B],in token_ids[B*Q],out logits) {
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+decoder = olmicro_decoder<
+    D=768, FFN=6144, H=8, KV=8, HD=128, LH=8, KD=128, VD=256, KERNEL=4, CHUNK=64, MAX_T=65536,
+    VOCAB=100352, DECODE=DECODE, CACHED=CACHED, PLAN=PLAN>(
+    past=past, token_ids=token_ids, logits=logits);
+}

@@ -1,21 +1,29 @@
 ---
 title: Ai2 Olmicro
-description: Run Olmicro 275M on unpadded prefixes with Gated DeltaNet and full attention.
+description: Run the Olmicro base models on unpadded prefixes with Gated DeltaNet and full attention.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/olmo/olmicro/Olmicro-275M-Base.stir?raw';
 
-Use `olmicro_275m_base<B, Q, DECODE, CACHED>` with a batch of `B`
-unpadded sequences and `Q` new tokens per row. Supply their batch-major
-token IDs as `token_ids[B * Q]` and the number of previously processed
-tokens in each row as `past[B]`.
+Each entry accepts `<B, Q, DECODE, CACHED>` for a batch of `B` unpadded
+sequences and `Q` new tokens per row. Supply batch-major token IDs as
+`token_ids[B * Q]` and the number of previously processed tokens in each
+row as `past[B]`.
 
-The ten-layer plan has eight Gated DeltaNet blocks and two full-attention
-blocks. The model scales and normalizes token embeddings and applies
-RMS normalization before and after its mixing and feed-forward blocks.
-The full-attention blocks use learned query and key norms and an output
-gate. The embedding and output projection have separate weights.
+| Model | Entry | Width | Gated DeltaNet / full-attention layers | Query / KV heads |
+| --- | --- | ---: | ---: | ---: |
+| 275M Base | `olmicro_275m_base` | 640 | 8 / 2 | 8 / 8 |
+| 450M Base | `olmicro_450m_base` | 768 | 12 / 3 | 8 / 8 |
+| 810M Base | `olmicro_810m_base` | 1,024 | 12 / 3 | 16 / 8 |
+| 1.4B Base | `olmicro_1_4b_base` | 1,280 | 16 / 4 | 16 / 8 |
+| 2.7B Base | `olmicro_2_7b_base` | 1,536 | 24 / 6 | 16 / 8 |
+
+Every four Gated DeltaNet blocks are followed by one full-attention block.
+Olmicro scales and normalizes token embeddings and applies RMS normalization
+before and after its mixing and feed-forward blocks. The full-attention
+blocks use learned query and key norms and an output gate. The embedding and
+output projection have separate weights.
 
 ## Prefill and continuation
 
