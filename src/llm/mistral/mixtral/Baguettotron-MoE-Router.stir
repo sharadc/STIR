@@ -1,0 +1,10 @@
+from llm.mistral.mixtral.baguettotron_router import baguettotron_router;
+
+module baguettotron_moe_router<N>(
+    in hidden[N, 1280],
+    out probabilities[N, 16],
+    out scores[N, 1],
+    out indices[N, 1]
+) {
+    part = baguettotron_router<N=N, D=1280, EXPERTS=16, TOP_K=1>(hidden=hidden, probabilities=probabilities, scores=scores, indices=indices);
+}

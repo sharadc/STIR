@@ -1,0 +1,14 @@
+from llm.qwen3_5.ops import fc;
+from torch.nn_ops import softmax;
+from torch.selection_ops import topk;
+
+module baguettotron_router<N, D, EXPERTS, TOP_K>(
+    in hidden[N, D],
+    out probabilities[N, EXPERTS],
+    out scores[N, TOP_K],
+    out indices[N, TOP_K]
+) {
+    logits = fc<OUTPUT_DIM=EXPERTS>(x=hidden);
+    distribution = softmax<AXIS=1>(x=logits.y, y=probabilities);
+    picks = topk<K=TOP_K, SORTED=1, AXIS=1>(x=probabilities, values=scores, indices=indices);
+}
