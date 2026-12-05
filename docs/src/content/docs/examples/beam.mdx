@@ -6,6 +6,7 @@ description: Use the Beam text decoder with grouped expert selection and mixed a
 import { Code } from '@astrojs/starlight/components';
 import beam from '../../../../../src/llm/beam/Beam-1.0-501B-A23B.stir?raw';
 import draft from '../../../../../src/llm/beam/drafts/Beam-1.0-501B-A23B-DFlash2-body.stir?raw';
+import cache from '../../../../../src/llm/beam/drafts/Beam-1.0-501B-A23B-DFlash2-Cache.stir?raw';
 
 Beam 1.0 has 52 decoder blocks. The first three use dense feed-forward layers,
 and later blocks select eight of 256 experts across four of eight expert
@@ -40,6 +41,20 @@ with independently updated native key and value tensors in all five
 layers. [Pinned Beam DFlash2 body](https://github.com/vllm-project/vllm/blob/b0d61e5d26561f865bf89688eb0aea5000133a42/vllm/models/beam/nvidia/dflash2.py)
 
 <Code code={draft} lang="stir" title="Beam-1.0-501B-A23B-DFlash2-body.stir" />
+
+## Reuse accepted context
+
+Call `beam_1_0_dflash2_prepare_accepted` with the newly accepted target
+features and their rotary rows. Append the returned keys and values to
+the existing cache along the sequence axis. Provide these per-layer
+tensors and the next eight query embeddings to
+`beam_1_0_dflash2_cached_body`.
+
+The BF16 checks matched a three-row append to six retained rows and the
+next hidden block. They also matched eviction of the oldest four rows
+in a 4,099-row input with the 4,096-token window.
+
+<Code code={cache} lang="stir" title="Beam-1.0-501B-A23B-DFlash2-Cache.stir" />
 
 ## Score DFlash2 draft candidates
 

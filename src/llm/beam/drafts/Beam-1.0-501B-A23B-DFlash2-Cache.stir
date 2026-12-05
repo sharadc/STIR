@@ -1,0 +1,169 @@
+from "Beam-1.0-501B-A23B-DFlash2-body.stir" import beam_dflash2_add_round_norm, beam_dflash2_two_tap;
+from llm.qwen3.drafts.ops import fc, norm;
+from llm.llama.ops import fc as row_projection;
+from llm.raon.drafts.raon_dflash2_backbone import raon_dflash2_ffn, raon_dflash2_rotate,
+    raon_dflash2_visible, rotary_halves;
+from llm.raon.drafts.raon_dflash2_ops import raon_dflash2_prepare, raon_dflash2_finish;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, rms_norm, softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, repeat_interleave, select, slice, swap_axis, unflatten, unsqueeze;
+
+module beam_dflash2_context_kv<B, C, D, H, KV, HD>(
+    in context[B, C, D], in rope: rotary_halves<B, C, exact_div(HD, 2)>,
+    out key[B, C, KV, HD], out value[B, C, KV, HD]) {
+    const qkv_weight[(H + 2 * KV) * HD, D];
+    const key_norm_weight[HD];
+    const key_norm_epsilon[];
+    kv_weight = slice<AXIS=0, START=H * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=qkv_weight);
+    kv = linear(x=context, weight=kv_weight.y);
+    pairs = unflatten<AXIS=2, FACTOR=2>(x=kv.y);
+    heads = unflatten<AXIS=3, FACTOR=KV>(x=pairs.y);
+    raw_key = select<AXIS=2, INDEX=0>(x=heads.y);
+    raw_value = select<AXIS=2, INDEX=1>(x=heads.y, y=value);
+    normalized = rms_norm(x=raw_key.y, weight=key_norm_weight, epsilon=key_norm_epsilon);
+    rotated = raon_dflash2_rotate(x=normalized.y, rope=rope, y=key);
+}
+
+module beam_dflash2_context_rows<B, C, D, H, KV, HD, FEATURES, LAYERS>(
+    in target_features[B, C, FEATURES], in rope: rotary_halves<B, C, exact_div(HD, 2)>,
+    out accepted_keys[LAYERS, B, C, KV, HD], out accepted_values[LAYERS, B, C, KV, HD]) {
+    context_projection = fc<OUTPUT_DIM=D>(x=target_features);
+    context = norm(x=context_projection.y);
+    FOR layers[i in 0:LAYERS] {
+        block = beam_dflash2_context_kv<H=H, KV=KV, HD=HD>(context=context.y, rope=rope);
+        key = unsqueeze<AXIS=0>(x=block.key);
+        value = unsqueeze<AXIS=0>(x=block.value);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            all_keys = cat<AXIS=0>(a=layers[i - 1].keys, b=key.y, y=keys);
+            all_values = cat<AXIS=0>(a=layers[i - 1].values, b=value.y, y=values);
+        }
+    }
+    accepted_keys = layers[LAYERS - 1].keys;
+    accepted_values = layers[LAYERS - 1].values;
+}
+
+module beam_dflash2_cached_attention<B, Q, C, D, H, KV, HD>(
+    in x[B, Q, D], in accepted_key[B, C, KV, HD], in accepted_value[B, C, KV, HD],
+    in rope: rotary_halves<B, Q, exact_div(HD, 2)>,
+    in visible[1, 1, Q, C + Q], out y[B, Q, D]) {
+    const qkv_weight[(H + 2 * KV) * HD, D];
+    const key_norm_weight[HD];
+    const key_norm_epsilon[];
+    const scale[];
+    const excluded[];
+    query_rows = flatten<AXIS=0>(x=x);
+    query_qkv = linear(x=query_rows.y, weight=qkv_weight);
+    query_q = slice<AXIS=1, START=0, STOP=H * HD, STEP=1>(x=query_qkv.y);
+    query_k = slice<AXIS=1, START=H * HD, STOP=(H + KV) * HD, STEP=1>(x=query_qkv.y);
+    query_v = slice<AXIS=1, START=(H + KV) * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=query_qkv.y);
+    q_rows = unflatten<AXIS=1, FACTOR=H>(x=query_q.y);
+    k_rows = unflatten<AXIS=1, FACTOR=KV>(x=query_k.y);
+    v_rows = unflatten<AXIS=1, FACTOR=KV>(x=query_v.y);
+    q_heads = unflatten<AXIS=0, FACTOR=B>(x=q_rows.y);
+    k_heads = unflatten<AXIS=0, FACTOR=B>(x=k_rows.y);
+    v_heads = unflatten<AXIS=0, FACTOR=B>(x=v_rows.y);
+    normalized_q = norm(x=q_heads.y);
+    normalized_k = rms_norm(x=k_heads.y, weight=key_norm_weight, epsilon=key_norm_epsilon);
+    rotated_q = raon_dflash2_rotate(x=normalized_q.y, rope=rope);
+    rotated_k = raon_dflash2_rotate(x=normalized_k.y, rope=rope);
+    keys = cat<AXIS=1>(a=accepted_key, b=rotated_k.y);
+    values = cat<AXIS=1>(a=accepted_value, b=v_heads.y);
+    grouped_keys = repeat_interleave<AXIS=2, REPEATS=exact_div(H, KV)>(x=keys.y);
+    grouped_values = repeat_interleave<AXIS=2, REPEATS=exact_div(H, KV)>(x=values.y);
+    query_heads = swap_axis<AXIS0=1, AXIS1=2>(x=rotated_q.y);
+    key_heads = swap_axis<AXIS0=1, AXIS1=2>(x=grouped_keys.y);
+    k_columns = swap_axis<AXIS0=2, AXIS1=3>(x=key_heads.y);
+    value_heads = swap_axis<AXIS0=1, AXIS1=2>(x=grouped_values.y);
+    scaled_q = mul(a=query_heads.y, b=scale);
+    logits = matmul(a=scaled_q.y, b=k_columns.y);
+    visible_logits = where(condition=visible, a=logits.y, b=excluded);
+    probabilities = softmax<AXIS=3>(x=visible_logits.y);
+    attended = matmul(a=probabilities.y, b=value_heads.y);
+    token_order = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=token_order.y);
+    result_rows = flatten<AXIS=0>(x=merged.y);
+    output_projection = row_projection<OUTPUT_DIM=D>(x=result_rows.y);
+    result = unflatten<AXIS=0, FACTOR=B>(x=output_projection.y, y=y);
+}
+
+module beam_dflash2_cached_layer<B, Q, C, D, H, KV, HD, FFN, GROUP_SIZE, FIRST>(
+    in x[B, Q, D], in residual[B, Q, D],
+    in accepted_key[B, C, KV, HD], in accepted_value[B, C, KV, HD],
+    in rope: rotary_halves<B, Q, exact_div(HD, 2)>, in visible[1, 1, Q, C + Q],
+    out y[B, Q, D], out residual_out[B, Q, D]) {
+    IF (FIRST) {
+        first_norm = norm(x=x);
+        attention_input = first_norm.y;
+        attention_residual = x;
+    }
+    else {
+        input_norm = beam_dflash2_add_round_norm(x=x, residual=residual);
+        attention_input = input_norm.y;
+        attention_residual = input_norm.residual_out;
+    }
+    attention_prepare = raon_dflash2_prepare<TAPS=2, GROUP_SIZE=GROUP_SIZE>(x=attention_input);
+    attention = beam_dflash2_cached_attention<H=H, KV=KV, HD=HD>(x=attention_prepare.prepared,
+        accepted_key=accepted_key, accepted_value=accepted_value, visible=visible, rope=rope);
+    attention_finish = raon_dflash2_finish<GROUP_SIZE=GROUP_SIZE>(x=attention.y,
+        coefficients=attention_prepare.coefficients, base_kernel=attention_prepare.base_kernel);
+    post_attention = beam_dflash2_add_round_norm(x=attention_finish.y, residual=attention_residual,
+        residual_out=residual_out);
+    mlp_prepare = raon_dflash2_prepare<TAPS=2, GROUP_SIZE=GROUP_SIZE>(x=post_attention.y);
+    mlp = raon_dflash2_ffn<FFN=FFN>(x=mlp_prepare.prepared);
+    mlp_finish = raon_dflash2_finish<GROUP_SIZE=GROUP_SIZE>(x=mlp.y,
+        coefficients=mlp_prepare.coefficients, base_kernel=mlp_prepare.base_kernel, y=y);
+    replace attention_prepare.convolved with beam_dflash2_two_tap<Q=Q, GROUP_SIZE=GROUP_SIZE>;
+    replace attention_finish.convolved with beam_dflash2_two_tap<Q=Q, GROUP_SIZE=GROUP_SIZE>;
+    replace mlp_prepare.convolved with beam_dflash2_two_tap<Q=Q, GROUP_SIZE=GROUP_SIZE>;
+    replace mlp_finish.convolved with beam_dflash2_two_tap<Q=Q, GROUP_SIZE=GROUP_SIZE>;
+}
+
+module beam_dflash2_cached_layers<B, Q, C, D, H, KV, HD, FFN, LAYERS, WINDOW, GROUP_SIZE>(
+    in accepted_keys[LAYERS, B, C, KV, HD], in accepted_values[LAYERS, B, C, KV, HD],
+    in query_embeddings[B, Q, D], in rope: rotary_halves<B, Q, exact_div(HD, 2)>,
+    out hidden[B, Q, D]) {
+    visibility = raon_dflash2_visible<Q=Q, C=C, WINDOW=WINDOW>();
+    FOR layers[i in 0:LAYERS] {
+        key = select<AXIS=0, INDEX=i>(x=accepted_keys);
+        value = select<AXIS=0, INDEX=i>(x=accepted_values);
+        block = beam_dflash2_cached_layer<H=H, KV=KV, HD=HD, FFN=FFN, GROUP_SIZE=GROUP_SIZE,
+            FIRST=(i == 0)>(accepted_key=key.y, accepted_value=value.y, rope=rope, visible=visibility.visible,
+            x=(i == 0 ? query_embeddings : layers[i - 1].block.y),
+            residual=(i == 0 ? query_embeddings : layers[i - 1].block.residual_out));
+    }
+    final_norm = beam_dflash2_add_round_norm(x=layers[LAYERS - 1].block.y,
+        residual=layers[LAYERS - 1].block.residual_out, y=hidden);
+}
+
+module beam_dflash2_cached_body<B, Q, C, D, H, KV, HD, FFN, LAYERS, WINDOW, GROUP_SIZE>(
+    in accepted_keys[LAYERS, B, C, KV, HD], in accepted_values[LAYERS, B, C, KV, HD],
+    in query_embeddings[B, Q, D], in rope: rotary_halves<B, Q, exact_div(HD, 2)>,
+    out hidden[B, Q, D]) {
+    body = beam_dflash2_cached_layers<H=H, FFN=FFN, WINDOW=WINDOW, GROUP_SIZE=GROUP_SIZE>(
+        accepted_keys=accepted_keys, accepted_values=accepted_values, query_embeddings=query_embeddings,
+        rope=rope, hidden=hidden);
+}
+
+// Project only rows the target has accepted and append along their sequence axis.
+module beam_1_0_dflash2_prepare_accepted<B, C>(
+    in target_features[B, C, 25600], in rope: rotary_halves<B, C, 64>,
+    out accepted_keys[5, B, C, 8, 128], out accepted_values[5, B, C, 8, 128]) {
+    projection = beam_dflash2_context_rows<D=5120, H=40, KV=8, HD=128, LAYERS=5>(target_features=target_features, rope=rope,
+        accepted_keys=accepted_keys, accepted_values=accepted_values);
+}
+
+// Each layer reads its own immutable retained and newly accepted cache rows.
+module beam_1_0_dflash2_cached_body<B, C>(
+    in accepted_keys[5, B, C, 8, 128], in accepted_values[5, B, C, 8, 128],
+    in query_embeddings[B, 8, 5120], in rope: rotary_halves<B, 8, 64>,
+    out hidden[B, 8, 5120]) {
+    backbone = beam_dflash2_cached_body<H=40, FFN=17408, WINDOW=4096, GROUP_SIZE=16>(
+        accepted_keys=accepted_keys, accepted_values=accepted_values, query_embeddings=query_embeddings,
+        rope=rope, hidden=hidden);
+}
