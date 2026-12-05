@@ -18,7 +18,11 @@ function groupSections<T>(entries: T[], labelOf: (entry: T) => string) {
     });
 }
 
-export const publicModelGroups = groupSections(models, (model) => model.developer)
+const developerLabels = new Map(models.map(({ developer }) => developer).toSorted().reverse()
+  .map((developer) => [developer.toLowerCase(), developer] as const));
+const developerLabel = (name: string) => developerLabels.get(name.toLowerCase()) ?? name;
+
+export const publicModelGroups = groupSections(models, (model) => developerLabel(model.developer))
   .map(({ label: developer, slug, models }) => ({
     developer,
     slug,
@@ -33,7 +37,7 @@ export const publicModelGroups = groupSections(models, (model) => model.develope
 type HuggingFaceMapping = Pick<PublicModel, 'id' | 'entry' | 'source' | 'family'>;
 
 const publisher = (id: string) => id.split('/')[0];
-const providerLabels = new Map(models.map(({ id, developer }) => [publisher(id), developer]));
+const providerLabels = new Map(models.map(({ id, developer }) => [publisher(id), developerLabel(developer)]));
 const mappings = models.flatMap(({ id, aliases, entry, source, family }) =>
   [id, ...(aliases ?? [])].map((modelId) => ({
     id: modelId, entry, source, family, isAlias: modelId !== id,
