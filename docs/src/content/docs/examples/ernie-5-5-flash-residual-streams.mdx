@@ -1,0 +1,25 @@
+---
+title: ERNIE 5.5 Flash residual streams
+description: Collapse four residual streams before an attention or feed-forward block and mix the update back into them.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-Residual-Streams.stir?raw';
+
+`ernie_55_flash_mhc_prepare<B, Q>` consumes four BF16 residual streams
+`[B, Q, 4, 4096]`. It returns one collapsed BF16 row per token and the FP32
+post and residual-mixing coefficients. Bind the learned projection, bias,
+and scales from the attention or feed-forward branch being evaluated.
+The stream normalization applies its epsilon after taking the square root.
+
+Run the chosen branch on the collapsed rows, then call
+`ernie_55_flash_mhc_update<B, Q>` with the original streams, the branch’s
+BF16 output, and the saved coefficients. The update mixes the original
+streams and expands the new output in FP32 before returning four BF16 rows.
+
+The BF16 review matched the pinned CPU reference for the Base and Preview
+text blocks and for Base’s ECHO branch. Source-size checks covered the physical
+FP32 projection, bias, and scales for the selected attention and feed-forward
+roles. [Baidu’s ERNIE 5.5 Flash Base release](https://ernie.baidu.com/release/ernie-5-5-flash-base/)
+
+<Code code={source} lang="stir" title="ERNIE-5.5-Flash-BF16-Residual-Streams.stir" />
