@@ -1,0 +1,56 @@
+from llm.lfm2.lfm2_decoder import lfm2_block;
+from llm.lfm2.ops import norm;
+from llm.llama.ops import rope_tables;
+from torch.binary_ops import eq;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import flatten, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu;
+
+module lfm2_vl_projector<I, PH, PW, VD, PD, D, MERGE>(in patches[I, PH, PW, VD],
+    out features[I * exact_div(PH, MERGE) * exact_div(PW, MERGE), D]) {
+    const input_weight[PD, MERGE * MERGE * VD];
+    const input_bias[PD];
+    const output_weight[D, PD];
+    const output_bias[D];
+
+    cols_flat = flatten<AXIS=2>(x=patches);
+    cols = unflatten<AXIS=2, FACTOR=exact_div(PW, MERGE)>(x=cols_flat.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=cols.y);
+    rows_flat = flatten<AXIS=2>(x=transposed.y);
+    rows = unflatten<AXIS=2, FACTOR=exact_div(PH, MERGE)>(x=rows_flat.y);
+    cells = swap_axis<AXIS0=1, AXIS1=2>(x=rows.y);
+    hidden = linear(x=cells.y, weight=input_weight, bias=input_bias);
+    activated = gelu<APPROXIMATE=0>(x=hidden.y);
+    projected = linear(x=activated.y, weight=output_weight, bias=output_bias);
+    tiles = flatten<AXIS=0>(x=projected.y);
+    ordered = flatten<AXIS=0>(x=tiles.y, y=features);
+}
+
+module lfm2_vl_projected_decoder<B, Q, I, PH, PW, VD, PD, MERGE, IMAGE_ID, D, FFN_DIM,
+    QUERY_HEADS, KV_HEADS, HEAD_DIM, VOCAB, KERNEL, MAX_T, DECODE, CACHED, static PLAN>(
+    in extent past[B], in token_ids[B, Q], in patches[I, PH, PW, VD], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    const rotary_frequency[exact_div(HEAD_DIM, 2)];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    IF (I > 0) {
+        projector = lfm2_vl_projector<PD=PD, D=D, MERGE=MERGE>(patches=patches);
+        placeholders = eq(a=token_ids, b=IMAGE_ID);
+        mask = unsqueeze<AXIS=2>(x=placeholders.y);
+        merged = masked_scatter(x=embedded.y, mask=mask.y, source=projector.features);
+        rows = merged.y;
+    }
+    else {
+        rows = embedded.y;
+    }
+
+    tables = rope_tables<Q=Q, D=HEAD_DIM>(past=past, inv_freq=rotary_frequency);
+    FOR layers[i in 0:len(PLAN)] {
+        block = lfm2_block<FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS,
+            HEAD_DIM=HEAD_DIM, KERNEL=KERNEL, MAX_T=MAX_T, DECODE=DECODE, CACHED=CACHED,
+            ATTENTION=PLAN[i].attention>(
+            past=past, x=(i == 0 ? rows : layers[i - 1].block.y), rope=tables.rope);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y);
+    output = linear(x=final_norm.y, weight=token_weight, y=logits);
+}
