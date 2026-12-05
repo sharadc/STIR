@@ -1,0 +1,23 @@
+from multimodal.granite_docling.docling_500m_components import docling_density_router, docling_connect_prepared;
+
+module granite_docling_v2_500m_density<B, N>(
+    in patches[N, 1024, 768], in tile_samples[N], out logits[B], out fine[B]) {
+    router = docling_density_router<B=B, P=1024, D=768, HIDDEN=128>(
+        patches=patches, tile_samples=tile_samples, logits=logits, fine=fine);
+}
+
+module granite_docling_v2_500m_coarse<N>(
+    in patches[N, 1024, 768], in tap0[N, 1024, 768], in tap1[N, 1024, 768], in tap2[N, 1024, 768],
+    out main[N * 64, 1024], out deep0[N * 64, 1024], out deep1[N * 64, 1024], out deep2[N * 64, 1024]) {
+    connector = docling_connect_prepared<G=32, D=768, OUTPUT=1024, SCALE=4>(
+        patches=patches, tap0=tap0, tap1=tap1, tap2=tap2,
+        main=main, deep0=deep0, deep1=deep1, deep2=deep2);
+}
+
+module granite_docling_v2_500m_fine<N>(
+    in patches[N, 1024, 768], in tap0[N, 1024, 768], in tap1[N, 1024, 768], in tap2[N, 1024, 768],
+    out main[N * 256, 1024], out deep0[N * 256, 1024], out deep1[N * 256, 1024], out deep2[N * 256, 1024]) {
+    connector = docling_connect_prepared<G=32, D=768, OUTPUT=1024, SCALE=2>(
+        patches=patches, tap0=tap0, tap1=tap1, tap2=tap2,
+        main=main, deep0=deep0, deep1=deep1, deep2=deep2);
+}

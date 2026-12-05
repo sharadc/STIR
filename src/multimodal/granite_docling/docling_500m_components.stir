@@ -1,0 +1,52 @@
+from multimodal.granite_docling.docling_vision import coarse_main, coarse_tap;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import div, ge, mul;
+from torch.index_add import index_add_rows;
+from torch.nn_ops import layer_norm, softmax;
+from torch.reduction_ops import sum;
+from torch.shape_ops import squeeze, unsqueeze;
+from torch.unary_ops import clamp_min, gelu, sigmoid;
+
+primitive module new_zero_rows<N, B, D>(in x[N, D], out y[B, D]);
+primitive module new_zero_counts<N, B, D>(in x[N, D], out y[B]);
+primitive module new_tile_ones<N, D>(in x[N, D], out y[N]);
+
+module docling_density_router<B, N, P, D, HIDDEN>(
+    in patches[N, P, D], in tile_samples[N], out logits[B], out fine[B]) {
+    const norm_weight[D];
+    const norm_bias[D];
+    const norm_epsilon[];
+    const count_minimum[];
+    const threshold[];
+    attention = biased_fc<OUTPUT=1>(x=patches);
+    probabilities = softmax<AXIS=1>(x=attention.y);
+    weighted = mul(a=patches, b=probabilities.y);
+    tile = sum<AXIS=1, KEEPDIM=0>(x=weighted.y);
+    zero_features = new_zero_rows<B=B>(x=tile.y);
+    scaled = index_add_rows(x=zero_features.y, indices=tile_samples, values=tile.y);
+    zero_counts = new_zero_counts<B=B>(x=tile.y);
+    one_per_tile = new_tile_ones(x=tile.y);
+    counts = index_add_rows(x=zero_counts.y, indices=tile_samples, values=one_per_tile.y);
+    nonzero = clamp_min(x=counts.y, minimum=count_minimum);
+    divisor = unsqueeze<AXIS=1>(x=nonzero.y);
+    averaged = div(a=scaled.y, b=divisor.y);
+    normalized = layer_norm(x=averaged.y, weight=norm_weight, bias=norm_bias, epsilon=norm_epsilon);
+    up = biased_fc<OUTPUT=HIDDEN>(x=normalized.y);
+    active = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=1>(x=active.y);
+    scores = squeeze<AXIS=1>(x=down.y, y=logits);
+    confidence = sigmoid(x=logits);
+    selected = ge(a=confidence.y, b=threshold, y=fine);
+}
+
+module docling_connect_prepared<N, G, D, OUTPUT, SCALE>(
+    in patches[N, G * G, D], in tap0[N, G * G, D], in tap1[N, G * G, D], in tap2[N, G * G, D],
+    out main[N * exact_div(G, SCALE) * exact_div(G, SCALE), OUTPUT],
+    out deep0[N * exact_div(G, SCALE) * exact_div(G, SCALE), OUTPUT],
+    out deep1[N * exact_div(G, SCALE) * exact_div(G, SCALE), OUTPUT],
+    out deep2[N * exact_div(G, SCALE) * exact_div(G, SCALE), OUTPUT]) {
+    connector = coarse_main<G=G, OUTPUT=OUTPUT, SCALE=SCALE>(x=patches, y=main);
+    merge0 = coarse_tap<G=G, OUTPUT=OUTPUT, SCALE=SCALE>(x=tap0, y=deep0);
+    merge1 = coarse_tap<G=G, OUTPUT=OUTPUT, SCALE=SCALE>(x=tap1, y=deep1);
+    merge2 = coarse_tap<G=G, OUTPUT=OUTPUT, SCALE=SCALE>(x=tap2, y=deep2);
+}

@@ -1,0 +1,41 @@
+---
+title: Granite Docling V2 500M routing and connectors
+description: Route prepared document tiles and project their final and DeepStack vision features.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/granite_docling/Granite-Docling-V2-500M-Components.stir?raw';
+
+## Choose a connector route
+
+`granite_docling_v2_500m_density<B, N>` takes `N` prepared tile tensors
+of shape `[1024, 768]`. Supply final vision features after the encoder's
+output normalization and an integer `tile_samples[N]` array with one
+sample index in `[0, B)` for each tile. The router attention-pools each
+tile, averages the tiles assigned to each sample, and returns one logit
+and one Boolean per sample. A sample takes the fine route when its
+sigmoid score reaches `0.4`.
+
+## Project prepared tile features
+
+Use `granite_docling_v2_500m_coarse<N>` or `granite_docling_v2_500m_fine<N>`
+for a group of tiles with the same route. Pass the final prepared
+features and three equally shaped tap tensors from vision layers `3`,
+`7`, and `10`, using the native zero-based order. Keep the patch features
+within each `32 × 32` tile in row-major order.
+
+| Route | Spatial merge | Output rows per tile |
+| --- | --- | --- |
+| Coarse | `4 × 4` | 64 |
+| Fine | `2 × 2` | 256 |
+
+Each entry returns the main stream and three DeepStack streams. All four
+outputs have width `1024`. Both routes use the same learned input,
+middle, and output normalizations and the same final projection.
+Each route has its own spatial projector and tap mergers. For samples
+with different route decisions, group the tile inputs by route and keep
+track of their original sample indexes for downstream insertion.
+
+[Pinned IBM configuration](https://huggingface.co/ibm-granite/granite-docling-v2-500m/blob/5c755096c2bda47ca448794fb842f758dd959a58/config.json), [Pinned Transformers implementation](https://github.com/huggingface/transformers/blob/100a003cfc8854ef2d743c259304ae05d4b97b1e/src/transformers/models/granite_docling/modeling_granite_docling.py)
+
+<Code code={source} lang="stir" title="Granite-Docling-V2-500M-Components.stir" />
