@@ -1,0 +1,23 @@
+---
+title: BAR-7B text inference
+description: Run Ai2 BAR-7B with dense OLMo2 blocks and full-context attention.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/bar/BAR-7B.stir?raw';
+
+BAR-7B uses 32 dense, post-normalized OLMo2 layers. Each layer has 32
+query heads and 32 key-value heads. Every layer attends to the full
+prefix and uses default rotary embeddings with a base of 8,000,000.
+
+Supply flattened token IDs `[B * Q]` and the number of previously
+consumed tokens per row as `past[B]`. For a first call, supply zero past
+lengths and empty attention state. The output is `[B * Q, 100278]` logits.
+For a continuation, advance the past lengths and carry the 64 returned
+key and value tensors. The context capacity is 65,536 tokens.
+
+The CPU review uses seeded BF16 weights. It checks ordinary prefill,
+cache opt-in, and independent cache handoffs through single-token and
+multi-token continuation.
+
+<Code code={source} lang="stir" title="BAR-7B.stir" />

@@ -1,0 +1,28 @@
+from llm.llama.ops import embedding, rope_tables;
+from llm.qwen3_5.ops import fc;
+from llm.granite.ops import norm;
+from llm.olmo.olmo3_decoder import olmo3_block;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten, flatten;
+
+module bar_dense_decoder<B, Q, D, FFN_DIM, H, HD, LAYERS, VOCAB, MAX_T>(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, VOCAB]) {
+    const inv_freq[exact_div(HD, 2)];
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=inv_freq);
+    extent total = add(a=past, b=Q);
+    FOR layers[i in 0:LAYERS] {
+        block = olmo3_block<FFN_DIM=FFN_DIM, H=H, KV=H, HD=HD, WINDOW=MAX_T, LOCAL=0, MAX_T=MAX_T>(
+            past=past, total=total.y, keep=total.y, rope=tables.rope,
+            x=((i == 0) ? rows.y : layers[(i - 1)].block.y));
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    flat = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module bar_7b<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 100278]) {
+    decoder = bar_dense_decoder<D=4096, FFN_DIM=11008, H=32, HD=128, LAYERS=32, VOCAB=100278, MAX_T=65536>(
+        past=past, token_ids=token_ids, logits=logits);
+}
