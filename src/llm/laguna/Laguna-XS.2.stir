@@ -1,0 +1,53 @@
+// Native Laguna causal text with per-head gates, sliding attention and long-context YaRN.
+
+from laguna_decoder import laguna_decoder;
+
+module laguna_xs_2<B,Q>(in extent past[B],in token_ids[B*Q],out logits) {
+ static DECODER_PLAN = [
+     {local: 0, heads: 48, rope_dim: 64, sparse_ffn: 0},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 0, heads: 48, rope_dim: 64, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 0, heads: 48, rope_dim: 64, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 0, heads: 48, rope_dim: 64, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 0, heads: 48, rope_dim: 64, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 0, heads: 48, rope_dim: 64, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 0, heads: 48, rope_dim: 64, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 0, heads: 48, rope_dim: 64, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 0, heads: 48, rope_dim: 64, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 0, heads: 48, rope_dim: 64, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1},
+     {local: 1, heads: 64, rope_dim: 128, sparse_ffn: 1}
+ ];
+    decoder = laguna_decoder<
+        D=2048, FFN_DIM=8192, MOE_DIM=512, SHARED_DIM=512, EXPERTS=256, TOP_K=8, KV=8, HD=128,
+        GLOBAL_ROTATED=64, LOCAL_ROTATED=128, PER_HEAD=1, VOCAB=100352, WINDOW=512, MAX_T=262144,
+        PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
