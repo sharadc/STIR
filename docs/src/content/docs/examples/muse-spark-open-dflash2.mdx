@@ -1,0 +1,44 @@
+---
+title: Muse Spark Open DFlash2 draft
+description: Run NVIDIA’s prepared BF16 draft backbone and score transitions between shortlisted candidates.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/muse/drafts/Muse-Spark-Open-DFlash2.stir?raw';
+
+`muse_spark_open_dflash2_body<B, C>` advances one eight-row draft block
+for each of `B` requests with `C` contiguous accepted context rows. Pack
+`target_features[B, C, 40960]` from the BF16 target outputs of blocks
+`3, 19, 31, 47, 59` in zero-based order. Put the shared target embedding
+of the bonus token in the first row of `query_embeddings[B, 8, 8192]`.
+The seven other rows use the shared target embedding for mask token
+`201817`.
+
+Supply the BF16 half-width cosine and sine tables for the accepted context
+and current block in `rope.cosine[B, C + 8, 32]` and
+`rope.sine[B, C + 8, 32]`. The draft uses split-half rotary embedding with
+base `500000`. Its five blocks apply two-tap convolution and noncausal
+attention within the published 2048-token sliding window. The BF16
+`hidden[B, 8, 8192]` output includes the bonus row followed by seven
+prediction rows. On the next call, append the target features of newly
+accepted tokens to the retained context. Each call projects that prepared
+context into the draft layers’ keys and values.
+
+Pass the seven prediction rows to `muse_spark_open_dflash2_scores<B>` as
+`x[B, 7, 8192]`, along with the BF16 `head_logits[B, 7, 202048]` from the
+shared target vocabulary head and the bonus token IDs `anchor_ids[B]`.
+The entry returns 16 sorted `candidate_ids` for each position. It applies
+the published output multiplier and soft cap in FP32, then adds the
+learned predecessor-to-successor term to give `scores[B, 7, 16, 16]`.
+The first position uses the bonus token as its predecessor. Later
+positions use the shortlist from the previous row.
+
+The caller owns target execution, token embedding lookup, the shared
+vocabulary projection, and speculative sampling and acceptance. The
+component binds all 81 tensors in NVIDIA’s BF16 draft checkpoint. The
+compact offline checks use synthetic tensors and compare against the
+publisher-supported vLLM tensor methods.
+
+[Pinned NVIDIA release](https://huggingface.co/nvidia/Muse-Spark-Open-816B-A42B-DFlash2/tree/fbec887a79866e9ecff6c57adfd9fd02aa3cadea), [Pinned vLLM DFlash2 implementation](https://github.com/vllm-project/vllm/blob/b22c701209c97a14e21ccd7b7c653aa31479b584/vllm/model_executor/models/qwen3_dflash2.py), [Pinned vLLM candidate processing](https://github.com/vllm-project/vllm/blob/b22c701209c97a14e21ccd7b7c653aa31479b584/vllm/model_executor/layers/logits_processor.py)
+
+<Code code={source} lang="stir" title="Muse-Spark-Open-DFlash2.stir" />

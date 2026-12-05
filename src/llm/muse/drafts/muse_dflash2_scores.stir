@@ -1,0 +1,26 @@
+from llm.raon.drafts.raon_dflash2_ops import raon_dflash2_selector;
+from torch.binary_ops import add, div, mul;
+from torch.selection_ops import topk;
+from torch.shape_ops import flatten, unflatten;
+from torch.unary_ops import tanh;
+
+module muse_dflash2_scores<B, L, D, VOCAB, RANK, K>(
+    in head_logits[B, L, VOCAB], in x[B, L, D], in anchor_ids[B],
+    out candidate_ids[B, L, K], out scores[B, L, K, K]
+) {
+    const vocabulary_start[];
+    const output_multiplier[];
+    const logit_cap[];
+
+    logits = flatten<AXIS=0>(x=head_logits);
+    chosen = topk<AXIS=1, K=K, SORTED=1>(x=logits.y);
+    global_ids = add(a=chosen.indices, b=vocabulary_start);
+    candidates = unflatten<AXIS=0, FACTOR=B>(x=global_ids.y, y=candidate_ids);
+    scaled = mul(a=chosen.values, b=output_multiplier);
+    divided = div(a=scaled.y, b=logit_cap);
+    bounded = tanh(x=divided.y);
+    clipped = mul(a=bounded.y, b=logit_cap);
+    unary = unflatten<AXIS=0, FACTOR=B>(x=clipped.y);
+    selector = raon_dflash2_selector<VOCAB=VOCAB, RANK=RANK>(x=x, candidate_ids=candidates.y,
+        unary_logits=unary.y, anchor_ids=anchor_ids, scores=scores);
+}

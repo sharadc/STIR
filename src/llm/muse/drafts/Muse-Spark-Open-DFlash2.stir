@@ -1,0 +1,21 @@
+from llm.raon.drafts.raon_dflash2_backbone import raon_dflash2_backbone, rotary_halves;
+from muse_dflash2_scores import muse_dflash2_scores;
+
+// Each target row carries five width-8192 post-block hidden vectors in release order.
+module muse_spark_open_dflash2_body<B, C>(
+    in target_features[B, C, 40960], in query_embeddings[B, 8, 8192],
+    in rope: rotary_halves<B, C + 8, 32>, out hidden[B, 8, 8192]
+) {
+    backbone = raon_dflash2_backbone<H=128, KV=16, HD=64, FFN=24576, LAYERS=5,
+        WINDOW=2048, TAPS=2, GROUP_SIZE=16>(
+        target_features=target_features, query_embeddings=query_embeddings, rope=rope, hidden=hidden);
+}
+
+// The target vocabulary projection supplies logits for the seven prediction rows.
+module muse_spark_open_dflash2_scores<B>(
+    in head_logits[B, 7, 202048], in x[B, 7, 8192], in anchor_ids[B],
+    out candidate_ids[B, 7, 16], out scores[B, 7, 16, 16]
+) {
+    scoring = muse_dflash2_scores<RANK=256, K=16>(head_logits=head_logits,
+        x=x, anchor_ids=anchor_ids, candidate_ids=candidate_ids, scores=scores);
+}
