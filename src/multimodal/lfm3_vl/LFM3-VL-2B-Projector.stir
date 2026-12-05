@@ -1,0 +1,26 @@
+from torch.nn_ops import layer_norm, linear;
+from torch.shape_ops import flatten;
+from torch.unary_ops import gelu;
+
+// Input patches are already grouped in the published tower's 2x2 merge order.
+module lfm3_vl_prepared_projector<ROWS, VD, PD, D, MERGE>(
+    in patches[ROWS, MERGE * MERGE, VD], out features[ROWS, D]) {
+    const norm_weight[VD];
+    const norm_bias[VD];
+    const epsilon[];
+    const input_weight[PD, MERGE * MERGE * VD];
+    const input_bias[PD];
+    const output_weight[D, PD];
+    const output_bias[D];
+
+    normalized = layer_norm(x=patches, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+    groups = flatten<AXIS=1>(x=normalized.y);
+    hidden = linear(x=groups.y, weight=input_weight, bias=input_bias);
+    activated = gelu<APPROXIMATE=0>(x=hidden.y);
+    output = linear(x=activated.y, weight=output_weight, bias=output_bias, y=features);
+}
+
+module lfm3_vl_2b_projector<ROWS>(in patches[ROWS, 4, 1024], out features[ROWS, 2048]) {
+    projector = lfm3_vl_prepared_projector<VD=1024, PD=4096, D=2048, MERGE=2>(
+        patches=patches, features=features);
+}
