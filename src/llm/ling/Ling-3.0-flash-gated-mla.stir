@@ -1,0 +1,7 @@
+// Prepared inference with direct queries and a compressed BF16 KV continuation state.
+from ling_30_flash_mla import ling_30_flash_mla_session;
+
+module ling_flash_gated_mla<B, Q>(in extent past[], in x[B, Q, 2560], in positions[B, Q],
+    in bias[B, 1, Q, past + Q], out y[B, Q, 2560]) {
+    session = ling_30_flash_mla_session<H=32, LR=512, NOPE=128, R=64, V=128, CAPACITY=262144>(past=past, x=x, positions=positions, bias=bias, y=y);
+}
