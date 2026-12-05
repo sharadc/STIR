@@ -8,6 +8,7 @@ import source from '../../../../../src/llm/unlimited_svg/Unlimited-SVG-text.stir
 import sam from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-SAM-Encoder.stir?raw';
 import image from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-Prepared-Vision.stir?raw';
 import composed from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-Prepared-Vision-Text.stir?raw';
+import pixels from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-Normalized-Pixels.stir?raw';
 
 `unlimited_svg<B, Q>` returns FP32 logits of shape `[B, Q, 129280]` from
 `Q` new token IDs per batch row. Use the visual prompt entries below to
@@ -86,3 +87,16 @@ bitwise and carried that cache through an independently prepared chunk
 and single-token continuation.
 
 <Code code={composed} lang="stir" title="Unlimited-SVG-Prepared-Vision-Text.stir" />
+
+## Start from normalized pixels
+
+Use `unlimited_svg_normalized_pixels` to run SAM, CLIP, visual placement,
+and the cold text prompt in a single call. Pass the normalized global view
+and the normalized crops in tile order, together with the prepared token IDs,
+marker mask, rotary tables, and causal bias. Start with an empty text cache.
+
+The tiled BF16 check matched the publisher’s visual placement, FP32 logits,
+and all 24 cache tensors bitwise. An independently prepared three-token
+chunk and one-token continuation also matched using that cache.
+
+<Code code={pixels} lang="stir" title="Unlimited-SVG-Normalized-Pixels.stir" />

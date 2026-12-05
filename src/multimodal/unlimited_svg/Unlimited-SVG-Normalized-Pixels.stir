@@ -1,0 +1,35 @@
+from "Unlimited-SVG-SAM-Encoder.stir" import unlimited_svg_sam_tower;
+from "Unlimited-SVG-Prepared-Vision-Text.stir" import unlimited_svg_vision_text;
+from llm.llama.ops import rope_tensors;
+
+// Cold prefill for one tiled image prompt. Supply normalized RGB views, marker
+// positions in the unpadded prompt, matching RoPE and bias, and an empty cache (past=0).
+module unlimited_svg_normalized_pixels<Q, GLOBAL, LOCAL, CX, CY>(
+    in extent past[], in global_pixels[1, 3, GLOBAL, GLOBAL], in local_pixels[CX * CY, 3, LOCAL, LOCAL],
+    in token_ids[1, Q], in rope: rope_tensors<1, Q, 128>, in bias[1, 1, Q, past + Q],
+    in mask[1, Q], out logits[1, Q, 129280]) {
+    pipeline = unlimited_svg_pixel_prefill<CX=CX, CY=CY, GLOBAL=GLOBAL, LOCAL=LOCAL,
+        PATCH=16, SAM_BASE=64, SAM_LAYERS=12, SAM_D=768, SAM_FFN=3072, SAM_HEADS=12, WINDOW=14,
+        NECK=256, MID=512, V=1024, VISION_FFN=4096, VISION_HEADS=16, VISION_LAYERS=24, BASE=16,
+        D=1280, H=10, HD=128, FFN=6848, MOE_DIM=896, EXPERTS=64,
+        TOP_K=6, SHARED=2, LAYERS=12, VOCAB=129280, MAX_T=32768>(
+        past=past, global_pixels=global_pixels, local_pixels=local_pixels, token_ids=token_ids,
+        rope=rope, bias=bias, mask=mask, logits=logits);
+}
+
+module unlimited_svg_pixel_prefill<Q, GLOBAL, LOCAL, CX, CY, PATCH, SAM_BASE, SAM_LAYERS, SAM_D,
+    SAM_FFN, SAM_HEADS, WINDOW, NECK, MID, V, VISION_FFN, VISION_HEADS, VISION_LAYERS, BASE,
+    D, H, HD, FFN, MOE_DIM, EXPERTS, TOP_K, SHARED, LAYERS, VOCAB, MAX_T>(
+    in extent past[], in global_pixels[1, 3, GLOBAL, GLOBAL], in local_pixels[CX * CY, 3, LOCAL, LOCAL],
+    in token_ids[1, Q], in rope: rope_tensors<1, Q, HD>, in bias[1, 1, Q, past + Q],
+    in mask[1, Q], out logits[1, Q, VOCAB]) {
+    global_view = unlimited_svg_sam_tower<PATCH=PATCH, BASE=SAM_BASE, DEPTH=SAM_LAYERS, D=SAM_D,
+        FFN=SAM_FFN, HEADS=SAM_HEADS, WINDOW=WINDOW, NECK=NECK, MID=MID, OUT=V>(pixels=global_pixels);
+    local_view = unlimited_svg_sam_tower<PATCH=PATCH, BASE=SAM_BASE, DEPTH=SAM_LAYERS, D=SAM_D,
+        FFN=SAM_FFN, HEADS=SAM_HEADS, WINDOW=WINDOW, NECK=NECK, MID=MID, OUT=V>(pixels=local_pixels);
+    decoder = unlimited_svg_vision_text<CX=CX, CY=CY, D=D, H=H, HD=HD, FFN=FFN, MOE_DIM=MOE_DIM,
+        EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED, LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T,
+        V=V, VISION_FFN=VISION_FFN, VISION_HEADS=VISION_HEADS, VISION_LAYERS=VISION_LAYERS, BASE=BASE>(
+        past=past, token_ids=token_ids, rope=rope, bias=bias, global_sam=global_view.compressed,
+        local_sam=local_view.compressed, mask=mask, logits=logits);
+}
