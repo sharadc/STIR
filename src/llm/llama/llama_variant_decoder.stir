@@ -1,0 +1,44 @@
+from llm.llama.ops import fc;
+from llm.llama.rope_variants import linear_rope_frequencies;
+from llm.deepseek.ops import yarn_rope_frequencies;
+from llm.qwen2.qwen2_decoder import qwen2_attention, qwen2_projection;
+from llm.qwen3.qwen3_decoder import qwen3_decoder;
+
+// Llama variants with independent head width, biased projections, or scaled RoPE.
+// ROPE selects default (0), linear (1), or YaRN (2) frequencies.
+module llama_variant_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, LAYERS, VOCAB,
+    MAX_T, ROPE, ATTENTION_BIAS, MLP_BIAS>(
+    in extent past[B], in token_ids[B * Q], out logits
+) {
+    decoder = qwen3_decoder<
+        D=D, FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+        LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    IF (ROPE == 1) {
+        replace decoder.frequencies with linear_rope_frequencies<D=HEAD_DIM>;
+    }
+    IF (ROPE == 2) {
+        replace decoder.frequencies with yarn_rope_frequencies<D=HEAD_DIM>;
+    }
+    FOR (i in 0:LAYERS) {
+        replace decoder.layers[i].block.attention with qwen2_attention<
+            QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM, MAX_T=MAX_T>;
+        IF (ATTENTION_BIAS) {
+            replace decoder.layers[i].block.attention.output_projection with qwen2_projection<
+                OUTPUT_DIM=D>;
+        }
+        IF (ATTENTION_BIAS == 0) {
+            replace decoder.layers[i].block.attention.q_projection with fc<
+                OUTPUT_DIM=QUERY_HEADS * HEAD_DIM>;
+            replace decoder.layers[i].block.attention.k_projection with fc<
+                OUTPUT_DIM=KV_HEADS * HEAD_DIM>;
+            replace decoder.layers[i].block.attention.v_projection with fc<
+                OUTPUT_DIM=KV_HEADS * HEAD_DIM>;
+        }
+        IF (MLP_BIAS) {
+            replace decoder.layers[i].block.ffn.gate with qwen2_projection<OUTPUT_DIM=FFN_DIM>;
+            replace decoder.layers[i].block.ffn.up with qwen2_projection<OUTPUT_DIM=FFN_DIM>;
+            replace decoder.layers[i].block.ffn.down with qwen2_projection<OUTPUT_DIM=D>;
+        }
+    }
+}

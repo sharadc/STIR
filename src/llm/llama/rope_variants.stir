@@ -1,0 +1,9 @@
+from llm.llama.ops import default_rope_frequencies;
+from torch.binary_ops import div;
+
+// Linear RoPE rescales inverse frequencies before forming rotary angles.
+module linear_rope_frequencies<D>(out inv_freq[exact_div(D, 2)]) {
+    const factor[];
+    base = default_rope_frequencies<D=D>();
+    scaled = div(a=base.inv_freq, b=factor, y=inv_freq);
+}

@@ -1,0 +1,9 @@
+from llama_variant_decoder import llama_variant_decoder;
+
+module deepseek_ai_deepseek_coder_6_7b_base<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = llama_variant_decoder<
+        D=4096, FFN_DIM=11008, QUERY_HEADS=32, KV_HEADS=32, HEAD_DIM=128, LAYERS=32, VOCAB=32256,
+        MAX_T=16384, ROPE=1, ATTENTION_BIAS=0, MLP_BIAS=0>(
+        past=past, token_ids=token_ids, logits=logits);
+}
