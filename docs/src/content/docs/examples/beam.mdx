@@ -7,6 +7,7 @@ import { Code } from '@astrojs/starlight/components';
 import beam from '../../../../../src/llm/beam/Beam-1.0-501B-A23B.stir?raw';
 import draft from '../../../../../src/llm/beam/drafts/Beam-1.0-501B-A23B-DFlash2-body.stir?raw';
 import cache from '../../../../../src/llm/beam/drafts/Beam-1.0-501B-A23B-DFlash2-Cache.stir?raw';
+import preparedScores from '../../../../../src/llm/beam/drafts/Beam-1.0-501B-A23B-DFlash2-Prepared-Scores.stir?raw';
 
 Beam 1.0 has 52 decoder blocks. The first three use dense feed-forward layers,
 and later blocks select eight of 256 experts across four of eight expert
@@ -55,6 +56,21 @@ next hidden block. They also matched eviction of the oldest four rows
 in a 4,099-row input with the 4,096-token window.
 
 <Code code={cache} lang="stir" title="Beam-1.0-501B-A23B-DFlash2-Cache.stir" />
+
+## Produce seven predictions from the cache
+
+Use `beam_1_0_dflash2_prepared_scores` with the accepted K/V, eight query
+embeddings and Int32 input IDs per request, their rotary rows, and the
+target's bias-free BF16 vocabulary head of shape `[151936, 5120]`.
+The token ID at row 0 supplies the transition anchor. Hidden rows 1–7
+feed the vocabulary head and rank-256 selector.
+
+The entry returns seven prediction rows, the anchor ID, 16 candidate IDs
+per row, and FP32 transition scores. The BF16 check matched the pinned
+vLLM draft worker through those outputs. The caller uses the scores for
+sampling and proposal acceptance. [Pinned vLLM worker](https://github.com/vllm-project/vllm/blob/b0d61e5d26561f865bf89688eb0aea5000133a42/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py)
+
+<Code code={preparedScores} lang="stir" title="Beam-1.0-501B-A23B-DFlash2-Prepared-Scores.stir" />
 
 ## Score DFlash2 draft candidates
 

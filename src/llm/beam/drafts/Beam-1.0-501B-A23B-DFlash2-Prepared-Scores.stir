@@ -1,0 +1,50 @@
+from "Beam-1.0-501B-A23B-DFlash2-Cache.stir" import beam_dflash2_cached_body;
+from "Beam-1.0-501B-A23B-DFlash2.stir" import beam_dflash2_scores;
+from llm.raon.drafts.raon_dflash2_backbone import rotary_halves;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import flatten, slice, unflatten, unsqueeze;
+
+module beam_dflash2_prediction_plan<B, L>(in query_ids[B, L + 1],
+    out sample_indices[B * L], out anchor_ids[B]) {
+    requests = arange<N=B>();
+    block_starts = mul(a=requests.y, b=L + 1);
+    row_starts = unsqueeze<AXIS=1>(x=block_starts.y);
+    step = arange<N=L>();
+    mask_positions = add(a=step.y, b=1);
+    rows = add(a=row_starts.y, b=mask_positions.y);
+    selected = flatten<AXIS=0>(x=rows.y, y=sample_indices);
+    packed = flatten<AXIS=0>(x=query_ids);
+    anchors = slice<AXIS=0, START=0, STOP=B * (L + 1), STEP=L + 1>(x=packed.y, y=anchor_ids);
+}
+
+module beam_dflash2_prepared_scores<B, C, L, D, H, KV, HD, FFN, LAYERS, WINDOW, GROUP_SIZE, VOCAB, RANK, K>(
+    in accepted_keys[LAYERS, B, C, KV, HD], in accepted_values[LAYERS, B, C, KV, HD],
+    in query_embeddings[B, L + 1, D], in query_ids[B, L + 1],
+    in rope: rotary_halves<B, L + 1, exact_div(HD, 2)>, in target_head[VOCAB, D],
+    out predictions[B, L, D], out anchor_ids[B], out candidate_ids[B, L, K], out scores[B, L, K, K]) {
+    draft = beam_dflash2_cached_body<H=H, FFN=FFN, WINDOW=WINDOW, GROUP_SIZE=GROUP_SIZE>(
+        accepted_keys=accepted_keys, accepted_values=accepted_values, query_embeddings=query_embeddings, rope=rope);
+    plan = beam_dflash2_prediction_plan<L=L>(query_ids=query_ids, anchor_ids=anchor_ids);
+    flat_hidden = flatten<AXIS=0>(x=draft.hidden);
+    selected = embedding(indices=plan.sample_indices, weight=flat_hidden.y);
+    ordered = unflatten<AXIS=0, FACTOR=B>(x=selected.y, y=predictions);
+    target_logits = linear(x=selected.y, weight=target_head);
+    logits = unflatten<AXIS=0, FACTOR=B>(x=target_logits.y);
+    scoring = beam_dflash2_scores<RANK=RANK, K=K>(head_logits=logits.y, x=predictions,
+        anchor_ids=anchor_ids, candidate_ids=candidate_ids, scores=scores);
+}
+
+// The first input token anchors the selector. Prediction rows come from the seven following mask positions.
+// The borrowed, bias-free target head is supplied as a BF16 input.
+module beam_1_0_dflash2_prepared_scores<B, C>(
+    in accepted_keys[5, B, C, 8, 128], in accepted_values[5, B, C, 8, 128],
+    in query_embeddings[B, 8, 5120], in query_ids[B, 8], in rope: rotary_halves<B, 8, 64>,
+    in target_head[151936, 5120],
+    out predictions[B, 7, 5120], out anchor_ids[B], out candidate_ids[B, 7, 16], out scores[B, 7, 16, 16]) {
+    composed = beam_dflash2_prepared_scores<L=7, H=40, FFN=17408, WINDOW=4096, GROUP_SIZE=16, RANK=256, K=16>(
+        accepted_keys=accepted_keys, accepted_values=accepted_values, query_embeddings=query_embeddings,
+        query_ids=query_ids, rope=rope, target_head=target_head, predictions=predictions, anchor_ids=anchor_ids,
+        candidate_ids=candidate_ids, scores=scores);
+}
