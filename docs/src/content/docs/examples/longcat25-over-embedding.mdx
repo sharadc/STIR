@@ -1,25 +1,34 @@
 ---
 title: LongCat-2.5 over-embedding
-description: Merge supplied word and n-gram embeddings using the publisher's BF16 over-embedding projections.
+description: Look up text tokens and causal n-grams, then merge their BF16 embeddings.
 ---
 
 import { Code } from '@astrojs/starlight/components';
-import model from '../../../../../src/llm/longcat/LongCat-2.5-Over-Encoding.stir?raw';
+import model from '../../../../../src/llm/longcat/LongCat-2.5-Text-Over-Embedding.stir?raw';
 
-The `longcat_2_5_over_encoding` entry combines one word embedding and sixteen
-n-gram embeddings per token. It takes token IDs and vectors from the caller's
-lookup stage. Each n-gram slot has its own learned projection from 512 features
-to the model width of 8,192.
+Use `longcat_2_5_text_over_embedding` for a prompt or prompt chunk. Seed the four
+`previous_tokens` entries with `-1` for a new request and carry the returned
+state into later chunks. Use `longcat_2_5_text_over_embedding_decode` for one
+sampled continuation token. Both entries take token IDs in the 163,840-entry
+text vocabulary and return 8,192-feature embeddings and sixteen n-gram table
+indices per token.
 
-The publisher's loader transposes and divides the projection bank by 17 in
-BF16. The merge also divides the word vectors by 17, reduces the projected
-n-gram terms, and adds the word term. The configured markers bypass the merge
-and return the original word vectors.
+LongCat hashes two- through five-token sequences into four table partitions per
+sequence length. Earlier EOS and negative history entries stop the hash at a
+boundary. Prompt tokens 199 through 223 are written as `-1` in the history.
+The decode entry keeps sampled token IDs in the history. In either mode, a
+marker receives its original word embedding.
 
-The BF16 review checks all sixteen projections, the twenty-five configured
-marker IDs, and the vocabulary bounds. Token hashing, table lookup, and the
-decoder run outside this entry.
+The sixteen learned projection matrices map the n-gram vectors from 512 to
+8,192 features. The publisher transposes the matrices and divides them by 17
+in BF16 after loading. The merge divides the word vector by 17, then adds the
+sum of the projected n-gram vectors. The existing `longcat_2_5_over_encoding`
+entry also supports callers that already have word and n-gram vectors.
 
-<Code code={model} lang="stir" title="LongCat-2.5-Over-Encoding.stir" />
+The BF16 review checks the single-request text embedding path, including chunk
+history, sampled decode, and all 33 checkpoint tensor descriptors. The scope
+ends at the embedding output.
+
+<Code code={model} lang="stir" title="LongCat-2.5-Text-Over-Embedding.stir" />
 
 [Publisher model card](https://huggingface.co/meituan-longcat/LongCat-2.5/blob/60032d966e6369b822f0e61d2eff01368d38b111/README.md)

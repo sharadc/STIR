@@ -1,0 +1,98 @@
+from "LongCat-2.5-Over-Encoding.stir" import longcat_over_encoding;
+
+from torch.binary_ops import add, bitwise_and, ge, mul, ne, remainder;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding;
+from torch.reduction_ops import sum;
+from torch.selection_ops import index_lookup, where;
+from torch.shape_ops import cat, flatten, permute, slice, squeeze, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index;
+
+// Single-request text over-embedding. Seed the four history entries with -1.
+// Use IDs in the text vocabulary. The returned IDs refer to the fused n-gram table.
+module longcat_2_5_text_over_embedding<T>(in token_ids[T], out y[T, 8192], out bucket_ids[T, 16]) {
+    embed = longcat_text_over_embedding<V=163840, D=8192, N=5, G=16, K=512, R=263630720, PREFILL=1>(
+        token_ids=token_ids, y=y, bucket_ids=bucket_ids);
+}
+
+// Sampled decode tokens are already written raw by the publisher's sampling path.
+module longcat_2_5_text_over_embedding_decode(in token_ids[1], out y[1, 8192], out bucket_ids[1, 16]) {
+    embed = longcat_text_over_embedding<V=163840, D=8192, N=5, G=16, K=512, R=263630720, PREFILL=0>(
+        token_ids=token_ids, y=y, bucket_ids=bucket_ids);
+}
+
+module longcat_text_over_embedding<T, V, D, N, G, K, R, PREFILL>(
+    in token_ids[T], out y[T, D], out bucket_ids[T, G]) {
+    const word_table[V, D];
+    // Consecutive checkpoint shards occupy the logical rows. Native padding at the end is unreachable.
+    const ngram_table[R, K];
+
+    hash = longcat_text_ngram_hash<V=V, N=N, G=G, PREFILL=PREFILL>(token_ids=token_ids, bucket_ids=bucket_ids);
+    word = embedding(indices=token_ids, weight=word_table);
+    slot_major = permute<ORDER=(1, 0)>(x=hash.bucket_ids);
+    contiguous_slots = contiguous(x=slot_major.y);
+    flat_slots = flatten<AXIS=0>(x=contiguous_slots.y);
+    lookup_ids = to_index(x=flat_slots.y);
+    ngrams = embedding(indices=lookup_ids.y, weight=ngram_table);
+    slot_vectors = unflatten<AXIS=0, FACTOR=G>(x=ngrams.y);
+    merge = longcat_over_encoding<V=V, D=D, G=G, K=K>(
+        ids=token_ids, word=word.y, ngrams=slot_vectors.y, y=y);
+}
+
+module longcat_text_ngram_hash<T, V, N, G, PREFILL>(in token_ids[T], out bucket_ids[T, G]) {
+    const ignore[V];
+    const excluded[];
+    const zero[];
+    const eos[];
+    // The coefficient at lag j is V**j modulo the slot size, or zero outside that slot's n-gram order.
+    const coefficients[G, N];
+    const moduli[G];
+    const offsets[G];
+    state previous_tokens[N - 1];
+
+    IF (PREFILL) {
+        batched = unsqueeze<AXIS=0>(x=token_ids);
+        ignored = index_lookup(x=ignore, indices=batched.y);
+        ignored_rows = squeeze<AXIS=0>(x=ignored.y);
+        masked = where(condition=ignored_rows.y, a=excluded, b=token_ids);
+        table_ids = masked.y;
+    }
+    else {
+        table_ids = token_ids;
+    }
+    prepared = to_index(x=table_ids);
+    sequence = cat(a=previous_tokens, b=prepared.y);
+    saved = slice<AXIS=0, START=T, STOP=T + N - 1, STEP=1>(x=sequence.y, y=next(previous_tokens));
+
+    FOR lags[j in 0:N] {
+        shifted = slice<AXIS=0, START=N - 1 - j, STOP=N - 1 - j + T, STEP=1>(x=sequence.y);
+        present = ge(a=shifted.y, b=zero);
+        IF (j == 0) {
+            active = present.y;
+        }
+        else {
+            not_end = ne(a=shifted.y, b=eos);
+            valid = bitwise_and(a=present.y, b=not_end.y);
+            alive = bitwise_and(a=lags[j - 1].active, b=valid.y);
+            active = alive.y;
+        }
+        visible = where(condition=active, a=shifted.y, b=zero);
+        column = unsqueeze<AXIS=1>(x=visible.y);
+        IF (j == 0) {
+            tokens = column.y;
+        }
+        else {
+            joined = cat<AXIS=1>(a=lags[j - 1].tokens, b=column.y);
+            tokens = joined.y;
+        }
+    }
+
+    per_token = unsqueeze<AXIS=1>(x=lags[N - 1].tokens);
+    per_slot = unsqueeze<AXIS=1>(x=moduli);
+    products = mul(a=per_token.y, b=coefficients);
+    remainders = remainder(a=products.y, b=per_slot.y);
+    total = sum<AXIS=2, KEEPDIM=0>(x=remainders.y);
+    local = remainder(a=total.y, b=moduli);
+    absolute = add(a=local.y, b=offsets);
+    buckets = to_index(x=absolute.y, y=bucket_ids);
+}
