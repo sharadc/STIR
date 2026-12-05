@@ -9,6 +9,7 @@ import small from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_2_tex
 import isolated from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_3_isolated.stir?raw';
 import isolatedLarge from '../../../../../src/llm/perplexity/pplx_decider_27b_v1_3_isolated.stir?raw';
 import locate from '../../../../../src/llm/perplexity/pplx_decider_v1_3_locate.stir?raw';
+import locateFlash from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_3_locate_text.stir?raw';
 
 ## Separate questions
 
@@ -81,3 +82,18 @@ Both releases matched the publisher’s token selection from prepared vectors
 for short documents and for documents that reach the 128-proposal cap.
 
 <Code code={locate} lang="stir" title="pplx_decider_v1_3_locate.stir" />
+
+### Prepare Locate vectors with Flash
+
+`pplx_decider_flash_v13_locate_text` produces the document and label
+vectors for the proposal entry. Supply one unpadded prepared request,
+its isolation mask and rotary positions, the GDN replay arrays for one
+native replay batch, and the token addresses for the document and labels.
+The entry applies the released Locate marker vector and rank-64 LoRA
+updates throughout the 32-layer decoder.
+
+The BF16 review matched the publisher’s vectors and the composed token
+spans and character offsets. Use the publisher’s token offsets to map
+accepted spans back to the original document.
+
+<Code code={locateFlash} lang="stir" title="pplx_decider_flash_v1_3_locate_text.stir" />
