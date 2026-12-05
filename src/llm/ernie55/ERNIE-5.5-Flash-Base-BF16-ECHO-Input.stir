@@ -1,0 +1,25 @@
+from torch.binary_ops import add;
+from torch.nn_ops import linear, rms_norm;
+from torch.shape_ops import unflatten, unsqueeze;
+
+module ernie55_echo_input<N, D, HC>(in previous_hidden[N, HC * D], in embeddings[N, D],
+    out hidden[N, HC, D]) {
+    const hidden_norm_weight[D];
+    const embedding_norm_weight[D];
+    const hidden_projection_weight[D, D];
+    const embedding_projection_weight[D, D];
+    const rms_norm_epsilon[];
+
+    streams = unflatten<AXIS=1, FACTOR=HC>(x=previous_hidden);
+    hidden_norm = rms_norm(x=streams.y, weight=hidden_norm_weight, epsilon=rms_norm_epsilon);
+    prior = linear(x=hidden_norm.y, weight=hidden_projection_weight);
+    embedding_norm = rms_norm(x=embeddings, weight=embedding_norm_weight, epsilon=rms_norm_epsilon);
+    token = linear(x=embedding_norm.y, weight=embedding_projection_weight);
+    broadcast_token = unsqueeze<AXIS=1>(x=token.y);
+    combined = add(a=prior.y, b=broadcast_token.y, y=hidden);
+}
+
+module ernie_55_flash_base_bf16_echo_input<N>(
+    in previous_hidden[N, 16384], in embeddings[N, 4096], out hidden[N, 4, 4096]) {
+    echo = ernie55_echo_input<D=4096, HC=4>(previous_hidden=previous_hidden, embeddings=embeddings, hidden=hidden);
+}

@@ -1,0 +1,22 @@
+---
+title: ERNIE 5.5 Flash Base ECHO input
+description: Prepare the four residual streams consumed by the ECHO predictor.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16-ECHO-Input.stir?raw';
+
+`ernie_55_flash_base_bf16_echo_input` accepts prepared token embeddings
+`[N, 4096]` and the previous flattened hyper-connection residual `[N, 16384]`.
+It returns four prepared streams of shape `[N, 4, 4096]`.
+
+The hidden path normalizes and projects each stream with the same learned
+weights. The embedding path uses its own normalization and projection, then
+adds the resulting token vector to every stream. The review binds the four
+indexed weights in the Base release’s ECHO layer and uses synthetic BF16
+inputs and weights. RMS normalization computes its statistics in FP32.
+
+Pass the returned streams to the [residual stream entry](../ernie-5-5-flash-residual-streams/)
+to prepare them for the ECHO attention block.
+
+<Code code={source} lang="stir" title="ERNIE-5.5-Flash-Base-BF16-ECHO-Input.stir" />
