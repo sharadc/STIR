@@ -1,0 +1,15 @@
+from llm.perplexity.pplx_decider_flash_v1_3_isolated import pplx_flash_v13_prepared_isolated;
+
+// Prepare one shared-state replay row for each later question in a packed row.
+// LENGTHS gives the question suffix lengths, with one native replay sub-batch.
+module pplx_decider_27b_v13_isolated_text<B, Q, M, MASK_GDN, R, L, N, static LENGTHS>(
+    in ids[B, Q], in valid[B, Q], in attention_mask[B, 1, Q, Q], in positions[3, B, Q],
+    in replay_indices[R, L], in replay_valid[R, L], in targets[N], in rows[M], in columns[M],
+    out hidden[B, Q, 5120], out logits[M, 255]) {
+    text = pplx_flash_v13_prepared_isolated<D=5120, FFN=17408, H=24, KV=4, HD=256, ROPE_DIM=64,
+        KH=16, VH=48, KD=128, VD=128, KERNEL=4, CHUNK=64, LAYERS=64, GROUP=4, MROPE_H=11,
+        MROPE_W=10, VOCAB=248320, MASK_GDN=MASK_GDN, LENGTHS=LENGTHS>(
+        ids=ids, valid=valid, attention_mask=attention_mask, positions=positions,
+        replay_indices=replay_indices, replay_valid=replay_valid, targets=targets, rows=rows, columns=columns,
+        hidden=hidden, logits=logits);
+}

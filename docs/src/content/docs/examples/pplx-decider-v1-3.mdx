@@ -7,6 +7,7 @@ import { Code } from '@astrojs/starlight/components';
 import large from '../../../../../src/llm/perplexity/pplx_decider_27b_text.stir?raw';
 import small from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_2_text.stir?raw';
 import isolated from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_3_isolated.stir?raw';
+import isolatedLarge from '../../../../../src/llm/perplexity/pplx_decider_27b_v1_3_isolated.stir?raw';
 
 ## Separate questions
 
@@ -40,18 +41,24 @@ bitwise equal.
 
 <Code code={large} lang="stir" title="pplx_decider_27b_text.stir" />
 
-## Flash isolated questions
+## Isolated questions
 
-`pplx_decider_flash_v13_isolated_text` takes one prepared isolated-mode
-sequence per request. Pass the validity mask, isolated attention mask,
+Both isolated entries take one prepared sequence per request. Pass the
+validity mask, isolated attention mask,
 three rotary position planes, and the prepared GDN replay indices, lengths,
 validity mask, and destinations for one publisher convolution replay batch.
 Supply the batch row and token column of every marker to score.
 
 A question attends to its own tokens and the shared state. Shared-state
 queries can attend to all questions, which lets changes pass between
-questions through that state in later layers. The 32-layer BF16 check
-matched the publisher’s mask and replay, including unchanged outputs for
-an independent request in the same batch.
+questions through that state in later layers. The 32-layer Flash and
+64-layer 27B BF16 checks matched the publisher’s masks and GDN replay,
+including unchanged outputs for an independent request in the same batch.
+
+### Flash isolated entry
 
 <Code code={isolated} lang="stir" title="pplx_decider_flash_v1_3_isolated.stir" />
+
+### 27B isolated entry
+
+<Code code={isolatedLarge} lang="stir" title="pplx_decider_27b_v1_3_isolated.stir" />
