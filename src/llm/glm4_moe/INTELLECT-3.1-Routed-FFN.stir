@@ -1,0 +1,25 @@
+from llm.deepseek.ops import r1_router;
+from llm.lfm2.moe.ops import packed_experts;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add;
+from torch.shape_ops import flatten, unflatten;
+
+module intellect31_ffn<B, Q, D, F, E, K, GROUPS, TOP_GROUPS, SHARED>(in x[B, Q, D],
+    out y[B, Q, D], out router_logits[B * Q, E], out expert_ids[B * Q, K], out expert_weights[B * Q, K]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=E, TOP_K=K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(
+        x=rows.y, logits=router_logits);
+    expert_ids = router.routing.indices;
+    expert_weights = router.routing.weights;
+    routed = packed_experts<FFN_DIM=F, EXPERTS=E, TOP_K=K>(x=rows.y, routing=router.routing);
+    routed_states = unflatten<AXIS=0, FACTOR=B>(x=routed.y);
+    shared = ffn<FFN_DIM=F * SHARED>(x=x);
+    combined = add(a=routed_states.y, b=shared.y, y=y);
+}
+
+// First routed layer's normalized FFN input, with all eight selected experts exposed.
+module intellect31_routed_ffn<B, Q>(in x[B, Q, 4096], out y[B, Q, 4096],
+    out router_logits[B * Q, 128], out expert_ids[B * Q, 8], out expert_weights[B * Q, 8]) {
+    moe = intellect31_ffn<F=1408, E=128, K=8, GROUPS=1, TOP_GROUPS=1, SHARED=1>(x=x, y=y,
+        router_logits=router_logits, expert_ids=expert_ids, expert_weights=expert_weights);
+}
