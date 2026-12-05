@@ -1,0 +1,8 @@
+from naflex_vision import siglip2_naflex_vision;
+
+// Each invocation consumes unpadded RGB patches with a common spatial grid.
+module lfm2_5_vl_3b_naflex<B, PH, PW>(
+    in pixel_values[B, PH * PW, 768], out features[B, PH, PW, 1152]) {
+    encoder = siglip2_naflex_vision<PH=PH, PW=PW, C=3, PATCH=16, SIDE=16,
+        D=1152, FFN=4304, HEADS=16, LAYERS=27>(pixel_values=pixel_values, features=features);
+}

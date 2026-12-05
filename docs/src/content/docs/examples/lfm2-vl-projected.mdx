@@ -1,10 +1,26 @@
 ---
-title: LFM2.5-VL projected generation
-description: Insert NaFlex patch features into the LFM2.5-VL-3B decoder and carry its cache across text calls.
+title: LFM2.5-VL image prefill and generation
+description: Encode image patches, run LFM2.5-VL-3B prefill, and continue with the saved cache.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/multimodal/lfm2_vl/LFM2.5-VL-3B-Projected.stir?raw';
+import imagePrefill from '../../../../../src/multimodal/lfm2_vl/LFM2.5-VL-3B-Image-Prefill.stir?raw';
+
+## Prefill from image patches
+
+`lfm2_5_vl_3b_image_prefill` takes processor-produced `pixel_values[I, PH * PW, 768]`
+and prompt token IDs. All unpadded tiles in the call share the same even patch
+grid. The entry runs the NaFlex tower and projects the tiles in placeholder
+order before calling the language decoder. Start with `past=0` and retain
+the returned attention and short-convolution state.
+
+BF16 review covers landscape and portrait grids, placeholder counts, and
+continuation from each image-derived cache through a text chunk and a token.
+
+<Code code={imagePrefill} lang="stir" title="LFM2.5-VL-3B-Image-Prefill.stir" />
+
+## Start from encoded patches
 
 Pass the final NaFlex hidden rows as unpadded `patches[I, PH, PW, 1152]`, in the
 same tile order as the image placeholders in `token_ids[B, Q]`. The patch grids
@@ -12,8 +28,11 @@ in one call share an even height and width. The projector combines each 2×2
 patch group and inserts one vector per image placeholder. The published image
 placeholder is token `124907`.
 
-The entry covers the image projector, token insertion, and the 30-layer
-language decoder. An upstream NaFlex vision encoder supplies the patch grids.
+The projected entry covers the image projector, token insertion, and the
+30-layer language decoder. A standalone NaFlex encoder is also available in
+`LFM2.5-VL-3B-NaFlex.stir`.
+
+## Continue with text
 
 For continuation, pass the saved attention and short-convolution state and the
 committed prefix lengths in `past[B]`. Set `I=0` and `CACHED=1` for a text-only

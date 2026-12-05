@@ -1,0 +1,97 @@
+from naflex_vision import siglip2_naflex_vision;
+from projected_decoder import lfm2_vl_projected_decoder;
+from torch.binary_ops import add;
+from torch.nn_ops import linear;
+from torch.shape_ops import cat, flatten, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu;
+
+// Cold image prefill with unpadded tiles on one common patch grid.
+// Image placeholders follow tile order. Continue with the emitted decoder state.
+module lfm2_5_vl_3b_image_prefill<B, Q, I, PH, PW>(
+    in extent past[B], in token_ids[B, Q], in pixel_values[I, PH * PW, 768],
+    out logits[B, Q, 128000]) {
+    static DECODER_PLAN = [
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0}
+    ];
+    model = lfm2_vl_image_prefill<PH=PH, PW=PW, C=3, PATCH=16, SIDE=16, VD=1152, V_FFN=4304,
+        V_HEADS=16, V_LAYERS=27, D=2048, PD=2048, MERGE=2, IMAGE_ID=124907,
+        FFN_DIM=10752, QUERY_HEADS=32, KV_HEADS=8, HEAD_DIM=64, VOCAB=128000,
+        KERNEL=3, MAX_T=32768, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, pixel_values=pixel_values, logits=logits);
+}
+
+module lfm2_vl_image_prefill<B, Q, I, PH, PW, C, PATCH, SIDE, VD, V_FFN, V_HEADS, V_LAYERS,
+    D, PD, MERGE, IMAGE_ID, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, VOCAB, KERNEL, MAX_T, static PLAN>(
+    in extent past[B], in token_ids[B, Q], in pixel_values[I, PH * PW, C * PATCH * PATCH],
+    out logits[B, Q, VOCAB]) {
+    vision = siglip2_naflex_vision<PH=PH, PW=PW, C=C, PATCH=PATCH, SIDE=SIDE, D=VD,
+        FFN=V_FFN, HEADS=V_HEADS, LAYERS=V_LAYERS>(pixel_values=pixel_values);
+    decoder = lfm2_vl_projected_decoder<D=D, PD=PD, MERGE=MERGE, IMAGE_ID=IMAGE_ID, FFN_DIM=FFN_DIM,
+        QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM, VOCAB=VOCAB,
+        KERNEL=KERNEL, MAX_T=MAX_T, DECODE=0, CACHED=0, PLAN=PLAN>(
+        past=past, token_ids=token_ids, patches=vision.features, logits=logits);
+    IF (I > 0) {
+        replace decoder.projector with lfm2_vl_projector_per_image<PD=PD, D=D, MERGE=MERGE>;
+    }
+}
+
+// Use the publisher's per-image strided projection and shared learned resources.
+module lfm2_vl_projector_per_image<I, PH, PW, VD, PD, D, MERGE>(in patches[I, PH, PW, VD],
+    out features[I * exact_div(PH, MERGE) * exact_div(PW, MERGE), D]) {
+    const input_weight[PD, MERGE * MERGE * VD];
+    const input_bias[PD];
+    const output_weight[D, PD];
+    const output_bias[D];
+
+    FOR tiles[i in 0:I] {
+        image = select<AXIS=0, INDEX=i>(x=patches);
+        one_image = unsqueeze<AXIS=0>(x=image.y);
+        cols_flat = flatten<AXIS=2>(x=one_image.y);
+        cols = unflatten<AXIS=2, FACTOR=exact_div(PW, MERGE)>(x=cols_flat.y);
+        transposed = swap_axis<AXIS0=1, AXIS1=2>(x=cols.y);
+        rows_flat = flatten<AXIS=2>(x=transposed.y);
+        rows = unflatten<AXIS=2, FACTOR=exact_div(PH, MERGE)>(x=rows_flat.y);
+        cells = swap_axis<AXIS0=1, AXIS1=2>(x=rows.y);
+        hidden = linear(x=cells.y, weight=input_weight);
+        biased_input = add(a=hidden.y, b=input_bias);
+        activated = gelu<APPROXIMATE=0>(x=biased_input.y);
+        projected = linear(x=activated.y, weight=output_weight, bias=output_bias);
+        tile = flatten<AXIS=1>(x=projected.y);
+        image_features = flatten<AXIS=0>(x=tile.y);
+        IF (i == 0) {
+            ordered = image_features.y;
+        } else {
+            joined = cat<AXIS=0>(a=tiles[i - 1].ordered, b=image_features.y, y=ordered);
+        }
+    }
+    features = tiles[I - 1].ordered;
+}

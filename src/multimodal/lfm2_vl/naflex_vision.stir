@@ -1,0 +1,32 @@
+from multimodal.clip.clip_vision import vision_block;
+from torch.binary_ops import add;
+from torch.shape_ops import flatten, permute, swap_axis, unflatten, unsqueeze;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+// Half-pixel bilinear interpolation with antialiasing and FP32 accumulation on CPU.
+primitive module resize_naflex_position_grid<D, SIDE, PH, PW>(
+    in x[1, D, SIDE, SIDE], out y[1, D, PH, PW]);
+
+module naflex_position_grid<D, SIDE, PH, PW>(out y[1, PH * PW, D]) {
+    const weight[SIDE * SIDE, D];
+
+    source = unflatten<AXIS=0, FACTOR=SIDE>(x=weight);
+    channels = permute<ORDER=(2, 0, 1)>(x=source.y);
+    canvas = unsqueeze<AXIS=0>(x=channels.y);
+    resized = resize_naflex_position_grid<PH=PH, PW=PW>(x=canvas.y);
+    tokens = flatten<AXIS=2>(x=resized.y);
+    positions = swap_axis<AXIS0=1, AXIS1=2>(x=tokens.y, y=y);
+}
+
+module siglip2_naflex_vision<B, PH, PW, C, PATCH, SIDE, D, FFN, HEADS, LAYERS>(
+    in pixel_values[B, PH * PW, C * PATCH * PATCH], out features[B, PH, PW, D]) {
+    patches = biased_fc<OUTPUT=D>(x=pixel_values);
+    positions = naflex_position_grid<D=D, SIDE=SIDE, PH=PH, PW=PW>();
+    embedded = add(a=patches.y, b=positions.y);
+    FOR layers[i in 0:LAYERS] {
+        block = vision_block<FFN=FFN, HEADS=HEADS, APPROXIMATE=1>(
+            x=i == 0 ? embedded.y : layers[i - 1].block.y);
+    }
+    post_layernorm = vision_norm(x=layers[LAYERS - 1].block.y);
+    grid = unflatten<AXIS=1, FACTOR=PH>(x=post_layernorm.y, y=features);
+}
