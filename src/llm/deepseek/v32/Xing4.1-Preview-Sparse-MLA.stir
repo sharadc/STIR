@@ -1,0 +1,7 @@
+from sparse_mla import v32_sparse_mla;
+
+// The normalized latent, rotary key and index key histories stay compressed.
+module xing_4_1_preview_sparse_mla<B, Q>(in extent past[B], in x[B, Q, 4096], out y[B, Q, 4096]) {
+    mla = v32_sparse_mla<H=128, LR=512, QR=1536, NOPE=128, R=64, V=128, IH=64, ID=128,
+        TOP=2048, MAX_T=1048576>(past=past, x=x, y=y);
+}

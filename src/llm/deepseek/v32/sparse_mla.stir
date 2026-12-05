@@ -1,0 +1,39 @@
+from llm.deepseek.v32.dsa_indexer import v32_index_rotary;
+from llm.glm.glm_decoder import glm_attention;
+from llm.glm.ops import causal_bias, indexer;
+from llm.llama.ops import rope_tables;
+from torch.shape_ops import flatten, unflatten;
+from torch.tensor_primitives import to_index;
+
+bundle rope_tensors<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+// The indexer consumes the MLA query residual and returns native int32 indices.
+module v32_mla_indexer<B, Q, D, QUERY_RANK, IH, ID, R, INDEX_TOPK, MAX_T>(
+    in extent past[B],
+    in x[B, Q, D],
+    in q_residual[B, Q, QUERY_RANK],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, jagged(past) + Q],
+    out indices[B, Q, minimum(jagged(past) + Q, INDEX_TOPK)]) {
+    logical = indexer<IH=IH, ID=ID, R=R, INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
+        past=past, x=x, q_residual=q_residual, rope=rope, bias=bias);
+    replace logical.q_rotary with v32_index_rotary;
+    replace logical.k_rotary with v32_index_rotary;
+    selected = to_index(x=logical.indices, y=indices);
+}
+
+module v32_sparse_mla<B, Q, D, H, LR, QR, NOPE, R, V, IH, ID, TOP, MAX_T>(
+    in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    const inv_freq[exact_div(R, 2)];
+
+    tables = rope_tables<Q=Q, D=R>(past=past, inv_freq=inv_freq);
+    bias = causal_bias<Q=Q>(past=past);
+    rows = flatten<AXIS=0>(x=x);
+    attention = glm_attention<H=H, LATENT=LR, QRANK=QR, NOPE=NOPE, V=V, IH=IH, ID=ID,
+        INDEX_TOPK=TOP, MAX_T=MAX_T>(past=past, x=rows.y, rope=tables.rope, bias=bias.y);
+    replace attention.indexer with v32_mla_indexer<IH=IH, ID=ID, INDEX_TOPK=TOP, MAX_T=MAX_T>;
+    output = unflatten<AXIS=0, FACTOR=B>(x=attention.y, y=y);
+}
