@@ -1,0 +1,28 @@
+from llm.granite.ops import norm;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten;
+
+// HiLS normalizes across all head channels before separating the heads.
+module hils_input_projection<B, Q, D, H, KV, HD, RANK>(
+    in hidden[B, Q, D],
+    out query[B, Q, H, HD],
+    out key[B, Q, KV, HD],
+    out value[B, Q, KV, HD],
+    out landmark_query[B, Q, H, HD]
+) {
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=hidden);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=hidden);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=hidden);
+    landmark_down = fc<OUTPUT_DIM=RANK>(x=hidden);
+    landmark_up = fc<OUTPUT_DIM=H * HD>(x=landmark_down.y);
+    landmark_residual = add(a=landmark_up.y, b=q_projection.y);
+
+    q_norm = norm(x=q_projection.y);
+    k_norm = norm(x=k_projection.y);
+    landmark_norm = norm(x=landmark_residual.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_norm.y, y=query);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_norm.y, y=key);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y, y=value);
+    landmark_heads = unflatten<AXIS=2, FACTOR=H>(x=landmark_norm.y, y=landmark_query);
+}

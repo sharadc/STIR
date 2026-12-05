@@ -1,0 +1,10 @@
+---
+title: HiLS-Attention input projections
+description: Low-rank landmark query and QKV preparation in Tencent HiLS-Attention 7B.
+---
+
+The sparse attention layers project the Q, K, and V tensors from the input rows. The dedicated landmark query adds a rank-256 projection to the ordinary query. Query, key, and landmark query each use a separate RMSNorm before splitting into heads.
+
+The BF16 scope covers these projections and normalization for a short prefix and a single token. Rotary position encoding, chunk selection, and the attention kernels follow this boundary.
+
+[Tencent HiLS-Attention source](https://github.com/Tencent-Hunyuan/HiLS-Attention)
