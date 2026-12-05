@@ -1,0 +1,99 @@
+from torch.binary_ops import add, mul, pow;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import mean, sum;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, squeeze, unflatten, unsqueeze;
+from torch.unary_ops import neg, rsqrt;
+
+paramfn closed_windows(PENDING, Q, RATE) = floor_div(PENDING + Q, RATE);
+paramfn used_rows(PENDING, Q, RATE) = RATE * closed_windows(PENDING, Q, RATE);
+paramfn trailing_rows(PENDING, Q, RATE) = PENDING + Q - used_rows(PENDING, Q, RATE);
+
+// Supply the projected rows of the unfinished window and the compressed history.
+// The RoPE input has one row per newly closed window, positioned at that window's start.
+module ernie_55_flash_hca_compression<B, Q, PENDING, HISTORY>(in hidden[B, Q, 4096],
+    in pending_kv[B, PENDING, 512], in pending_gate[B, PENDING, 512], in prior[B, HISTORY, 512],
+    in cosine[B, closed_windows(PENDING, Q, 128), 32], in sine[B, closed_windows(PENDING, Q, 128), 32],
+    out compressed[B, HISTORY + closed_windows(PENDING, Q, 128), 512],
+    out next_kv[B, trailing_rows(PENDING, Q, 128), 512], out next_gate[B, trailing_rows(PENDING, Q, 128), 512]) {
+    compression = ernie_55_hca_compression<ROPE=64, RATE=128>(hidden=hidden, pending_kv=pending_kv,
+        pending_gate=pending_gate, prior=prior, cosine=cosine, sine=sine, compressed=compressed,
+        next_kv=next_kv, next_gate=next_gate);
+}
+
+module ernie_55_hca_compression<B, Q, PENDING, HISTORY, D, HD, ROPE, RATE>(in hidden[B, Q, D],
+    in pending_kv[B, PENDING, HD], in pending_gate[B, PENDING, HD], in prior[B, HISTORY, HD],
+    in cosine[B, closed_windows(PENDING, Q, RATE), exact_div(ROPE, 2)],
+    in sine[B, closed_windows(PENDING, Q, RATE), exact_div(ROPE, 2)],
+    out compressed[B, HISTORY + closed_windows(PENDING, Q, RATE), HD],
+    out next_kv[B, trailing_rows(PENDING, Q, RATE), HD], out next_gate[B, trailing_rows(PENDING, Q, RATE), HD]) {
+    const kv_weight[HD, D];
+    const gate_weight[HD, D];
+
+    kv = linear(x=hidden, weight=kv_weight);
+    gate = linear(x=hidden, weight=gate_weight);
+    IF (PENDING > 0) {
+        values = cat<AXIS=1>(a=pending_kv, b=kv.y, y=projected);
+        gates = cat<AXIS=1>(a=pending_gate, b=gate.y, y=gate_logits);
+    }
+    else {
+        projected = kv.y;
+        gate_logits = gate.y;
+    }
+    tail_values = slice<AXIS=1, START=used_rows(PENDING, Q, RATE), STOP=PENDING + Q, STEP=1>(
+        x=projected, y=next_kv);
+    tail_gates = slice<AXIS=1, START=used_rows(PENDING, Q, RATE), STOP=PENDING + Q, STEP=1>(
+        x=gate_logits, y=next_gate);
+
+    IF (closed_windows(PENDING, Q, RATE) > 0) {
+        const position_bias[RATE, HD];
+        ready_values = slice<AXIS=1, START=0, STOP=used_rows(PENDING, Q, RATE), STEP=1>(x=projected);
+        ready_gates = slice<AXIS=1, START=0, STOP=used_rows(PENDING, Q, RATE), STEP=1>(x=gate_logits);
+        windows = unflatten<AXIS=1, FACTOR=closed_windows(PENDING, Q, RATE)>(x=ready_values.y);
+        gate_windows = unflatten<AXIS=1, FACTOR=closed_windows(PENDING, Q, RATE)>(x=ready_gates.y);
+        learned_gate = add(a=gate_windows.y, b=position_bias);
+        weights = softmax<AXIS=2>(x=learned_gate.y);
+        weighted = mul(a=windows.y, b=weights.y);
+        pooled = sum<AXIS=2, KEEPDIM=0>(x=weighted.y);
+        norm = ernie_55_hca_norm(x=pooled.y);
+        heads = unsqueeze<AXIS=1>(x=norm.y);
+        rotary = ernie_55_hca_rope<ROPE=ROPE>(x=heads.y, cosine=cosine, sine=sine);
+        fresh = squeeze<AXIS=1>(x=rotary.y);
+        history = cat<AXIS=1>(a=prior, b=fresh.y, y=compressed);
+    }
+    else {
+        compressed = prior;
+    }
+}
+
+module ernie_55_hca_norm<B, N, D>(in x[B, N, D], out y[B, N, D]) {
+    const weight[D];
+    const eps[];
+    squared = pow(a=x, b=2);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=eps);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y);
+    weighted = mul(a=weight, b=normalized.y, y=y);
+}
+
+module ernie_55_hca_rope<B, H, Q, HD, ROPE>(in x[B, H, Q, HD],
+    in cosine[B, Q, exact_div(ROPE, 2)], in sine[B, Q, exact_div(ROPE, 2)], out y[B, H, Q, HD]) {
+    unchanged = slice<AXIS=3, START=0, STOP=HD - ROPE, STEP=1>(x=x);
+    last = slice<AXIS=3, START=HD - ROPE, STOP=HD, STEP=1>(x=x);
+    even = slice<AXIS=3, START=0, STOP=ROPE, STEP=2>(x=last.y);
+    odd = slice<AXIS=3, START=1, STOP=ROPE, STEP=2>(x=last.y);
+    negative_odd = neg(x=odd.y);
+    lhs = unsqueeze<AXIS=4>(x=negative_odd.y);
+    rhs = unsqueeze<AXIS=4>(x=even.y);
+    pairs = cat<AXIS=4>(a=lhs.y, b=rhs.y);
+    rotated = flatten<AXIS=3>(x=pairs.y);
+
+    cos_pairs = repeat_interleave<AXIS=2, REPEATS=2>(x=cosine);
+    sin_pairs = repeat_interleave<AXIS=2, REPEATS=2>(x=sine);
+    cos_heads = unsqueeze<AXIS=1>(x=cos_pairs.y);
+    sin_heads = unsqueeze<AXIS=1>(x=sin_pairs.y);
+    left = mul(a=last.y, b=cos_heads.y);
+    right = mul(a=rotated.y, b=sin_heads.y);
+    position = add(a=left.y, b=right.y);
+    joined = cat<AXIS=3>(a=unchanged.y, b=position.y, y=y);
+}

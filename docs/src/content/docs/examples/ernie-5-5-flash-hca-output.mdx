@@ -1,10 +1,29 @@
 ---
-title: ERNIE 5.5 Flash attention output
-description: Combine virtual heads and apply the query gate after heavily compressed attention.
+title: ERNIE 5.5 Flash heavily compressed attention
+description: Compress completed key and value windows, then mix and gate the attention output.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-HCA-Output.stir?raw';
+import compression from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-HCA-Compression.stir?raw';
+
+## Compress completed windows
+
+`ernie_55_flash_hca_compression<B, Q, PENDING, HISTORY>` projects the new
+BF16 hidden rows and appends them to any unfinished window. Each complete
+128-row window contributes one compressed key and value row. For example,
+with `PENDING=127` and `Q=2`, the entry appends one row to the compressed
+history and retains one projected row for the next call.
+
+Pass the cosine and sine rows for the absolute positions at the start of
+each newly completed window. The entry applies the learned FP32 positional
+bias and pooling probabilities, then returns BF16 compressed history and
+the two BF16 pending buffers. Cold, continued, incomplete-window, and
+128-row boundary cases matched the pinned CPU implementation.
+
+<Code code={compression} lang="stir" title="ERNIE-5.5-Flash-BF16-HCA-Compression.stir" />
+
+## Mix and gate the attention output
 
 Call `ernie_55_flash_hca_output<B, Q>` with BF16 attention outputs
 `attended[B, Q, 64, 512]` after reversing rotary embedding at the query
