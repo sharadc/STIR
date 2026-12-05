@@ -1,0 +1,183 @@
+from torch.binary_ops import add, sub, mul, div, pow;
+from torch.unary_ops import cos, sin, neg, relu, sigmoid, tanh, abs, clamp_min;
+from torch.reduction_ops import norm, sum;
+from torch.creation_ops import arange;
+from torch.selection_ops import where;
+from torch.binary_ops import le;
+from torch.shape_ops import unsqueeze, repeat_interleave, swap_axis, unflatten, flatten, cat,
+    select;
+from torch.shape_ops import expand, slice;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from llm.qwen3_5.ops import fc, partial_rope;
+from llm.muse.norm_ops import bare_norm;
+
+bundle rope_tensors<B, Q, D> {
+    cosine[B, Q, D];
+    sine[B, Q, D];
+}
+
+bundle rope_tensors_2<B, Q, ROTATED> {
+    cosine[B, Q, ROTATED];
+    sine[B, Q, ROTATED];
+}
+
+
+module text_frequencies<D, LOCAL>(out inv_freq[exact_div(D, 2)]) {
+    const theta[];
+    const two[];
+    const one[];
+    dimensions = arange<N=exact_div(D, 2)>();
+    even = mul(a=dimensions.y, b=two);
+    exponents = div(a=even.y, b=D);
+    denominator = pow(a=theta, b=exponents.y);
+    inverse = div(a=one, b=denominator.y, y=inv_freq);
+}
+
+module text_tables<B, Q, D, LOCAL>(in inv_freq[exact_div(D, 2)], out rope: rope_tensors<B, Q, D>) {
+    const attention_factor[];
+    positions = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    rows = expand<AXIS=0, SIZE=B>(x=row.y);
+    axis = unsqueeze<AXIS=0>(x=rows.y);
+    axes = expand<AXIS=0, SIZE=2>(x=axis.y);
+    column = unsqueeze<AXIS=3>(x=axes.y);
+    angles = mul(a=column.y, b=inv_freq);
+    cosines = cos(x=angles.y);
+    sines = sin(x=angles.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor);
+    scaled_sine = mul(a=sines.y, b=attention_factor);
+    cosines_joined = recompose_frequencies(x=scaled_cosine.y, y=rope.cosine);
+    sines_joined = recompose_frequencies(x=scaled_sine.y, y=rope.sine);
+}
+
+module recompose_frequencies<B, Q, R>(in x[2, B, Q, R], out y[B, Q, 2 * R]) {
+    row = select<AXIS=0, INDEX=0>(x=x);
+    column = select<AXIS=0, INDEX=1>(x=x);
+    even = slice<AXIS=2, START=0, STOP=R, STEP=2>(x=row.y);
+    odd = slice<AXIS=2, START=1, STOP=R, STEP=2>(x=column.y);
+    even_column = unsqueeze<AXIS=3>(x=even.y);
+    odd_column = unsqueeze<AXIS=3>(x=odd.y);
+    pairs = cat<AXIS=3>(a=even_column.y, b=odd_column.y);
+    interleaved = flatten<AXIS=2>(x=pairs.y);
+    duplicated = cat<AXIS=2>(a=interleaved.y, b=interleaved.y, y=y);
+}
+
+module mixing<B, Q, D>(in x[B, Q, D], in initial[B, Q, D], out y[B, Q, D]) {
+    const lambdas[2];
+    current = select<AXIS=0, INDEX=0>(x=lambdas);
+    origin = select<AXIS=0, INDEX=1>(x=lambdas);
+    weighted_current = mul(a=current.y, b=x);
+    weighted_initial = mul(a=origin.y, b=initial);
+    combined = add(a=weighted_current.y, b=weighted_initial.y, y=y);
+}
+
+module scaled_residual<B, Q, D>(in x[B, Q, D], in residual[B, Q, D], out y[B, Q, D]) {
+    const scale[];
+    scaled = mul(a=x, b=scale);
+    result = add(a=residual, b=scaled.y, y=y);
+}
+
+module relu2_mlp<B, Q, D, FFN_DIM>(in x[B, Q, D], out y[B, Q, D]) {
+    const two[];
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    activated = relu(x=up.y);
+    squared = pow(a=activated.y, b=two);
+    down = fc<OUTPUT_DIM=D>(x=squared.y, y=y);
+}
+
+module symmetric_mask<B, H, Q, WINDOW>(in x[B, H, Q, Q], out y[B, H, Q, Q]) {
+    const zero[];
+    const minimum[];
+    positions = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    column = unsqueeze<AXIS=1>(x=positions.y);
+    distance = sub(a=row.y, b=column.y);
+    absolute = abs(x=distance.y);
+    allowed = le(a=absolute.y, b=WINDOW);
+    mask = where(condition=allowed.y, a=zero, b=minimum);
+    batch = unsqueeze<AXIS=0>(x=mask.y);
+    batches = repeat_interleave<AXIS=0, REPEATS=B>(x=batch.y);
+    heads = unsqueeze<AXIS=1>(x=batches.y);
+    masked = add(a=x, b=heads.y, y=y);
+}
+
+module exclusive_attention<B, Q, H, KV, HD>(in x[B, Q, H, HD],
+    in values[B, KV, Q, HD], out y[B, Q, H, HD]) {
+    const alpha[H];
+    const epsilon[];
+    repeated = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=values);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=repeated.y);
+    magnitude = norm<AXIS=3, KEEPDIM=1>(x=rows.y);
+    bounded = clamp_min(x=magnitude.y, minimum=epsilon);
+    denominator = expand<AXIS=3, SIZE=HD>(x=bounded.y);
+    unit = div(a=rows.y, b=denominator.y);
+    products = mul(a=x, b=unit.y);
+    projection = sum<AXIS=3, KEEPDIM=1>(x=products.y);
+    scale = tanh(x=alpha);
+    row = unsqueeze<AXIS=0>(x=scale.y);
+    batch = unsqueeze<AXIS=0>(x=row.y);
+    column = unsqueeze<AXIS=3>(x=batch.y);
+    scaled = mul(a=column.y, b=projection.y);
+    correction = mul(a=scaled.y, b=unit.y);
+    exclusive = sub(a=x, b=correction.y, y=y);
+}
+
+module output_gate<B, Q, D, HDIM>(in x[B, Q, HDIM], in hidden[B, Q, D], out y[B, Q, D]) {
+    gate_projection = fc<OUTPUT_DIM=HDIM>(x=hidden);
+    gate = sigmoid(x=gate_projection.y);
+    gated = mul(a=x, b=gate.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module neomme_attention<B, Q, D, H, KV, HD, ROTATED, WINDOW, LOCAL, ADD_VALUE>(
+    in x[B, Q, D],
+    in value_embedding[B, Q, (KV * HD)],
+    in rope: rope_tensors_2<B, Q, ROTATED>,
+    out y[B, Q, D]
+) {
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_norm = bare_norm(x=q.y);
+    k_norm = bare_norm(x=k.y);
+    q_rotary = partial_rope(x=q_norm.y, rope=rope);
+    k_rotary = partial_rope(x=k_norm.y, rope=rope);
+    IF (ADD_VALUE > 0) {
+        value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value_embedding);
+        value_rows = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+        values = add(a=v.y, b=value_rows.y, y=current_values);
+    }
+    else {
+        current_values = v.y;
+    }
+    repeated_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=k_rotary.y);
+    repeated_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=current_values);
+    scores = qk_scores(q=q_rotary.y, k=repeated_keys.y);
+    IF (LOCAL > 0 ? Q >= WINDOW : 0) {
+        masked = symmetric_mask<WINDOW=WINDOW>(x=scores.scores);
+        probabilities = softmax<AXIS=3>(x=masked.y);
+    }
+    else {
+        probabilities = softmax<AXIS=3>(x=scores.scores);
+    }
+    context = matmul(a=probabilities.y, b=repeated_values.y);
+    context_rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    exclusive = exclusive_attention(x=context_rows.y, values=current_values);
+    joined = flatten<AXIS=2>(x=exclusive.y);
+    output_gate = output_gate(x=joined.y, hidden=x, y=y);
+}
+
+module qk_scores<B, H, Q, D>(in q[B, H, Q, D], in k[B, H, Q, D],
+    out scores[B, H, Q, Q]) {
+    const scale[];
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=q, b=transposed.y);
+    scaled = mul(a=product.y, b=scale, y=scores);
+}

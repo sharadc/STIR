@@ -1,0 +1,52 @@
+from llm.llama.ops import embedding;
+from llm.qwen3_5.ops import fc;
+from llm.muse.norm_ops import bare_norm;
+from ops import text_frequencies, text_tables, neomme_attention, mixing, scaled_residual, relu2_mlp;
+from torch.shape_ops import unflatten;
+
+module neomme_encoder<B, Q, D, RANK, FFN_DIM, H, KV, HD, LOCAL_ROT, GLOBAL_ROT, LAYERS,
+    VOCAB, WINDOW>(in token_ids[B * Q], out hidden[B, Q, D]) {
+    embedded = factorized_embedding<ROWS=VOCAB, RANK=RANK, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    embedding_norm = bare_norm(x=rows.y);
+    value_embedding = embedding<ROWS=VOCAB, D=KV * HD>(indices=token_ids);
+    value_rows = unflatten<AXIS=0, FACTOR=B>(x=value_embedding.y);
+    local_frequencies = text_frequencies<D=LOCAL_ROT, LOCAL=1>();
+    global_frequencies = text_frequencies<D=GLOBAL_ROT, LOCAL=0>();
+    local_tables = text_tables<B=B, Q=Q, D=LOCAL_ROT, LOCAL=1>(inv_freq=local_frequencies.inv_freq);
+    global_tables = text_tables<B=B, Q=Q, D=GLOBAL_ROT, LOCAL=0>(
+        inv_freq=global_frequencies.inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        block = neomme_block<
+            FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, LOCAL_ROT=LOCAL_ROT, GLOBAL_ROT=GLOBAL_ROT,
+            WINDOW=WINDOW, LOCAL=1, ADD_VALUE=0>(
+            x=((i == 0) ? embedding_norm.y : layers[(i - 1)].block.y), initial=embedding_norm.y,
+            value_embedding=value_rows.y, local_cosine=local_tables.rope.cosine,
+            local_sine=local_tables.rope.sine, global_cosine=global_tables.rope.cosine,
+            global_sine=global_tables.rope.sine);
+    }
+    final_norm = bare_norm(x=layers[LAYERS - 1].block.y, y=hidden);
+}
+
+module factorized_embedding<N, ROWS, RANK, D>(in indices[N], out y[N, D]) {
+    lookup = embedding<ROWS=ROWS, D=RANK>(indices=indices);
+    projection = fc<OUTPUT_DIM=D>(x=lookup.y, y=y);
+}
+
+module neomme_block<B, Q, D, FFN_DIM, H, KV, HD, LOCAL_ROT, GLOBAL_ROT, WINDOW, LOCAL,
+    ADD_VALUE>(in x[B, Q, D], in initial[B, Q, D], in value_embedding[B, Q, KV * HD],
+    in local_cosine[B, Q, LOCAL_ROT], in local_sine[B, Q, LOCAL_ROT],
+    in global_cosine[B, Q, GLOBAL_ROT], in global_sine[B, Q, GLOBAL_ROT], out y[B, Q, D]) {
+    mixed = mixing(x=x, initial=initial);
+    attention_norm = bare_norm(x=mixed.y);
+    attention = neomme_attention<
+        H=H, KV=KV, HD=HD, ROTATED=((LOCAL > 0) ? LOCAL_ROT : GLOBAL_ROT), WINDOW=WINDOW,
+        LOCAL=LOCAL, ADD_VALUE=ADD_VALUE>(
+        x=attention_norm.y, value_embedding=value_embedding,
+        rope.cosine=((LOCAL > 0) ? local_cosine : global_cosine),
+        rope.sine=((LOCAL > 0) ? local_sine : global_sine));
+    attention_residual = scaled_residual(x=attention.y, residual=x);
+    ffn_norm = bare_norm(x=attention_residual.y);
+    ffn = relu2_mlp<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    result = scaled_residual(x=ffn.y, residual=attention_residual.y, y=y);
+}

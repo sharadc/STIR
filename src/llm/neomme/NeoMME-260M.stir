@@ -1,0 +1,38 @@
+from neomme_encoder import neomme_encoder, neomme_block;
+
+module neomme_260m<B, Q>(in token_ids[B * Q], out hidden[B, Q, 1024]) {
+    encoder = neomme_encoder<
+        B=B, Q=Q, D=1024, RANK=256, FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16,
+        LAYERS=17, VOCAB=131072, WINDOW=256>(
+        token_ids=token_ids, hidden=hidden);
+    replace encoder.layers[1].block with neomme_block<
+        FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16, LOCAL=1, ADD_VALUE=0,
+        WINDOW=1024>;
+    replace encoder.layers[3].block with neomme_block<
+        FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16, LOCAL=1, ADD_VALUE=0,
+        WINDOW=1024>;
+    replace encoder.layers[5].block with neomme_block<
+        FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16, LOCAL=0, ADD_VALUE=1,
+        WINDOW=256>;
+    replace encoder.layers[6].block with neomme_block<
+        FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16, LOCAL=1, ADD_VALUE=0,
+        WINDOW=1024>;
+    replace encoder.layers[8].block with neomme_block<
+        FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16, LOCAL=1, ADD_VALUE=0,
+        WINDOW=1024>;
+    replace encoder.layers[10].block with neomme_block<
+        FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16, LOCAL=1, ADD_VALUE=0,
+        WINDOW=1024>;
+    replace encoder.layers[11].block with neomme_block<
+        FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16, LOCAL=0, ADD_VALUE=0,
+        WINDOW=256>;
+    replace encoder.layers[13].block with neomme_block<
+        FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16, LOCAL=1, ADD_VALUE=0,
+        WINDOW=1024>;
+    replace encoder.layers[15].block with neomme_block<
+        FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16, LOCAL=1, ADD_VALUE=0,
+        WINDOW=1024>;
+    replace encoder.layers[16].block with neomme_block<
+        FFN_DIM=3584, H=16, KV=4, HD=64, LOCAL_ROT=64, GLOBAL_ROT=16, LOCAL=0, ADD_VALUE=1,
+        WINDOW=256>;
+}
