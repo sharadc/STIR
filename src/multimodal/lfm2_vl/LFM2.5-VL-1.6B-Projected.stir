@@ -1,0 +1,29 @@
+from projected_decoder import lfm2_vl_projected_decoder;
+
+module lfm2_5_vl_1_6b_projected<B, Q, I, PH, PW, DECODE, CACHED>(in extent past[B], in token_ids[B,
+    Q],
+    in patches[I, PH, PW, 1152], out logits[B, Q, 65536]) {
+    static DECODER_PLAN = [
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0}
+    ];
+    decoder = lfm2_vl_projected_decoder<
+        D=2048, PD=2048, MERGE=2, IMAGE_ID=396, FFN_DIM=8192, QUERY_HEADS=32, KV_HEADS=8,
+        HEAD_DIM=64, VOCAB=65536, KERNEL=3, MAX_T=128000, DECODE=DECODE, CACHED=CACHED,
+        PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, patches=patches, logits=logits);
+}
