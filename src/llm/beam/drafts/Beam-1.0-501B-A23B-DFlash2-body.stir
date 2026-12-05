@@ -1,0 +1,73 @@
+from llm.raon.drafts.raon_dflash2_backbone import raon_dflash2_backbone, rotary_halves;
+from torch.binary_ops import add, bitwise_and, ge, mul;
+from torch.creation_ops import arange;
+from torch.nn_ops import rms_norm;
+from torch.selection_ops import where;
+from torch.shape_ops import flatten, pad, select, slice, unflatten, unsqueeze;
+
+// The second tap uses one FP32 fused multiply-add before the BF16 output write.
+primitive module beam_dflash2_fma<N, G, W>(in a[N, G, W], in b[N, G, W], in c[N, G, W],
+    out y[N, G, W]);
+
+module beam_dflash2_two_tap<N, D, Q, GROUP_SIZE>(
+    in x[N, D], in delta[N, 2, exact_div(D, GROUP_SIZE)], in base[2, D], out y[N, D]
+) {
+    const low_bits[];
+    const zero[];
+    blocks = unflatten<AXIS=1, FACTOR=exact_div(D, GROUP_SIZE)>(x=x);
+    base_groups = unflatten<AXIS=1, FACTOR=exact_div(D, GROUP_SIZE)>(x=base);
+    base_batch = unsqueeze<AXIS=0>(x=base_groups.y);
+    delta_groups = unsqueeze<AXIS=3>(x=delta);
+    coefficients = add(a=base_batch.y, b=delta_groups.y);
+    first = select<AXIS=1, INDEX=0>(x=coefficients.y);
+    current = mul(a=first.y, b=blocks.y);
+
+    rows = arange<N=N>();
+    position = bitwise_and(a=rows.y, b=low_bits);
+    valid = ge(a=position.y, b=1);
+    valid_groups = unsqueeze<AXIS=1>(x=valid.y);
+    valid_channels = unsqueeze<AXIS=2>(x=valid_groups.y);
+    shortened = slice<AXIS=0, START=0, STOP=N - 1, STEP=1>(x=blocks.y);
+    shifted = pad<AXIS=0, LEFT=1, RIGHT=0>(x=shortened.y, value=zero);
+    next_coefficient = select<AXIS=1, INDEX=1>(x=coefficients.y);
+    delayed_value = where(condition=valid_channels.y, a=shifted.y, b=zero);
+    delayed_coefficient = where(condition=valid_channels.y, a=next_coefficient.y, b=zero);
+    combined = beam_dflash2_fma(a=delayed_coefficient.y, b=delayed_value.y, c=current.y);
+    output = flatten<AXIS=1>(x=combined.y, y=y);
+}
+
+// Both consumers use the same rounded residual written by Beam's fused kernel.
+module beam_dflash2_add_round_norm<B, Q, D>(in x[B, Q, D], in residual[B, Q, D],
+    out y[B, Q, D], out residual_out[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    rounded = add(a=x, b=residual, y=residual_out);
+    normalized = rms_norm(x=rounded.y, weight=weight, epsilon=epsilon, y=y);
+}
+
+module beam_dflash2_body<B, Q, C, D, H, KV, HD, FFN, FEATURES, LAYERS, WINDOW, GROUP_SIZE>(
+    in target_features[B, C, FEATURES], in query_embeddings[B, Q, D],
+    in rope: rotary_halves<B, C + Q, exact_div(HD, 2)>, out hidden[B, Q, D]
+) {
+    body = raon_dflash2_backbone<H=H, KV=KV, HD=HD, FFN=FFN, LAYERS=LAYERS, WINDOW=WINDOW,
+        TAPS=2, GROUP_SIZE=GROUP_SIZE>(target_features=target_features, query_embeddings=query_embeddings,
+        rope=rope, hidden=hidden);
+    FOR (i in 0:LAYERS) {
+        replace body.layers[i].block.attention_prepare.convolved with beam_dflash2_two_tap<Q=Q, GROUP_SIZE=GROUP_SIZE>;
+        replace body.layers[i].block.attention_finish.convolved with beam_dflash2_two_tap<Q=Q, GROUP_SIZE=GROUP_SIZE>;
+        replace body.layers[i].block.mlp_prepare.convolved with beam_dflash2_two_tap<Q=Q, GROUP_SIZE=GROUP_SIZE>;
+        replace body.layers[i].block.mlp_finish.convolved with beam_dflash2_two_tap<Q=Q, GROUP_SIZE=GROUP_SIZE>;
+        replace body.layers[i].block.post_attention with beam_dflash2_add_round_norm;
+        IF (i > 0) {
+            replace body.layers[i].block.input_norm with beam_dflash2_add_round_norm;
+        }
+    }
+    replace body.final_norm with beam_dflash2_add_round_norm;
+}
+
+// Supply the five target-layer feature streams in release order and one draft block of eight embeddings.
+module beam_1_0_dflash2_body<B, C>(in target_features[B, C, 25600], in query_embeddings[B, 8, 5120],
+    in rope: rotary_halves<B, C + 8, 64>, out hidden[B, 8, 5120]) {
+    backbone = beam_dflash2_body<H=40, KV=8, HD=128, FFN=17408, LAYERS=5, WINDOW=4096, GROUP_SIZE=16>(
+        target_features=target_features, query_embeddings=query_embeddings, rope=rope, hidden=hidden);
+}
