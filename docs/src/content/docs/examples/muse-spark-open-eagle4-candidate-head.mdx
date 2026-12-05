@@ -1,0 +1,34 @@
+---
+title: Muse Spark Open EAGLE4 candidate head
+description: Shortlist and rescore draft tokens using the released low-rank and exact vocabulary heads.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/muse/drafts/Muse-Spark-Open-EAGLE4-CandidateHead.stir?raw';
+
+`muse_spark_open_eagle4_candidate_head<N, SHARDS, TOP>` takes
+`hidden[N, 8192]` in BF16. Pass the final normalized draft hidden state
+for each scored row.
+
+The rank-128 projection approximates scores for the 202,048 token
+vocabulary. Each contiguous vocabulary shard shortlists 128 tokens.
+The draft's own full vocabulary head rescores those tokens with FP32
+accumulation and BF16 rounding. When several shards are used, the
+entry merges their shortlists by the rescored values. It returns
+`candidate_logits[N, 128]` in FP32 and the corresponding Int64
+`candidate_ids[N, 128]`.
+
+The FP32 softmax runs over the merged shortlist.
+`probabilities[N, TOP]` and `token_ids[N, TOP]` give the highest
+probabilities and their vocabulary IDs. For example, `SHARDS=4` and
+`TOP=1` applies the four-shard candidate selection and returns one ID
+per hidden row. The caller prepares draft hidden states and handles
+proposal acceptance.
+
+The CPU comparison uses the published Eagle 4 harness from Eagle AI
+Corp. It checks single-shard and four-shard scoring without launching
+a distributed inference job.
+
+[Pinned AMD draft release](https://huggingface.co/amd/Muse-Spark-Open-EAGLE4/tree/79087bda063c0c9aae63ca39f1a51791f64c19a2), [Pinned Eagle 4 candidate scoring](https://github.com/eagle-hq/EAGLE-4/blob/75436712e7415d352cf9f17d070019d07410786f/eagle_harness/sglang/candidate_logits.py)
+
+<Code code={source} lang="stir" title="Muse-Spark-Open-EAGLE4-CandidateHead.stir" />

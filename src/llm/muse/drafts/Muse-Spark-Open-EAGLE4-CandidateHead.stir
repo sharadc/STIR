@@ -1,0 +1,10 @@
+from llm.muse.drafts.muse_eagle4_candidate_head import muse_eagle4_candidate_head;
+
+module muse_spark_open_eagle4_candidate_head<N, SHARDS, TOP>(
+    in hidden[N, 8192], out candidate_logits[N, 128], out candidate_ids[N, 128],
+    out probabilities[N, TOP], out token_ids[N, TOP]
+) {
+    head = muse_eagle4_candidate_head<V=202048, R=128, C=128, SHARDS=SHARDS, TOP=TOP>(
+        hidden=hidden, candidate_logits=candidate_logits, candidate_ids=candidate_ids,
+        probabilities=probabilities, token_ids=token_ids);
+}

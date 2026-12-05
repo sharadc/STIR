@@ -1,0 +1,63 @@
+from torch.binary_ops import add;
+from torch.linalg_ops import bmm, matmul;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import softmax;
+from torch.selection_ops import gather, index_select, topk;
+from torch.shape_ops import cat, flatten, slice, squeeze, swap_axis, unflatten, unsqueeze;
+
+module muse_eagle4_local_head<N, D, V, R, C, OFFSET>(
+    in hidden[N, D], in low_rank[N, R], in estimate[V, R], in head[V, D],
+    out local_logits[N, C], out token_ids[N, C]
+) {
+    columns = swap_axis<AXIS0=0, AXIS1=1>(x=estimate);
+    approximate = matmul(a=low_rank, b=columns.y);
+    chosen = topk<AXIS=1, K=C, SORTED=0>(x=approximate.y);
+    indices = flatten<AXIS=0>(x=chosen.indices);
+    vectors = index_select<AXIS=0>(x=head, indices=indices.y);
+    candidates = unflatten<AXIS=0, FACTOR=N>(x=vectors.y);
+    queries = unsqueeze<AXIS=2>(x=hidden);
+    rescored = bmm(a=candidates.y, b=queries.y);
+    local = squeeze<AXIS=2>(x=rescored.y, y=local_logits);
+    global = add(a=chosen.indices, b=OFFSET, y=token_ids);
+}
+
+module muse_eagle4_candidate_head<N, D, V, R, C, SHARDS, TOP>(
+    in hidden[N, D], out candidate_logits[N, C], out candidate_ids[N, C],
+    out probabilities[N, TOP], out token_ids[N, TOP]
+) {
+    const down_weight[R, D];
+    const estimate_weight[V, R];
+    const exact_weight[V, D];
+    down_columns = swap_axis<AXIS0=0, AXIS1=1>(x=down_weight);
+    low_rank = matmul(a=hidden, b=down_columns.y);
+    IF (SHARDS == 1) {
+        candidate = muse_eagle4_local_head<C=C, OFFSET=0>(
+            hidden=hidden, low_rank=low_rank.y, estimate=estimate_weight, head=exact_weight);
+        raw_logits = candidate.local_logits;
+        candidate_ids = candidate.token_ids;
+    }
+    else {
+        FOR shards[i in 0:SHARDS] {
+            estimate = slice<AXIS=0, START=i * exact_div(V, SHARDS), STOP=(i + 1) * exact_div(V, SHARDS), STEP=1>(x=estimate_weight);
+            exact = slice<AXIS=0, START=i * exact_div(V, SHARDS), STOP=(i + 1) * exact_div(V, SHARDS), STEP=1>(x=exact_weight);
+            candidate = muse_eagle4_local_head<C=C, OFFSET=i * exact_div(V, SHARDS)>(
+                hidden=hidden, low_rank=low_rank.y, estimate=estimate.y, head=exact.y);
+            IF (i == 0) {
+                logits = candidate.local_logits;
+                ids = candidate.token_ids;
+            }
+            else {
+                joined_logits = cat<AXIS=1>(a=shards[i - 1].logits, b=candidate.local_logits);
+                logits = joined_logits.y;
+                joined_ids = cat<AXIS=1>(a=shards[i - 1].ids, b=candidate.token_ids);
+                ids = joined_ids.y;
+            }
+        }
+        merged = topk<AXIS=1, K=C, SORTED=0>(x=shards[SHARDS - 1].logits, values=raw_logits);
+        selected = gather<AXIS=1>(x=shards[SHARDS - 1].ids, indices=merged.indices, y=candidate_ids);
+    }
+    published_scores = contiguous(x=raw_logits, y=candidate_logits);
+    distribution = softmax<AXIS=1>(x=published_scores.y);
+    ranked = topk<AXIS=1, K=TOP, SORTED=1>(x=distribution.y, values=probabilities);
+    picked = gather<AXIS=1>(x=candidate_ids, indices=ranked.indices, y=token_ids);
+}
