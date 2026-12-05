@@ -1,0 +1,12 @@
+---
+title: DiffusionGemma self-conditioning
+description: Learned gated denoising feedback and canvas normalization.
+---
+
+The self-conditioning block takes the current canvas embeddings and soft embeddings from
+the previous denoising step. It normalizes the feedback, applies the learned gated MLP, adds the
+result to the canvas, and normalizes the resulting rows. The released block uses 2,816 channels and
+a 2,112-channel intermediate projection.
+
+Verification compares two reduced canvas lengths with the stock DiffusionGemma PyTorch module.
+The input and output are BF16. The normalization follows the native FP32 power and epsilon path.

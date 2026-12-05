@@ -1,0 +1,35 @@
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul, pow;
+from torch.layout_primitives import contiguous;
+from torch.reduction_ops import mean;
+from torch.unary_ops import gelu;
+
+module diffusion_feedback_rms<B, Q, D>(in x[B, Q, D], in epsilon[], in negative_half[], out normalized[B, Q, D]) {
+    fp32 = contiguous(x=x);
+    square = pow(a=fp32.y, b=2);
+    energy = mean<AXIS=2, KEEPDIM=1>(x=square.y);
+    stabilized = add(a=energy.y, b=epsilon);
+    inverse = pow(a=stabilized.y, b=negative_half);
+    scale = mul(a=fp32.y, b=inverse.y, y=normalized);
+}
+
+module diffusion_self_conditioning<B, Q, D, M>(
+    in canvas[B, Q, D],
+    in feedback[B, Q, D],
+    out conditioned[B, Q, D]
+) {
+    const scale[D];
+    const negative_half[];
+    const pre_epsilon[];
+    const post_epsilon[];
+    pre = diffusion_feedback_rms(x=feedback, epsilon=pre_epsilon, negative_half=negative_half);
+    weighted = mul(a=pre.normalized, b=scale);
+    gate = fc<OUTPUT_DIM=M>(x=weighted.y);
+    activate = gelu<APPROXIMATE=1>(x=gate.y);
+    up = fc<OUTPUT_DIM=M>(x=weighted.y);
+    gated = mul(a=activate.y, b=up.y);
+    down = fc<OUTPUT_DIM=D>(x=gated.y);
+    residual = add(a=canvas, b=down.y);
+    post = diffusion_feedback_rms(x=residual.y, epsilon=post_epsilon, negative_half=negative_half);
+    conditioned_rows = contiguous(x=post.normalized, y=conditioned);
+}
