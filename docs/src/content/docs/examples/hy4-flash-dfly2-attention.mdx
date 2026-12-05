@@ -1,0 +1,32 @@
+---
+title: Hy4-flash DFly2 draft attention
+description: Evaluate a six-token draft block against prepared target keys with the publisher CPU attention path.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/hunyuan/drafts/Hy4-flash-DFly2-B6-Attention.stir?raw';
+
+`hy4_flash_dfly2_b6_attention<B, C>` takes the six normalized draft rows
+`x[B, 6, 3072]`, the paired target layer's `target_latent[B, C, 576]`,
+and FP32 `cosine` and `sine` tables of shape `[B, 6, 64]`. Each target row
+contains 512 normalized latent values followed by the 64 rotary values
+in split layout. The caller passes `keep[B, 1, 6, C + 6]` over the target
+rows followed by the six draft rows. Set a mask entry to `true` when its
+query can read the corresponding key. A fully masked block returns zeros.
+
+For seven target rows, set `C=7` and supply 13 mask columns per draft
+query. The three released layers read target layer IDs `33`, `37`, and
+`41`. Supply fresh prepared target latents and masks after the target
+advances, using the cache and selection for the corresponding layer.
+
+The entry implements the publisher's expanded CPU MLA path. It prepares
+the draft queries and local latent rows, applies split-layout rotary
+embedding, accumulates each head's learned sink in FP32, then applies the
+elementwise output gate and post-projection RMS normalization. The
+result is `y[B, 6, 3072]` in BF16. The surrounding draft pipeline supplies
+anchor fusion, the routed feed-forward layers, hidden correction, and
+proposal scoring.
+
+[Pinned Hy4-flash DFly2 release](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6/tree/0124b55995600047285a720d7b8c46905029db0f), [Pinned AngelSpec attention implementation](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/hy4_mla.py)
+
+<Code code={source} lang="stir" title="Hy4-flash-DFly2-B6-Attention.stir" />

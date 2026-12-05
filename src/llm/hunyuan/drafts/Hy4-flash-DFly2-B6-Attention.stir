@@ -1,0 +1,7 @@
+from llm.hunyuan.drafts.hy4_dfly2_attention import hy4_dfly2_attention;
+
+module hy4_flash_dfly2_b6_attention<B, C>(in x[B, 6, 3072], in target_latent[B, C, 576],
+    in cosine[B, 6, 64], in sine[B, 6, 64], in keep[B, 1, 6, C + 6], out y[B, 6, 3072]) {
+    attention = hy4_dfly2_attention<B=B, Q=6, C=C, D=3072, H=32, QR=1024, LR=512, ND=192, R=64, VD=256>(
+        x=x, target_latent=target_latent, cosine=cosine, sine=sine, keep=keep, y=y);
+}

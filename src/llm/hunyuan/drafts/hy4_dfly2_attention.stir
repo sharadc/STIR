@@ -1,0 +1,85 @@
+from llm.granite.ops import norm;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul, sub;
+from torch.linalg_ops import matmul;
+from torch.layout_primitives import contiguous;
+from torch.logaddexp import logaddexp;
+from torch.reduction_ops import any, logsumexp;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, exp, neg, sigmoid;
+
+module hy4_dfly2_rotary<B, H, Q, R>(in x[B, H, Q, R], in cosine[B, Q, R], in sine[B, Q, R],
+    out y[B, H, Q, R]) {
+    pairs = unflatten<AXIS=3, FACTOR=exact_div(R, 2)>(x=x);
+    columns = swap_axis<AXIS0=3, AXIS1=4>(x=pairs.y);
+    packed_split = flatten<AXIS=3>(x=columns.y);
+    halves = split<AXIS=3, FIRST=exact_div(R, 2)>(x=packed_split.y);
+    negative = neg(x=halves.second);
+    rotate = cat<AXIS=3>(a=negative.y, b=halves.first);
+    cos_head = unsqueeze<AXIS=1>(x=cosine);
+    sin_head = unsqueeze<AXIS=1>(x=sine);
+    kept = mul(a=packed_split.y, b=cos_head.y);
+    turned = mul(a=rotate.y, b=sin_head.y);
+    applied = add(a=kept.y, b=turned.y, y=y);
+}
+
+module hy4_dfly2_attention<B, Q, C, D, H, QR, LR, ND, R, VD>(
+    in x[B, Q, D], in target_latent[B, C, LR + R], in cosine[B, Q, R], in sine[B, Q, R],
+    in keep[B, 1, Q, C + Q], out y[B, Q, D]) {
+    const sink[H];
+    const scale[];
+    const blocked[];
+    q_a = fc<OUTPUT_DIM=QR>(x=x);
+    q_norm = norm(x=q_a.y);
+    q_b = fc<OUTPUT_DIM=H * (ND + R)>(x=q_norm.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_b.y);
+    q_rows = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    q_parts = split<AXIS=3, FIRST=ND>(x=q_rows.y);
+    q_rope = hy4_dfly2_rotary(x=q_parts.second, cosine=cosine, sine=sine);
+    query = cat<AXIS=3>(a=q_parts.first, b=q_rope.y);
+
+    kv_a = fc<OUTPUT_DIM=LR + R>(x=x);
+    kv_parts = split<AXIS=2, FIRST=LR>(x=kv_a.y);
+    kv_norm = norm(x=kv_parts.first);
+    draft_key = unsqueeze<AXIS=1>(x=kv_parts.second);
+    draft_rope = hy4_dfly2_rotary(x=draft_key.y, cosine=cosine, sine=sine);
+    draft_position = squeeze<AXIS=1>(x=draft_rope.y);
+    draft_latent = cat<AXIS=2>(a=kv_norm.y, b=draft_position.y);
+    all_latent = cat<AXIS=1>(a=target_latent, b=draft_latent.y);
+    latent_parts = split<AXIS=2, FIRST=LR>(x=all_latent.y);
+    kv_b = fc<OUTPUT_DIM=H * (ND + VD)>(x=latent_parts.first);
+    kv_heads = unflatten<AXIS=2, FACTOR=H>(x=kv_b.y);
+    kv_split = split<AXIS=3, FIRST=ND>(x=kv_heads.y);
+    key_nope = swap_axis<AXIS0=1, AXIS1=2>(x=kv_split.first);
+    value_rows = swap_axis<AXIS0=1, AXIS1=2>(x=kv_split.second);
+    value = contiguous(x=value_rows.y);
+    key_shared = unsqueeze<AXIS=1>(x=latent_parts.second);
+    key_pos = expand<AXIS=1, SIZE=H>(x=key_shared.y);
+    key = cat<AXIS=3>(a=key_nope.y, b=key_pos.y);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=key.y);
+    scores = matmul(a=query.y, b=columns.y);
+    scaled = mul(a=scores.y, b=scale);
+    invisible = bitwise_not(x=keep);
+    masked = where(condition=invisible.y, a=blocked, b=scaled.y);
+
+    sink_batch = unsqueeze<AXIS=0>(x=sink);
+    sink_query = unsqueeze<AXIS=2>(x=sink_batch.y);
+    sink_rows = unsqueeze<AXIS=3>(x=sink_query.y);
+    score_lse = logsumexp<AXIS=3, KEEPDIM=1>(x=masked.y);
+    total = logaddexp(a=score_lse.y, b=sink_rows.y);
+    shifted = sub(a=masked.y, b=total.y);
+    weights = exp(x=shifted.y);
+    attended = matmul(a=weights.y, b=value.y);
+    valid = any<AXIS=3, KEEPDIM=1>(x=keep);
+    alive = mul(a=attended.y, b=valid.y);
+    batch_first = swap_axis<AXIS0=1, AXIS1=2>(x=alive.y);
+    gate_projection = fc<OUTPUT_DIM=H * VD>(x=x);
+    gates = unflatten<AXIS=2, FACTOR=H>(x=gate_projection.y);
+    opened = sigmoid(x=gates.y);
+    gated = mul(a=batch_first.y, b=opened.y);
+    dense = contiguous(x=gated.y);
+    packed_heads = flatten<AXIS=2>(x=dense.y);
+    projected = fc<OUTPUT_DIM=D>(x=packed_heads.y);
+    post = norm(x=projected.y, y=y);
+}
