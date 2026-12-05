@@ -1,0 +1,51 @@
+---
+title: Hy4 prepared multimodal prefill
+description: Place prepared image and video patches in a Hy4 prompt and run the unpadded prefill.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/hunyuan/Hy4-Prepared-Media.stir?raw';
+
+Use `hy4_prepared_media` on an unpadded prompt from the `tencent/Hy4`
+processor. The entry encodes the prepared image and video patches with
+the [Hy4 vision tower](../hy4-vision/). It replaces image and video
+placeholder embeddings in input order, then runs the ordinary decoder
+with the three rotary position axes used for multimodal prompts.
+
+## Prepare the prompt
+
+| Input | Shape | Contents |
+| --- | --- | --- |
+| `past` | Scalar | Zero for a new prompt with empty cache state |
+| `token_ids` | `[B, Q]` | Unpadded prompt IDs, including image and video placeholders from the Hy4 tokenizer |
+| `positions` | `[3, B, Q]` | Signed 64-bit time, height, and width positions from the native Hy4 prompt preparation |
+| `image_pixels` | `[NI, 768]` | Packed BF16 image patches |
+| `video_pixels` | `[NV, 768]` | Packed BF16 video patches |
+
+Use `IMAGE_GRID` and `VIDEO_GRID` for the media grids and `IMAGE_FRAMES`
+and `VIDEO_FRAMES` for the cumulative patch stop in each frame. Each
+modality's offsets start at zero. For an absent modality, pass empty
+lists and a `[0, 768]` patch tensor.
+
+The released model uses token ID `120120` for image placeholders and
+`120124` for video placeholders. Budget one placeholder per projected
+feature row, including learned newlines. An image with one 4×6 patch
+grid therefore consumes eight image placeholders. The pinned processor
+and `HYV4VLModel.get_rope_index` determine the correct placeholder spans
+and three position axes for the caller's prepared input. Keep the
+processor's text delimiters between consecutive media items.
+
+## Read the results
+
+With `LAST=0` the entry returns FP32 logits of shape `[B, Q, 120832]` and
+a signed 64-bit `rope_delta[B, 1]` for the next generation position. The
+78 text layers also produce their compressed KV state and the indexer
+states for the 21 selector layers. Strict BF16 numerical checks use two
+vision layers and four text layers for an image, a multi-frame video,
+and a mixed prompt with separate image groups. An independent
+source-size audit checks all 40 vision layers, all 78 text layers, and
+all 2,628 ordinary checkpoint tensor identities without allocating
+checkpoint weights.
+[Hy4 release](https://huggingface.co/tencent/Hy4/tree/d5189e504c89ca3bcf58a2d1b58e5a9f2ecdbe3d), [Native Hy4 prompt placement and rotary positions](https://github.com/huggingface/transformers/blob/100a003cfc8854ef2d743c259304ae05d4b97b1e/src/transformers/models/hy_v4_vl/modeling_hy_v4_vl.py)
+
+<Code code={source} lang="stir" title="Hy4-Prepared-Media.stir" />

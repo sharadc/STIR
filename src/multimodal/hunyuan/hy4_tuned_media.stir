@@ -1,0 +1,122 @@
+from hy4_vision import hy4_vision;
+from llm.hunyuan.base.attention import hy4_base_indexer, hy4_base_mla, hy4_base_sparse_mask;
+from llm.hunyuan.base.decoder import hy4_base_moe;
+from llm.granite.ops import norm;
+from llm.hunyuan.flash.attention import hy4_flash_attention_bias, hy4_flash_attention_output;
+from llm.hunyuan.flash.rope import hy4_flash_rope_tables;
+from llm.hunyuan.hy4_ops import hc_update, independent_hc, independent_head;
+from llm.qwen3_5.ops import ffn, mrope_recomposition;
+from multimodal.qwen3_5.qwen35_media import qwen35_prefill_delta;
+from torch.binary_ops import add, eq, mul;
+from torch.layout_primitives import contiguous;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import expand, slice, unsqueeze;
+from torch.unary_ops import cos, sin;
+
+module hy4_tuned_mrope<B, Q, R, SECTION_H, SECTION_W>(in positions[3, B, Q],
+    out tables: hy4_flash_rope_tables<B, Q, R>) {
+    const inverse_frequency[exact_div(R, 2)];
+    const attention_factor[];
+    columns = unsqueeze<AXIS=3>(x=positions);
+    phase = mul(a=columns.y, b=inverse_frequency);
+    cosines = cos(x=phase.y);
+    sines = sin(x=phase.y);
+    cosine_scale = mul(a=cosines.y, b=attention_factor);
+    sine_scale = mul(a=sines.y, b=attention_factor);
+    cosine_full = mrope_recomposition<H_SECTION=SECTION_H, W_SECTION=SECTION_W>(
+        size=Q, x=cosine_scale.y);
+    sine_full = mrope_recomposition<H_SECTION=SECTION_H, W_SECTION=SECTION_W>(
+        size=Q, x=sine_scale.y);
+    cosine_bf16 = contiguous(x=cosine_full.y);
+    sine_bf16 = contiguous(x=sine_full.y);
+    cosine = slice<AXIS=2, START=0, STOP=exact_div(R, 2), STEP=1>(x=cosine_bf16.y, y=tables.cosine);
+    sine = slice<AXIS=2, START=0, STOP=exact_div(R, 2), STEP=1>(x=sine_bf16.y, y=tables.sine);
+}
+
+module hy4_tuned_media<B, Q, NI, NV, D, HC, VOCAB, H, LR, QR, NOPE, R, V, IH, ID, INDEX_TOP,
+    MAX_T, DENSE_DIM, WIDTH, EXPERTS, EXPERT_TOP, SHARED, LAST, SECTION_H, SECTION_W,
+    static PLAN, static VISION, static IMAGE_GRID, static IMAGE_FRAMES, static VIDEO_GRID, static VIDEO_FRAMES>(
+    in extent past[], in token_ids[B, Q], in positions[3, B, Q],
+    in image_pixels[NI, VISION.C * VISION.PATCH * VISION.PATCH],
+    in video_pixels[NV, VISION.C * VISION.PATCH * VISION.PATCH],
+    out logits[B, (LAST ? 1 : Q), VOCAB], out rope_delta[B, 1]) {
+    const token_embedding[VOCAB, D];
+    const lm_head[VOCAB, D];
+    extent length = add(a=past, b=Q);
+    tokens = embedding(indices=token_ids, weight=token_embedding);
+    IF (NI > 0) {
+        const image_token_id[];
+        image = hy4_vision<C=VISION.C, PATCH=VISION.PATCH, D=VISION.D, EDGE=VISION.EDGE,
+            LAYERS=VISION.LAYERS, H=VISION.H, FFN=VISION.FFN, OUT=D, MERGE=VISION.MERGE,
+            GRID=IMAGE_GRID, FRAMES=IMAGE_FRAMES>(pixels=image_pixels);
+        image_ids = eq(a=token_ids, b=image_token_id);
+        image_mask = unsqueeze<AXIS=2>(x=image_ids.y);
+        images_placed = masked_scatter(x=tokens.y, mask=image_mask.y, source=image.y);
+        after_image = images_placed.y;
+    }
+    else {
+        after_image = tokens.y;
+    }
+    IF (NV > 0) {
+        const video_token_id[];
+        video = hy4_vision<C=VISION.C, PATCH=VISION.PATCH, D=VISION.D, EDGE=VISION.EDGE,
+            LAYERS=VISION.LAYERS, H=VISION.H, FFN=VISION.FFN, OUT=D, MERGE=VISION.MERGE,
+            GRID=VIDEO_GRID, FRAMES=VIDEO_FRAMES>(pixels=video_pixels);
+        video_ids = eq(a=token_ids, b=video_token_id);
+        video_mask = unsqueeze<AXIS=2>(x=video_ids.y);
+        videos_placed = masked_scatter(x=after_image, mask=video_mask.y, source=video.y);
+        placed = videos_placed.y;
+    }
+    else {
+        placed = after_image;
+    }
+    streams = unsqueeze<AXIS=2>(x=placed);
+    copies = expand<AXIS=2, SIZE=HC>(x=streams.y);
+    first = contiguous(x=copies.y);
+    rope = hy4_tuned_mrope<R=R, SECTION_H=SECTION_H, SECTION_W=SECTION_W>(positions=positions);
+    delta = qwen35_prefill_delta(positions=positions, y=rope_delta);
+    causal = hy4_flash_attention_bias<B=B, Q=Q, WINDOW=1, SLIDING=0>(past=past);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        hidden = (i == 0) ? first.y : layers[i - 1].ffn_residual.y;
+        attention_hc = independent_hc(x=hidden);
+        attention_norm = norm(x=attention_hc.collapsed);
+        projected = hy4_base_mla<H=H, LR=LR, QR=QR, NOPE=NOPE, R=R, V=V, MAX_T=MAX_T>(
+            past=past, x=attention_norm.y, rope=rope.tables);
+        IF (CFG.index_source == -1) {
+            choose = hy4_base_indexer<IH=IH, ID=ID, R=R, TOP=INDEX_TOP, MAX_T=MAX_T>(past=past,
+                x=attention_norm.y, query_residual=projected.query_residual, rope=rope.tables, causal=causal.bias);
+            selection = choose.indices;
+        }
+        else {
+            selection = layers[CFG.index_source].selection;
+        }
+        mask = hy4_base_sparse_mask<B=B, Q=Q, TOP=INDEX_TOP>(
+            length=length.y, selected=selection, causal=causal.bias);
+        attention = hy4_flash_attention_output(entries=length.y, x=attention_norm.y, q=projected.query,
+            k=projected.key, v=projected.value, bias=mask.bias);
+        attention_residual = hc_update(x=hidden, branch=attention.y, post=attention_hc.post);
+        ffn_hc = independent_hc(x=attention_residual.y);
+        ffn_norm = norm(x=ffn_hc.collapsed);
+        IF (CFG.sparse_ffn) {
+            sparse = hy4_base_moe<WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=EXPERT_TOP, SHARED=SHARED>(x=ffn_norm.y);
+            branch = sparse.y;
+        }
+        else {
+            dense = ffn<FFN_DIM=DENSE_DIM>(x=ffn_norm.y);
+            branch = dense.y;
+        }
+        ffn_residual = hc_update(x=attention_residual.y, branch=branch, post=ffn_hc.post);
+    }
+    head = independent_head(x=layers[len(PLAN) - 1].ffn_residual.y);
+    last_norm = norm(x=head.y);
+    IF (LAST) {
+        selected = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=last_norm.y);
+        projection_input = selected.y;
+    }
+    else {
+        projection_input = last_norm.y;
+    }
+    output_projection = linear(x=projection_input, weight=lm_head, y=logits);
+}
