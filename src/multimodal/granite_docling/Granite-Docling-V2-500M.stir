@@ -1,0 +1,21 @@
+from multimodal.granite_docling.docling_model import docling_image, docling_text;
+
+static VISION_TAPS = [
+    {layer: 3},
+    {layer: 7},
+    {layer: 10}
+];
+
+module granite_docling_v2_500m_image<B, Q, N, static FINE>(
+    in extent past[B], in tokens[B, Q], in pixels[N, 3, 512, 512], out logits[B, Q, 133800]) {
+    model = docling_image<
+        D=1024, FFN=2048, H=16, KV=4, HD=64, L=28, VOCAB=133800, MAX_T=32768, PATCH=16, VD=768,
+        VFFN=3072, VH=12, VL=12, SCALE=(FINE == 1 ? 2 : 4), TAPS=VISION_TAPS>(
+        past=past, tokens=tokens, pixels=pixels, logits=logits);
+}
+
+module granite_docling_v2_500m_text<B, Q>(
+    in extent past[B], in tokens[B, Q], out logits[B, Q, 133800]) {
+    model = docling_text<D=1024, FFN=2048, H=16, KV=4, HD=64, L=28, VOCAB=133800, MAX_T=32768>(
+        past=past, tokens=tokens, logits=logits);
+}

@@ -5,6 +5,7 @@ description: Route prepared document tiles and project their final and DeepStack
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/multimodal/granite_docling/Granite-Docling-V2-500M-Components.stir?raw';
+import generation from '../../../../../src/multimodal/granite_docling/Granite-Docling-V2-500M.stir?raw';
 
 ## Choose a connector route
 
@@ -39,3 +40,25 @@ track of their original sample indexes for downstream insertion.
 [Pinned IBM configuration](https://huggingface.co/ibm-granite/granite-docling-v2-500m/blob/5c755096c2bda47ca448794fb842f758dd959a58/config.json), [Pinned Transformers implementation](https://github.com/huggingface/transformers/blob/100a003cfc8854ef2d743c259304ae05d4b97b1e/src/transformers/models/granite_docling/modeling_granite_docling.py)
 
 <Code code={source} lang="stir" title="Granite-Docling-V2-500M-Components.stir" />
+
+## Decode packed document tiles
+
+`granite_docling_v2_500m_image<B, Q, N, FINE>` takes prepared
+`pixels[N, 3, 512, 512]` and unpadded `tokens[B, Q]`. Pack tiles in
+batch-major order and start with an empty KV cache. Use the density
+entry to select `FINE=0` for the coarse route or `FINE=1` for the fine
+route. Each call uses one route across its batch.
+
+Place 64 image placeholders per coarse tile or 256 per fine tile, using
+token `100337`. The decoder substitutes projected rows at those positions.
+Its first three layers also add three learned vision taps from layers
+3, 7, and 10. The token embedding and vocabulary projection share one
+physical checkpoint tensor.
+
+Pass the 56 returned key and value tensors to
+`granite_docling_v2_500m_text<B, Q>` with the next token IDs. Set `past`
+to the committed sequence length, including its image placeholders.
+The BF16 review covers prefill, a cached chunk, and a single token after
+prefill on each route.
+
+<Code code={generation} lang="stir" title="Granite-Docling-V2-500M.stir" />
