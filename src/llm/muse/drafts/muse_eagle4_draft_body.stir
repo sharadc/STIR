@@ -1,0 +1,132 @@
+from torch.binary_ops import add, bitwise_and, ge, le, mul, sub;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import linear, rms_norm;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import cat, chunk, flatten, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import silu;
+
+module muse_eagle4_norm<Q, D>(in x[Q, D], out y[Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module muse_eagle4_aux<Q, D>(in x[Q, 3 * D], out y[Q, D]) {
+    const weight[D, 3 * D];
+    a = slice<AXIS=1, START=0, STOP=D, STEP=1>(x=x);
+    b = slice<AXIS=1, START=D, STOP=2 * D, STEP=1>(x=x);
+    c = slice<AXIS=1, START=2 * D, STOP=3 * D, STEP=1>(x=x);
+    first = muse_eagle4_norm(x=a.y);
+    second = muse_eagle4_norm(x=b.y);
+    third = muse_eagle4_norm(x=c.y);
+    ordered_pair = cat<AXIS=1>(a=first.y, b=second.y);
+    all_features = cat<AXIS=1>(a=ordered_pair.y, b=third.y);
+    projected = linear(x=all_features.y, weight=weight, y=y);
+}
+
+module muse_eagle4_rope<Q, H, HD>(in x[Q, H, HD],
+    in cosine[Q, exact_div(HD, 2)], in sine[Q, exact_div(HD, 2)], out y[Q, H, HD]) {
+    halves = chunk<AXIS=2>(x=x);
+    cos = unsqueeze<AXIS=1>(x=cosine);
+    sin = unsqueeze<AXIS=1>(x=sine);
+    left_cos = mul(a=halves.left, b=cos.y);
+    right_sin = mul(a=halves.right, b=sin.y);
+    left = sub(a=left_cos.y, b=right_sin.y);
+    right_cos = mul(a=halves.right, b=cos.y);
+    left_sin = mul(a=halves.left, b=sin.y);
+    right = add(a=right_cos.y, b=left_sin.y);
+    joined = cat<AXIS=2>(a=left.y, b=right.y, y=y);
+}
+
+module muse_eagle4_window<Q, P, WINDOW>(out keep[Q, P + Q]) {
+    queries = arange_interval<START=P, N=Q, STEP=1>();
+    rows = unsqueeze<AXIS=1>(x=queries.y);
+    keys = arange<N=P + Q>();
+    columns = unsqueeze<AXIS=0>(x=keys.y);
+    start = sub(a=rows.y, b=WINDOW - 1);
+    causal = le(a=columns.y, b=rows.y);
+    inside = ge(a=columns.y, b=start.y);
+    visible = bitwise_and(a=causal.y, b=inside.y, y=keep);
+}
+
+primitive module muse_eagle4_masked_sdpa<Q, K, H, HD>(
+    in query[1, H, Q, HD], in key[1, H, K, HD], in value[1, H, K, HD],
+    in keep[Q, K], in scale[], out y[1, H, Q, HD]);
+
+module muse_eagle4_attention<Q, P, D, H, HD, WINDOW>(
+    in x[Q, 2 * D], in cosine[Q, exact_div(HD, 2)], in sine[Q, exact_div(HD, 2)],
+    in prior_keys[P, H, HD], in prior_values[P, H, HD],
+    out y[Q, D], out keys[P + Q, H, HD], out values[P + Q, H, HD]
+) {
+    const query_weight[H * HD, 2 * D];
+    const key_weight[H * HD, 2 * D];
+    const value_weight[H * HD, 2 * D];
+    const output_weight[D, H * HD];
+    const scale[];
+    qk_weights = cat<AXIS=0>(a=query_weight, b=key_weight);
+    packed_weights = cat<AXIS=0>(a=qk_weights.y, b=value_weight);
+    qkv = linear(x=x, weight=packed_weights.y);
+    q_split = split<AXIS=1, FIRST=H * HD>(x=qkv.y);
+    kv_split = split<AXIS=1, FIRST=H * HD>(x=q_split.second);
+    q = unflatten<AXIS=1, FACTOR=H>(x=q_split.first);
+    k = unflatten<AXIS=1, FACTOR=H>(x=kv_split.first);
+    v = unflatten<AXIS=1, FACTOR=H>(x=kv_split.second);
+    rotated_query = muse_eagle4_rope(x=q.y, cosine=cosine, sine=sine);
+    rotated_key = muse_eagle4_rope(x=k.y, cosine=cosine, sine=sine);
+    key_history = cat<AXIS=0>(a=prior_keys, b=rotated_key.y, y=keys);
+    value_history = cat<AXIS=0>(a=prior_values, b=v.y, y=values);
+
+    query_heads = swap_axis<AXIS0=0, AXIS1=1>(x=rotated_query.y);
+    key_heads = swap_axis<AXIS0=0, AXIS1=1>(x=key_history.y);
+    value_heads = swap_axis<AXIS0=0, AXIS1=1>(x=value_history.y);
+    query = unsqueeze<AXIS=0>(x=query_heads.y);
+    key = unsqueeze<AXIS=0>(x=key_heads.y);
+    value = unsqueeze<AXIS=0>(x=value_heads.y);
+    mask = muse_eagle4_window<Q=Q, P=P, WINDOW=WINDOW>();
+    attended = muse_eagle4_masked_sdpa(query=query.y, key=key.y, value=value.y, keep=mask.keep, scale=scale);
+    heads = squeeze<AXIS=0>(x=attended.y);
+    tokens = swap_axis<AXIS0=0, AXIS1=1>(x=heads.y);
+    dense = contiguous(x=tokens.y);
+    packed = flatten<AXIS=1>(x=dense.y);
+    projected = linear(x=packed.y, weight=output_weight, y=y);
+}
+
+module muse_eagle4_dense<Q, D, F>(in x[Q, D], out y[Q, D]) {
+    const gate[F, D];
+    const up[F, D];
+    const down[D, F];
+    weights = cat<AXIS=0>(a=gate, b=up);
+    packed = linear(x=x, weight=weights.y);
+    streams = chunk<AXIS=1>(x=packed.y);
+    activated = silu(x=streams.left);
+    intermediate = mul(a=activated.y, b=streams.right);
+    projected = linear(x=intermediate.y, weight=down, y=y);
+}
+
+module muse_eagle4_draft_body<Q, P, D, H, HD, F, WINDOW, USE_AUX>(
+    in features[Q, D * (USE_AUX ? 3 : 1)], in embedding[Q, D],
+    in cosine[Q, exact_div(HD, 2)], in sine[Q, exact_div(HD, 2)],
+    in prior_keys[P, H, HD], in prior_values[P, H, HD],
+    out hidden[Q, D], out keys[P + Q, H, HD], out values[P + Q, H, HD]
+) {
+    IF (USE_AUX) {
+        fused = muse_eagle4_aux<D=D>(x=features);
+        carry = fused.y;
+    }
+    else {
+        carry = features;
+    }
+    token_norm = muse_eagle4_norm(x=embedding);
+    hidden_norm = muse_eagle4_norm(x=carry);
+    paired = cat<AXIS=1>(a=token_norm.y, b=hidden_norm.y);
+    attention = muse_eagle4_attention<D=D, H=H, HD=HD, WINDOW=WINDOW>(
+        x=paired.y, cosine=cosine, sine=sine, prior_keys=prior_keys, prior_values=prior_values,
+        keys=keys, values=values);
+    combined = add(a=attention.y, b=carry);
+    residual = contiguous(x=combined.y);
+    before_mlp = muse_eagle4_norm(x=combined.y);
+    mlp = muse_eagle4_dense<F=F>(x=before_mlp.y);
+    final_sum = add(a=residual.y, b=mlp.y);
+    output = muse_eagle4_norm(x=final_sum.y, y=hidden);
+}

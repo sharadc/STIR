@@ -1,0 +1,12 @@
+from llm.muse.drafts.muse_eagle4_draft_body import muse_eagle4_draft_body;
+
+module muse_spark_open_eagle4_body<Q, P, USE_AUX>(
+    in features[Q, 8192 * (USE_AUX ? 3 : 1)], in embedding[Q, 8192],
+    in cosine[Q, 64], in sine[Q, 64],
+    in prior_keys[P, 64, 128], in prior_values[P, 64, 128],
+    out hidden[Q, 8192], out keys[P + Q, 64, 128], out values[P + Q, 64, 128]
+) {
+    body = muse_eagle4_draft_body<H=64, HD=128, F=16384, WINDOW=4096, USE_AUX=USE_AUX>(
+        features=features, embedding=embedding, cosine=cosine, sine=sine,
+        prior_keys=prior_keys, prior_values=prior_values, hidden=hidden, keys=keys, values=values);
+}

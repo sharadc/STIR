@@ -1,0 +1,38 @@
+---
+title: Muse Spark Open EAGLE4 draft body
+description: Prepare target features, run the draft layer, and carry BF16 keys, values, and normalized hidden states across steps.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/muse/drafts/Muse-Spark-Open-EAGLE4-Body.stir?raw';
+
+`muse_spark_open_eagle4_body<Q, P, USE_AUX>` advances one draft sequence
+by `Q` token rows with `P` prepared cache rows. The caller supplies
+the target's BF16 token embeddings `embedding[Q, 8192]` and FP32
+split-half rotary tables `cosine[Q, 64]` and `sine[Q, 64]` for the
+current positions.
+
+With `USE_AUX=1`, pass BF16 `features[Q, 24576]` by concatenating
+the prepared target hidden states from layers 1, 29, and 57 in that
+order. The entry normalizes each stream separately and projects the
+concatenation to width 8192. With `USE_AUX=0`, pass BF16
+`features[Q, 8192]` from the draft's normalized feedback.
+
+The layer applies causal attention over 4,096 keys ending at each query.
+Pass BF16 `prior_keys[P, 64, 128]` after rotary embedding and
+`prior_values[P, 64, 128]` in cache order. The returned `keys` and
+`values` append the current rows. For an initial call, use
+`P=0`. For a one-token continuation, feed the previous `hidden`
+row back as `features` and supply the returned cache rows.
+
+`hidden[Q, 8192]` is the normalized BF16 draft state used by the
+candidate head and by the next draft call. The caller manages cache
+storage, target feature extraction, and the speculative scheduler.
+The offline checks compare the pinned Eagle 4 model body from Eagle AI
+Corp. with the publisher's SGLang Torch attention implementation.
+The actual 4,096-key boundary also has a numerical check for exclusion
+of the oldest key.
+
+[Pinned AMD draft release](https://huggingface.co/amd/Muse-Spark-Open-EAGLE4/tree/79087bda063c0c9aae63ca39f1a51791f64c19a2), [Pinned Eagle 4 draft body](https://github.com/eagle-hq/EAGLE-4/blob/75436712e7415d352cf9f17d070019d07410786f/eagle_harness/sglang/models/llama_eagle4.py), [Pinned SGLang native sliding attention](https://github.com/eagle-hq/sglang/blob/309f92a7f3afc68fe9e3c7200e0408ef56696b90/python/sglang/srt/layers/attention/torch_native_backend.py)
+
+<Code code={source} lang="stir" title="Muse-Spark-Open-EAGLE4-Body.stir" />
