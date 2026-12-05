@@ -1,0 +1,18 @@
+from llm.deepseek.ops import yarn_rope_frequencies;
+from llm.llama.ops import llama3_rope_frequencies;
+from llm.qwen3.qwen3_decoder import qwen3_decoder;
+
+// Retain Qwen3 head normalization while selecting the configured rotary frequencies.
+module qwen3_scaled_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, LAYERS, VOCAB,
+    MAX_T, YARN>(in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = qwen3_decoder<
+        D=D, FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+        LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    IF (YARN) {
+        replace decoder.frequencies with yarn_rope_frequencies<D=HEAD_DIM>;
+    }
+    IF (YARN == 0) {
+        replace decoder.frequencies with llama3_rope_frequencies<D=HEAD_DIM>;
+    }
+}
