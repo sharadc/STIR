@@ -10,6 +10,7 @@ import embedding from '../../../../../src/llm/flung/FLUNG-8B-Embedding-State.sti
 import readout from '../../../../../src/llm/flung/FLUNG-8B-Sample-Readout.stir?raw';
 import commit from '../../../../../src/llm/flung/FLUNG-8B-Clean-Cache-Commit.stir?raw';
 import noise from '../../../../../src/llm/flung/FLUNG-8B-Noise-Steps.stir?raw';
+import sample from '../../../../../src/llm/flung/FLUNG-8B-Sampling-Step.stir?raw';
 
 FLUNG generates text with a language flow model. Its denoiser conditions each
 token on time and can attend to a cached prefix while refining the current block.
@@ -70,6 +71,24 @@ Both transitions matched the publisher across every time pair in the default
 64-step schedule. The caller supplies the draws and handles early stopping.
 
 <Code code={noise} lang="stir" title="FLUNG-8B-Noise-Steps.stir" />
+
+## Refine a block
+
+`flung_8b_sample_step` runs backtracking, the denoiser, and token readout as
+one call. Start with an FP32 noise latent and a zero BF16 hint. Supply the
+current and target times, the independent noise draws, the token positions,
+and the prefix cache. Carry `next_latent` and `next_hint` into the next call.
+
+Set `NUCLEUS=1` for the released nucleus setting. The caller tracks consecutive
+rounds with the same token IDs and chooses when to stop. On the final scheduled
+step use `LAST=1` and read `token_ids` directly. The call retains the previous
+hint and uses the backtracked latent as its other output.
+
+The BF16 review matched the publisher’s complete 64-step schedule and an
+early-stop sequence on reduced fixtures. It compared token IDs, carried states,
+and the order of the independent noise draws at each iteration.
+
+<Code code={sample} lang="stir" title="FLUNG-8B-Sampling-Step.stir" />
 
 ## Commit clean tokens to the cache
 
