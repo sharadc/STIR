@@ -5,6 +5,19 @@ description: Read the publisher’s classification scores at prepared request an
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/beam/Iris-Content-Guard-Readout.stir?raw';
+import text from '../../../../../src/llm/beam/Iris-Content-Guard-Text-Readout.stir?raw';
+
+## Score an unpadded conversation
+
+`iris_content_guard_text_readout<B, Q>` starts from prepared token IDs. Set
+`past` to zero and pass an all-ones attention mask. The entry runs all 18 Beam
+layers and returns the request and response logits at the supplied positions.
+The review matched the pinned token classifier and publisher readout on
+prepared paired and request-only conversations.
+
+<Code code={text} lang="stir" title="Iris-Content-Guard-Text-Readout.stir" />
+
+## Read prepared hidden states
 
 `iris_content_guard_readout<B, T>` takes the final normalized hidden states
 from the Iris backbone. Provide the attention mask and the last token position

@@ -1,0 +1,59 @@
+from beam_decoder import beam_block;
+from ops import attention_scaling;
+from llm.granite.ops import norm;
+from llm.llama.ops import default_rope_frequencies, embedding, rope_tables;
+from torch.nn_ops import linear;
+from torch.shape_ops import flatten, unflatten;
+
+static IRIS_PLAN = [
+    {local: 1, sparse: 0}, {local: 1, sparse: 0}, {local: 1, sparse: 0},
+    {local: 1, sparse: 1}, {local: 1, sparse: 1}, {local: 0, sparse: 1},
+    {local: 1, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 1, sparse: 1}, {local: 0, sparse: 1},
+    {local: 1, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 1, sparse: 1}, {local: 0, sparse: 1}
+];
+
+// Supply unpadded token IDs and a zero entry extent. Logits keep the 28-label checkpoint order.
+module iris_content_guard_text<B, Q>(in extent past[B], in ids[B, Q],
+    out hidden[B, Q, 3072], out logits[B, Q, 28]) {
+    classifier = iris_token_classification<D=3072, FFN_DIM=12288, MOE_DIM=1536, EXPERTS=128, TOP_K=8,
+        GROUPS=8, TOP_GROUPS=4, H=32, KV=4, HD=128, VOCAB=151936, WINDOW=512, MAX_T=131072,
+        PLAN=IRIS_PLAN>(past=past, ids=ids, hidden=hidden, logits=logits);
+}
+
+module iris_content_guard_body<B, Q>(in extent past[B], in ids[B, Q], out hidden[B, Q, 3072]) {
+    body = iris_beam_body<D=3072, FFN_DIM=12288, MOE_DIM=1536, EXPERTS=128, TOP_K=8,
+        GROUPS=8, TOP_GROUPS=4, H=32, KV=4, HD=128, VOCAB=151936, WINDOW=512, MAX_T=131072,
+        PLAN=IRIS_PLAN>(past=past, ids=ids, hidden=hidden);
+}
+
+module iris_token_classification<B, Q, D, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS,
+    H, KV, HD, VOCAB, WINDOW, MAX_T, static PLAN>(in extent past[B], in ids[B, Q],
+    out hidden[B, Q, D], out logits[B, Q, 28]) {
+    const score_weight[28, D];
+    const score_bias[28];
+    body = iris_beam_body<D=D, FFN_DIM=FFN_DIM, MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K,
+        GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS, H=H, KV=KV, HD=HD, VOCAB=VOCAB, WINDOW=WINDOW,
+        MAX_T=MAX_T, PLAN=PLAN>(past=past, ids=ids, hidden=hidden);
+    score = linear(x=hidden, weight=score_weight, bias=score_bias, y=logits);
+}
+
+module iris_beam_body<B, Q, D, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS,
+    H, KV, HD, VOCAB, WINDOW, MAX_T, static PLAN>(in extent past[B], in ids[B, Q], out hidden[B, Q, D]) {
+    packed = flatten<AXIS=0>(x=ids);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=packed.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    query_scale = attention_scaling<Q=Q>(past=past);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = beam_block<FFN_DIM=FFN_DIM, MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K,
+            GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS, H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T,
+            INDEX=i, LOCAL=CFG.local, SPARSE=CFG.sparse>(
+            past=past, x=i == 0 ? rows.y : layers[i - 1].block.y,
+            rope=tables.rope, query_scale=query_scale.y);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y, y=hidden);
+}

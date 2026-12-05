@@ -1,0 +1,30 @@
+from "Iris-Content-Guard-Text.stir" import iris_beam_body;
+from "Iris-Content-Guard-Readout.stir" import iris_readout;
+
+static IRIS_PLAN = [
+    {local: 1, sparse: 0}, {local: 1, sparse: 0}, {local: 1, sparse: 0},
+    {local: 1, sparse: 1}, {local: 1, sparse: 1}, {local: 0, sparse: 1},
+    {local: 1, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 1, sparse: 1}, {local: 0, sparse: 1},
+    {local: 1, sparse: 1}, {local: 1, sparse: 1}, {local: 1, sparse: 1},
+    {local: 1, sparse: 1}, {local: 1, sparse: 1}, {local: 0, sparse: 1}
+];
+
+// Supply unpadded token IDs, an all-ones attention mask, and the stock readout positions.
+module iris_content_guard_text_readout<B, Q>(in extent past[B], in ids[B, Q], in attention_mask[B, Q],
+    in readout_positions[B, 2], out logits[B, 2, 28], out has_response[B]) {
+    model = iris_text_readout<D=3072, FFN_DIM=12288, MOE_DIM=1536, EXPERTS=128, TOP_K=8,
+        GROUPS=8, TOP_GROUPS=4, H=32, KV=4, HD=128, VOCAB=151936, WINDOW=512, MAX_T=131072,
+        PLAN=IRIS_PLAN>(past=past, ids=ids, attention_mask=attention_mask, readout_positions=readout_positions,
+        logits=logits, has_response=has_response);
+}
+
+module iris_text_readout<B, Q, D, FFN_DIM, MOE_DIM, EXPERTS, TOP_K, GROUPS, TOP_GROUPS,
+    H, KV, HD, VOCAB, WINDOW, MAX_T, static PLAN>(in extent past[B], in ids[B, Q], in attention_mask[B, Q],
+    in readout_positions[B, 2], out logits[B, 2, 28], out has_response[B]) {
+    body = iris_beam_body<D=D, FFN_DIM=FFN_DIM, MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K,
+        GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS, H=H, KV=KV, HD=HD, VOCAB=VOCAB, WINDOW=WINDOW,
+        MAX_T=MAX_T, PLAN=PLAN>(past=past, ids=ids);
+    readout = iris_readout(hidden=body.hidden, attention_mask=attention_mask, readout_positions=readout_positions,
+        logits=logits, has_response=has_response);
+}
