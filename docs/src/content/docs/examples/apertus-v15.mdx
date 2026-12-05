@@ -1,28 +1,33 @@
 ---
 title: Apertus v1.5 text
-description: Run token prefill and cached continuation with the Apertus v1.5 8B base text decoder.
+description: Run token prefill and cached continuation with the Apertus v1.5 8B and 70B text decoders.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/apertus/Apertus-v1.5-8B-base.stir?raw';
+import model70b from '../../../../../src/llm/apertus/Apertus-v1.5-70B-Text.stir?raw';
 
-Apertus v1.5 8B Base uses a 32-layer decoder with grouped-query attention,
-query and key RMS normalization, and learned xIELU feed-forward activations.
-The released configuration uses Llama 3 rotary frequencies and four query
-heads per key/value head.
+Apertus v1.5 uses grouped-query attention, query and key RMS normalization,
+Llama 3 rotary frequencies, and learned xIELU feed-forward activations.
+
+| Checkpoints | STIR entry | Layers | Query heads per key/value head |
+| --- | --- | ---: | ---: |
+| Apertus v1.5 8B and 8B Base | `apertus_v1_5_8b_base_text` | 32 | 4 |
+| Apertus v1.5 70B and 70B Base | `apertus_v1_5_70b_text` | 80 | 8 |
 
 ## Prefill
 
-Call `apertus_v1_5_8b_base_text` with token IDs shaped `[B, Q]` and
-set `past[B]` to zero. The embedding accepts all 266,752 input codes.
+Call the entry for your checkpoint with token IDs shaped `[B, Q]` and
+set `past[B]` to zero. Both embeddings accept 266,752 input codes.
 The separate vocabulary projection returns logits for the first
 131,072 IDs. Prepare any media token IDs before calling the decoder.
 
 ## Continue
 
-Pass the returned key and value snapshots from all 32 layers into the
+Pass the returned key and value snapshots from every layer into the
 next call. Set `past` to the cached token count, using the same length
 for each row in a batch. Supply one new token or a causal chunk. Each
 next snapshot appends the new keys or values in token order.
 
 <Code code={model} lang="stir" title="Apertus-v1.5-8B-base.stir" />
+<Code code={model70b} lang="stir" title="Apertus-v1.5-70B-Text.stir" />

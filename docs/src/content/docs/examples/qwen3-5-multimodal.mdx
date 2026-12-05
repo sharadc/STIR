@@ -5,6 +5,7 @@ description: Run text, image, and video prompts and continue with Qwen3.5's hybr
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/multimodal/qwen3_5/Qwen3.5-0.8B.stir?raw';
+import zoro from '../../../../../src/llm/qwen3_5/Zoro.stir?raw';
 
 ## Choose an entry
 
@@ -64,3 +65,14 @@ checkpoint. Its exact configuration declares FP32. The BF16 review
 initializes synthetic weights in BF16 and checks text, image, video,
 and mixed-media prompts and their produced caches.
 [ZwZ2 model card](https://huggingface.co/inclusionAI/ZwZ2-27B-Qwen3.8)
+
+## Zoro autoregressive text
+
+Use `qwen3_5_zoro` to prefill a text prompt and continue autoregressively.
+Pass flattened batch-major `token_ids[B * Q]`. Use `DECODE=0, CACHED=0`
+and `past[B]=0` on prefill. For a single new token, use `DECODE=1, CACHED=1`.
+For a cached chunk, use `DECODE=0, CACHED=1`. Pass the returned attention,
+convolution, and recurrent states to each subsequent call and advance `past`
+by the number of tokens consumed. Each token returns 248,078 vocabulary logits.
+
+<Code code={zoro} lang="stir" title="Zoro.stir" />
