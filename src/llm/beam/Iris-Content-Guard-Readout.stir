@@ -1,0 +1,42 @@
+from torch.binary_ops import add, ge;
+from torch.creation_ops import arange;
+from torch.index_primitives import index2d;
+from torch.nn_ops import linear;
+from torch.reduction_ops import argmax;
+from torch.shape_ops import select, slice, unsqueeze;
+from torch.unary_ops import clamp_min, sigmoid;
+
+// Positions count nonpadding tokens. Use -1 in the response column for a request alone.
+module iris_content_guard_readout<B, T>(in hidden[B, T, 3072], in attention_mask[B, T],
+    in readout_positions[B, 2], out logits[B, 2, 28], out has_response[B]) {
+    readout = iris_readout(hidden=hidden, attention_mask=attention_mask,
+        readout_positions=readout_positions, logits=logits, has_response=has_response);
+}
+
+module iris_readout<B, T, D>(in hidden[B, T, D], in attention_mask[B, T],
+    in readout_positions[B, 2], out logits[B, 2, 28], out has_response[B]) {
+    const weight[28, D];
+    const bias[28];
+    const zero[];
+
+    response = select<AXIS=1, INDEX=1>(x=readout_positions);
+    present = ge(a=response.y, b=zero, y=has_response);
+    first = argmax<AXIS=1, KEEPDIM=0>(x=attention_mask);
+    offsets = unsqueeze<AXIS=1>(x=first.y);
+    absolute = add(a=readout_positions, b=offsets.y);
+    selected = clamp_min(x=absolute.y, minimum=zero);
+    scores = linear(x=hidden, weight=weight, bias=bias);
+    batch = arange<N=B>();
+    rows = unsqueeze<AXIS=1>(x=batch.y);
+    gathered = index2d(x=scores.y, rows=rows.y, columns=selected.y, y=logits);
+}
+
+module iris_content_guard_probabilities<B, WITH_RESPONSE>(in logits[B, 2, 28],
+    out request[B, 14], out response[B, WITH_RESPONSE * 14]) {
+    request_row = select<AXIS=1, INDEX=0>(x=logits);
+    request_scores = slice<AXIS=1, START=0, STOP=14, STEP=1>(x=request_row.y);
+    request_probabilities = sigmoid(x=request_scores.y, y=request);
+    response_row = select<AXIS=1, INDEX=1>(x=logits);
+    response_scores = slice<AXIS=1, START=14, STOP=14 + WITH_RESPONSE * 14, STEP=1>(x=response_row.y);
+    response_probabilities = sigmoid(x=response_scores.y, y=response);
+}

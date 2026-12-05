@@ -1,0 +1,25 @@
+---
+title: Iris Content Guard readout
+description: Read the publisher’s classification scores at prepared request and response positions.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/beam/Iris-Content-Guard-Readout.stir?raw';
+
+`iris_content_guard_readout<B, T>` takes the final normalized hidden states
+from the Iris backbone. Provide the attention mask and the last token position
+of the request and response in each row, counted among nonpadding tokens.
+Use `-1` in the response column when the conversation ends with the request.
+
+The learned BF16 head produces 28 logits for each selected position. The
+output includes `has_response[B]` so the caller can emit a response result
+only for rows that contain one.
+
+`iris_content_guard_probabilities` applies FP32 sigmoids to the first 14
+logits at the request position and, with `WITH_RESPONSE=1`, the last 14
+at the response position. The release config defines the category order.
+For a request-only call use `WITH_RESPONSE=0` and read the request vector.
+The BF16 review matched the publisher’s marker offsets and formatted scores
+with left padding, paired inputs, and request-only inputs.
+
+<Code code={source} lang="stir" title="Iris-Content-Guard-Readout.stir" />
