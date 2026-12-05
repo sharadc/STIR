@@ -1,0 +1,12 @@
+---
+title: Nanbeige 4.2 loop attention
+description: Prepared grouped-query attention with a distinct KV cache slot per loop.
+---
+
+The 3B release repeats the physical decoder twice and stores each loop’s keys
+and values separately. This entry shares the layer’s learned attention projections across
+loops and returns the appended key/value sequence for the selected loop.
+
+BF16 verification checks the first-loop prefill and both chunk and token continuations
+in the second loop. It calls the pinned publisher’s attention forward and checks the
+physical cache slot selected by that code.
