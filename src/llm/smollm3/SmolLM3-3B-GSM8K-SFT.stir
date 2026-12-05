@@ -1,0 +1,7 @@
+from smollm3_decoder import smollm3_decoder;
+
+module smollm3_3b_gsm8k_sft<B, Q, LAST_ONLY>(in extent past[B], in token_ids[B, Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), 128256]) {
+    decoder = smollm3_decoder<D=2048, FFN=11008, H=16, KV=4, HD=128, LAYERS=36, VOCAB=128256,
+        MAX_T=65536, NO_ROPE_INTERVAL=4, LAST_ONLY=LAST_ONLY>(past=past, token_ids=token_ids, logits=logits);
+}

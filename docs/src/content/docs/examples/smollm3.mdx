@@ -1,0 +1,21 @@
+---
+title: SmolLM3 decoder
+description: Run the SmolLM3 decoder with alternating positional treatment and a tied vocabulary projection.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import decoder from '../../../../../src/llm/smollm3/SmolLM3-3B-GSM8K-SFT.stir?raw';
+
+Pass `token_ids[B, Q]` and the length of each row's committed prefix as
+`past[B]`. Start with an empty key and value cache in each of the 36 layers.
+Use the returned caches as the input state on the next call.
+
+Within each four-layer cycle, the first three layers apply rotary position
+embeddings to queries and keys. The fourth keeps its query and key projections
+unrotated. All four layers use full causal grouped-query attention.
+
+The decoder shares the token embedding matrix with the vocabulary projection.
+Set `LAST_ONLY=1` to return only the last logit row of each sequence while still
+appending every input token to the cache.
+
+<Code code={decoder} lang="stir" title="SmolLM3-3B-GSM8K-SFT.stir" />
