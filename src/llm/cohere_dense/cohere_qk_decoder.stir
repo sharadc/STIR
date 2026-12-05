@@ -1,0 +1,40 @@
+from cohere_global_decoder import cohere_global_decoder;
+from ops import fc;
+from torch.binary_ops import add, mul, pow, sub;
+from torch.reduction_ops import mean;
+from torch.shape_ops import flatten, unflatten;
+from torch.unary_ops import rsqrt;
+
+// Command R+ centers each query and key head before rotary position encoding.
+module cohere_qk_decoder<B, Q, D, FFN_DIM, H, KV, HD, LAYERS, VOCAB, MAX_T>(
+    in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = cohere_global_decoder<
+        D=D, FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:LAYERS) {
+        replace decoder.layers[i].block.attention.q_projection with cohere_qk_projection<
+            HEADS=H, HD=HD>;
+        replace decoder.layers[i].block.attention.k_projection with cohere_qk_projection<
+            HEADS=KV, HD=HD>;
+    }
+}
+
+module cohere_qk_projection<B, Q, D, HEADS, HD>(in x[B, Q, D], out y[B, Q, HEADS * HD]) {
+    projection = fc<OUTPUT_DIM=HEADS * HD>(x=x);
+    heads = unflatten<AXIS=2, FACTOR=HEADS>(x=projection.y);
+    norm = cohere_qk_norm(x=heads.y);
+    merged = flatten<AXIS=2>(x=norm.y, y=y);
+}
+
+module cohere_qk_norm<B, Q, HEADS, HD>(in x[B, Q, HEADS, HD], out y[B, Q, HEADS, HD]) {
+    const weight[HEADS, HD];
+    const epsilon[];
+    average = mean<AXIS=3, KEEPDIM=1>(x=x);
+    centered = sub(a=x, b=average.y);
+    squared = pow(a=centered.y, b=2);
+    variance = mean<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=centered.y, b=inverse.y);
+    scaled = mul(a=weight, b=normalized.y, y=y);
+}

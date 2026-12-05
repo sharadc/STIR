@@ -1,0 +1,7 @@
+from cohere_qk_decoder import cohere_qk_decoder;
+
+module c4ai_command_r_plus<B,Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = cohere_qk_decoder<
+        D=12288, FFN_DIM=33792, H=96, KV=8, HD=128, LAYERS=64, VOCAB=256000, MAX_T=8192>(
+        past=past, token_ids=token_ids, logits=logits);
+}
