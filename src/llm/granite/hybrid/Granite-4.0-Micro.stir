@@ -1,0 +1,8 @@
+from granite_4_0_decoder import granite_4_0_rope;
+
+module granite_4_0_micro<B, Q>(in extent past[B], in token_ids[B, Q],
+    out logits[B, Q, 100352]) {
+    decoder = granite_4_0_rope<D=2560, H=40, KV=8, HD=64, LAYERS=40, VOCAB=100352, MAX_T=131072,
+        SHARED_DIM=8192>(
+        past=past, token_ids=token_ids, logits=logits);
+}
