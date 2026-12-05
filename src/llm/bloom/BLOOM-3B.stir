@@ -1,0 +1,8 @@
+from bloom_decoder import bloom_decoder;
+
+module bloom_3b<B, Q, LAST_ONLY>(in extent past[], in token_ids[B, Q],
+    in attention_mask[B, past + Q], out logits[B, (LAST_ONLY ? 1 : Q), 250880]) {
+    decoder = bloom_decoder<D=2560, H=32, HEAD_POWER=32, HD=80, LAYERS=30,
+        VOCAB=250880, MAX_T=2048, LAST_ONLY=LAST_ONLY>(
+            past=past, token_ids=token_ids, attention_mask=attention_mask, logits=logits);
+}
