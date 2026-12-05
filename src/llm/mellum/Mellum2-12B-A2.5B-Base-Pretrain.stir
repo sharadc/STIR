@@ -1,0 +1,40 @@
+from llm.llama.ops import default_rope_frequencies;
+from mellum_decoder import mellum_decoder;
+
+module mellum2_12b<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    static DECODER_PLAN = [
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0}
+    ];
+    decoder = mellum_decoder<
+        D=2304, MOE_DIM=896, EXPERTS=64, TOP_K=8, H=32, KV=4, HD=128, VOCAB=98304, WINDOW=1024,
+        MAX_T=8192, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+    replace decoder.global_frequencies with default_rope_frequencies<D=128>;
+}
