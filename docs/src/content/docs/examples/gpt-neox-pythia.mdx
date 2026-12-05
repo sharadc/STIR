@@ -1,11 +1,12 @@
 ---
 title: GPT-NeoX and Pythia
-description: Run the original GPT-NeoX-20B and Pythia-12B decoders with partial RoPE and BF16 caches.
+description: Run GPT-NeoX and Pythia decoders with partial RoPE and BF16 caches.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import neox from '../../../../../src/llm/gpt_neox/GPT-NeoX-20B.stir?raw';
 import pythia from '../../../../../src/llm/gpt_neox/Pythia-12B.stir?raw';
+import pythia31m from '../../../../../src/llm/gpt_neox/Pythia-31M.stir?raw';
 
 These entries share a decoder that computes attention and the feed-forward
 network in parallel from the same residual. A single projection produces
@@ -16,6 +17,7 @@ vocabulary projection have separate weights.
 | Checkpoint | Entry | Layers | Heads | Head width | Activation | Vocabulary |
 | --- | --- | ---: | ---: | ---: | --- | ---: |
 | GPT-NeoX-20B | `gpt_neox_20b` | 44 | 64 | 96 | Fast GELU | 50,432 |
+| Pythia-31M | `pythia_31m` | 6 | 8 | 32 | GELU | 50,304 |
 | Pythia-12B | `pythia_12b` | 36 | 40 | 128 | GELU | 50,688 |
 
 ## Prefill and continuation
@@ -30,10 +32,13 @@ Set `LAST_ONLY=1` to return a single logit vector per sequence. The cache
 includes every token from the call in either logit mode.
 
 Source-size audits covered 88 cache fields and 532 learned tensors for
-GPT-NeoX-20B, and 72 cache fields and 436 learned tensors for Pythia-12B.
+GPT-NeoX-20B, 12 cache fields and 98 learned tensors for Pythia-31M,
+and 72 cache fields and 436 learned tensors for Pythia-12B.
 Reduced BF16 comparisons covered prefill, decode, cached chunks, last-token
 logits and state handoff across repeated calls.
 
 <Code code={neox} lang="stir" title="GPT-NeoX-20B.stir" />
+
+<Code code={pythia31m} lang="stir" title="Pythia-31M.stir" />
 
 <Code code={pythia} lang="stir" title="Pythia-12B.stir" />
