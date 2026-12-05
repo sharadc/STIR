@@ -1,0 +1,18 @@
+from granite_4_0_decoder import granite_4_0_hybrid;
+
+module granite_4_0_h_350m<B, Q, CACHED>(in extent past[B], in token_ids[B, Q],
+    out logits[B, Q, 100352]) {
+    static PLAN = [
+        {attention: 0}, {attention: 0}, {attention: 0}, {attention: 0}, {attention: 0},
+        {attention: 0}, {attention: 0}, {attention: 0}, {attention: 0}, {attention: 0},
+        {attention: 1}, {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0},
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 0},
+        {attention: 0}, {attention: 0}, {attention: 0}, {attention: 0}, {attention: 0},
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 0},
+        {attention: 0}, {attention: 0}
+    ];
+    decoder = granite_4_0_hybrid<D=768, H=12, KV=4, MH=48, MP=32, GROUPS=1, STATE_DIM=128,
+        KERNEL=4, CHUNK=256, MAX_T=32768, MOE_DIM=2048, SHARED_DIM=2048, EXPERTS=0, TOP_K=0,
+        VOCAB=100352, HD=64, CACHED=CACHED, PLAN=PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
