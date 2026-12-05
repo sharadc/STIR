@@ -1,0 +1,8 @@
+from llm.llama.llama_decoder import llama3_1_decoder;
+
+module llama3_1_8b<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = llama3_1_decoder<
+        D=16384, FFN_DIM=53248, QUERY_HEADS=128, KV_HEADS=8, LAYERS=126, VOCAB=128264,
+        MAX_T=131072>(
+        past=past, token_ids=token_ids, logits=logits);
+}
