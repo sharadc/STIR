@@ -1,0 +1,69 @@
+from qwen3_vl import token_embeddings, visual_placeholder;
+from qwen3_vl_text import qwen3_vl_text;
+from qwen3_vl_vision import qwen3_vl_vision;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import bitwise_or;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.shape_ops import cat, select, unsqueeze;
+
+primitive module select_mask<B, Q, N>(in x[B, Q], in mask[B, Q], out y[N]);
+
+primitive module new_zeros_from_mask<B, Q, N, V, D>(in x[N, D], in mask[B, Q], out y[V, D]);
+
+primitive module replace_rows<V, D, N>(in x[V, D], in mask[V], in values[N, D], out y[V, D]);
+
+module join_deepstack<B, Q, D, VIS, NI, NV, DEPTH>(
+    in image_mask[B, Q], in video_mask[B, Q], in visual_mask[B, Q],
+    in image[DEPTH, NI, D], in video[DEPTH, NV, D], out deep[DEPTH, VIS, D]) {
+    image_rows = select_mask<N=VIS>(x=image_mask, mask=visual_mask);
+    video_rows = select_mask<N=VIS>(x=video_mask, mask=visual_mask);
+    FOR taps[i in 0:DEPTH] {
+        image_tap = select<AXIS=0, INDEX=i>(x=image);
+        video_tap = select<AXIS=0, INDEX=i>(x=video);
+        empty = new_zeros_from_mask<V=VIS>(x=image_tap.y, mask=visual_mask);
+        with_images = replace_rows(x=empty.y, mask=image_rows.y, values=image_tap.y);
+        with_videos = replace_rows(x=with_images.y, mask=video_rows.y, values=video_tap.y);
+        row = unsqueeze<AXIS=0>(x=with_videos.y);
+        IF (i == 0) {
+            stacked = row.y;
+        }
+        else {
+            append = cat<AXIS=0>(a=taps[i - 1].stacked, b=row.y, y=stacked);
+        }
+    }
+    deep = taps[DEPTH - 1].stacked;
+}
+
+// The image and video branches use the same vision parameters. The joint mask
+// orders both embedding streams by their placeholders in the input sequence.
+module qwen3_vl_mixed_prefill<B, Q, NI, NV, C, TP, PATCH, VD, VFFN, VH, VL, TABLE, MERGE, static TAPS,
+    VOCAB, D, FFN, H, KV, HD, L, H_SECTION, W_SECTION, MAX_T>(
+    in extent past[], in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, C * TP * PATCH * PATCH], in image_positions[NI, 2],
+    in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, C * TP * PATCH * PATCH], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], in bias[B, 1, Q, past + Q], out logits[B, Q, VOCAB]) {
+    image = qwen3_vl_vision<C=C, TP=TP, PATCH=PATCH, D=VD, FFN=VFFN, H=VH, L=VL, TABLE=TABLE,
+        MERGE=MERGE, OUTPUT=D, TAPS=TAPS>(segments=image_segments, boundaries=image_boundaries,
+        pixels=image_pixels, positions=image_positions, interp_indices=image_indices, interp_weights=image_weights);
+    video = qwen3_vl_vision<C=C, TP=TP, PATCH=PATCH, D=VD, FFN=VFFN, H=VH, L=VL, TABLE=TABLE,
+        MERGE=MERGE, OUTPUT=D, TAPS=TAPS>(segments=video_segments, boundaries=video_boundaries,
+        pixels=video_pixels, positions=video_positions, interp_indices=video_indices, interp_weights=video_weights);
+    words = token_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    image_placeholder = visual_placeholder(ids=ids);
+    video_placeholder = visual_placeholder(ids=ids);
+    image_mask = unsqueeze<AXIS=2>(x=image_placeholder.mask);
+    video_mask = unsqueeze<AXIS=2>(x=video_placeholder.mask);
+    with_images = masked_scatter(x=words.y, mask=image_mask.y, source=image.vision.features);
+    merged = masked_scatter(x=with_images.y, mask=video_mask.y, source=video.vision.features);
+    visual_mask = bitwise_or(a=image_placeholder.mask, b=video_placeholder.mask);
+    deepstack = join_deepstack<VIS=exact_div(NI + NV, MERGE * MERGE)>(image_mask=image_placeholder.mask,
+        video_mask=video_placeholder.mask, visual_mask=visual_mask.y,
+        image=image.vision.deep, video=video.vision.deep);
+    decoder = qwen3_vl_text<FFN=FFN, H=H, KV=KV, HD=HD, L=L,
+        H_SECTION=H_SECTION, W_SECTION=W_SECTION, DEEP=len(TAPS), MAX_T=MAX_T>(past=past,
+        x=merged.y, positions=positions, bias=bias, visual_mask=visual_mask.y, deep=deepstack.deep);
+    head = fc<OUTPUT_DIM=VOCAB>(x=decoder.y, y=logits);
+}
