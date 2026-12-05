@@ -6,6 +6,7 @@ description: Evaluate the FLUNG denoising stack with optional reference time and
 import { Code } from '@astrojs/starlight/components';
 import decode from '../../../../../src/llm/flung/FLUNG-8B-Denoise-Decode.stir?raw';
 import block from '../../../../../src/llm/flung/FLUNG-8B-Denoiser-Block.stir?raw';
+import embedding from '../../../../../src/llm/flung/FLUNG-8B-Embedding-State.stir?raw';
 
 FLUNG generates text with a language flow model. Its denoiser conditions each
 token on time and can attend to a cached prefix while refining the current block.
@@ -28,6 +29,19 @@ restricted prefix mask, and single-token refinement. Source-size checks match
 the released checkpoint tensors used by decode.
 
 <Code code={decode} lang="stir" title="FLUNG-8B-Denoise-Decode.stir" />
+
+## Prepare clean latent states
+
+`flung_8b_clean_state` maps token IDs to the released embedding table,
+normalizes each selected row, and applies the embedding scale. Use the result
+as the latent and self-conditioning input for a clean cache commit.
+
+`flung_8b_expected_state` computes the probability-weighted mean of normalized
+embedding rows from vocabulary logits. Apply temperature and any vocabulary
+mask before calling it. Both entries matched their native BF16 outputs exactly,
+including zero embedding rows and masked vocabulary entries.
+
+<Code code={embedding} lang="stir" title="FLUNG-8B-Embedding-State.stir" />
 
 ## Standalone denoiser block
 

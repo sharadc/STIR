@@ -1,0 +1,43 @@
+from torch.binary_ops import div, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import norm;
+from torch.shape_ops import expand;
+from torch.unary_ops import clamp_min;
+
+// Initialize clean latents from token IDs using the learned embedding table.
+module flung_8b_clean_state<B, Q>(in token_ids[B, Q], out latent[B, Q, 3584]) {
+    clean = flung_clean_state<V=151936, D=3584>(token_ids=token_ids, latent=latent);
+}
+
+module flung_clean_state<B, Q, V, D>(in token_ids[B, Q], out latent[B, Q, D]) {
+    const weight[V, D];
+    const epsilon[];
+    const embed_scale[];
+    rows = embedding(indices=token_ids, weight=weight);
+    length = norm<AXIS=2, KEEPDIM=1>(x=rows.y);
+    denominator = clamp_min(x=length.y, minimum=epsilon);
+    per_feature = expand<AXIS=2, SIZE=D>(x=denominator.y);
+    direction = div(a=rows.y, b=per_feature.y);
+    scaled = mul(a=direction.y, b=embed_scale, y=latent);
+}
+
+// Estimate the clean state from vocabulary logits after any caller mask.
+module flung_8b_expected_state<B, Q>(in logits[B, Q, 151936], out latent[B, Q, 3584]) {
+    clean = flung_expected_state<D=3584>(logits=logits, latent=latent);
+}
+
+module flung_expected_state<B, Q, V, D>(in logits[B, Q, V], out latent[B, Q, D]) {
+    const weight[V, D];
+    const epsilon[];
+    const temperature[];
+    const embed_scale[];
+    scaled_logits = div(a=logits, b=temperature);
+    probabilities = softmax<AXIS=2>(x=scaled_logits.y);
+    length = norm<AXIS=1, KEEPDIM=1>(x=weight);
+    denominator = clamp_min(x=length.y, minimum=epsilon);
+    per_feature = expand<AXIS=1, SIZE=D>(x=denominator.y);
+    direction = div(a=weight, b=per_feature.y);
+    mean = matmul(a=probabilities.y, b=direction.y);
+    scaled = mul(a=mean.y, b=embed_scale, y=latent);
+}
