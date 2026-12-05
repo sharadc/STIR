@@ -1,0 +1,57 @@
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables, rope_tensors;
+from llm.olmo.olmo3_decoder import olmo3_attention;
+from llm.qwen3_5.ops import fc, ffn;
+from llm.granite.ops import norm;
+from torch.binary_ops import add, minimum;
+from torch.shape_ops import flatten, unflatten;
+
+// Each layer uses its configured causal window. RoPE always uses absolute positions.
+module mistral_window_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, VOCAB,
+    WINDOW, MAX_T, static PLAN>(in extent past[B], in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=HEAD_DIM>();
+    tables = rope_tables<Q=Q, D=HEAD_DIM>(past=past, inv_freq=frequencies.inv_freq);
+    extent local_past = minimum(a=past, b=WINDOW - 1);
+    extent local_total = add(a=local_past.y, b=Q);
+    extent local_keep = minimum(a=local_total.y, b=WINDOW - 1);
+    extent global_total = add(a=past, b=Q);
+    FOR layers[i in 0:LAYERS] {
+        static CFG = PLAN[i];
+        block = mistral_window_block<
+            FFN_DIM=FFN_DIM, H=QUERY_HEADS, KV=KV_HEADS, HD=HEAD_DIM, WINDOW=WINDOW,
+            LOCAL=CFG.local, MAX_T=MAX_T>(
+            past=(CFG.local ? local_past.y : past),
+            total=(CFG.local ? local_total.y : global_total.y),
+            keep=(CFG.local ? local_keep.y : global_total.y),
+            x=((i == 0) ? rows.y : layers[i - 1].block.y), rope=tables.rope);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    flat = flatten<AXIS=0>(x=output_projection.y, y=logits);
+}
+
+module mistral_window_block<B, Q, D, FFN_DIM, H, KV, HD, WINDOW, LOCAL, MAX_T>(
+    in extent past[B],
+    in extent total[B],
+    in extent keep[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>,
+    out y[B, Q, D]
+) {
+    attention_norm = norm(x=x);
+    attention = olmo3_attention<
+        H=H, KV=KV, HD=HD, WINDOW=WINDOW, LOCAL=LOCAL, MAX_T=(LOCAL ? WINDOW - 1 : MAX_T)>(
+        past=past, total=total, keep=keep, x=attention_norm.y, rope=rope);
+    replace attention.q_norm with unnormalized_projection;
+    replace attention.k_norm with unnormalized_projection;
+    residual = add(a=x, b=attention.y);
+    ffn_norm = norm(x=residual.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    output = add(a=residual.y, b=ffn.y, y=y);
+}
+
+module unnormalized_projection<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    y = x;
+}
