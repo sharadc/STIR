@@ -1,0 +1,25 @@
+from starcoder2_decoder import starcoder2_block, starcoder2_norm, starcoder2_rope, starcoder2_window_bias;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import slice;
+
+module starcoder2_tied_decoder<B, Q, D, FF, H, KV, HD, LAYERS, VOCAB, WINDOW, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const embed_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=embed_weight);
+    rotary = starcoder2_rope<Q=Q, HD=HD>(past=past);
+    mask = starcoder2_window_bias<B=B, Q=Q, WINDOW=WINDOW>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = starcoder2_block<D=D, FF=FF, H=H, KV=KV, HD=HD, WINDOW=WINDOW>(
+            past=past, rope=rotary.rope, bias=mask.bias);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+    }
+    final_norm = starcoder2_norm(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        visible = last.y;
+    }
+    else {
+        visible = final_norm.y;
+    }
+    output = linear(x=visible, weight=embed_weight, y=logits);
+}

@@ -1,0 +1,8 @@
+from starcoder2_tied_decoder import starcoder2_tied_decoder;
+
+module starcoder2_7b<B, Q, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), 49152]) {
+    decoder = starcoder2_tied_decoder<D=4608, FF=18432, H=36, KV=4, HD=128,
+        LAYERS=32, VOCAB=49152, WINDOW=4096, LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+}
