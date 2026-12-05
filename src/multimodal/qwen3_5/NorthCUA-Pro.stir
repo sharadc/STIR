@@ -1,0 +1,120 @@
+// Ordinary generation for the NorthCUA-Pro checkpoint.
+
+from qwen35_sparse_media import qwen35_sparse_image_prefill, qwen35_sparse_continue,
+    qwen35_sparse_video_prefill, qwen35_sparse_mixed_prefill;
+
+static TEXT = {VOCAB: 248320, D: 4096, FFN: 1024, H: 32, KV: 2, HD: 256, KH: 16, VH: 64, KD: 128,
+    VD: 128, KERNEL: 4, MAX_T: 262144, MOE_DIM: 1024, SHARED_DIM: 1024, EXPERTS: 512, TOP_K: 10,
+    ROPE_DIM: 64, MROPE_H: 11, MROPE_W: 10, CHUNK: 64};
+static VISION = {VC: 3, VTP: 2, PATCH: 16, VDIM: 1152, VFFN: 4304, VHEADS: 16, VLAYERS: 27,
+    TABLE: 2304, MERGE: 2};
+
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+
+module northcua_pro_image_prefill<B, Q, N>(
+    in extent past[B], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4],
+    in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q],
+    out logits[B, Q, 248320], out rope_delta[B, 1]) {
+    model = qwen35_sparse_image_prefill<TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        past=past, segments=segments, boundaries=boundaries, pixels=pixels,
+        vision_positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, ids=ids, positions=positions, logits=logits,
+        rope_delta=rope_delta);
+}
+
+module northcua_pro_continue<B, Q, CACHED>(
+    in extent past[B], in ids[B, Q], in rope_delta[B, 1], out logits[B, Q, 248320]) {
+    model = qwen35_sparse_continue<TEXT=TEXT, PLAN=PLAN, CACHED=CACHED>(
+        past=past, ids=ids, rope_delta=rope_delta, logits=logits);
+}
+
+module northcua_pro_video_prefill<B, Q, NV>(in extent past[B],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, 248320], out rope_delta[B, 1]) {
+    model = qwen35_sparse_video_prefill<TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        past=past, video_segments=video_segments, video_boundaries=video_boundaries,
+        video_pixels=video_pixels, video_positions=video_positions, video_indices=video_indices,
+        video_weights=video_weights, ids=ids, positions=positions, logits=logits,
+        rope_delta=rope_delta);
+}
+
+module northcua_pro_mixed_prefill<B, Q, NI, NV>(in extent past[B],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, 1536], in image_positions[NI, 2],
+    in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out logits[B, Q, 248320], out rope_delta[B, 1]) {
+    model = qwen35_sparse_mixed_prefill<TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        past=past, image_segments=image_segments, image_boundaries=image_boundaries,
+        image_pixels=image_pixels, image_positions=image_positions, image_indices=image_indices,
+        image_weights=image_weights, video_segments=video_segments,
+        video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights,
+        ids=ids, positions=positions, logits=logits, rope_delta=rope_delta);
+}
