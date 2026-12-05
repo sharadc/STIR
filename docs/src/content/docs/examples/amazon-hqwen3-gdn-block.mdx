@@ -1,0 +1,19 @@
+---
+title: Amazon Hybrid-Qwen3 GDN block
+description: Run the GDN mixer with three convolution histories and FP32 recurrent memory.
+---
+
+`hqwen3_8b_gdn_block` takes the normalized decoder residual `[B, Q, 4096]`
+and returns the GDN mixer output with the same shape. The block projects
+queries, keys, and values, applies their three causal convolutions, updates
+the gated delta state, and applies the learned output gate and projection.
+
+Start with zero-filled BF16 convolution history and zero-filled FP32
+recurrent state. Each history stores four projected values per channel.
+The recurrent state has shape `[B, 32, 128, 128]` in key-value order. Feed
+all four updated states back for the next call.
+
+Queries of up to 64 tokens use successive recurrence updates. Longer
+queries use the 64-token chunk formulation. The CPU review uses Amazon’s
+pinned GDN implementation at its tensor boundaries and FLA’s published
+Torch references. It covers cold and warm inputs for both routes.

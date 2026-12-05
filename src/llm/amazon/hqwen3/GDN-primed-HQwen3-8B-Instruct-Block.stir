@@ -1,0 +1,135 @@
+from llm.qwen3_5.ops import fc, delta_convolution, delta_chunk;
+from llm.olmo.olmicro.olmicro_delta_core import recurrent_delta, chunk_delta;
+from torch.binary_ops import add, div, gt, mul;
+from torch.creation_ops import arange, full_like;
+from torch.reduction_ops import sum;
+from torch.selection_ops import where;
+from torch.shape_ops import flatten, repeat_interleave, slice, slice_scatter, unflatten, unsqueeze;
+from torch.unary_ops import exp, neg, rsqrt, sigmoid, softplus, sqrt;
+
+module hqwen3_gdn_step_l2<B, H, Q, D>(in x[B, H, Q, D], out y[B, H, Q, D]) {
+    const epsilon[];
+    squared = mul(a=x, b=x);
+    magnitude = sum<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=magnitude.y, b=epsilon);
+    root = sqrt(x=shifted.y);
+    normalized = div(a=x, b=root.y, y=y);
+}
+
+module hqwen3_gdn_one_token<B, H, HD>(
+    in query[B, 1, H, HD], in key[B, 1, H, HD], in value[B, 1, H, HD],
+    in decay[B, 1, H], in beta[B, 1, H], in previous[B, H, HD, HD],
+    out y[B, 1, H, HD], out updated[B, H, HD, HD]) {
+    delta = recurrent_delta<B=B, Q=1, H=H, KD=HD, VD=HD>(
+        query=query, key=key, value=value, g=decay, beta=beta, previous=previous, y=y, new_state=updated);
+    replace delta.q_norm with hqwen3_gdn_step_l2;
+    replace delta.k_norm with hqwen3_gdn_step_l2;
+}
+
+module hqwen3_gdn_short<B, Q, H, HD>(
+    in query[B, Q, H, HD], in key[B, Q, H, HD], in value[B, Q, H, HD],
+    in decay[B, Q, H], in beta[B, Q, H], in previous[B, H, HD, HD],
+    out y[B, Q, H, HD], out updated[B, H, HD, HD]) {
+    const zero[];
+    blank = full_like(x=value, value=zero);
+    for tokens[i in 0:Q; carry memory=previous, readouts=blank.y] {
+        q = slice<AXIS=1, START=i, STOP=i + 1, STEP=1>(x=query);
+        k = slice<AXIS=1, START=i, STOP=i + 1, STEP=1>(x=key);
+        v = slice<AXIS=1, START=i, STOP=i + 1, STEP=1>(x=value);
+        g = slice<AXIS=1, START=i, STOP=i + 1, STEP=1>(x=decay);
+        b = slice<AXIS=1, START=i, STOP=i + 1, STEP=1>(x=beta);
+        step = hqwen3_gdn_one_token(query=q.y, key=k.y, value=v.y, decay=g.y, beta=b.y, previous=memory);
+        written = slice_scatter<AXIS=1, START=i, STOP=i + 1, STEP=1>(x=readouts, src=step.y);
+        next(memory) = step.updated;
+        next(readouts) = written.y;
+    }
+    updated = memory;
+    y = readouts;
+}
+
+module hqwen3_gdn_chunk_l2<B, H, Q, D>(in x[B, H, Q, D], out y[B, H, Q, D]) {
+    const epsilon[];
+    squared = mul(a=x, b=x);
+    magnitude = sum<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=magnitude.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module hqwen3_gdn_output_gate<B, Q, H, HD>(in x[B, Q, H, HD], in g[B, Q, H, HD], out y[B, Q, H, HD]) {
+    const weight[HD];
+    const epsilon[];
+    const one[];
+    squared = mul(a=x, b=x);
+    population = sum<AXIS=3, KEEPDIM=1>(x=squared.y);
+    variance = div(a=population.y, b=HD);
+    shifted = add(a=variance.y, b=epsilon);
+    length = sqrt(x=shifted.y);
+    inverse = div(a=one, b=length.y);
+    normalized = mul(a=x, b=inverse.y);
+    weighted = mul(a=normalized.y, b=weight);
+    gate = sigmoid(x=g);
+    gated = mul(a=weighted.y, b=g);
+    output = mul(a=gated.y, b=gate.y, y=y);
+}
+
+module hqwen3_gdn_masked_chunk<B, H, C, KD, VD>(
+    in state[B, H, KD, VD], in query[B, H, C, KD], in key[B, H, C, KD],
+    in attention[B, H, C, C], in values[B, H, C, VD], in k_cumulative[B, H, C, KD],
+    in decay[B, H, 1, 1], out y[B, H, C, VD], out new_state[B, H, KD, VD]) {
+    const zero[];
+    columns = arange<N=C>();
+    rows = unsqueeze<AXIS=1>(x=columns.y);
+    future = gt(a=columns.y, b=rows.y);
+    masked = where(condition=future.y, a=zero, b=attention);
+    step = delta_chunk(state=state, query=query, key=key, attention=masked.y,
+        values=values, k_cumulative=k_cumulative, decay=decay, y=y, new_state=new_state);
+}
+
+module hqwen3_gdn_block<B, Q, D, H, KV, HD, KERNEL, CHUNK>(in x[B, Q, D], out y[B, Q, D]) {
+    const A_log[H];
+    const dt_bias[H];
+    state recurrent[B, H, HD, HD];
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_conv = delta_convolution<KERNEL=KERNEL, DECODE=0, CACHED=1>(x=q_projection.y);
+    k_conv = delta_convolution<KERNEL=KERNEL, DECODE=0, CACHED=1>(x=k_projection.y);
+    v_conv = delta_convolution<KERNEL=KERNEL, DECODE=0, CACHED=1>(x=v_projection.y);
+    query = unflatten<AXIS=2, FACTOR=H>(x=q_conv.y);
+    grouped_key = unflatten<AXIS=2, FACTOR=KV>(x=k_conv.y);
+    grouped_value = unflatten<AXIS=2, FACTOR=KV>(x=v_conv.y);
+    key = repeat_interleave<AXIS=2, REPEATS=exact_div(H, KV)>(x=grouped_key.y);
+    value = repeat_interleave<AXIS=2, REPEATS=exact_div(H, KV)>(x=grouped_value.y);
+
+    beta_projection = fc<OUTPUT_DIM=H>(x=x);
+    beta = sigmoid(x=beta_projection.y);
+    decay_projection = fc<OUTPUT_DIM=H>(x=x);
+    biased = add(a=decay_projection.y, b=dt_bias);
+    time_step = softplus(x=biased.y);
+    exponent = exp(x=A_log);
+    negative = neg(x=exponent.y);
+    decay = mul(a=negative.y, b=time_step.y);
+
+    IF (Q > CHUNK) {
+        core = chunk_delta<CACHED=1, CHUNK=CHUNK>(query=query.y, key=key.y, value=value.y,
+            g=decay.y, beta=beta.y, previous=recurrent, y=readout, new_state=next(recurrent));
+        replace core.q_norm with hqwen3_gdn_chunk_l2;
+        replace core.k_norm with hqwen3_gdn_chunk_l2;
+        replace core.chunks[*].step with hqwen3_gdn_masked_chunk;
+    }
+    else {
+        core = hqwen3_gdn_short(query=query.y, key=key.y, value=value.y, decay=decay.y,
+            beta=beta.y, previous=recurrent, y=readout, updated=next(recurrent));
+    }
+    gate_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    gate = unflatten<AXIS=2, FACTOR=H>(x=gate_projection.y);
+    normalized = hqwen3_gdn_output_gate(x=readout, g=gate.y);
+    merged = flatten<AXIS=2>(x=normalized.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module hqwen3_8b_gdn_block<B, Q>(in x[B, Q, 4096], out y[B, Q, 4096]) {
+    block = hqwen3_gdn_block<D=4096, H=32, KV=8, HD=128, KERNEL=4, CHUNK=64>(x=x, y=y);
+}
