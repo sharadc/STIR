@@ -1,0 +1,70 @@
+from llm.granite.ops import norm;
+from llm.hunyuan.drafts.hy4_dfly2_attention import hy4_dfly2_attention;
+from llm.hunyuan.drafts.hy4_dfly2_ffn import hy4_dfly2_mixture;
+from llm.llama.ops import rms_norm;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import full_like;
+from torch.shape_ops import cat, select, unsqueeze;
+
+module hy4_dfly2_anchor_input<B, Q, D>(
+    in embeddings[B, Q, D], in target_hidden[B, D], in fusion_valid[B], out x[B, Q, D]
+) {
+    const gate[D];
+    const zero[];
+    anchor = select<AXIS=1, INDEX=0>(x=embeddings);
+    anchor_norm = rms_norm(x=anchor.y);
+    hidden_norm = rms_norm(x=target_hidden);
+    joined = cat<AXIS=1>(a=anchor_norm.y, b=hidden_norm.y);
+    fused = fc<OUTPUT_DIM=D>(x=joined.y);
+
+    anchor_gate = unsqueeze<AXIS=0>(x=gate);
+    IF (Q > 1) {
+        unset = full_like(x=gate, value=zero);
+        mask_gate = unsqueeze<AXIS=0>(x=unset.y);
+        FOR slots[i in 1:Q] {
+            block_gates = cat<AXIS=0>(a=i == 1 ? anchor_gate.y : slots[i - 1].block_gates.y, b=mask_gate.y);
+        }
+        block = slots[Q - 1].block_gates.y;
+    }
+    else {
+        block = anchor_gate.y;
+    }
+
+    rows = unsqueeze<AXIS=1>(x=fused.y);
+    delta = mul(a=block, b=rows.y);
+    valid_rows = unsqueeze<AXIS=1>(x=fusion_valid);
+    valid = unsqueeze<AXIS=2>(x=valid_rows.y);
+    applied = mul(a=delta.y, b=valid.y);
+    prepared = add(a=embeddings, b=applied.y, y=x);
+}
+
+module hy4_dfly2_backbone_layer<B, Q, C, D, H, QR, LR, ND, R, VD, LATENT, WIDTH, EXPERTS, TOP>(
+    in x[B, Q, D], in target_latent[B, C, LR + R], in cosine[B, Q, R], in sine[B, Q, R],
+    in keep[B, 1, Q, C + Q], out y[B, Q, D]
+) {
+    before_attention = norm(x=x);
+    attention = hy4_dfly2_attention<H=H, QR=QR, LR=LR, ND=ND, VD=VD>(
+        x=before_attention.y, target_latent=target_latent, cosine=cosine, sine=sine, keep=keep);
+    after_attention = add(a=x, b=attention.y);
+    before_ffn = norm(x=after_attention.y);
+    ffn = hy4_dfly2_mixture<LATENT=LATENT, WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(x=before_ffn.y);
+    result = add(a=after_attention.y, b=ffn.y, y=y);
+}
+
+module hy4_dfly2_backbone<B, Q, C, D, H, QR, LR, ND, R, VD, LATENT, WIDTH, EXPERTS, TOP>(
+    in embeddings[B, Q, D], in target_hidden[B, D], in fusion_valid[B],
+    in target0[B, C, LR + R], in target1[B, C, LR + R], in target2[B, C, LR + R],
+    in cosine[B, Q, R], in sine[B, Q, R],
+    in keep0[B, 1, Q, C + Q], in keep1[B, 1, Q, C + Q], in keep2[B, 1, Q, C + Q],
+    out y[B, Q, D]
+) {
+    fusion = hy4_dfly2_anchor_input(embeddings=embeddings, target_hidden=target_hidden, fusion_valid=fusion_valid);
+    layer0 = hy4_dfly2_backbone_layer<H=H, QR=QR, LR=LR, ND=ND, VD=VD, LATENT=LATENT, WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(
+        x=fusion.x, target_latent=target0, cosine=cosine, sine=sine, keep=keep0);
+    layer1 = hy4_dfly2_backbone_layer<H=H, QR=QR, LR=LR, ND=ND, VD=VD, LATENT=LATENT, WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(
+        x=layer0.y, target_latent=target1, cosine=cosine, sine=sine, keep=keep1);
+    layer2 = hy4_dfly2_backbone_layer<H=H, QR=QR, LR=LR, ND=ND, VD=VD, LATENT=LATENT, WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(
+        x=layer1.y, target_latent=target2, cosine=cosine, sine=sine, keep=keep2);
+    final = norm(x=layer2.y, y=y);
+}

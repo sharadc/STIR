@@ -1,0 +1,38 @@
+---
+title: Hy4-flash DFly2 prepared draft backbone
+description: Run anchor fusion and the three Hy4-flash DFly2 B6 layers using caller-prepared target latents and visibility.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/hunyuan/drafts/Hy4-flash-DFly2-B6-Backbone.stir?raw';
+
+`hy4_flash_dfly2_b6_backbone<B, C>` evaluates one six-slot draft block
+per batch row and returns normalized BF16 draft hidden states
+`y[B, 6, 3072]`.
+
+| Input | Shape and meaning |
+| --- | --- |
+| `embeddings` | BF16 `[B, 6, 3072]`. Supply the anchor embedding in slot zero and the prepared draft embeddings in slots one to five. |
+| `target_hidden` | BF16 `[B, 3072]`. Supply the target's final normalized hidden state at the anchor's predecessor. |
+| `fusion_valid` | Boolean `[B]`. Use `true` when the anchor has a valid predecessor. |
+| `target0`, `target1`, `target2` | BF16 `[B, C, 576]` arrays for target layers 33, 37, and 41 respectively. Each row contains 512 normalized latent values and 64 rotary values in split layout. |
+| `cosine`, `sine` | FP32 `[B, 6, 64]` split-layout M-RoPE tables for the six draft positions. |
+| `keep0`, `keep1`, `keep2` | Boolean `[B, 1, 6, C + 6]` visibility masks. Each mask places the target rows before the six draft rows. |
+
+The entry adds the learned anchor fusion to slot zero for valid rows.
+Each of the three layers then applies its own prepared-target attention
+and routed feed-forward update with residual additions. The output
+uses the released final RMS normalization. For continuation, provide
+the updated target latents, selected visibility, rotary tables, and
+anchor predecessor. The caller retains ownership of the target
+latents and the associated cache. Pass the normalized output to
+the [correction and proposal entry](../hy4-flash-dfly2-proposal/)
+along with predecessor embeddings and selected target rows.
+
+Offline BF16 comparisons use the pinned publisher CPU backbone and
+anchor fusion with an empty context, selected target keys, and two
+successive prepared target lengths.
+
+[Pinned Hy4-flash DFly2 release](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6/tree/0124b55995600047285a720d7b8c46905029db0f), [Pinned AngelSpec backbone](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/dflash.py), [Pinned AngelSpec anchor preparation](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/dflash.py)
+
+<Code code={source} lang="stir" title="Hy4-flash-DFly2-B6-Backbone.stir" />

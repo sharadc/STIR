@@ -1,0 +1,183 @@
+from llm.glm.drafts.dfly_hidden_correction import dfly_correction_context_keep;
+from llm.glm.drafts.dfly_sparse_attention import dfly_project_heads;
+from llm.granite.ops import norm;
+from llm.hunyuan.drafts.hy4_dfly2_attention import hy4_dfly2_rotary;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, lt, mul, remainder, sub;
+from torch.creation_ops import arange, full_like;
+from torch.index_columns import index_columns;
+from torch.linalg_ops import bmm;
+from torch.logaddexp import logaddexp;
+from torch.nn_ops import linear;
+from torch.reduction_ops import any, argmax, logsumexp;
+from torch.selection_ops import index_select, where;
+from torch.shape_ops import cat, flatten, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp_min, exp, silu, tanh;
+
+module hy4_dfly2_correction_context<B, S, C, K, H, LR, R>(
+    in query[B, S, H, LR + R], in latent[B, C, LR + R], in indices[B, S, K],
+    out read[B, S, H, LR], out alive[B, S]
+) {
+    const scale[];
+    const blocked[];
+    const zero[];
+    const context_sink[H];
+    listed = dfly_correction_context_keep<C=C>(indices=indices);
+    live = any<AXIS=2, KEEPDIM=0>(x=listed.keep, y=alive);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    rows = flatten<AXIS=1>(x=queries.y);
+    key_columns = swap_axis<AXIS0=1, AXIS1=2>(x=latent);
+    scores = bmm(a=rows.y, b=key_columns.y);
+    heads = unflatten<AXIS=1, FACTOR=H>(x=scores.y);
+    scaled = mul(a=heads.y, b=scale);
+    missing = bitwise_not(x=listed.keep);
+    mask = unsqueeze<AXIS=1>(x=missing.y);
+    masked = where(condition=mask.y, a=blocked, b=scaled.y);
+    log_total = logsumexp<AXIS=3, KEEPDIM=1>(x=masked.y);
+    sink_query = unsqueeze<AXIS=1>(x=context_sink);
+    sink_key = unsqueeze<AXIS=2>(x=sink_query.y);
+    sink_batch = unsqueeze<AXIS=0>(x=sink_key.y);
+    total = logaddexp(a=log_total.y, b=sink_batch.y);
+    centered = sub(a=masked.y, b=total.y);
+    probs = exp(x=centered.y);
+    by_slot = swap_axis<AXIS0=1, AXIS1=2>(x=probs.y);
+    prob_rows = flatten<AXIS=1>(x=by_slot.y);
+    values = slice<AXIS=2, START=0, STOP=LR, STEP=1>(x=latent);
+    value_rows = bmm(a=prob_rows.y, b=values.y);
+    read_rows = unflatten<AXIS=1, FACTOR=S>(x=value_rows.y);
+    live_slots = unsqueeze<AXIS=2>(x=live.y);
+    live_heads = unsqueeze<AXIS=3>(x=live_slots.y);
+    filtered = where(condition=live_heads.y, a=read_rows.y, b=zero, y=read);
+}
+
+module hy4_dfly2_correction_block<B, G, BS, D, H, LR, R, SLOT_CAP>(
+    in joined[B, G * BS, D], in query[B, G * BS, H, LR + R],
+    in latent[B, G * BS, LR + R], out read[B, G * BS, H, LR]
+) {
+    const scale[];
+    const blocked[];
+    const block_sink[H];
+    const block_rel_bias[H, SLOT_CAP];
+    const block_gate_bias[H, SLOT_CAP];
+    const zero_index[];
+    query_groups = unflatten<AXIS=1, FACTOR=G>(x=query);
+    query_heads = swap_axis<AXIS0=2, AXIS1=3>(x=query_groups.y);
+    by_head = flatten<AXIS=2>(x=query_heads.y);
+    rows = flatten<AXIS=0>(x=by_head.y);
+    latent_groups = unflatten<AXIS=1, FACTOR=G>(x=latent);
+    key_rows = flatten<AXIS=0>(x=latent_groups.y);
+    key_columns = swap_axis<AXIS0=1, AXIS1=2>(x=key_rows.y);
+    scores = bmm(a=rows.y, b=key_columns.y);
+    groups = unflatten<AXIS=0, FACTOR=B>(x=scores.y);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=groups.y);
+    scaled = mul(a=heads.y, b=scale);
+
+    steps = arange<N=BS>();
+    row_steps = unsqueeze<AXIS=1>(x=steps.y);
+    column_steps = unsqueeze<AXIS=0>(x=steps.y);
+    distance = sub(a=row_steps.y, b=column_steps.y);
+    future = lt(a=distance.y, b=zero_index);
+    relative_indices = clamp_min(x=distance.y, minimum=zero_index);
+    bias = index_columns(x=block_rel_bias, indices=relative_indices.y);
+    biased = add(a=scaled.y, b=bias.y);
+    masked = where(condition=future.y, a=blocked, b=biased.y);
+    log_total = logsumexp<AXIS=4, KEEPDIM=1>(x=masked.y);
+    sink_query = unsqueeze<AXIS=1>(x=block_sink);
+    sink_key = unsqueeze<AXIS=2>(x=sink_query.y);
+    sink_group = unsqueeze<AXIS=0>(x=sink_key.y);
+    sink_batch = unsqueeze<AXIS=0>(x=sink_group.y);
+    total = logaddexp(a=log_total.y, b=sink_batch.y);
+    centered = sub(a=masked.y, b=total.y);
+    probs = exp(x=centered.y);
+    by_slot = swap_axis<AXIS0=2, AXIS1=3>(x=probs.y);
+    prob_heads = flatten<AXIS=2>(x=by_slot.y);
+    prob_groups = flatten<AXIS=0>(x=prob_heads.y);
+    latent_values = slice<AXIS=3, START=0, STOP=LR, STEP=1>(x=latent_groups.y);
+    value_rows = flatten<AXIS=0>(x=latent_values.y);
+    values = bmm(a=prob_groups.y, b=value_rows.y);
+    value_groups = unflatten<AXIS=0, FACTOR=B>(x=values.y);
+    value_slots = unflatten<AXIS=2, FACTOR=BS>(x=value_groups.y);
+    attended = flatten<AXIS=1>(x=value_slots.y);
+
+    slots = arange<N=G * BS>();
+    slot_indices = remainder(a=slots.y, b=BS);
+    slot_bias = index_select<AXIS=1>(x=block_gate_bias, indices=slot_indices.y);
+    gate_bias = swap_axis<AXIS0=0, AXIS1=1>(x=slot_bias.y);
+    block_gate = fc<OUTPUT_DIM=H>(x=joined);
+    gate_input = add(a=block_gate.y, b=gate_bias.y);
+    gates = tanh(x=gate_input.y);
+    expanded = unsqueeze<AXIS=3>(x=gates.y);
+    gated = mul(a=attended.y, b=expanded.y, y=read);
+}
+
+module hy4_dfly2_hidden_correction<B, G, BS, C, K, D, F, H, QR, LR, ND, R, VD, SLOT_CAP>(
+    in hidden[B, G * BS, D], in previous_embedding[B, G * BS, D],
+    in context_latent[B, C, LR + R], in context_indices[B, G * BS, K],
+    in cosine[B, G * BS, R], in sine[B, G * BS, R], out corrected[B, G * BS, D]
+) {
+    const key_value_weight[H * (ND + VD), LR];
+    const zero[];
+    hidden_norm = norm(x=hidden);
+    embed_norm = norm(x=previous_embedding);
+    joined = cat<AXIS=2>(a=hidden_norm.y, b=embed_norm.y);
+    mlp_gate = fc<OUTPUT_DIM=F>(x=joined.y);
+    mlp_up = fc<OUTPUT_DIM=F>(x=joined.y);
+    activation = silu(x=mlp_gate.y);
+    product = mul(a=activation.y, b=mlp_up.y);
+    mlp_down = fc<OUTPUT_DIM=D>(x=product.y);
+
+    query_input = fc<OUTPUT_DIM=QR>(x=joined.y);
+    query_norm = norm(x=query_input.y);
+    query_projection = fc<OUTPUT_DIM=H * (ND + R)>(x=query_norm.y);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=query_projection.y);
+    q_by_head = swap_axis<AXIS0=1, AXIS1=2>(x=queries.y);
+    q_parts = split<AXIS=3, FIRST=ND>(x=q_by_head.y);
+    q_content = swap_axis<AXIS0=1, AXIS1=2>(x=q_parts.first);
+    q_rotary = hy4_dfly2_rotary(x=q_parts.second, cosine=cosine, sine=sine);
+    q_position = swap_axis<AXIS0=1, AXIS1=2>(x=q_rotary.y);
+    kv_heads = unflatten<AXIS=0, FACTOR=H>(x=key_value_weight);
+    kv_split = split<AXIS=1, FIRST=ND>(x=kv_heads.y);
+    mla_query = dfly_project_heads(x=q_content.y, weight=kv_split.first);
+    query = cat<AXIS=3>(a=mla_query.y, b=q_position.y);
+
+    block_input = fc<OUTPUT_DIM=LR + R>(x=joined.y);
+    block_parts = split<AXIS=2, FIRST=LR>(x=block_input.y);
+    block_norm = norm(x=block_parts.first);
+    block_key = unsqueeze<AXIS=1>(x=block_parts.second);
+    block_rotary = hy4_dfly2_rotary(x=block_key.y, cosine=cosine, sine=sine);
+    block_position = squeeze<AXIS=1>(x=block_rotary.y);
+    block_latent = cat<AXIS=2>(a=block_norm.y, b=block_position.y);
+
+    context = hy4_dfly2_correction_context<LR=LR, R=R>(
+        query=query.y, latent=context_latent, indices=context_indices);
+    block = hy4_dfly2_correction_block<G=G, BS=BS, LR=LR, R=R, SLOT_CAP=SLOT_CAP>(
+        joined=joined.y, query=query.y, latent=block_latent.y);
+    attended = add(a=context.read, b=block.read);
+    value_weights = swap_axis<AXIS0=1, AXIS1=2>(x=kv_split.second);
+    values = dfly_project_heads(x=attended.y, weight=value_weights.y);
+    // The gated block read always includes the current slot.
+    live_rows = full_like(x=context.alive, value=1);
+    live_slots = unsqueeze<AXIS=2>(x=live_rows.y);
+    live_heads = unsqueeze<AXIS=3>(x=live_slots.y);
+    inactive = full_like(x=values.y, value=zero);
+    available = where(condition=live_heads.y, a=values.y, b=inactive.y);
+    packed = flatten<AXIS=2>(x=available.y);
+    attention_output = fc<OUTPUT_DIM=D>(x=packed.y);
+    delta = add(a=mlp_down.y, b=attention_output.y);
+    residual = add(a=hidden, b=delta.y, y=corrected);
+}
+
+module hy4_dfly2_proposal<B, G, BS, C, K, D, F, H, QR, LR, ND, R, VD, SLOT_CAP, V>(
+    in hidden[B, G * BS, D], in previous_embedding[B, G * BS, D],
+    in context_latent[B, C, LR + R], in context_indices[B, G * BS, K],
+    in cosine[B, G * BS, R], in sine[B, G * BS, R], in target_head[V, D],
+    out corrected[B, G * BS, D], out logits[B, G * BS, V], out proposal_ids[B, G, BS - 1]
+) {
+    correction = hy4_dfly2_hidden_correction<G=G, BS=BS, F=F, H=H, QR=QR, LR=LR, ND=ND, VD=VD, SLOT_CAP=SLOT_CAP>(
+        hidden=hidden, previous_embedding=previous_embedding, context_latent=context_latent,
+        context_indices=context_indices, cosine=cosine, sine=sine, corrected=corrected);
+    scores = linear(x=correction.corrected, weight=target_head, y=logits);
+    greedy = argmax<AXIS=2, KEEPDIM=0>(x=scores.y);
+    groups = unflatten<AXIS=1, FACTOR=G>(x=greedy.y);
+    proposals = slice<AXIS=2, START=1, STOP=BS, STEP=1>(x=groups.y, y=proposal_ids);
+}

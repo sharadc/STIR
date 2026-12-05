@@ -1,0 +1,15 @@
+from llm.hunyuan.drafts.hy4_dfly2_backbone import hy4_dfly2_backbone;
+
+module hy4_flash_dfly2_b6_backbone<B, C>(
+    in embeddings[B, 6, 3072], in target_hidden[B, 3072], in fusion_valid[B],
+    in target0[B, C, 576], in target1[B, C, 576], in target2[B, C, 576],
+    in cosine[B, 6, 64], in sine[B, 6, 64],
+    in keep0[B, 1, 6, C + 6], in keep1[B, 1, 6, C + 6], in keep2[B, 1, 6, C + 6],
+    out y[B, 6, 3072]
+) {
+    backbone = hy4_dfly2_backbone<H=32, QR=1024, LR=512, ND=192, R=64, VD=256,
+                                 LATENT=1536, WIDTH=1536, EXPERTS=128, TOP=3>(
+        embeddings=embeddings, target_hidden=target_hidden, fusion_valid=fusion_valid,
+        target0=target0, target1=target1, target2=target2, cosine=cosine, sine=sine,
+        keep0=keep0, keep1=keep1, keep2=keep2, y=y);
+}

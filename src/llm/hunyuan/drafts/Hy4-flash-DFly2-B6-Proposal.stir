@@ -1,0 +1,13 @@
+from llm.hunyuan.drafts.hy4_dfly2_proposal import hy4_dfly2_proposal;
+
+module hy4_flash_dfly2_b6_proposal<B, G, C, K>(
+    in hidden[B, G * 6, 3072], in previous_embedding[B, G * 6, 3072],
+    in context_latent[B, C, 576], in context_indices[B, G * 6, K],
+    in cosine[B, G * 6, 64], in sine[B, G * 6, 64], in target_head[120832, 3072],
+    out corrected[B, G * 6, 3072], out logits[B, G * 6, 120832], out proposal_ids[B, G, 5]
+) {
+    proposal = hy4_dfly2_proposal<BS=6, F=3072, H=32, QR=1024, LR=512, ND=192, R=64, VD=256, SLOT_CAP=16>(
+        hidden=hidden, previous_embedding=previous_embedding, context_latent=context_latent,
+        context_indices=context_indices, cosine=cosine, sine=sine, target_head=target_head,
+        corrected=corrected, logits=logits, proposal_ids=proposal_ids);
+}

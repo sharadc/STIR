@@ -1,0 +1,39 @@
+---
+title: Hy4-flash DFly2 correction and proposal scoring
+description: Correct prepared draft slots, score them with the target vocabulary head, and read greedy proposal IDs.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/hunyuan/drafts/Hy4-flash-DFly2-B6-Proposal.stir?raw';
+
+`hy4_flash_dfly2_b6_proposal<B, G, C, K>` applies the released attentive
+hidden-state correction to `G` complete six-slot blocks per batch row.
+Pass each slot's predecessor embedding and the selected target rows
+into the same call.
+
+| Input | Shape and meaning |
+| --- | --- |
+| `hidden` | BF16 `[B, G × 6, 3072]` normalized draft backbone output. |
+| `previous_embedding` | BF16 `[B, G × 6, 3072]` target embedding of the predecessor of each slot. |
+| `context_latent` | BF16 `[B, C, 576]` target layer 41 latents. Each row contains 512 normalized latent values followed by 64 rotary values in split layout. |
+| `context_indices` | Int64 `[B, G × 6, K]` target row indices. Use `-1` for unused entries. Repeated entries select the same row once. |
+| `cosine`, `sine` | FP32 `[B, G × 6, 64]` split-layout M-RoPE tables for the draft slots. |
+| `target_head` | BF16 `[120832, 3072]` copy of the caller-owned Hy4-flash vocabulary projection in vocabulary-by-hidden order. |
+
+The correction combines a residual SwiGLU update with two attention
+reads. The target read uses the listed context keys. The gated block
+read sees the current slot and its earlier slots in the same block.
+Both reads use the released FP32 sinks and the block read uses learned
+relative and gate biases. Empty target context still permits the block
+read.
+
+`corrected` contains BF16 `[B, G × 6, 3072]` hidden states, and `logits`
+contains BF16 `[B, G × 6, 120832]` vocabulary scores from the supplied
+head. `proposal_ids[B, G, 5]` contains the Int64 greedy IDs for slots
+one through five. These proposals are conditioned on the embeddings
+provided with this call. The caller manages predecessor advancement,
+target key selection, and proposal acceptance.
+
+[Pinned draft release](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6/tree/0124b55995600047285a720d7b8c46905029db0f), [Pinned target release](https://huggingface.co/tencent/Hy4-flash/tree/1e3e4005da28b6ef7f53c1298b09c8e00bfc659e), [Pinned AngelSpec correction](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/attentive_correction.py), [Pinned AngelSpec scoring hook](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/dflash.py), [Pinned BF16 head setup](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/training/dflash_trainer.py)
+
+<Code code={source} lang="stir" title="Hy4-flash-DFly2-B6-Proposal.stir" />

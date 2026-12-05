@@ -23,9 +23,9 @@ The entry implements the publisher's expanded CPU MLA path. It prepares
 the draft queries and local latent rows, applies split-layout rotary
 embedding, accumulates each head's learned sink in FP32, then applies the
 elementwise output gate and post-projection RMS normalization. The
-result is `y[B, 6, 3072]` in BF16. Use the [routed feed-forward entry](../hy4-flash-dfly2-ffn/)
-for the draft layers’ expert updates. The caller supplies anchor fusion,
-hidden correction, and proposal scoring.
+result is `y[B, 6, 3072]` in BF16. The [prepared backbone](../hy4-flash-dfly2-backbone/)
+combines anchor fusion, all three attention layers, and their
+[routed feed-forward updates](../hy4-flash-dfly2-ffn/).
 
 [Pinned Hy4-flash DFly2 release](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6/tree/0124b55995600047285a720d7b8c46905029db0f), [Pinned AngelSpec attention implementation](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/hy4_mla.py)
 
