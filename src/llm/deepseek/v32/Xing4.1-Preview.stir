@@ -1,0 +1,9 @@
+from v32_text_decoder import v32_text_decoder;
+
+// The ordinary decoder runs the 45 backbone layers. The MTP draft layer is separate.
+module xing_4_1_preview<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 131072]) {
+    decoder = v32_text_decoder<D=4096, VOCAB=131072, LAYERS=45, DENSE=3, H=128, LR=512,
+        QR=1536, NOPE=128, R=64, V=128, IH=64, ID=128, TOP=2048, MAX_T=1048576,
+        FFN=18432, MOE_DIM=2048, EXPERTS=256, SHARED=1, ROUTED=8, GROUPS=1, TOP_GROUPS=1>(
+        past=past, token_ids=token_ids, logits=logits);
+}

@@ -1,0 +1,27 @@
+from llm.deepseek.v32.sparse_mla import v32_mla_indexer;
+from llm.glm.glm_decoder import glm_block;
+from llm.glm.ops import causal_bias, sparse_moe;
+from llm.llama.ops import embedding, fc, rms_norm, rope_tables;
+
+module v32_text_decoder<B, Q, D, VOCAB, LAYERS, DENSE, H, LR, QR, NOPE, R, V, IH, ID, TOP,
+    MAX_T, FFN, MOE_DIM, EXPERTS, SHARED, ROUTED, GROUPS, TOP_GROUPS>(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, VOCAB]) {
+    const inv_freq[exact_div(R, 2)];
+
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    tables = rope_tables<Q=Q, D=R>(past=past, inv_freq=inv_freq);
+    bias = causal_bias<Q=Q>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = glm_block<FFN_DIM=FFN, H=H, LATENT=LR, QRANK=QR, NOPE=NOPE, V=V, IH=IH,
+            ID=ID, INDEX_TOPK=TOP, MAX_T=MAX_T>(
+            past=past, rope=tables.rope, bias=bias.y,
+            x=(i == 0 ? embedded.y : layers[i - 1].block.y));
+        replace block.attention.indexer with v32_mla_indexer<IH=IH, ID=ID, INDEX_TOPK=TOP, MAX_T=MAX_T>;
+        IF (i >= DENSE) {
+            replace block.ffn with sparse_moe<MOE_DIM=MOE_DIM, SHARED=SHARED, EXPERTS=EXPERTS,
+                TOP_K=ROUTED, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>;
+        }
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    output = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}

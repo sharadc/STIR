@@ -1,10 +1,25 @@
 ---
-title: Xing4.1-Preview sparse attention
-description: Portable BF16 sparse token selection and latent attention with retained keys.
+title: Xing4.1-Preview
+description: Run ordinary BF16 text inference with sparse latent attention and routed experts.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import attention from '../../../../../src/llm/deepseek/v32/Xing4.1-Preview-Sparse-MLA.stir?raw';
+import decoder from '../../../../../src/llm/deepseek/v32/Xing4.1-Preview.stir?raw';
+
+## Text decoder
+
+`xing_4_1_preview` runs the 45-layer text backbone. The first three layers use
+dense feed-forward blocks. Each remaining layer routes tokens to eight of its
+256 experts and also applies a shared expert. All layers use sparse latent
+attention and carry three BF16 cache histories.
+
+The BF16 review covers prefill, cached chunks, and single-token decode. The
+reduced fixture retains all 256 experts and top-eight routing. The source-size
+review verifies the three dense and 42 routed layers. The separate multi-token
+prediction head is outside the ordinary text decoder.
+
+<Code code={decoder} lang="stir" title="Xing4.1-Preview.stir" />
 
 ## DSA indexer
 
