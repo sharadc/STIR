@@ -1,0 +1,97 @@
+from llm.llama.ops import apply_rope, causal_mask, default_rope_frequencies, embedding, fc;
+from llm.llama.ops import qk_scores, rope_tables, rope_tensors;
+from torch.binary_ops import add, pow;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import layer_norm, softmax;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, swap_axis, unflatten;
+from torch.unary_ops import relu;
+
+bundle dense_cache<B, P, MAX_T, KV, HD> {
+    keys[B, (P:MAX_T), KV, HD];
+    values[B, (P:MAX_T), KV, HD];
+}
+
+module nemotron_dense_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, ROTARY_DIM,
+    LAYERS, VOCAB, MAX_T>(in extent past[B], in token_ids[B * Q], out logits) {
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    frequencies = default_rope_frequencies<D=ROTARY_DIM>();
+    tables = rope_tables<Q=Q, D=ROTARY_DIM>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        block = nemotron_dense_block<
+            FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+            ROTARY_DIM=ROTARY_DIM, MAX_T=MAX_T>(past=past, rope=tables.rope);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+    }
+    final_norm = layer_norm1p(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module layer_norm1p<N, D>(in x[N, D], out y[N, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    shifted = add(a=weight, b=1);
+    normalized = layer_norm(x=x, weight=shifted.y, bias=bias, epsilon=epsilon, y=y);
+}
+
+module nemotron_dense_block<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, ROTARY_DIM,
+    MAX_T>(in extent past[B], in rope: rope_tensors<B, Q, ROTARY_DIM>,
+    in x[B * Q, D], out y[B * Q, D]) {
+    attention_norm = layer_norm1p(x=x);
+    attention = nemotron_dense_attention<
+        QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM, ROTARY_DIM=ROTARY_DIM,
+        MAX_T=MAX_T>(past=past, rope=rope, x=attention_norm.y);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = layer_norm1p(x=attention_residual.y);
+    ffn = nemotron_relu2_ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    ffn_residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module nemotron_relu2_ffn<N, D, FFN_DIM>(in x[N, D], out y[N, D]) {
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    positive = relu(x=up.y);
+    squared = pow(a=positive.y, b=2);
+    down = fc<OUTPUT_DIM=D>(x=squared.y, y=y);
+}
+
+module partial_rope<B, H, Q, HD, RD>(
+    in x[B, H, Q, HD], in rope: rope_tensors<B, Q, RD>, out y[B, H, Q, HD]) {
+    prefix = slice<AXIS=3, START=0, STOP=RD, STEP=1>(x=x);
+    suffix = slice<AXIS=3, START=RD, STOP=HD, STEP=1>(x=x);
+    rotated = apply_rope(x=prefix.y, rope=rope);
+    merged = cat<AXIS=3>(a=rotated.y, b=suffix.y, y=y);
+}
+
+module nemotron_dense_attention<B, Q, D, QUERY_HEADS, KV_HEADS, HEAD_DIM, ROTARY_DIM, MAX_T>(
+    in extent past[B], in rope: rope_tensors<B, Q, ROTARY_DIM>, in x[B * Q, D], out y[B * Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: dense_cache<B, jagged(past), MAX_T, KV_HEADS, HEAD_DIM>;
+    q_projection = fc<OUTPUT_DIM=QUERY_HEADS * HEAD_DIM>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV_HEADS * HEAD_DIM>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV_HEADS * HEAD_DIM>(x=x);
+    query_tokens = unflatten<AXIS=0, FACTOR=B>(x=q_projection.y);
+    key_tokens = unflatten<AXIS=0, FACTOR=B>(x=k_projection.y);
+    value_tokens = unflatten<AXIS=0, FACTOR=B>(x=v_projection.y);
+    query_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=query_tokens.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=key_tokens.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV_HEADS>(x=value_tokens.y);
+    query_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    key_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    q_rotary = partial_rope(x=query_head_first.y, rope=rope);
+    k_rotary = partial_rope(x=key_head_first.y, rope=rope);
+    cache_keys = swap_axis<AXIS0=1, AXIS1=2>(x=k_rotary.y);
+    append_keys = cat<AXIS=1>(a=cache.keys, b=cache_keys.y, y=next(cache.keys));
+    append_values = cat<AXIS=1>(a=cache.values, b=value_heads.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=2, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=2, REPEATS=exact_div(QUERY_HEADS, KV_HEADS)>(x=next(cache.values));
+    head_first_keys = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    head_first_values = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=head_first_keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=head_first_values.y);
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged_heads = flatten<AXIS=2>(x=token_context.y);
+    merged = flatten<AXIS=0>(x=merged_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

@@ -1,0 +1,28 @@
+---
+title: Dense Nemotron text generation
+description: Follow partial rotary attention, LayerNorm1P, and KV continuation in the Luciole dense Nemotron models.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import decoder from '../../../../../src/llm/nemotron/nemotron_dense_decoder.stir?raw';
+
+The Luciole dense Nemotron decoders take token IDs and the number of cached tokens
+in each batch row. Each layer applies LayerNorm1P, grouped-query attention with
+rotary positions on the leading portion of each head, and a feed-forward network
+with squared ReLU.
+
+## Prefill and continuation
+
+For prefill, use zero for each row's `past` extent. For continuation, supply the
+previous call's key and value state for every layer, and advance each row's
+`past` extent by the number of tokens it consumed. The logits contain one
+vocabulary row for each input token.
+
+## Luciole 8B KD Math Base
+
+The entry fixes 28 layers, 48 query heads, eight key/value heads, and 64 rotary
+features in each 128-feature attention head. The BF16 comparisons check
+source-sized tensor shapes and run prefill and continuation on reduced synthetic
+tensors with the same attention and feed-forward ratios.
+
+<Code code={decoder} lang="stir" title="nemotron_dense_decoder.stir" />
