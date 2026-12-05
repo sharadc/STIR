@@ -1,0 +1,26 @@
+---
+title: Muse Glimmer text decoder
+description: Prefill and continue text with alternating local RoPE and full attention.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/muse/Muse-Glimmer-30B.stir?raw';
+
+The decoder runs 52 layers. Every fourth layer uses full attention without
+rotary embeddings. The other layers use RoPE and a local window of 2,048 tokens.
+
+## Prefill and continue
+
+Pass flattened `token_ids[B * Q]` and the absolute prefix lengths
+`past[B]` to `muse_glimmer_30b<B, Q>`. The entry returns logits of
+shape `[B * Q, 202048]` and 104 key and value state tensors.
+
+For a three-token prefix, call with `past=[0]` and `Q=3`. Continue with
+the returned state and `past=[3]` for the next token or chunk. Each local
+layer retains up to 2,047 rows in each state tensor. Full-attention layers
+retain the entire prefix.
+
+The Wasabi 30B BF16 review covers text prefill, cached token and chunk
+continuation, and handoff of both kinds of attention state.
+
+<Code code={model} lang="stir" title="Muse-Glimmer-30B.stir" />
