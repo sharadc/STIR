@@ -1,0 +1,84 @@
+from granite_hybrid_decoder import granite_hybrid_ffn, granite_shared_ffn;
+from llm.granite.hy3_decoder import hy3_attention;
+from llm.granite.ops import embedding_scale, identity_head, logits_scale, norm, residual_scale;
+from llm.llama.ops import rope_tables, rope_tensors;
+from llm.nemotron.ops import attention, mamba_mixer;
+from torch.binary_ops import add;
+from torch.nn_ops import embedding, linear;
+
+module granite_4_0_no_experts<B, Q, D, SHARED_DIM>(in x[B, Q, D], out y[B, Q, D]) {
+    shared = granite_shared_ffn<FFN=SHARED_DIM>(x=x, y=y);
+}
+
+module granite_4_0_hybrid_block<B, Q, D, H, KV, HD, MH, MP, GROUPS, STATE_DIM, KERNEL, CHUNK,
+    MAX_T, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, ATTENTION, CACHED>(in extent past[B], in x[B, Q, D],
+    out y[B, Q, D]) {
+    mixer_norm = norm(x=x);
+    IF (ATTENTION) {
+        mixer = attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(past=past, x=mixer_norm.y, y=mixed);
+    }
+    else {
+        mixer = mamba_mixer<MH=MH, MP=MP, GROUPS=GROUPS, STATE_DIM=STATE_DIM, KERNEL=KERNEL,
+            CHUNK=CHUNK, CACHED=CACHED>(past=past, x=mixer_norm.y, y=mixed);
+    }
+    scaled_mixer = residual_scale(x=mixed);
+    mixer_residual = add(a=x, b=scaled_mixer.y);
+    ffn_norm = norm(x=mixer_residual.y);
+    IF (EXPERTS > 0) {
+        ffn = granite_hybrid_ffn<MOE_DIM=MOE_DIM, SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+            x=ffn_norm.y, y=feedforward);
+    }
+    else {
+        ffn = granite_4_0_no_experts<SHARED_DIM=SHARED_DIM>(x=ffn_norm.y, y=feedforward);
+    }
+    scaled_ffn = residual_scale(x=feedforward);
+    ffn_residual = add(a=mixer_residual.y, b=scaled_ffn.y, y=y);
+}
+
+module granite_4_0_hybrid<B, Q, D, H, KV, HD, MH, MP, GROUPS, STATE_DIM, KERNEL, CHUNK,
+    MAX_T, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, VOCAB, CACHED, static PLAN>(in extent past[B],
+    in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    vectors = embedding(indices=token_ids, weight=token_weight);
+    scaled = embedding_scale(x=vectors.y);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = granite_4_0_hybrid_block<H=H, KV=KV, HD=HD, MH=MH, MP=MP, GROUPS=GROUPS,
+            STATE_DIM=STATE_DIM, KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T, MOE_DIM=MOE_DIM,
+            SHARED_DIM=SHARED_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, ATTENTION=CFG.attention, CACHED=CACHED>(
+            past=past, x=i == 0 ? scaled.y : layers[i - 1].block.y);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y);
+    output_projection = linear(x=final_norm.y, weight=token_weight);
+    divided = logits_scale(x=output_projection.y, y=logits);
+}
+
+module granite_4_0_rope_block<B, Q, D, H, KV, HD, MAX_T, SHARED_DIM>(in extent past[B],
+    in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    mixer_norm = norm(x=x);
+    mixer = hy3_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(past=past, rope=rope, x=mixer_norm.y);
+    replace mixer.q_norm with identity_head;
+    replace mixer.k_norm with identity_head;
+    scaled_mixer = residual_scale(x=mixer.y);
+    mixer_residual = add(a=x, b=scaled_mixer.y);
+    ffn_norm = norm(x=mixer_residual.y);
+    ffn = granite_4_0_no_experts<SHARED_DIM=SHARED_DIM>(x=ffn_norm.y);
+    scaled_ffn = residual_scale(x=ffn.y);
+    ffn_residual = add(a=mixer_residual.y, b=scaled_ffn.y, y=y);
+}
+
+module granite_4_0_rope<B, Q, D, H, KV, HD, LAYERS, MAX_T, SHARED_DIM, VOCAB>(in extent past[B],
+    in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    const rotary_frequency[exact_div(HD, 2)];
+    vectors = embedding(indices=token_ids, weight=token_weight);
+    scaled = embedding_scale(x=vectors.y);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=rotary_frequency);
+    FOR layers[i in 0:LAYERS] {
+        block = granite_4_0_rope_block<H=H, KV=KV, HD=HD, MAX_T=MAX_T, SHARED_DIM=SHARED_DIM>(
+            past=past, rope=tables.rope, x=i == 0 ? scaled.y : layers[i - 1].block.y);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = linear(x=final_norm.y, weight=token_weight);
+    divided = logits_scale(x=output_projection.y, y=logits);
+}
