@@ -1,0 +1,8 @@
+from qwen3_decoder import qwen3_decoder;
+
+module qwen3_1_7b<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = qwen3_decoder<
+        D=2048, FFN_DIM=6144, QUERY_HEADS=16, KV_HEADS=8, HEAD_DIM=128, LAYERS=28, VOCAB=262145,
+        MAX_T=4096>(
+        past=past, token_ids=token_ids, logits=logits);
+}
