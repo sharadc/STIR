@@ -1,0 +1,133 @@
+from llm.lemondecider.lemon_decider import lemon_left_padding_mask;
+from llm.perplexity.pplx_decider_v1_2_readout import pplx_decider_v12_marker_head;
+from llm.qwen3_5.ops import fc, ffn, partial_rope, rope_tensors_3, unit_norm;
+from multimodal.qwen3_5.qwen35_multimodal import multimodal_rope, qwen35_embeddings;
+from multimodal.singvl.singvl_decision import cold_prompt_delta;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import safe_softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import chunk, expand, flatten, repeat_interleave, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index, to_mask;
+from torch.unary_ops import sigmoid;
+
+module pplx_flash_v12_masks<B, Q>(in extent padding[B], out key_mask[B, 1, 1, Q],
+    out recurrent_mask[B, Q, 1]) {
+    valid = lemon_left_padding_mask<Q=Q>(padding=padding);
+    integer = to_index(x=valid.valid);
+    linear_attention = unsqueeze<AXIS=2>(x=integer.y, y=recurrent_mask);
+    batch_keys = unsqueeze<AXIS=1>(x=integer.y);
+    attention_keys = unsqueeze<AXIS=2>(x=batch_keys.y);
+    boolean = to_mask(x=attention_keys.y, y=key_mask);
+}
+
+module pplx_flash_v12_scores<B, Q, H, KV, HD>(
+    in key_mask[B, 1, 1, Q], in q[B, H, Q, HD], in k[B, KV, Q, HD], in v[B, KV, Q, HD],
+    out y[B, H, Q, HD]) {
+    const sqrt_scale[];
+    const zero[];
+    const blocked[];
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=k);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v);
+    scaled_query = mul(a=q, b=sqrt_scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scaled_key = mul(a=columns.y, b=sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_key.y);
+    bias = where(condition=key_mask, a=zero, b=blocked);
+    biased = add(a=scores.y, b=bias.y);
+    probability = safe_softmax<AXIS=3>(x=biased.y);
+    context = matmul(a=probability.y, b=values.y, y=y);
+}
+
+module pplx_flash_v12_attention<B, Q, D, H, KV, HD, ROPE_DIM>(
+    in key_mask[B, 1, 1, Q], in x[B, Q, D], in rope: rope_tensors_3<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    q_projection = fc<OUTPUT_DIM=H * HD * 2>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_gate_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    query_gate = chunk<AXIS=3>(x=query_gate_heads.y);
+    gate = flatten<AXIS=2>(x=query_gate.right);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = unit_norm(x=query_gate.left);
+    k_norm = unit_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_full = partial_rope(x=q.y, rope=rope);
+    k_full = partial_rope(x=k.y, rope=rope);
+    scores = pplx_flash_v12_scores(key_mask=key_mask, q=q_full.y, k=k_full.y, v=v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=scores.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_sigmoid = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=gate_sigmoid.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module pplx_flash_v12_layer<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK,
+    FULL, MASK_GDN>(in key_mask[B, 1, 1, Q], in recurrent_mask[B, Q, 1], in x[B, Q, D],
+    in rope: rope_tensors_3<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    attention_norm = unit_norm(x=x);
+    IF (FULL) {
+        mixer = pplx_flash_v12_attention<H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM>(
+            key_mask=key_mask, x=attention_norm.y, rope=rope, y=mixed);
+    }
+    else {
+        IF (MASK_GDN) {
+            masked = mul(a=attention_norm.y, b=recurrent_mask, y=linear_input);
+        }
+        else {
+            linear_input = attention_norm.y;
+        }
+        linear_attention = cold_prompt_delta<KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK>(
+            x=linear_input, y=mixed);
+    }
+    residual = add(a=x, b=mixed);
+    ffn_norm = unit_norm(x=residual.y);
+    mlp = ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    updated = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module pplx_flash_v12_text_decoder<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL,
+    CHUNK, LAYERS, GROUP, MROPE_H, MROPE_W, MASK_GDN>(
+    in extent padding[B], in x[B, Q, D], in positions[3, B, Q], out hidden[B, Q, D]) {
+    tables = multimodal_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=positions);
+    masks = pplx_flash_v12_masks<Q=Q>(padding=padding);
+    FOR layers[i in 0:LAYERS] {
+        block = pplx_flash_v12_layer<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH,
+            KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, FULL=((i + 1) % GROUP == 0 ? 1 : 0),
+            MASK_GDN=MASK_GDN>(key_mask=masks.key_mask, recurrent_mask=masks.recurrent_mask,
+            x=i == 0 ? x : layers[i - 1].block.y, rope=tables.rope);
+    }
+    final_norm = unit_norm(x=layers[LAYERS - 1].block.y, y=hidden);
+}
+
+module pplx_flash_v12_prepared_text<B, Q, M, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL,
+    CHUNK, LAYERS, GROUP, MROPE_H, MROPE_W, VOCAB, MASK_GDN>(
+    in extent padding[B], in ids[B, Q], in rows[M], in columns[M],
+    out hidden[B, Q, D], out logits[M, 255]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    token_index = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=token_index.y);
+    batch = expand<AXIS=0, SIZE=B>(x=row.y);
+    plane = unsqueeze<AXIS=0>(x=batch.y);
+    coordinates = expand<AXIS=0, SIZE=3>(x=plane.y);
+    decoder = pplx_flash_v12_text_decoder<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH,
+        VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, LAYERS=LAYERS, GROUP=GROUP, MROPE_H=MROPE_H,
+        MROPE_W=MROPE_W, MASK_GDN=MASK_GDN>(padding=padding, x=embedded.y, positions=coordinates.y,
+        hidden=hidden);
+    decisions = pplx_decider_v12_marker_head<CODES=255>(
+        hidden=hidden, rows=rows, columns=columns, logits=logits);
+}
+
+// IDs and inline question marker coordinates are already left-padded by the caller.
+// Select MASK_GDN for batches with left padding and Q greater than one.
+module pplx_decider_flash_v12_text<B, Q, M, MASK_GDN>(
+    in extent padding[B], in ids[B, Q], in rows[M], in columns[M],
+    out hidden[B, Q, 2560], out logits[M, 255]) {
+    text = pplx_flash_v12_prepared_text<D=2560, FFN=9216, H=16, KV=4, HD=256, ROPE_DIM=64,
+        KH=16, VH=32, KD=128, VD=128, KERNEL=4, CHUNK=64, LAYERS=32, GROUP=4, MROPE_H=11, MROPE_W=10,
+        VOCAB=248320, MASK_GDN=MASK_GDN>(padding=padding, ids=ids, rows=rows, columns=columns,
+        hidden=hidden, logits=logits);
+}

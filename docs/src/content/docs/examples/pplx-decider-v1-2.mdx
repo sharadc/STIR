@@ -5,6 +5,23 @@ description: Read question-marker scores from prepared hidden states and calibra
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/perplexity/pplx_decider_v1_2_readout.stir?raw';
+import textBody from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_2_text.stir?raw';
+
+## Run a prepared Flash text request
+
+`pplx_decider_flash_v12_text<B, Q, M, MASK_GDN>` takes prepared text token IDs,
+left-padding lengths, and the `M` question-marker coordinates. Use
+`MASK_GDN=1` for left-padded batches and `MASK_GDN=0` for unpadded requests.
+It returns the final hidden states and one row of 255 logits per marker.
+
+Full-attention layers can read across all valid tokens in the request.
+The gated DeltaNet layers retain causal recurrence. The BF16 review
+exercised both padding modes and confirmed that a later question can
+change an earlier marker’s logits through full attention.
+
+<Code code={textBody} lang="stir" title="pplx_decider_flash_v1_2_text.stir" />
+
+## Read question scores
 
 Each question in a joint request has a `<|fim_suffix|>` marker immediately
 after its options. Pass the final hidden states and the batch row and token
@@ -21,7 +38,7 @@ each question.
 
 The BF16 review covered marker indexing, the published projection, per-question
 calibration, and publisher-formatted Boolean, choice, and score responses.
-Prepare the requests and final hidden states with the release’s attention and
-input protocol before calling the readout.
+When using the readout on its own, supply hidden states prepared with the
+release’s attention and input protocol.
 
 <Code code={source} lang="stir" title="pplx_decider_v1_2_readout.stir" />
