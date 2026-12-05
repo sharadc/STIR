@@ -1,0 +1,9 @@
+from "ERNIE-5.5-Flash-Base-BF16-Layer-7-FFN-Branch.stir" import ernie_55_layer7_ffn_branch;
+
+// Preview publishes the same four-stream and 512-expert layer-7 geometry.
+module ernie_55_flash_preview_layer7_ffn_branch<B, Q>(
+    in streams[B, Q, 4, 4096], out next_streams[B, Q, 4, 4096],
+    out route_ids[B * Q, 10], out route_weights[B * Q, 10], out routed[B * Q, 2048]) {
+    branch = ernie_55_layer7_ffn_branch<D=4096, HC=4, ITERATIONS=20, L=2048, F=2048, EXPERTS=512, TOP=10, SHARED=1>(
+        streams=streams, next_streams=next_streams, route_ids=route_ids, route_weights=route_weights, routed=routed);
+}

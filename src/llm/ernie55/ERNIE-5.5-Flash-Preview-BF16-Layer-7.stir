@@ -1,0 +1,15 @@
+from "ERNIE-5.5-Flash-Base-BF16-Layer-7.stir" import ernie_55_layer7;
+from llm.llama.ops import rope_tensors;
+
+module ernie_55_flash_preview_layer7<B, Q>(in extent past[], in streams[B, Q, 4, 4096],
+    in rope: rope_tensors<B, Q, 32>, in bias[B, 1, Q, past + Q],
+    out next_streams[B, Q, 4, 4096], out attention_streams[B, Q, 4, 4096],
+    out selected[B, Q, past + Q], out weights[B, 64, Q, past + Q],
+    out route_ids[B * Q, 10], out route_weights[B * Q, 10], out routed[B * Q, 2048]) {
+    layer = ernie_55_layer7<D=4096, HC=4, ITERATIONS=20, H=64, QR=1024, KR=512, NOPE=192, ROPE=64,
+        V=256, IH=64, ID=128, INDEX_TOP=2048, WINDOW=128, VIRTUAL=16, MAX_T=1048576,
+        L=2048, F=2048, EXPERTS=512, EXPERT_TOP=10, SHARED=1>(
+        past=past, streams=streams, rope=rope, bias=bias, next_streams=next_streams,
+        attention_streams=attention_streams, selected=selected, weights=weights,
+        route_ids=route_ids, route_weights=route_weights, routed=routed);
+}

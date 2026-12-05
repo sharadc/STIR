@@ -1,0 +1,105 @@
+from "ERNIE-5.5-Flash-BF16-Residual-Streams.stir" import ernie_55_mhc_prepare, ernie_55_mhc_update;
+from "ERNIE-5.5-Flash-BF16-HCA-Compression.stir" import ernie_55_hca_norm;
+from llm.deepseek.ops import expert_fc;
+from llm.kimi.k3.kimi_k3_ffn import kimi_k3_dense, kimi_k3_situ;
+from torch.binary_ops import add, div, mul;
+from torch.creation_ops import full_like;
+from torch.nn_ops import linear, rms_norm;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, index_lookup, topk;
+from torch.shape_ops import flatten, repeat_interleave, select, unflatten, unsqueeze;
+from torch.unary_ops import clamp_min, neg, sigmoid;
+
+// Four streams immediately after Base layer 7 attention. The full-width
+// dual router selects the ten latent experts, then the FFN updates the streams.
+module ernie_55_flash_base_layer7_ffn_branch<B, Q>(
+    in streams[B, Q, 4, 4096], out next_streams[B, Q, 4, 4096],
+    out route_ids[B * Q, 10], out route_weights[B * Q, 10], out routed[B * Q, 2048]) {
+    branch = ernie_55_layer7_ffn_branch<D=4096, HC=4, ITERATIONS=20, L=2048, F=2048, EXPERTS=512, TOP=10, SHARED=1>(
+        streams=streams, next_streams=next_streams, route_ids=route_ids, route_weights=route_weights, routed=routed);
+}
+
+module ernie_55_layer7_ffn_branch<B, Q, D, HC, ITERATIONS, L, F, EXPERTS, TOP, SHARED>(
+    in streams[B, Q, HC, D], out next_streams[B, Q, HC, D],
+    out route_ids[B * Q, TOP], out route_weights[B * Q, TOP], out routed[B * Q, L]) {
+    prepare = ernie_55_mhc_prepare<ITERATIONS=ITERATIONS>(streams=streams);
+    pre_ffn = ernie_55_hca_norm(x=prepare.collapsed);
+    feed_forward = ernie_55_layer7_latent_moe<L=L, F=F, EXPERTS=EXPERTS, TOP=TOP, SHARED=SHARED>(
+        x=pre_ffn.y, route_ids=route_ids, route_weights=route_weights, routed=routed);
+    update = ernie_55_mhc_update(streams=streams, block_output=feed_forward.y, post=prepare.post,
+        mix=prepare.mix, next_streams=next_streams);
+}
+
+module ernie_55_layer7_latent_moe<B, Q, D, L, F, EXPERTS, TOP, SHARED>(
+    in x[B, Q, D], out y[B, Q, D], out route_ids[B * Q, TOP], out route_weights[B * Q, TOP],
+    out routed[B * Q, L]) {
+    const latent_down[L, D];
+    const latent_up[D, L];
+    const latent_norm_weight[L];
+    const latent_norm_epsilon[];
+    rows = flatten<AXIS=0>(x=x);
+    router = ernie_55_native_router<EXPERTS=EXPERTS, TOP=TOP>(
+        x=rows.y, ids=route_ids, weights=route_weights);
+    projection_down = linear(x=x, weight=latent_down);
+    latent_rows = flatten<AXIS=0>(x=projection_down.y);
+    experts = ernie_55_ordered_experts<WIDTH=F, EXPERTS=EXPERTS>(
+        x=latent_rows.y, ids=route_ids, weights=route_weights, y=routed);
+    latent_norm = rms_norm(x=routed, weight=latent_norm_weight, epsilon=latent_norm_epsilon);
+    projection_up = linear(x=latent_norm.y, weight=latent_up);
+    routed_tokens = unflatten<AXIS=0, FACTOR=B>(x=projection_up.y);
+    shared = kimi_k3_dense<F=F * SHARED>(x=rows.y);
+    shared_tokens = unflatten<AXIS=0, FACTOR=B>(x=shared.y);
+    merged = add(a=routed_tokens.y, b=shared_tokens.y, y=y);
+}
+
+module ernie_55_native_router<N, D, EXPERTS, TOP>(in x[N, D], out ids[N, TOP], out weights[N, TOP]) {
+    const first_weight[EXPERTS, D];
+    const second_weight[EXPERTS, D];
+    const correction[EXPERTS];
+    const scale[EXPERTS];
+    const floor[];
+    first_scores = linear(x=x, weight=first_weight);
+    first = sigmoid(x=first_scores.y);
+    second_scores = linear(x=x, weight=second_weight);
+    second = sigmoid(x=second_scores.y);
+    scores = add(a=first.y, b=second.y);
+    corrected = add(a=scores.y, b=correction);
+    selected = topk<AXIS=1, K=TOP, SORTED=0>(x=corrected.y, indices=ids);
+    unbiased = gather<AXIS=1>(x=scores.y, indices=ids);
+    total = sum<AXIS=1, KEEPDIM=1>(x=unbiased.y);
+    denominator = clamp_min(x=total.y, minimum=floor);
+    normalized = div(a=unbiased.y, b=denominator.y);
+    expert_scales = index_lookup(x=scale, indices=ids);
+    output = mul(a=normalized.y, b=expert_scales.y, y=weights);
+}
+
+module ernie_55_ordered_experts<N, L, WIDTH, EXPERTS, TOP>(
+    in x[N, L], in ids[N, TOP], in weights[N, TOP], out y[N, L]) {
+    descending = neg(x=ids);
+    order = topk<AXIS=1, K=TOP, SORTED=1>(x=descending.y);
+    sorted_ids = gather<AXIS=1>(x=ids, indices=order.indices);
+    sorted_weights = gather<AXIS=1>(x=weights, indices=order.indices);
+    rows = repeat_interleave<AXIS=0, REPEATS=TOP>(x=x);
+    picks = flatten<AXIS=0>(x=sorted_ids.y);
+    gate_up = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * WIDTH>(x=rows.y, indices=picks.y);
+    activated = kimi_k3_situ<F=WIDTH>(x=gate_up.y);
+    down = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=L>(x=activated.y, indices=picks.y);
+    weight_rows = flatten<AXIS=0>(x=sorted_weights.y);
+    weight_columns = unsqueeze<AXIS=1>(x=weight_rows.y);
+    weighted = mul(a=down.y, b=weight_columns.y);
+    token_choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+
+    // Each expert contribution is rounded to BF16 before the native ascending-order accumulation.
+    FOR choices[i in 0:TOP] {
+        contribution = select<AXIS=1, INDEX=i>(x=token_choices.y);
+        IF (i == 0) {
+            zero = full_like(x=contribution.y, value=0);
+            previous = zero.y;
+        }
+        else {
+            previous = choices[i - 1].combined.y;
+        }
+        combined = add(a=previous, b=contribution.y);
+    }
+    y = choices[TOP - 1].combined.y;
+}

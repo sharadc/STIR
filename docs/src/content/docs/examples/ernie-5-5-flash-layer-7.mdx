@@ -1,0 +1,31 @@
+---
+title: ERNIE 5.5 Flash layer seven
+description: Run the indexed attention, expert feed-forward block, and both four-stream residual updates.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import base from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16-Layer-7.stir?raw';
+import preview from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Preview-BF16-Layer-7.stir?raw';
+
+Pass four BF16 residual streams `[B, Q, 4, 4096]`, main rotary tables,
+and an additive causal bias for the current and cached rows. Use
+`ernie_55_flash_base_layer7` for Base and `ernie_55_flash_preview_layer7`
+for Preview, binding each release’s checkpoint tensors.
+
+The attention branch updates the streams and advances its latent, rotary,
+and index caches. The feed-forward branch selects ten of 512 routed experts
+per token. It combines their contributions in ascending expert order,
+adds the shared expert, and updates all four residual streams again. The
+entry also exposes the selected attention positions and expert routes.
+
+The BF16 review checked prefill and continuation from two independent
+cache histories for each release. The source audit accounted for all
+1,574 physical tensors in layer seven for each checkpoint.
+
+## Base
+
+<Code code={base} lang="stir" title="ERNIE-5.5-Flash-Base-BF16-Layer-7.stir" />
+
+## Preview
+
+<Code code={preview} lang="stir" title="ERNIE-5.5-Flash-Preview-BF16-Layer-7.stir" />
