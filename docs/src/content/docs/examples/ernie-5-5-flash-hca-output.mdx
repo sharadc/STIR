@@ -7,6 +7,21 @@ import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-HCA-Output.stir?raw';
 import compression from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-HCA-Compression.stir?raw';
 import attention from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-HCA.stir?raw';
+import layer from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-Layer-0.stir?raw';
+
+## Run the first decoder layer
+
+`ernie_55_flash_layer_0` takes four BF16 residual streams, the prepared
+positions and rotary rows, and the local and compressed attention buffers.
+It runs both residual mixers, HCA, and layer zero’s dense SiTU-GLU block.
+Pass the four updated streams to the next layer. Carry the returned HCA
+buffers to the next call at layer zero.
+
+Base prefill and Preview continuation matched the pinned native layer
+bitwise. The full-size review covered all 30 physical checkpoint tensors
+per release, including the FP32 residual mixing parameters.
+
+<Code code={layer} lang="stir" title="ERNIE-5.5-Flash-BF16-Layer-0.stir" />
 
 ## Run the attention sublayer
 

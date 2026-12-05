@@ -1,0 +1,51 @@
+from "ERNIE-5.5-Flash-BF16-HCA.stir" import ernie_55_hca, retained_rows;
+from "ERNIE-5.5-Flash-BF16-HCA-Compression.stir" import closed_windows, trailing_rows, ernie_55_hca_norm;
+from "ERNIE-5.5-Flash-BF16-Residual-Streams.stir" import ernie_55_mhc_prepare, ernie_55_mhc_update;
+from llm.kimi.k3.kimi_k3_ffn import kimi_k3_dense;
+from torch.shape_ops import flatten, unflatten;
+
+// Layer zero combines a complete prepared HCA sublayer with the dense SiTU-GLU feed-forward sublayer.
+module ernie_55_flash_layer_0<B, Q, LOCAL, PENDING, HISTORY>(in streams[B, Q, 4, 4096], in position_ids[B, Q],
+    in cosine[B, Q, 32], in sine[B, Q, 32], in local_bias[B, 1, Q, LOCAL + Q],
+    in local[B, 1, LOCAL, 512], in pending_kv[B, PENDING, 512], in pending_gate[B, PENDING, 512],
+    in prior[B, HISTORY, 512], in window_cosine[B, closed_windows(PENDING, Q, 128), 32],
+    in window_sine[B, closed_windows(PENDING, Q, 128), 32], out y[B, Q, 4, 4096],
+    out next_local[B, 1, retained_rows(LOCAL, Q, 128), 512],
+    out compressed[B, HISTORY + closed_windows(PENDING, Q, 128), 512],
+    out next_kv[B, trailing_rows(PENDING, Q, 128), 512], out next_gate[B, trailing_rows(PENDING, Q, 128), 512]) {
+    layer = ernie_55_first_layer<D=4096, HC=4, ITERATIONS=20, LATENT=1024, H=64, HD=512, ROPE=64,
+        VIRTUAL=16, GROUPS=8, RANK=1024, RATE=128, WINDOW=128, F=14336>(
+        streams=streams, position_ids=position_ids, cosine=cosine, sine=sine, local_bias=local_bias,
+        local=local, pending_kv=pending_kv, pending_gate=pending_gate, prior=prior,
+        window_cosine=window_cosine, window_sine=window_sine, y=y, next_local=next_local,
+        compressed=compressed, next_kv=next_kv, next_gate=next_gate);
+}
+
+module ernie_55_first_layer<B, Q, D, HC, ITERATIONS, LATENT, H, HD, ROPE, VIRTUAL, GROUPS, RANK, RATE,
+    WINDOW, F, LOCAL, PENDING, HISTORY>(in streams[B, Q, HC, D], in position_ids[B, Q],
+    in cosine[B, Q, exact_div(ROPE, 2)], in sine[B, Q, exact_div(ROPE, 2)],
+    in local_bias[B, 1, Q, LOCAL + Q], in local[B, 1, LOCAL, HD],
+    in pending_kv[B, PENDING, HD], in pending_gate[B, PENDING, HD], in prior[B, HISTORY, HD],
+    in window_cosine[B, closed_windows(PENDING, Q, RATE), exact_div(ROPE, 2)],
+    in window_sine[B, closed_windows(PENDING, Q, RATE), exact_div(ROPE, 2)], out y[B, Q, HC, D],
+    out next_local[B, 1, retained_rows(LOCAL, Q, WINDOW), HD],
+    out compressed[B, HISTORY + closed_windows(PENDING, Q, RATE), HD],
+    out next_kv[B, trailing_rows(PENDING, Q, RATE), HD], out next_gate[B, trailing_rows(PENDING, Q, RATE), HD]) {
+    prepare_attention = ernie_55_mhc_prepare<ITERATIONS=ITERATIONS>(streams=streams);
+    attention_input = ernie_55_hca_norm(x=prepare_attention.collapsed);
+    attention = ernie_55_hca<LATENT=LATENT, H=H, ROPE=ROPE, VIRTUAL=VIRTUAL, GROUPS=GROUPS,
+        RANK=RANK, RATE=RATE, WINDOW=WINDOW>(hidden=attention_input.y, position_ids=position_ids,
+        cosine=cosine, sine=sine, local_bias=local_bias, local=local, pending_kv=pending_kv,
+        pending_gate=pending_gate, prior=prior, window_cosine=window_cosine, window_sine=window_sine,
+        next_local=next_local, compressed=compressed, next_kv=next_kv, next_gate=next_gate);
+    after_attention = ernie_55_mhc_update(streams=streams, block_output=attention.y,
+        post=prepare_attention.post, mix=prepare_attention.mix);
+
+    prepare_feedforward = ernie_55_mhc_prepare<ITERATIONS=ITERATIONS>(streams=after_attention.next_streams);
+    feedforward_input = ernie_55_hca_norm(x=prepare_feedforward.collapsed);
+    rows = flatten<AXIS=0>(x=feedforward_input.y);
+    feedforward = kimi_k3_dense<F=F>(x=rows.y);
+    update = unflatten<AXIS=0, FACTOR=B>(x=feedforward.y);
+    result = ernie_55_mhc_update(streams=after_attention.next_streams, block_output=update.y,
+        post=prepare_feedforward.post, mix=prepare_feedforward.mix, next_streams=y);
+}
