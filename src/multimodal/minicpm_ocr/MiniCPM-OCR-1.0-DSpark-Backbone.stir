@@ -1,0 +1,98 @@
+from llm.cohere_dense.ops import fc;
+from llm.ergo.ergo_dspark import dspark_ffn, dspark_qk_norm, dspark_residual_norm, dspark_rms,
+    dspark_rope, dspark_rotate;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, safe_softmax;
+from torch.shape_ops import cat, flatten, repeat_interleave, select, slice, swap_axis, unflatten;
+
+// The committed K/V rows were prepared from the target's accepted tokens.
+// This proposal sees those rows and all 15 current draft queries. Its
+// transient query K/V rows do not persist in the target-committed cache.
+module minicpm_ocr_10_dspark_prepared_backbone<B, P>(
+    in embeddings[B, 15, 1024], in cosine[B, 15, 128], in sine[B, 15, 128],
+    in committed_keys[5, B, 2, P, 256], in committed_values[5, B, 2, P, 256],
+    out hidden[B, 15, 1024]) {
+    model = minicpm_ocr_dspark_backbone<LAYERS=5, FFN=3584, H=8, HD=256>(
+        embeddings=embeddings, rope.cosine=cosine, rope.sine=sine,
+        committed_keys=committed_keys, committed_values=committed_values, hidden=hidden);
+}
+
+module minicpm_ocr_dspark_backbone<B, Q, P, D, FFN, H, KV, HD, LAYERS>(
+    in embeddings[B, Q, D], in rope: dspark_rope<B, Q, HD>,
+    in committed_keys[LAYERS, B, KV, P, HD], in committed_values[LAYERS, B, KV, P, HD],
+    out hidden[B, Q, D]) {
+    FOR layers[i in 0:LAYERS] {
+        prefix_k = select<AXIS=0, INDEX=i>(x=committed_keys);
+        prefix_v = select<AXIS=0, INDEX=i>(x=committed_values);
+        block = minicpm_ocr_dspark_layer<FFN=FFN, H=H, FIRST=(i == 0)>(rope=rope,
+            x=(i == 0 ? embeddings : layers[i - 1].block.branch),
+            carried=(i == 0 ? embeddings : layers[i - 1].block.residual),
+            prefix_k=prefix_k.y, prefix_v=prefix_v.y);
+    }
+    final_sum = add(a=layers[LAYERS - 1].block.branch, b=layers[LAYERS - 1].block.residual);
+    final_norm = dspark_rms(x=final_sum.y, y=hidden);
+}
+
+module minicpm_ocr_dspark_layer<B, Q, P, D, FFN, H, KV, HD, FIRST>(
+    in x[B, Q, D], in carried[B, Q, D], in rope: dspark_rope<B, Q, HD>,
+    in prefix_k[B, KV, P, HD], in prefix_v[B, KV, P, HD],
+    out branch[B, Q, D], out residual[B, Q, D]) {
+    IF (FIRST) {
+        initial = dspark_rms(x=x);
+        normalized = initial.y;
+        before_attention = x;
+    }
+    else {
+        input_norm = dspark_residual_norm(branch=x, carried=carried);
+        normalized = input_norm.y;
+        before_attention = input_norm.residual;
+    }
+    attention = minicpm_ocr_dspark_attention<H=H>(x=normalized, rope=rope, prefix_k=prefix_k, prefix_v=prefix_v);
+    ffn_norm = dspark_residual_norm(branch=attention.y, carried=before_attention, residual=residual);
+    mlp = dspark_ffn<FFN=FFN>(x=ffn_norm.y, y=branch);
+}
+
+module minicpm_ocr_dspark_attention<B, Q, P, D, H, KV, HD>(
+    in x[B, Q, D], in rope: dspark_rope<B, Q, HD>,
+    in prefix_k[B, KV, P, HD], in prefix_v[B, KV, P, HD], out y[B, Q, D]) {
+    const q_weight[H * HD, D];
+    const k_weight[KV * HD, D];
+    const v_weight[KV * HD, D];
+    const q_norm_weight[HD];
+    const k_norm_weight[HD];
+    kv_weights = cat<AXIS=0>(a=k_weight, b=v_weight);
+    packed_weights = cat<AXIS=0>(a=q_weight, b=kv_weights.y);
+    projected = linear(x=x, weight=packed_weights.y);
+    queries = slice<AXIS=2, START=0, STOP=H * HD, STEP=1>(x=projected.y);
+    keys = slice<AXIS=2, START=H * HD, STOP=(H + KV) * HD, STEP=1>(x=projected.y);
+    values = slice<AXIS=2, START=(H + KV) * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=projected.y);
+    normalized_query = dspark_qk_norm<H=H, HD=HD>(x=queries.y, weight=q_norm_weight);
+    normalized_key = dspark_qk_norm<H=KV, HD=HD>(x=keys.y, weight=k_norm_weight);
+    rotated_query = dspark_rotate(x=normalized_query.y, rope=rope);
+    rotated_key = dspark_rotate(x=normalized_key.y, rope=rope);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=values.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=rotated_query.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=rotated_key.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    all_keys = cat<AXIS=2>(a=prefix_k, b=k.y);
+    all_values = cat<AXIS=2>(a=prefix_v, b=v.y);
+    attend = minicpm_ocr_dspark_noncausal(query=q.y, key=all_keys.y, value=all_values.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=attend.y, y=y);
+}
+
+module minicpm_ocr_dspark_noncausal<B, Q, T, H, KV, HD>(
+    in query[B, H, Q, HD], in key[B, KV, T, HD], in value[B, KV, T, HD],
+    out y[B, Q, H * HD]) {
+    const sqrt_scale[];
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=key);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=value);
+    q = mul(a=query, b=sqrt_scale);
+    k_columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    k = mul(a=k_columns.y, b=sqrt_scale);
+    scores = matmul(a=q.y, b=k.y);
+    probabilities = safe_softmax<AXIS=3>(x=scores.y);
+    attention = matmul(a=probabilities.y, b=values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    result = flatten<AXIS=2>(x=rows.y, y=y);
+}
