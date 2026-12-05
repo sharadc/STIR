@@ -1,0 +1,21 @@
+from zaya_mixed_decoder import zaya_mixed_decoder;
+
+module zaya1_74b_preview<B, Q, CACHED>(in extent past[B], in token_ids[B, Q],
+    out logits[B, Q, 262272]) {
+    static PLAN = [
+        {local: 1}, {local: 0}, {local: 1}, {local: 0}, {local: 1}, {local: 0},
+        {local: 1}, {local: 0}, {local: 1}, {local: 0}, {local: 1}, {local: 0},
+        {local: 1}, {local: 0}, {local: 1}, {local: 0}, {local: 1}, {local: 0},
+        {local: 1}, {local: 0}, {local: 1}, {local: 0}, {local: 1}, {local: 0},
+        {local: 1}, {local: 0}, {local: 1}, {local: 0}, {local: 1}, {local: 0},
+        {local: 1}, {local: 0}, {local: 1}, {local: 0}, {local: 1}, {local: 0},
+        {local: 1}, {local: 0}, {local: 1}, {local: 0}, {local: 1}, {local: 0},
+        {local: 1}, {local: 0}, {local: 1}, {local: 0}, {local: 1}, {local: 0},
+        {local: 1}, {local: 0}, {local: 1}, {local: 0}, {local: 1}, {local: 0},
+        {local: 1}, {local: 0}, {local: 1}, {local: 0}, {local: 1}, {local: 0}
+    ];
+    decoder = zaya_mixed_decoder<D=4096, VOCAB=262272, H=16, KV=2, HD=128, R=64,
+        ROUTER=256, FFN=4096, EXPERTS=24, TOP_K=1, TIME0=2, TIME1=2,
+        WINDOW=4097, MAX_T=262144, CACHED=CACHED, PLAN=PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

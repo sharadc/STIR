@@ -1,0 +1,123 @@
+from llm.cohere_dense.ops import attention_mask;
+from llm.llama.ops import fc, qk_scores, rms_norm, rope_tables, rope_tensors;
+from llm.qwen3_5.ops import partial_rope;
+from ops import cca_projection, first_moe, input_affine, qk_norm, recurrent_moe, residual_scale;
+from zaya_decoder import attention_rms_norm;
+from torch.binary_ops import add, minimum, sub;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, swap_axis, unflatten;
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module zaya_mixed_attention<B, Q, D, H, KV, HD, R, TIME0, TIME1, WINDOW, MAX_T, LOCAL, CACHED>(
+    in extent past[B], in x[(B * Q), D], in rope: rope_tensors<B, Q, R>, out y[(B * Q), D]) {
+    IF (LOCAL) {
+        extent history = minimum(a=past, b=WINDOW - 1, y=kept_past);
+    }
+    else {
+        kept_past = past;
+    }
+    extent total = add(a=kept_past, b=Q);
+    state cache: cache_tensors<B, KV, jagged(kept_past), (LOCAL ? WINDOW - 1 : MAX_T), HD>;
+
+    rows = unflatten<AXIS=0, FACTOR=B>(x=x);
+    qkv = cca_projection<H=H, KV=KV, HD=HD, TIME0=TIME0, TIME1=TIME1, CACHED=CACHED>(x=rows.y);
+    normalized = qk_norm(query=qkv.query, key=qkv.key);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.q);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.k);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=qkv.value);
+    q_rotary = partial_rope(x=queries.y, rope=rope);
+    k_rotary = partial_rope(x=keys.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y);
+    append_v = cat<AXIS=2>(a=cache.values, b=values.y);
+    IF (LOCAL) {
+        extent keep = minimum(a=total.y, b=WINDOW - 1);
+        extent start = sub(a=total.y, b=keep.y);
+        save_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_k.y, y=next(cache.keys));
+        save_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_v.y, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = append_k.y;
+        next(cache.values) = append_v.y;
+    }
+    expanded_k = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    expanded_v = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=expanded_k.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=LOCAL>(past=kept_past, total=total.y, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=expanded_v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    flat = flatten<AXIS=0>(x=merged.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=flat.y, y=y);
+}
+
+module zaya_mixed_attention_branch<B, Q, D, H, KV, HD, R, TIME0, TIME1, WINDOW, MAX_T, LOCAL, CACHED>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, R>,
+    out after_attention[B, Q, D], out normalized[(B * Q), D]) {
+    attention_norm = attention_rms_norm(x=x);
+    attention_input = flatten<AXIS=0>(x=attention_norm.y);
+    attention = zaya_mixed_attention<H=H, KV=KV, HD=HD, TIME0=TIME0, TIME1=TIME1, WINDOW=WINDOW,
+        MAX_T=MAX_T, LOCAL=LOCAL, CACHED=CACHED>(past=past, x=attention_input.y, rope=rope);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=attention.y);
+    post_attention = residual_scale(x=tokens.y, residual=x, y=after_attention);
+    ffn_input = flatten<AXIS=0>(x=after_attention);
+    ffn_norm = rms_norm(x=ffn_input.y, y=normalized);
+}
+
+module zaya_mixed_first<B, Q, D, H, KV, HD, R, ROUTER, FFN, EXPERTS, TOP_K, TIME0, TIME1,
+    WINDOW, MAX_T, LOCAL, CACHED>(in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, R>,
+    out y[B, Q, D], out router_hidden[B, Q, ROUTER]) {
+    branch = zaya_mixed_attention_branch<H=H, KV=KV, HD=HD, TIME0=TIME0, TIME1=TIME1, WINDOW=WINDOW,
+        MAX_T=MAX_T, LOCAL=LOCAL, CACHED=CACHED>(past=past, x=x, rope=rope);
+    ffn_tokens = unflatten<AXIS=0, FACTOR=B>(x=branch.normalized);
+    ffn = first_moe<ROUTER=ROUTER, FFN=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=ffn_tokens.y, router_hidden=router_hidden);
+    post_mlp = residual_scale(x=ffn.y, residual=branch.after_attention, y=y);
+}
+
+module zaya_mixed_recurrent<B, Q, D, H, KV, HD, R, ROUTER, FFN, EXPERTS, TOP_K, TIME0, TIME1,
+    WINDOW, MAX_T, LOCAL, CACHED>(in extent past[B], in x[B, Q, D], in previous[B, Q, ROUTER],
+    in rope: rope_tensors<B, Q, R>, out y[B, Q, D], out router_hidden[B, Q, ROUTER]) {
+    branch = zaya_mixed_attention_branch<H=H, KV=KV, HD=HD, TIME0=TIME0, TIME1=TIME1, WINDOW=WINDOW,
+        MAX_T=MAX_T, LOCAL=LOCAL, CACHED=CACHED>(past=past, x=x, rope=rope);
+    ffn_tokens = unflatten<AXIS=0, FACTOR=B>(x=branch.normalized);
+    ffn = recurrent_moe<ROUTER=ROUTER, FFN=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+        x=ffn_tokens.y, previous=previous, router_hidden=router_hidden);
+    post_mlp = residual_scale(x=ffn.y, residual=branch.after_attention, y=y);
+}
+
+module zaya_mixed_decoder<B, Q, D, VOCAB, H, KV, HD, R, ROUTER, FFN, EXPERTS, TOP_K, TIME0, TIME1,
+    WINDOW, MAX_T, CACHED, static PLAN>(in extent past[B], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    const full_frequency[exact_div(R, 2)];
+    const sliding_frequency[exact_div(R, 2)];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    input_transform = input_affine(x=embedded.y);
+    full_tables = rope_tables<Q=Q, D=R>(past=past, inv_freq=full_frequency);
+    sliding_tables = rope_tables<Q=Q, D=R>(past=past, inv_freq=sliding_frequency);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        IF (i == 0) {
+            block = zaya_mixed_first<H=H, KV=KV, HD=HD, ROUTER=ROUTER, FFN=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K,
+                TIME0=TIME0, TIME1=TIME1, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=CFG.local, CACHED=CACHED>(
+                past=past, x=input_transform.y, rope=CFG.local ? sliding_tables.rope : full_tables.rope);
+        }
+        else {
+            block = zaya_mixed_recurrent<H=H, KV=KV, HD=HD, ROUTER=ROUTER, FFN=FFN, EXPERTS=EXPERTS, TOP_K=TOP_K,
+                TIME0=TIME0, TIME1=TIME1, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=CFG.local, CACHED=CACHED>(
+                past=past, x=layers[i - 1].block.y, previous=layers[i - 1].block.router_hidden,
+                rope=CFG.local ? sliding_tables.rope : full_tables.rope);
+        }
+    }
+    final_input = flatten<AXIS=0>(x=layers[len(PLAN) - 1].block.y);
+    final_norm = rms_norm(x=final_input.y);
+    flat_logits = linear(x=final_norm.y, weight=token_weight);
+    shaped = unflatten<AXIS=0, FACTOR=B>(x=flat_logits.y, y=logits);
+}
