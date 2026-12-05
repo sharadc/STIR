@@ -1,0 +1,7 @@
+from dsa_indexer import v32_dsa_indexer;
+
+module xing_4_1_preview_dsa_indexer<B, Q>(
+    in extent past[B], in x[B, Q, 4096], out indices[B, Q, minimum(jagged(past) + Q, 2048)]) {
+    dsa = v32_dsa_indexer<QR=1536, IH=64, ID=128, R=64, TOP=2048, MAX_T=1048576>(
+        past=past, x=x, indices=indices);
+}

@@ -1,0 +1,41 @@
+from llm.deepseek.ops import latent_norm;
+from llm.glm.ops import causal_bias, indexer;
+from llm.llama.ops import rope_tables;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import linear;
+from torch.shape_ops import cat, split, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import neg;
+
+bundle rope_tensors<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+// DeepSeek V3.2 indexer rotates the first channels in two halves.
+module v32_index_rotary<B, Q, H, D>(
+    in x[B, Q, H, D], in rope: rope_tensors<B, Q, D>, out y[B, Q, H, D]) {
+    cosine = unsqueeze<AXIS=2>(x=rope.cosine);
+    sine = unsqueeze<AXIS=2>(x=rope.sine);
+    halves = split<AXIS=3, FIRST=exact_div(D, 2)>(x=x);
+    negative = neg(x=halves.second);
+    turned = cat<AXIS=3>(a=negative.y, b=halves.first);
+    real = mul(a=x, b=cosine.y);
+    imaginary = mul(a=turned.y, b=sine.y);
+    rotated = add(a=real.y, b=imaginary.y, y=y);
+}
+
+module v32_dsa_indexer<B, Q, D, QR, IH, ID, R, TOP, MAX_T>(
+    in extent past[B], in x[B, Q, D], out indices[B, Q, minimum(jagged(past) + Q, TOP)]) {
+    const query_weight[QR, D];
+    const inv_freq[exact_div(R, 2)];
+    projected = linear(x=x, weight=query_weight);
+    query = latent_norm(x=projected.y);
+    tables = rope_tables<Q=Q, D=R>(past=past, inv_freq=inv_freq);
+    bias = causal_bias<Q=Q>(past=past);
+    indexer = indexer<IH=IH, ID=ID, R=R, INDEX_TOPK=TOP, MAX_T=MAX_T>(
+        past=past, x=x, q_residual=query.y, rope=tables.rope, bias=bias.y);
+    replace indexer.q_rotary with v32_index_rotary;
+    replace indexer.k_rotary with v32_index_rotary;
+    selected = to_index(x=indexer.indices, y=indices);
+}
