@@ -8,8 +8,10 @@ import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16-Cac
 
 Use `ernie_55_flash_base_bf16_cached<B, Q, LOCAL, PENDING, HISTORY>`
 for a batch with a common prefix length. Supply the next `Q` token IDs,
-their absolute positions, and the main and compression rotary rows.
-The entry returns BF16 hidden rows and FP32 vocabulary logits.
+their absolute positions, and `Q` main and compression rotary rows.
+Supply `window_rope` with one compression rotary row for each window
+that closes during the call. The entry returns BF16 hidden rows and
+FP32 vocabulary logits.
 
 ## Pass the cache
 
@@ -31,9 +33,10 @@ those layers and a local causal bias over the `LOCAL` retained rows and
 the new tokens for HCA.
 
 For a 255-token prefix and two new tokens, use `LOCAL=127`, `PENDING=127`,
-and `HISTORY=1`. Supply one compression rotary row for position 128 to
-close the second window. The next HCA memory retains 127 local rows,
-one pending row, and two compressed rows. Advance `past` to 257.
+and `HISTORY=1`. Supply two current rows in `compression_rope` and one
+row for position 128 in `window_rope` to close the second window. The
+next HCA memory retains 127 local rows, one pending row, and two
+compressed rows. Advance `past` to 257.
 
 ## Verification
 
