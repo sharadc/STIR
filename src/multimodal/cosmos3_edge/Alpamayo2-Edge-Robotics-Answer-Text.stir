@@ -1,0 +1,140 @@
+from llm.llama.ops import apply_rope, rope_tensors;
+from llm.qwen3_5.ops import fc, mrope_recomposition;
+from torch.binary_ops import add, eq, mul, pow;
+from torch.linalg_ops import matmul;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding;
+from torch.reduction_ops import mean;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, relu, rsqrt, sin;
+
+// Supply the projected image rows in marker order and the three position axes.
+// The Boolean mask includes the complete supplied prefix and the current tokens.
+module alpamayo2_edge_robotics_answer_text<Q, P, N>(
+    in ids[1, Q], in image_features[N, 2048], in positions[3, 1, Q], in allowed[1, 1, Q, P + Q],
+    in prefix_keys[28, 1, 8, P, 128], in prefix_values[28, 1, 8, P, 128],
+    out logits[1, Q, 131072], out keys[28, 1, 8, P + Q, 128], out values[28, 1, 8, P + Q, 128]) {
+    model = cosmos3_edge_answer_text<D=2048, FFN=9216, H=16, KV=8, HD=128, LAYERS=28,
+        VOCAB=131072, MROPE_H=20, MROPE_W=20>(ids=ids, image_features=image_features,
+        positions=positions, allowed=allowed, prefix_keys=prefix_keys, prefix_values=prefix_values,
+        logits=logits, keys=keys, values=values);
+}
+
+module cosmos3_edge_answer_text<Q, P, N, D, FFN, H, KV, HD, LAYERS, VOCAB, MROPE_H, MROPE_W>(
+    in ids[1, Q], in image_features[N, D], in positions[3, 1, Q], in allowed[1, 1, Q, P + Q],
+    in prefix_keys[LAYERS, 1, KV, P, HD], in prefix_values[LAYERS, 1, KV, P, HD],
+    out logits[1, Q, VOCAB], out keys[LAYERS, 1, KV, P + Q, HD], out values[LAYERS, 1, KV, P + Q, HD]) {
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=ids, weight=token_weight);
+    IF (N > 0) {
+        const image_token_id[];
+        markers = eq(a=ids, b=image_token_id);
+        mask = unsqueeze<AXIS=2>(x=markers.y);
+        merge = masked_scatter(x=embedded.y, mask=mask.y, source=image_features, y=prompt);
+    }
+    else {
+        prompt = embedded.y;
+    }
+    rotary = cosmos3_edge_rotary<HD=HD, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        previous_keys = select<AXIS=0, INDEX=i>(x=prefix_keys);
+        previous_values = select<AXIS=0, INDEX=i>(x=prefix_values);
+        block = cosmos3_edge_block<H=H, HD=HD, FFN=FFN>(x=i == 0 ? prompt : layers[i - 1].block.y,
+            rope=rotary.rope, allowed=allowed, prefix_keys=previous_keys.y, prefix_values=previous_values.y);
+        key_row = unsqueeze<AXIS=0>(x=block.keys);
+        value_row = unsqueeze<AXIS=0>(x=block.values);
+        IF (i == 0) {
+            all_keys = key_row.y;
+            all_values = value_row.y;
+        }
+        else {
+            append_keys = cat<AXIS=0>(a=layers[i - 1].all_keys, b=key_row.y, y=all_keys);
+            append_values = cat<AXIS=0>(a=layers[i - 1].all_values, b=value_row.y, y=all_values);
+        }
+    }
+    keys = layers[LAYERS - 1].all_keys;
+    values = layers[LAYERS - 1].all_values;
+    final_norm = cosmos3_edge_rms(x=layers[LAYERS - 1].block.y);
+    output = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}
+
+module cosmos3_edge_rotary<Q, HD, MROPE_H, MROPE_W>(in positions[3, 1, Q],
+    out rope: rope_tensors<1, Q, HD>) {
+    const inv_freq[exact_div(HD, 2)];
+    const attention_factor[];
+    frequency_row = unsqueeze<AXIS=0>(x=inv_freq);
+    frequency_planes = unsqueeze<AXIS=0>(x=frequency_row.y);
+    frequency_columns = unsqueeze<AXIS=3>(x=frequency_planes.y);
+    all_frequencies = expand<AXIS=0, SIZE=3>(x=frequency_columns.y);
+    coordinates = unsqueeze<AXIS=2>(x=positions);
+    phase = matmul(a=all_frequencies.y, b=coordinates.y);
+    token_angles = swap_axis<AXIS0=2, AXIS1=3>(x=phase.y);
+    cosines = cos(x=token_angles.y);
+    sines = sin(x=token_angles.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor);
+    scaled_sine = mul(a=sines.y, b=attention_factor);
+    cosine = mrope_recomposition<H_SECTION=MROPE_H, W_SECTION=MROPE_W>(x=scaled_cosine.y, y=rope.cosine);
+    sine = mrope_recomposition<H_SECTION=MROPE_H, W_SECTION=MROPE_W>(x=scaled_sine.y, y=rope.sine);
+}
+
+module cosmos3_edge_rms<Q, D>(in x[1, Q, D], out y[1, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    squared = pow(a=x, b=2);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    regularized = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=regularized.y);
+    normalized = mul(a=x, b=inverse.y);
+    weighted = mul(a=weight, b=normalized.y, y=y);
+}
+
+module cosmos3_edge_block<Q, P, D, FFN, H, KV, HD>(
+    in x[1, Q, D], in rope: rope_tensors<1, Q, HD>, in allowed[1, 1, Q, P + Q],
+    in prefix_keys[1, KV, P, HD], in prefix_values[1, KV, P, HD],
+    out y[1, Q, D], out keys[1, KV, P + Q, HD], out values[1, KV, P + Q, HD]) {
+    attention_norm = cosmos3_edge_rms(x=x);
+    attention = cosmos3_edge_attention<H=H>(x=attention_norm.y, rope=rope, allowed=allowed,
+        prefix_keys=prefix_keys, prefix_values=prefix_values, keys=keys, values=values);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = cosmos3_edge_rms(x=residual.y);
+    up = fc<OUTPUT_DIM=FFN>(x=ffn_norm.y);
+    positive = relu(x=up.y);
+    activated = pow(a=positive.y, b=2);
+    down = fc<OUTPUT_DIM=D>(x=activated.y);
+    result = add(a=residual.y, b=down.y, y=y);
+}
+
+module cosmos3_edge_attention<Q, P, D, H, KV, HD>(
+    in x[1, Q, D], in rope: rope_tensors<1, Q, HD>, in allowed[1, 1, Q, P + Q],
+    in prefix_keys[1, KV, P, HD], in prefix_values[1, KV, P, HD],
+    out y[1, Q, D], out keys[1, KV, P + Q, HD], out values[1, KV, P + Q, HD]) {
+    const scale[];
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    query = apply_rope(x=q.y, rope=rope);
+    key = apply_rope(x=k.y, rope=rope);
+    IF (P > 0) {
+        joined_k = cat<AXIS=2>(a=prefix_keys, b=key.y, y=keys);
+        joined_v = cat<AXIS=2>(a=prefix_values, b=v.y, y=values);
+    }
+    else {
+        keys = key.y;
+        values = v.y;
+    }
+    repeated_k = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=keys);
+    repeated_v = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=values);
+    attended = cosmos3_edge_sdpa(q=query.y, k=repeated_k.y, v=repeated_v.y, allowed=allowed, scale=scale);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    context = flatten<AXIS=2>(x=tokens.y);
+    projected = fc<OUTPUT_DIM=D>(x=context.y, y=y);
+}
+
+primitive module cosmos3_edge_sdpa<Q, T, H, HD>(in q[1, H, Q, HD], in k[1, H, T, HD],
+    in v[1, H, T, HD], in allowed[1, 1, Q, T], in scale[], out y[1, H, Q, HD]);

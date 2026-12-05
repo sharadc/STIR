@@ -1,0 +1,25 @@
+---
+title: Alpamayo 2 Edge answer decoder
+description: Run the Cosmos3 Edge language path from projected image features and continue from its key and value cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/cosmos3_edge/Alpamayo2-Edge-Robotics-Answer-Text.stir?raw';
+
+`alpamayo2_edge_robotics_answer_text<Q, P, N>` evaluates the publisher’s Cosmos3
+Edge language decoder for one prepared request. For image prefill, pass the
+prompt IDs, its `N` projected image rows in marker order, and three-axis rotary
+positions of shape `[3, 1, Q]`. In `allowed[1, 1, Q, P + Q]`, each `true` entry
+allows a query to attend to that key.
+
+The entry returns vocabulary logits for the current tokens and the extended
+key and value arrays for all 28 decoder layers. Set `P=0` on prefill. For later
+calls, set `P` to the saved prefix length, carry the returned arrays forward,
+and set `N=0` when continuing from text tokens.
+
+The prepared answer interface starts after the vision encoder. Its BF16 review
+matched the native image prefill, single-token continuation, and two-token
+continuation bit for bit. Source-size checks covered all 227 language and
+output-head descriptors. [Publisher checkpoint revision](https://huggingface.co/nvidia/Alpamayo2-Edge-Robotics/tree/bc7969dd46836cacaa17a5a08c0234fc429513a4)
+
+<Code code={source} lang="stir" title="Alpamayo2-Edge-Robotics-Answer-Text.stir" />
