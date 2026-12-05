@@ -1,0 +1,124 @@
+from recurloop_block import recurloop_block, recurloop_block_weights;
+from recurloop_decoder import recurloop_feedback, recurloop_injection;
+from torch.binary_ops import eq;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, rms_norm;
+from torch.reduction_ops import sum;
+from torch.shape_ops import cat, pad, select, slice, swap_axis, unflatten, unsqueeze;
+
+// Each pass starts from a freshly initialized bank shaped like the prompt embedding.
+// The second pass consumes the first pass's right-shifted hidden state.
+module recurloop_prompt_forward<B, Q, D, H, S, T, V, MAX_T>(
+    in ids[B, Q], in noise[2, B, Q, D],
+    out logits[B, Q, V]) {
+    const token_weight[V, D];
+    const frequency_table[1, MAX_T, 1, 64, 2];
+    const prelude_norm[D];
+    const final_norm[D];
+    const adapter_dt[D];
+    const adapter_A[D];
+    const adapter_weight[D, D];
+    const coda_weight[D, D];
+    const feedback_U[D, D];
+    const feedback_G[D, D];
+    const epsilon[];
+    const router_epsilon[];
+    const mlp_scale[];
+    const feedback_strength[];
+    const eos[];
+    const reset_start[];
+    const zero[];
+
+    FOR physical[i in 0:3 * S] {
+        const weights: recurloop_block_weights<D>;
+    }
+
+    embedded = embedding(indices=ids, weight=token_weight);
+    frequency = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=frequency_table);
+    token_lane = unsqueeze<AXIS=2>(x=embedded.y);
+    as_heads = unflatten<AXIS=2, FACTOR=H>(x=embedded.y);
+    empty_prefix = slice<AXIS=1, START=0, STOP=0, STEP=1>(x=as_heads.y);
+    earlier_tokens = slice<AXIS=1, START=0, STOP=Q - 1, STEP=1>(x=ids);
+    earlier_eos = eq(a=earlier_tokens.y, b=eos);
+    reset = pad<AXIS=1, LEFT=1, RIGHT=0>(x=earlier_eos.y, value=reset_start);
+
+    FOR passes[k in 0:2] {
+        IF (k == 0) {
+            streams = cat<AXIS=2>(a=token_lane.y, b=token_lane.y, y=lanes);
+        }
+        else {
+            previous = slice<AXIS=1, START=0, STOP=Q - 1, STEP=1>(x=passes[k - 1].hidden);
+            shifted = pad<AXIS=1, LEFT=1, RIGHT=0>(x=previous.y, value=zero);
+            feedback = recurloop_feedback(embedded=embedded.y, previous=shifted.y, boundary=reset.y,
+                u=feedback_U, g=feedback_G, epsilon=epsilon, strength=feedback_strength, zero=zero);
+            conditioned = unsqueeze<AXIS=2>(x=feedback.y);
+            streams = cat<AXIS=2>(a=token_lane.y, b=conditioned.y, y=lanes);
+        }
+
+        FOR prelude[i in 0:S] {
+            block = recurloop_block<Q=Q, P=0, D=D, H=H>(
+                x=i == 0 ? lanes : prelude[i - 1].block.y,
+                frequency=frequency.y, weights=physical[i].weights, epsilon=epsilon,
+                router_epsilon=router_epsilon, mlp_scale=mlp_scale,
+                prefix_k=empty_prefix.y, prefix_v=empty_prefix.y);
+        }
+        prelude_state = rms_norm(x=prelude[S - 1].block.y, weight=prelude_norm, epsilon=epsilon);
+        pass_noise = select<AXIS=0, INDEX=k>(x=noise);
+        noise_lane = unsqueeze<AXIS=2>(x=pass_noise.y);
+        initial = cat<AXIS=2>(a=noise_lane.y, b=noise_lane.y);
+
+        FOR core[r in 0:T] {
+            injection = recurloop_injection(x=r == 0 ? initial.y : core[r - 1].hidden,
+                prelude=prelude_state.y, dt_bias=adapter_dt, A_log=adapter_A, weights=adapter_weight);
+            FOR layers[i in 0:S] {
+                block = recurloop_block<Q=Q, P=0, D=D, H=H>(
+                    x=i == 0 ? injection.y : layers[i - 1].block.y,
+                    frequency=frequency.y, weights=physical[S + i].weights, epsilon=epsilon,
+                    router_epsilon=router_epsilon, mlp_scale=mlp_scale,
+                    prefix_k=empty_prefix.y, prefix_v=empty_prefix.y);
+            }
+            hidden = layers[S - 1].block.y;
+        }
+        coda_input = linear(x=core[T - 1].hidden, weight=coda_weight);
+        FOR coda[i in 0:S] {
+            block = recurloop_block<Q=Q, P=0, D=D, H=H>(
+                x=i == 0 ? coda_input.y : coda[i - 1].block.y,
+                frequency=frequency.y, weights=physical[2 * S + i].weights, epsilon=epsilon,
+                router_epsilon=router_epsilon, mlp_scale=mlp_scale,
+                prefix_k=empty_prefix.y, prefix_v=empty_prefix.y);
+        }
+        joined = sum<AXIS=2, KEEPDIM=0>(x=coda[S - 1].block.y);
+        normalized = rms_norm(x=joined.y, weight=final_norm, epsilon=epsilon, y=hidden);
+    }
+
+    vocabulary = swap_axis<AXIS0=0, AXIS1=1>(x=token_weight);
+    projection = matmul(a=passes[1].hidden, b=vocabulary.y, y=logits);
+}
+
+module recurloop_113m_prompt<B, Q>(
+    in ids[B, Q], in noise[2, B, Q, 1024],
+    out logits[B, Q, 32768]) {
+    model = recurloop_prompt_forward<D=1024, H=8, S=2, T=8, V=32768, MAX_T=2048>(
+        ids=ids, noise=noise, logits=logits);
+}
+
+module recurloop_400m_prompt<B, Q>(
+    in ids[B, Q], in noise[2, B, Q, 1536],
+    out logits[B, Q, 32768]) {
+    model = recurloop_prompt_forward<D=1536, H=12, S=4, T=8, V=32768, MAX_T=4096>(
+        ids=ids, noise=noise, logits=logits);
+}
+
+module recurloop_766m_prompt<B, Q>(
+    in ids[B, Q], in noise[2, B, Q, 1792],
+    out logits[B, Q, 32768]) {
+    model = recurloop_prompt_forward<D=1792, H=14, S=6, T=8, V=32768, MAX_T=8192>(
+        ids=ids, noise=noise, logits=logits);
+}
+
+module recurloop_1p3b_prompt<B, Q>(
+    in ids[B, Q], in noise[2, B, Q, 2048],
+    out logits[B, Q, 32768]) {
+    model = recurloop_prompt_forward<D=2048, H=16, S=8, T=8, V=32768, MAX_T=8192>(
+        ids=ids, noise=noise, logits=logits);
+}

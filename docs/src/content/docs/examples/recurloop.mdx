@@ -5,6 +5,7 @@ description: Prefill a batch-one prompt and continue with both recurrent passes 
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/recurloop/Recurloop-113M.stir?raw';
+import prompt from '../../../../../src/llm/recurloop/Recurloop-Prompt.stir?raw';
 
 Recurloop reuses the learned Core layers for eight iterations. Its two-pass
 inference path carries the first pass's hidden state and the preceding token
@@ -18,6 +19,8 @@ state for each pass and each visit to a layer.
 | Recurloop-766M | 1,792 | 6 |
 | Recurloop-1.3B | 2,048 | 8 |
 
+## Generate with Parallel KV
+
 Start a batch-one unpadded prompt with `P=0`. Supply the prepared rotary slice
 and the matching `Q` positions from both initialization banks. Keep the
 returned keys, values, hidden carry, and last token for the next call. Set
@@ -28,5 +31,15 @@ synthetic FP32 master weights and follows the publisher's BF16 autocast path.
 The source checks match the published tensor descriptors for each size.
 
 <Code code={model} lang="stir" title="Recurloop-113M.stir" />
+
+## Score every prompt token
+
+Use the entry for the matching checkpoint in `Recurloop-Prompt.stir` with
+token IDs `[B, Q]` and the two prompt-sized initialization banks `[2, B, Q, D]`.
+It returns logits `[B, Q, 32768]` at every prompt position. The BF16 checks
+match the publisher's ordinary forward and exercise the hidden feedback reset
+after an end-of-sequence token within a prompt.
+
+<Code code={prompt} lang="stir" title="Recurloop-Prompt.stir" />
 
 [Publisher model collection](https://huggingface.co/papers/2612.03907), [Pinned Parallel KV reference](https://github.com/zgcagi/Recurloop/blob/17a6560febb9a65b420f82b9eef97ee3e427bdb3/recurloop/reference.py)
