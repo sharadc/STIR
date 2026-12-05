@@ -1,0 +1,42 @@
+from llm.llama.ops import fc;
+from llm.deepseek.ops import latent_norm, r1_rotary;
+from torch.shape_ops import cat, flatten, split, swap_axis, unflatten, unsqueeze;
+
+bundle kanana_rotary<B, Q, ROPE> {
+    cosine[B, Q, ROPE];
+    sine[B, Q, ROPE];
+}
+
+bundle kanana_latents<B, T, LATENT, ROPE, MAX_T> {
+    latent[B, 1, (T:MAX_T), LATENT];
+    rotary[B, 1, (T:MAX_T), ROPE];
+}
+
+// Direct multi-head queries and a shared compressed KV cache.
+module kanana_mla_inputs<B, Q, D, H, LATENT, NOPE, ROPE, MAX_T>(
+    in extent past[B], in hidden[B, Q, D], in rope: kanana_rotary<B, Q, ROPE>,
+    out query[B, H, Q, NOPE + ROPE]) {
+    state bank: kanana_latents<B, jagged(past), LATENT, ROPE, MAX_T>;
+    q_projection = q_rows<OUTPUT=H * (NOPE + ROPE)>(x=hidden);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    head_first = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    q_parts = split<AXIS=3, FIRST=NOPE>(x=head_first.y);
+    q_rotated = r1_rotary(x=q_parts.second, rope=rope);
+    q_result = cat<AXIS=3>(a=q_parts.first, b=q_rotated.y, y=query);
+
+    kv_projection = q_rows<OUTPUT=LATENT + ROPE>(x=hidden);
+    kv_parts = split<AXIS=2, FIRST=LATENT>(x=kv_projection.y);
+    k_normalized = latent_norm(x=kv_parts.first);
+    latent_head = unsqueeze<AXIS=1>(x=k_normalized.y);
+    rotary_head = unsqueeze<AXIS=1>(x=kv_parts.second);
+    k_rotated = r1_rotary(x=rotary_head.y, rope=rope);
+    append_latent = cat<AXIS=2>(a=bank.latent, b=latent_head.y, y=next(bank.latent));
+    append_rotary = cat<AXIS=2>(a=bank.rotary, b=k_rotated.y, y=next(bank.rotary));
+}
+
+module q_rows<B, Q, D, OUTPUT>(in x[B, Q, D], out y[B, Q, OUTPUT]) {
+    rows = flatten<AXIS=0>(x=x);
+    projection = fc<OUTPUT_DIM=OUTPUT>(x=rows.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=projection.y, y=y);
+}
+

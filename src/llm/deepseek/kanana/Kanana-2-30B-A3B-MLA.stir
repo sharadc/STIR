@@ -1,0 +1,7 @@
+from kanana_mla_inputs import kanana_mla_inputs, kanana_rotary;
+
+module kanana2_30b_mla_inputs<B,Q>(in extent past[B], in hidden[B,Q,2048], in rope: kanana_rotary<B,
+    Q,64>, out query[B,32,Q,192]) {
+ model = kanana_mla_inputs<D=2048, H=32, LATENT=512, NOPE=128, ROPE=64, MAX_T=32768>(
+     past=past, hidden=hidden, rope=rope, query=query);
+}
