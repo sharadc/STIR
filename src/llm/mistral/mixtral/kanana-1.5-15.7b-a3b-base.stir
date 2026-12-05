@@ -1,0 +1,9 @@
+from mixtral_explicit_decoder import mixtral_explicit_decoder;
+
+module mixtral_variant_kanana_1_5_15_7b_a3b_base<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = mixtral_explicit_decoder<
+        D=2048, FFN_DIM=1152, QUERY_HEADS=32, KV_HEADS=8, LAYERS=32, VOCAB=128256, MAX_T=32768,
+        EXPERTS=64, TOP_K=8, HEAD_DIM=128>(
+        past=past, token_ids=token_ids, logits=logits);
+}

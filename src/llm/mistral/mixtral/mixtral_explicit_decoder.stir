@@ -1,0 +1,15 @@
+from llm.mistral.mistral_full_decoder import mistral_full_decoder;
+from llm.qwen3_moe.ops import moe;
+
+// Mixtral with a head width specified separately from the residual width.
+module mixtral_explicit_decoder<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, LAYERS,
+    VOCAB, MAX_T, EXPERTS, TOP_K>(in extent past[B], in token_ids[B * Q], out logits) {
+    base = mistral_full_decoder<
+        D=D, FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+        LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T, YARN=0>(
+        past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:LAYERS) {
+        replace base.decoder.layers[i].block.ffn with moe<
+            MOE_DIM=FFN_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+    }
+}
