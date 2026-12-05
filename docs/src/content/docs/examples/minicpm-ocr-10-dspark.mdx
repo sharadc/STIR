@@ -1,0 +1,27 @@
+---
+title: MiniCPM-OCR-1.0 DSpark greedy proposals
+description: Use the cropped-vocabulary readout to score draft rows and propose tokens for MiniCPM-OCR.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/minicpm_ocr/MiniCPM-OCR-1.0-DSpark.stir?raw';
+
+Call `minicpm_ocr_10_dspark_prepared_readout<B>` with the 15 BF16 hidden
+rows for each request and an Int64 anchor token from the target
+vocabulary. The outputs are 15 proposed target token IDs, the BF16 base
+logits over the cropped 114,688-token draft vocabulary, and one FP32
+acceptance confidence per proposed position.
+
+The first proposal uses the supplied anchor. Each subsequent proposal
+uses the preceding remapped token to score the next row. The checkpoint's
+Int64 offset table maps each chosen draft token index into the
+248,100-token target vocabulary. Supply the resulting IDs to the target
+runtime for verification. [MiniCPM-OCR target model](../minicpm-ocr-10/)
+
+The BF16 check matched the complete 15-step chain for two independent
+requests, including nonidentity token remapping and confidence. It used
+synthetic inputs and weights and verified the released tensor shapes and
+storage types from the checkpoint header. The verified entry starts at
+prepared draft hidden rows. [Pinned DSpark release](https://huggingface.co/openbmb/MiniCPM-OCR-1.0-DSpark/tree/cb24ab4f593389832024a688216e05bf3803950e), [Native vLLM draft implementation](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/model_executor/models/qwen3_dspark.py)
+
+<Code code={source} lang="stir" title="MiniCPM-OCR-1.0-DSpark.stir" />

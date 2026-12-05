@@ -1,0 +1,66 @@
+from torch.binary_ops import add, ne;
+from torch.creation_ops import full_like;
+from torch.nn_ops import embedding, linear;
+from torch.reduction_ops import argmax;
+from torch.selection_ops import index_lookup, where;
+from torch.shape_ops import cat, expand, flatten, select, select_scatter, squeeze, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+// Greedy draft proposals from the five-layer DSpark backbone's prepared rows.
+// The anchor and output tokens are in the target vocabulary. Base logits use
+// the cropped draft vocabulary, and each chosen draft index is remapped before
+// feeding the Markov head at the next proposal position.
+module minicpm_ocr_10_dspark_prepared_readout<B>(
+    in hidden[B, 15, 1024], in anchor[B], out target_ids[B, 15],
+    out base_logits[B, 15, 114688], out confidence[B, 15]) {
+    readout = minicpm_ocr_10_dspark_readout<TARGET_VOCAB=248100, DRAFT_VOCAB=114688, RANK=256>(
+        hidden=hidden, anchor=anchor, target_ids=target_ids, base_logits=base_logits,
+        confidence=confidence);
+}
+
+module minicpm_ocr_10_dspark_readout<B, Q, D, TARGET_VOCAB, DRAFT_VOCAB, RANK>(
+    in hidden[B, Q, D], in anchor[B], out target_ids[B, Q],
+    out base_logits[B, Q, DRAFT_VOCAB], out confidence[B, Q]) {
+    const lm_weight[DRAFT_VOCAB, D];
+    const markov_previous[TARGET_VOCAB, RANK];
+    const markov_next[DRAFT_VOCAB, RANK];
+    const delta[DRAFT_VOCAB];
+    const confidence_weight[1, D + RANK];
+    const confidence_bias[1];
+    const zero_id[];
+    const negative_infinity[];
+    base = linear(x=hidden, weight=lm_weight, y=base_logits);
+    initial_col = unsqueeze<AXIS=1>(x=anchor);
+    initial_rows = expand<AXIS=1, SIZE=Q>(x=initial_col.y);
+    empty_ids = full_like(x=initial_rows.y, value=zero_id);
+    FOR positions[i in 0:Q] {
+        prior = embedding(indices=(i == 0 ? anchor : positions[i - 1].target.y), weight=markov_previous);
+        bias = linear(x=prior.y, weight=markov_next);
+        scores = select<AXIS=1, INDEX=i>(x=base_logits);
+        corrected = add(a=scores.y, b=bias.y);
+        nan = ne(a=corrected.y, b=corrected.y);
+        clean = where(condition=nan.y, a=negative_infinity, b=corrected.y);
+        local = argmax<AXIS=1, KEEPDIM=0>(x=clean.y);
+        local_col = unsqueeze<AXIS=1>(x=local.y);
+        selected_delta = index_lookup(x=delta, indices=local_col.y);
+        offset = squeeze<AXIS=1>(x=selected_delta.y);
+        target = add(a=local.y, b=offset.y);
+        write_ids = select_scatter<AXIS=1, INDEX=i>(
+            x=(i == 0 ? empty_ids.y : positions[i - 1].write_ids.y), src=target.y);
+        row = unsqueeze<AXIS=1>(x=prior.y);
+        IF (i == 0) {
+            markov_rows = row.y;
+        }
+        else {
+            append = cat<AXIS=1>(a=positions[i - 1].markov_rows, b=row.y, y=markov_rows);
+        }
+    }
+    target_ids = positions[Q - 1].write_ids.y;
+    flat_hidden = flatten<AXIS=0>(x=hidden);
+    flat_markov = flatten<AXIS=0>(x=positions[Q - 1].markov_rows);
+    features = cat<AXIS=1>(a=flat_hidden.y, b=flat_markov.y);
+    projected = linear(x=features.y, weight=confidence_weight, bias=confidence_bias);
+    raw = squeeze<AXIS=1>(x=projected.y);
+    estimated = sigmoid(x=raw.y);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=estimated.y, y=confidence);
+}
