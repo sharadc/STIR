@@ -1,0 +1,106 @@
+from llm.llama.ops import apply_rope, qk_scores, rope_tables;
+from llm.qwen3_5.ops import fc, ffn;
+from llm.granite.ops import norm;
+from llm.cohere_dense.ops import attention_mask;
+from torch.binary_ops import add, sub, minimum;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, swap_axis, unflatten;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module exaone4_decoder<B, Q, D, FFN_DIM, H, KV, HD, VOCAB, WINDOW, MAX_T, TIED, static PLAN>(
+    in extent past[B], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const embed_weight[VOCAB, D];
+    const inv_freq[exact_div(HD, 2)];
+    embedded = embedding(indices=token_ids, weight=embed_weight);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        static LAYER = PLAN[i];
+        block = exaone4_block<
+            FFN_DIM=FFN_DIM, H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=LAYER.local>(
+            past=past, x=((i == 0) ? embedded.y : layers[i - 1].block.y), rope=tables.rope);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y);
+    IF (TIED) {
+        output = linear(x=final_norm.y, weight=embed_weight, y=logits);
+    }
+    else {
+        output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+    }
+}
+
+module exaone4_block<B, Q, D, FFN_DIM, H, KV, HD, WINDOW, MAX_T, LOCAL>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    attention = exaone4_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, MAX_T=MAX_T, LOCAL=LOCAL>(
+        past=past, x=x, rope=rope);
+    attention_output_norm = norm(x=attention.y);
+    residual = add(a=x, b=attention_output_norm.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=residual.y);
+    ffn_output_norm = norm(x=ffn.y);
+    result = add(a=residual.y, b=ffn_output_norm.y, y=y);
+}
+
+module exaone4_attention<B, Q, D, H, KV, HD, WINDOW, MAX_T, LOCAL>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    IF (LOCAL) {
+        extent retained = minimum(a=past, b=WINDOW - 1, y=history);
+    }
+    else {
+        history = past;
+    }
+    extent total = add(a=history, b=Q);
+    state cache: cache_tensors<B, KV, jagged(history), MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_norm = norm(x=q.y);
+    k_norm = norm(x=k.y);
+    IF (LOCAL ? 1 : WINDOW == 0) {
+        q_rotary = apply_rope(x=q_norm.y, rope=rope, y=query);
+        k_rotary = apply_rope(x=k_norm.y, rope=rope, y=key);
+    }
+    else {
+        query = q_norm.y;
+        key = k_norm.y;
+    }
+    append_k = cat<AXIS=2>(a=cache.keys, b=key);
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y);
+    IF (LOCAL) {
+        extent keep = minimum(a=total.y, b=WINDOW - 1);
+        extent start = sub(a=total.y, b=keep.y);
+        save_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_k.y, y=next(cache.keys));
+        save_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total.y), STEP=1>(
+            x=append_v.y, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = append_k.y;
+        next(cache.values) = append_v.y;
+    }
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    scores = qk_scores(total=total.y, q=query, k=keys.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=LOCAL>(
+        past=history, total=total.y, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

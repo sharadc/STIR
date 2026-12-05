@@ -1,0 +1,21 @@
+---
+title: EXAONE 4.0 text decoders
+description: Run EXAONE 4.0 with tied full attention or a hybrid sliding and full attention schedule.
+---
+
+Pass `token_ids[B, Q]` and `past[B]` to the entry for your checkpoint. Start
+with zero prior lengths for prefill. Carry the updated key and value states
+into each continuation and advance `past` by the number of new tokens. Both
+entries return `logits[B, Q, 102400]`.
+
+| Model | Layers | Attention and cache | Entry |
+| --- | ---: | --- | --- |
+| EXAONE 4.0 1.2B | 30 | Full causal attention with RoPE and a tied input embedding and vocabulary projection | `exaone_4_0_1_2b` |
+| EXAONE 4.0.1 32B | 64 | Groups of three 4,096-token sliding RoPE layers followed by one full layer without rotary encoding | `exaone_4_0_1_32b` |
+
+The 1.2B entry retains the full key and value prefix. The 32B entry evicts old
+rows in its sliding layers and retains the prefix in its full-attention layers.
+`past` continues to track absolute token positions after eviction.
+
+Both decoders passed BF16 prefill, chunked continuation, and single-token
+continuation against the native text model.
