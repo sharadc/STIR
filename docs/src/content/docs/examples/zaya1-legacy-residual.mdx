@@ -1,0 +1,10 @@
+---
+title: ZAYA1 legacy residual merge
+description: Learned residual scaling and pre-attention normalization in legacy ZAYA1.
+---
+
+The legacy ZAYA1 8B and 74B Preview entries take BF16 hidden states and return a normalized attention input together with the FP32 residual. Use `LAYER=0` to initialize the residual. Later layers apply a separate learned affine transform to the previous residual before adding it.
+
+BF16 verification covers initialization and continuation through this boundary against the publisher’s PyTorch source. The scope ends before CCA attention, expert routing, and logits.
+
+[Zyphra legacy ZAYA source](https://github.com/Zyphra/transformers/blob/9e5966ce285b3d19035c344490d8c561f95a5952/src/transformers/models/zaya/modeling_zaya.py)

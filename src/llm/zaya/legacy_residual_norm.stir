@@ -1,0 +1,35 @@
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import rms_norm;
+from torch.shape_ops import unsqueeze;
+
+module legacy_affine<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const bias[D];
+    const scale[D];
+    bias_rows = unsqueeze<AXIS=0>(x=bias);
+    bias_batch = unsqueeze<AXIS=0>(x=bias_rows.y);
+    scale_rows = unsqueeze<AXIS=0>(x=scale);
+    scale_batch = unsqueeze<AXIS=0>(x=scale_rows.y);
+    shifted = add(a=x, b=bias_batch.y);
+    scaled = mul(a=shifted.y, b=scale_batch.y, y=y);
+}
+
+// LAYER=0 initializes the FP32 residual. Later layers merge a previous residual.
+module legacy_residual_norm<B, Q, D, LAYER>(
+    in hidden[B, Q, D],
+    in previous[B, Q, D],
+    out normalized[B, Q, D],
+    out residual[B, Q, D]
+) {
+    const weight[D];
+    const epsilon[];
+    current = legacy_affine(x=hidden);
+    IF (LAYER == 0) {
+        initial = contiguous(x=current.y, y=residual);
+    }
+    else {
+        history = legacy_affine(x=previous);
+        merged = add(a=current.y, b=history.y, y=residual);
+    }
+    norm = rms_norm(x=residual, weight=weight, epsilon=epsilon, y=normalized);
+}
