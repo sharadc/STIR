@@ -1,0 +1,8 @@
+from nemotron_dense_decoder import nemotron_dense_decoder;
+
+module luciole_23b_thinking_1_1<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = nemotron_dense_decoder<
+        D=6144, FFN_DIM=36864, QUERY_HEADS=48, KV_HEADS=8, HEAD_DIM=128, ROTARY_DIM=64, LAYERS=40,
+        VOCAB=128000, MAX_T=131072>(
+        past=past, token_ids=token_ids, logits=logits);
+}
