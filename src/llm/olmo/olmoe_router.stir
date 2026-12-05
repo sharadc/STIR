@@ -1,0 +1,25 @@
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import div;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import sum;
+from torch.selection_ops import topk;
+
+module olmoe_router<N, D, EXPERTS, TOP_K, NORMALIZE>(
+    in hidden[N, D],
+    out logits[N, EXPERTS],
+    out scores[N, TOP_K],
+    out indices[N, TOP_K]
+) {
+    gate = fc<OUTPUT_DIM=EXPERTS>(x=hidden, y=logits);
+    probabilities = softmax<AXIS=1>(x=logits);
+    picks = topk<K=TOP_K, SORTED=1, AXIS=1>(x=probabilities.y, indices=indices);
+    IF (NORMALIZE > 0) {
+        mass = sum<AXIS=1, KEEPDIM=1>(x=picks.values);
+        mixture = div(a=picks.values, b=mass.y);
+        cast = contiguous(x=mixture.y, y=scores);
+    }
+    else {
+        keep = contiguous(x=picks.values, y=scores);
+    }
+}

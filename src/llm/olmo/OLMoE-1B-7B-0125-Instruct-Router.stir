@@ -1,0 +1,10 @@
+from llm.olmo.olmoe_router import olmoe_router;
+
+module olmoe_1b_7b_0125_instruct_router<N>(
+    in hidden[N, 2048],
+    out logits[N, 64],
+    out scores[N, 8],
+    out indices[N, 8]
+) {
+    part = olmoe_router<N=N, D=2048, EXPERTS=64, TOP_K=8, NORMALIZE=0>(hidden=hidden, logits=logits, scores=scores, indices=indices);
+}
