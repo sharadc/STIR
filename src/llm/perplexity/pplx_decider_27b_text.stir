@@ -1,0 +1,12 @@
+from llm.perplexity.pplx_decider_flash_v1_2_text import pplx_flash_v12_prepared_text;
+
+// The 27B decision backbone keeps the separate-question path's full sequence
+// attention and causal GDN. The caller supplies one prepared sequence per question.
+module pplx_decider_27b_prepared_text<B, Q, M, MASK_GDN>(
+    in extent padding[B], in ids[B, Q], in rows[M], in columns[M],
+    out hidden[B, Q, 5120], out logits[M, 255]) {
+    text = pplx_flash_v12_prepared_text<D=5120, FFN=17408, H=24, KV=4, HD=256, ROPE_DIM=64,
+        KH=16, VH=48, KD=128, VD=128, KERNEL=4, CHUNK=64, LAYERS=64, GROUP=4, MROPE_H=11, MROPE_W=10,
+        VOCAB=248320, MASK_GDN=MASK_GDN>(padding=padding, ids=ids, rows=rows, columns=columns,
+        hidden=hidden, logits=logits);
+}

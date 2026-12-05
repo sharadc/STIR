@@ -1,0 +1,38 @@
+---
+title: PPLX Decider v1.3 separate questions
+description: Prepare one sequence per question, read the decision marker, and calibrate its valid options.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import large from '../../../../../src/llm/perplexity/pplx_decider_27b_text.stir?raw';
+import small from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_2_text.stir?raw';
+
+The publisher’s default `separate` mode renders the shared state and one
+question per sequence. Provide the protocol v4 token IDs, each row’s left
+padding length, and the batch row and token column of its marker. The
+full-attention layers can read every valid token in that sequence. The gated
+DeltaNet layers keep causal recurrence.
+
+| Release | STIR entry | Decoder layers |
+| --- | --- | ---: |
+| PPLX Decider Flash v1.3 | `pplx_decider_flash_v12_text` | 32 |
+| PPLX Decider v1.3 | `pplx_decider_27b_prepared_text` | 64 |
+
+Set `MASK_GDN=1` for left-padded sequences. The decoder returns one row of 255
+scores per marker. To score a question with `K` valid options, send its first
+`K` scores to `pplx_decider_v12_probabilities<K>` with the v1.3 checkpoint’s
+calibration temperature. The FP32 softmax normalizes across that question’s
+options in their declared order.
+
+The BF16 review exercised the publisher’s separate-question preparation on
+synthetic fixtures and matched the prepared text forward and Boolean, choice,
+and score outputs. Changing one question left the other sequences’ outputs
+bitwise equal.
+
+## Flash entry
+
+<Code code={small} lang="stir" title="pplx_decider_flash_v1_2_text.stir" />
+
+## 27B entry
+
+<Code code={large} lang="stir" title="pplx_decider_27b_text.stir" />
