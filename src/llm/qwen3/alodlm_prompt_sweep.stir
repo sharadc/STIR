@@ -1,0 +1,20 @@
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables, rms_norm;
+from qwen3_decoder import qwen3_block;
+
+// First sweep over observed prompt tokens. Each layer writes its immediate KV.
+// The prompt starts with an empty cache and the publisher applies later recurrent passes
+// separately.
+module alodlm_prompt_sweep<Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM, LAYERS, VOCAB, MAX_T>(
+    in extent past[1], in token_ids[Q], out hidden[Q, D]) {
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    frequencies = default_rope_frequencies<D=HEAD_DIM>();
+    tables = rope_tables<Q=Q, D=HEAD_DIM>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        block = qwen3_block<
+            FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+            MAX_T=MAX_T>(
+            past=past, rope=tables.rope);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y, y=hidden);
+}

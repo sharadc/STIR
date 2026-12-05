@@ -1,0 +1,9 @@
+from alodlm_prompt_sweep import alodlm_prompt_sweep;
+
+// All 28 layers belong to the recurrent core. This entry takes its first pass.
+module alodlm_1_7b_prompt_sweep<Q>(in extent past[1], in token_ids[Q], out hidden[Q, 2048]) {
+    model = alodlm_prompt_sweep<
+        D=2048, FFN_DIM=6144, QUERY_HEADS=16, KV_HEADS=8, HEAD_DIM=128, LAYERS=28, VOCAB=151936,
+        MAX_T=40960>(
+        past=past, token_ids=token_ids, hidden=hidden);
+}
