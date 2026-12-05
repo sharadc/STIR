@@ -1,0 +1,26 @@
+---
+title: ERNIE 5.5 Flash attention output
+description: Combine virtual heads and apply the query gate after heavily compressed attention.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-HCA-Output.stir?raw';
+
+Call `ernie_55_flash_hca_output<B, Q>` with BF16 attention outputs
+`attended[B, Q, 64, 512]` after reversing rotary embedding at the query
+positions. Pass the corresponding normalized BF16
+`query_latent[B, Q, 1024]`. The entry returns a BF16 update of shape
+`[B, Q, 4096]`.
+
+The rank-16 virtual-head factors mix the 64 heads and add the original
+head values in FP32. The entry casts the result to BF16 and applies eight
+output projection groups, followed by a sigmoid gate derived from the query
+latent. The final projection restores model width.
+
+Layer zero in both the Base and Preview BF16 releases uses this geometry.
+The offline review bound all five physical checkpoint tensors in each
+release and matched the pinned native attention tail exactly with
+synthetic BF16 inputs. Prepare the attention result and query latent before
+calling this entry. [ERNIE 5.5 Flash Base release](https://ernie.baidu.com/release/ernie-5-5-flash-base/)
+
+<Code code={source} lang="stir" title="ERNIE-5.5-Flash-BF16-HCA-Output.stir" />

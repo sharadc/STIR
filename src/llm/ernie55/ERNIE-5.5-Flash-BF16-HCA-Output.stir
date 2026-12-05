@@ -1,0 +1,55 @@
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import bmm;
+from torch.nn_ops import linear;
+from torch.shape_ops import flatten, permute, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+// Combine back-rotated HCA heads and gate the grouped output with the query latent.
+module ernie_55_flash_hca_output<B, Q>(in attended[B, Q, 64, 512],
+    in query_latent[B, Q, 1024], out y[B, Q, 4096]) {
+    output = ernie_55_hca_output<D=4096, VIRTUAL=16, GROUPS=8, RANK=1024>(
+        attended=attended, query_latent=query_latent, y=y);
+}
+
+module ernie_55_hca_output<B, Q, H, HD, LATENT, D, VIRTUAL, GROUPS, RANK>(
+    in attended[B, Q, H, HD], in query_latent[B, Q, LATENT], out y[B, Q, D]) {
+    const group_weight[GROUPS * RANK, exact_div(H * HD, GROUPS)];
+    const gate_weight[GROUPS * RANK, LATENT];
+    const output_weight[D, GROUPS * RANK];
+
+    mixed = ernie_55_virtual_head_mix<VIRTUAL=VIRTUAL>(x=attended);
+    tokens = flatten<AXIS=0>(x=mixed.y);
+    joined = flatten<AXIS=1>(x=tokens.y);
+    grouped = unflatten<AXIS=1, FACTOR=GROUPS>(x=joined.y);
+    source = swap_axis<AXIS0=0, AXIS1=1>(x=grouped.y);
+    weight_groups = unflatten<AXIS=0, FACTOR=GROUPS>(x=group_weight);
+    weight_columns = swap_axis<AXIS0=1, AXIS1=2>(x=weight_groups.y);
+    projected = bmm(a=source.y, b=weight_columns.y);
+    token_groups = swap_axis<AXIS0=0, AXIS1=1>(x=projected.y);
+    channels = flatten<AXIS=1>(x=token_groups.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=channels.y);
+
+    gate_logits = linear(x=query_latent, weight=gate_weight);
+    gate = sigmoid(x=gate_logits.y);
+    gated = mul(a=rows.y, b=gate.y);
+    output = linear(x=gated.y, weight=output_weight, y=y);
+}
+
+module ernie_55_virtual_head_mix<B, Q, H, HD, VIRTUAL>(in x[B, Q, H, HD], out y[B, Q, H, HD]) {
+    const up[H, VIRTUAL];
+    const down[H, VIRTUAL];
+    head_major = permute<ORDER=(2, 0, 1, 3)>(x=x);
+    positioned = flatten<AXIS=1>(x=head_major.y);
+    head_values = flatten<AXIS=1>(x=positioned.y);
+    values = unsqueeze<AXIS=0>(x=head_values.y);
+    up_rows = swap_axis<AXIS0=0, AXIS1=1>(x=up);
+    up_matrix = unsqueeze<AXIS=0>(x=up_rows.y);
+    virtual_heads = bmm(a=up_matrix.y, b=values.y);
+    down_matrix = unsqueeze<AXIS=0>(x=down);
+    heads = bmm(a=down_matrix.y, b=virtual_heads.y);
+    head_channels = squeeze<AXIS=0>(x=heads.y);
+    head_tokens = unflatten<AXIS=1, FACTOR=B * Q>(x=head_channels.y);
+    unpacked = unflatten<AXIS=1, FACTOR=B>(x=head_tokens.y);
+    restored = permute<ORDER=(1, 2, 0, 3)>(x=unpacked.y);
+    result = add(a=x, b=restored.y, y=y);
+}
