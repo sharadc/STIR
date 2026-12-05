@@ -1,0 +1,18 @@
+---
+title: Mellum 2.1 text decoder
+description: Run the Mellum 2.1 decoder with local and global attention and an explicit KV cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import decoder from '../../../../../src/llm/mellum/Mellum2.1-12B-A2.5B-Thinking.stir?raw';
+
+Pass flattened `token_ids[B * Q]` and the committed prefix length `past[B]`.
+The decoder returns one logit row per token. Carry each layer’s next key and
+value tensors to the following call. The local layers retain up to 1,023
+prior tokens. The global layers retain the full prefix.
+
+Each four-layer cycle alternates three local layers with one global layer.
+The local layers use default RoPE, and the global layers use YaRN.
+Every layer routes each token to eight of the 64 experts.
+
+<Code code={decoder} lang="stir" title="Mellum2.1-12B-A2.5B-Thinking.stir" />
