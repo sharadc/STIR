@@ -1,0 +1,18 @@
+from torch.nn_ops import linear;
+from torch.unary_ops import gelu;
+
+// Project each prepared SigLIP2 output row without changing its position.
+module phi_vision_prepared_projector<ROWS, VD, D>(in patches[ROWS, VD], out features[ROWS, D]) {
+    const input_weight[D, VD];
+    const input_bias[D];
+    const output_weight[D, D];
+    const output_bias[D];
+
+    hidden = linear(x=patches, weight=input_weight, bias=input_bias);
+    activated = gelu<APPROXIMATE=0>(x=hidden.y);
+    output = linear(x=activated.y, weight=output_weight, bias=output_bias, y=features);
+}
+
+module phi4_reasoning_vision_projector<ROWS>(in patches[ROWS, 1152], out features[ROWS, 5120]) {
+    projector = phi_vision_prepared_projector<D=5120>(patches=patches, features=features);
+}
