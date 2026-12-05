@@ -1,15 +1,16 @@
 ---
-title: Unlimited-SVG text decoder
-description: Generate SVG token logits from unpadded text with Baidu's BF16 decoder.
+title: Unlimited-SVG
+description: Generate SVG token logits from unpadded text or a prepared visual prompt.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/unlimited_svg/Unlimited-SVG-text.stir?raw';
+import image from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-Prepared-Vision.stir?raw';
+import composed from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-Prepared-Vision-Text.stir?raw';
 
 `unlimited_svg<B, Q>` returns FP32 logits of shape `[B, Q, 129280]` from
-`Q` new token IDs per batch row. It covers the text path of Baidu's
-Unlimited-SVG model. The release's image encoder and embedding insertion
-are separate paths. [Pinned Unlimited-SVG release](https://huggingface.co/baidu/Unlimited-SVG/tree/b639846504cd82058351bd2db65da17c4a848b6c)
+`Q` new token IDs per batch row. Use the visual prompt entries below to
+start decoding from prepared compressed SAM grids. [Pinned Unlimited-SVG release](https://huggingface.co/baidu/Unlimited-SVG/tree/b639846504cd82058351bd2db65da17c4a848b6c)
 
 ## Prepare a prompt or continuation
 
@@ -39,3 +40,33 @@ cache handoff. The full geometry audit matched all 2,234 text checkpoint
 tensors and 24 attention cache tensors.
 
 <Code code={source} lang="stir" title="Unlimited-SVG-text.stir" />
+
+## Prepare a visual prompt
+
+`unlimited_svg_prepared_vision<Q, G, L, CX, CY>` builds image prompt
+embeddings from one global BF16 grid `[1, 1024, G, G]` and `CX × CY`
+local BF16 grids `[CX * CY, 1024, L, L]` in row-major tile order. Set
+`CX=CY=0` when the prompt uses only the global view. The entry applies
+the published 24-layer CLIP tower and projector, then packs local rows,
+global rows, and the view separator in the publisher’s order.
+
+Supply the existing prompt embeddings and a Boolean image-marker mask.
+Mark one position for each packed image row. The entry replaces those
+positions and preserves the other embeddings.
+
+<Code code={image} lang="stir" title="Unlimited-SVG-Prepared-Vision.stir" />
+
+## Run visual prefill and continue decoding
+
+`unlimited_svg_prepared_vision_text` embeds the supplied token IDs, places
+the packed visual rows, and runs all 12 text decoder layers. Start with
+`past=0`, prepared rotary and causal inputs, and an empty text cache. The
+entry produces FP32 logits and the same 24 BF16 cache tensors as the text
+entry. Use those tensors and the updated `past` for subsequent text calls.
+
+The offline BF16 checks matched native visual placement for global-only
+and tiled prompts. The composed tiled check matched the logits and cache
+bitwise and carried that cache through an independently prepared chunk
+and single-token continuation.
+
+<Code code={composed} lang="stir" title="Unlimited-SVG-Prepared-Vision-Text.stir" />

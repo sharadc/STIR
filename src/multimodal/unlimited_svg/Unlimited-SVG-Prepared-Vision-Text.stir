@@ -1,0 +1,39 @@
+from "Unlimited-SVG-Prepared-Vision.stir" import unlimited_svg_conditioned_vision;
+from llm.unlimited_svg.unlimited_svg_text import unlimited_svg_block;
+from llm.deepseek.deepseek_decoder import deepseek_moe;
+from llm.llama.ops import embedding, fc, rms_norm, rope_tensors;
+from torch.shape_ops import flatten, unflatten;
+
+// Supply the compressed SAM grids of an image prompt and an initially empty text cache.
+module unlimited_svg_prepared_vision_text<Q, G, L, CX, CY>(
+    in extent past[], in token_ids[1, Q], in rope: rope_tensors<1, Q, 128>, in bias[1, 1, Q, past + Q],
+    in global_sam[1, 1024, G, G], in local_sam[CX * CY, 1024, L, L], in mask[1, Q], out logits[1, Q, 129280]) {
+    decoder = unlimited_svg_vision_text<CX=CX, CY=CY, D=1280, H=10, HD=128, FFN=6848,
+        MOE_DIM=896, EXPERTS=64, TOP_K=6, SHARED=2, LAYERS=12, VOCAB=129280, MAX_T=32768,
+        V=1024, VISION_FFN=4096, VISION_HEADS=16, VISION_LAYERS=24, BASE=16>(
+        past=past, token_ids=token_ids, rope=rope, bias=bias, global_sam=global_sam,
+        local_sam=local_sam, mask=mask, logits=logits);
+}
+
+module unlimited_svg_vision_text<Q, G, L, CX, CY, D, H, HD, FFN, MOE_DIM, EXPERTS,
+    TOP_K, SHARED, LAYERS, VOCAB, MAX_T, V, VISION_FFN, VISION_HEADS, VISION_LAYERS, BASE>(
+    in extent past[], in token_ids[1, Q], in rope: rope_tensors<1, Q, HD>, in bias[1, 1, Q, past + Q],
+    in global_sam[1, V, G, G], in local_sam[CX * CY, V, L, L], in mask[1, Q], out logits[1, Q, VOCAB]) {
+    rows = flatten<AXIS=0>(x=token_ids);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=rows.y);
+    prompt = unflatten<AXIS=0, FACTOR=1>(x=embedded.y);
+    vision = unlimited_svg_conditioned_vision<CX=CX, CY=CY, V=V, FFN=VISION_FFN,
+        HEADS=VISION_HEADS, LAYERS=VISION_LAYERS, BASE=BASE>(
+        global_sam=global_sam, local_sam=local_sam, embedded=prompt.y, mask=mask);
+    inputs = flatten<AXIS=0>(x=vision.merged);
+    FOR layers[i in 0:LAYERS] {
+        block = unlimited_svg_block<H=H, HD=HD, FFN=FFN, MAX_T=MAX_T>(
+            past=past, x=i == 0 ? inputs.y : layers[i - 1].block.y, rope=rope, bias=bias);
+        IF (i > 0) {
+            replace block.ffn with deepseek_moe<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED>;
+        }
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    readout = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    result = unflatten<AXIS=0, FACTOR=1>(x=readout.y, y=logits);
+}
