@@ -1,0 +1,34 @@
+---
+title: MiniCPM-OCR-1.0
+description: Prefill a prepared image prompt and continue OCR generation from the hybrid cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/minicpm_ocr/MiniCPM-OCR-1.0.stir?raw';
+
+## Prepare an image prompt
+
+Use `minicpm_ocr_10_image_prefill<Q, GH, GW>` for the default 4× mode with
+one unpadded image. Supply normalized 14×14 RGB patches packed along the
+width axis, the nearest learned vision position IDs, and the prompt's token
+IDs and text positions. `GH` and `GW` are even patch-grid dimensions and
+`Q` is the number of prompt tokens. Set `past` to zero for the first call.
+
+For a 4×6 grid, pass `pixels[1, 3, 14, 336]` and 24 vision position IDs.
+The 27-layer vision tower merges each 2×2 region into one of six image
+features. Put six image placeholder tokens in the prompt so those features
+can replace their token embeddings before the 24-layer text decoder runs.
+
+## Continue from the returned state
+
+Take the logits from the prompt and pass the 48 returned cache tensors to
+`minicpm_ocr_10_text_continue`. Advance `past` and supply the next text
+positions. The cache contains convolution and recurrent state for 18
+gated-delta layers and key/value state for six attention layers.
+
+The BF16 checks cover the prepared image and a one-token continuation with
+bitwise comparisons for logits and the full cache. The caller handles raw
+image resizing and packing. The prepared-image entry covers the default
+4× mode. [Pinned MiniCPM-OCR-1.0 release](https://huggingface.co/openbmb/MiniCPM-OCR-1.0/tree/883ca368d17335b9ce5aa6fef4d000ef0684fcaa)
+
+<Code code={source} lang="stir" title="MiniCPM-OCR-1.0.stir" />
