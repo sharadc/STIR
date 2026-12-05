@@ -1,0 +1,29 @@
+from llm.llama.llama_decoder import llama_decoder;
+from llm.llama.ops import fc;
+from torch.binary_ops import mul;
+from torch.unary_ops import relu;
+
+// The released SparseLM checkpoints use ReLU for the learned FFN gate.
+module sparse_llama_decoder<B, Q, D, FFN, H, LAYERS, VOCAB, MAX_T>(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, VOCAB]) {
+    decoder = llama_decoder<D=D, FFN_DIM=FFN, QUERY_HEADS=H, LAYERS=LAYERS, VOCAB=VOCAB,
+        MAX_T=MAX_T>(past=past, token_ids=token_ids, logits=logits);
+    replace decoder.frequencies with checkpoint_rotary_frequencies<D=exact_div(D, H)>;
+    FOR (i in 0:LAYERS) {
+        replace decoder.layers[i].block.ffn with sparse_relu_ffn<FFN_DIM=FFN>;
+    }
+}
+
+module checkpoint_rotary_frequencies<D>(out inv_freq[exact_div(D, 2)]) {
+    const frequencies[exact_div(D, 2)];
+    inv_freq = frequencies;
+}
+
+module sparse_relu_ffn<N, D, FFN_DIM>(in x[N, D], out y[N, D]) {
+    gate = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    up = fc<OUTPUT_DIM=FFN_DIM>(x=x);
+    activated = relu(x=gate.y);
+    gated = mul(a=activated.y, b=up.y);
+    down = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+

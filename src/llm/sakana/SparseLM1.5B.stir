@@ -1,0 +1,6 @@
+from sparse_llama_decoder import sparse_llama_decoder;
+
+module sparselm1_5b<B,Q>(in extent past[B], in token_ids[B*Q], out logits[B*Q,49152]) {
+ model = sparse_llama_decoder<D=2048, FFN=5632, H=32, LAYERS=28, VOCAB=49152, MAX_T=2048>(
+     past=past, token_ids=token_ids, logits=logits);
+}
