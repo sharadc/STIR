@@ -1,0 +1,8 @@
+from qwen3_scaled_decoder import qwen3_scaled_decoder;
+
+module nousresearch_nouscoder_14b<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = qwen3_scaled_decoder<
+        D=5120, FFN_DIM=17408, QUERY_HEADS=40, KV_HEADS=8, HEAD_DIM=128, LAYERS=40, VOCAB=151936,
+        MAX_T=81920, YARN=1>(
+        past=past, token_ids=token_ids, logits=logits);
+}
