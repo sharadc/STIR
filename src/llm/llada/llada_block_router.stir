@@ -1,0 +1,50 @@
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, div, mul;
+from torch.codec_primitives import max;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, topk;
+from torch.shape_ops import expand, flatten, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+// Scatter true into the released per-block expert capacity mask.
+primitive module llada_allowed_experts<BLOCKS, EXPERTS, CAPACITY>(
+    in prototype[BLOCKS, EXPERTS],
+    in indices[BLOCKS, CAPACITY],
+    out allowed[BLOCKS, EXPERTS]);
+
+// Exclude experts outside the block mask before token-wise top-k.
+primitive module llada_mask_experts<N, EXPERTS>(
+    in scores[N, EXPERTS], in allowed[N, EXPERTS], out visible[N, EXPERTS]);
+
+module llada_block_router<BLOCKS, BLOCK, D, EXPERTS, CAPACITY, TOP_K>(
+    in hidden[BLOCKS * BLOCK, D],
+    out indices[BLOCKS * BLOCK, TOP_K],
+    out weights[BLOCKS * BLOCK, TOP_K],
+    out logits[BLOCKS * BLOCK, EXPERTS]
+) {
+    const expert_bias[EXPERTS];
+    const epsilon[];
+    const scaling[];
+    projection = fc<OUTPUT_DIM=EXPERTS>(x=hidden, y=logits);
+    scores = sigmoid(x=logits);
+    ranked = add(a=scores.y, b=expert_bias);
+    blocks = unflatten<AXIS=0, FACTOR=BLOCKS>(x=ranked.y);
+    peak = max<AXIS=1, KEEPDIM=0>(x=blocks.y);
+    candidates = topk<AXIS=1, K=CAPACITY, SORTED=1>(x=peak.values);
+    allowed = llada_allowed_experts(prototype=peak.values, indices=candidates.indices);
+    row = unsqueeze<AXIS=1>(x=allowed.allowed);
+    repeated = expand<AXIS=1, SIZE=BLOCK>(x=row.y);
+    flat = flatten<AXIS=0>(x=repeated.y);
+    masked = llada_mask_experts(scores=ranked.y, allowed=flat.y);
+    picks = topk<AXIS=1, K=TOP_K, SORTED=1>(x=masked.visible, indices=indices);
+    selected = gather<AXIS=1>(x=scores.y, indices=indices);
+    IF (TOP_K > 1) {
+        mass = sum<AXIS=1, KEEPDIM=1>(x=selected.y);
+        stabilized = add(a=mass.y, b=epsilon);
+        normalized = div(a=selected.y, b=stabilized.y);
+        scaled = mul(a=normalized.y, b=scaling, y=weights);
+    }
+    else {
+        single = mul(a=selected.y, b=scaling, y=weights);
+    }
+}

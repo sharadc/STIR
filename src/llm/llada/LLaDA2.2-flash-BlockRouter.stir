@@ -1,0 +1,10 @@
+from llm.llada.llada_block_router import llada_block_router;
+
+module llada2_2_flash_blockrouter<BLOCKS>(
+    in hidden[BLOCKS * 32, 4096],
+    out indices[BLOCKS * 32, 8],
+    out weights[BLOCKS * 32, 8],
+    out logits[BLOCKS * 32, 256]
+) {
+    part = llada_block_router<BLOCKS=BLOCKS, BLOCK=32, D=4096, EXPERTS=256, CAPACITY=48, TOP_K=8>(hidden=hidden, indices=indices, weights=weights, logits=logits);
+}
