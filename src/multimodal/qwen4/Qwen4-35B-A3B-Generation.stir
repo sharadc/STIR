@@ -1,0 +1,73 @@
+from multimodal.qwen4.qwen4_release_generation import qwen4_release_media_prefill, qwen4_release_media_continue;
+
+static TEXT = {
+    D: 2048, VOCAB: 248320, H: 16, KV: 2, HD: 256, RD: 64, KH: 16, VH: 32, KD: 128, VD: 128,
+    KERNEL: 4, CHUNK: 64, MAX_T: 1048576, MOE_DIM: 512, SHARED_DIM: 512,
+    EXPERTS: 256, TOP_K: 8, HC: 4, RANK: 256, PLE_DIM: 2048,
+    NGRAM_HEADS: 16, TABLE_ROWS: 160003584, PLE_KERNEL: 4, IH: 4, ID: 128,
+    BUDGET: 2048, POOL: 4, H_SECTION: 11, W_SECTION: 10
+};
+static VISION = {C: 3, TP: 2, PATCH: 16, D: 1152, FFN: 4304, H: 16, L: 27, TABLE: 2304, MERGE: 2, OUTPUT: 2048};
+static PLAN = [
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 1},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 0, ple: 0},
+    {indexed: 1, ple: 0}
+];
+
+module qwen4_35b_a3b_media_prefill<B, Q, NI, NV>(
+    in extent queries[], in extent past[], in ids[B, Q], in prompt_positions[3, B, Q],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, 1536], in image_positions[NI, 2], in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2], in video_indices[NV, 4], in video_weights[NV, 4],
+    out logits[B, Q, TEXT.VOCAB]) {
+    model = qwen4_release_media_prefill<TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        queries=queries, past=past, ids=ids, prompt_positions=prompt_positions,
+        image_segments=image_segments, image_boundaries=image_boundaries, image_pixels=image_pixels,
+        image_positions=image_positions, image_indices=image_indices, image_weights=image_weights,
+        video_segments=video_segments, video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights, logits=logits);
+}
+
+module qwen4_35b_a3b_media_continue<B, Q, P>(
+    in extent queries[], in extent past[], in ids[B, Q], out logits[B, Q, TEXT.VOCAB]) {
+    model = qwen4_release_media_continue<TEXT=TEXT, PLAN=PLAN, P=P>(
+        queries=queries, past=past, ids=ids, logits=logits);
+}

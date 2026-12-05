@@ -1,0 +1,47 @@
+from multimodal.qwen4.qwen4_media_decoder import qwen4_prefill_positions, qwen4_continue_positions, qwen4_decode_media;
+from multimodal.qwen4.qwen4_media_embeddings import qwen4_media_embeddings;
+from llm.qwen4.qwen4_moe.qsa import qsa_indexer as release_indexer, masked_scores as release_masked_scores;
+from multimodal.qwen3_5.qwen35_multimodal import qwen35_embeddings;
+
+module qwen4_release_media_prefill<B, Q, NI, NV, static TEXT, static VISION, static PLAN>(
+    in extent queries[], in extent past[], in ids[B, Q], in prompt_positions[3, B, Q],
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in image_positions[NI, 2], in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in video_positions[NV, 2], in video_indices[NV, 4], in video_weights[NV, 4],
+    out logits[B, Q, TEXT.VOCAB]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    media = qwen4_media_embeddings<VISION=VISION>(
+        ids=ids, x=embedded.y,
+        image_segments=image_segments, image_boundaries=image_boundaries, image_pixels=image_pixels,
+        image_positions=image_positions, image_indices=image_indices, image_weights=image_weights,
+        video_segments=video_segments, video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights);
+    position_memory = qwen4_prefill_positions<MAX_T=TEXT.MAX_T>(past=past, prompt_positions=prompt_positions);
+    decoder = qwen4_decode_media<TEXT=TEXT, PLAN=PLAN, P=0>(
+        queries=queries, past=past, ids=ids, x=media.embedded, positions=position_memory.positions, logits=logits);
+    FOR (i in 0:len(PLAN)) {
+        IF (PLAN[i].indexed > 0) {
+            replace decoder.layers[i].block.attention.indexer with release_indexer<
+                IH=TEXT.IH, ID=TEXT.ID, RD=TEXT.RD, BUDGET=TEXT.BUDGET, POOL=TEXT.POOL, MAX_T=TEXT.MAX_T>;
+            replace decoder.layers[i].block.attention.masked with release_masked_scores;
+        }
+    }
+}
+
+module qwen4_release_media_continue<B, Q, P, static TEXT, static PLAN>(
+    in extent queries[], in extent past[], in ids[B, Q], out logits[B, Q, TEXT.VOCAB]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    position_memory = qwen4_continue_positions<B=B, Q=Q, P=P, MAX_T=TEXT.MAX_T>(past=past);
+    decoder = qwen4_decode_media<TEXT=TEXT, PLAN=PLAN, P=P>(
+        queries=queries, past=past, ids=ids, x=embedded.y, positions=position_memory.positions, logits=logits);
+    FOR (i in 0:len(PLAN)) {
+        IF (PLAN[i].indexed > 0) {
+            replace decoder.layers[i].block.attention.indexer with release_indexer<
+                IH=TEXT.IH, ID=TEXT.ID, RD=TEXT.RD, BUDGET=TEXT.BUDGET, POOL=TEXT.POOL, MAX_T=TEXT.MAX_T>;
+            replace decoder.layers[i].block.attention.masked with release_masked_scores;
+        }
+    }
+}

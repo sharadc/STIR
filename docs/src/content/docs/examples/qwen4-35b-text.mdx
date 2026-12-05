@@ -7,6 +7,7 @@ import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/qwen4/Qwen4-35B-A3B.stir?raw';
 import vision from '../../../../../src/multimodal/qwen4/Qwen4-35B-A3B-Vision.stir?raw';
 import media from '../../../../../src/multimodal/qwen4/Qwen4-35B-A3B-Media.stir?raw';
+import generation from '../../../../../src/multimodal/qwen4/Qwen4-35B-A3B-Generation.stir?raw';
 import mtpInput from '../../../../../src/llm/qwen4/Qwen4-35B-A3B-MTP-Input.stir?raw';
 
 The `qwen4_35b_a3b_text` entry takes `B` as a structural parameter and
@@ -98,6 +99,30 @@ replacement order and verified that both streams share the same
 vision parameters. The native reference rejects mismatched counts.
 
 <Code code={media} lang="stir" title="Qwen4-35B-A3B-Media.stir" />
+
+## Continue generation after media prefill
+
+`qwen4_35b_a3b_media_prefill<B, Q, NI, NV>` takes token IDs, prepared image
+and video patch streams, and prompt position IDs `[3, B, Q]` in temporal,
+height, and width order. Use unpadded prompts and set `past` to zero. For a
+single modality, supply zero patches, zero spans, and boundaries `[0]` for
+the other stream.
+
+The entry encodes the patches, replaces the matching placeholders, and runs
+all 40 decoder layers. The hashed-trigram layer reads the original token IDs.
+The entry returns vocabulary logits and the state needed to continue generation.
+
+Pass the saved state and next-token IDs to `qwen4_35b_a3b_media_continue<B, Q, P>`.
+Set `P` and `past` to the length of the committed sequence, including media
+placeholders. Use `Q=1` for a single token or a larger `Q` for a chunk. Carry
+the position history and each row's RoPE delta along with the attention,
+convolution, trigram, and DeltaNet states.
+
+BF16 checks cover image-only, video-only, and mixed-media prefill, followed by
+cached chunks and single-token continuation. The caller prepares the patches,
+computes prompt positions, and chooses tokens from the returned logits.
+
+<Code code={generation} lang="stir" title="Qwen4-35B-A3B-Generation.stir" />
 
 ## Prepare multi-token predictor inputs
 
