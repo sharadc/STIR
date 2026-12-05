@@ -1,0 +1,15 @@
+from llm.gemma2.gemma2_prepared_block import gemma2_prepared_block;
+
+module rlpr_gemma2_2b_block<B, P, Q>(
+    in hidden[B, Q, 2304],
+    in cosine[B, Q, 256],
+    in sine[B, Q, 256],
+    in bias[B, 1, Q, P + Q],
+    in prior_keys[B, 4, P, 256],
+    in prior_values[B, 4, P, 256],
+    out y[B, Q, 2304],
+    out keys[B, 4, P + Q, 256],
+    out values[B, 4, P + Q, 256]
+) {
+    part = gemma2_prepared_block<B=B, P=P, Q=Q, D=2304, H=8, KV=4, HD=256, FFN=9216>(hidden=hidden, cosine=cosine, sine=sine, bias=bias, prior_keys=prior_keys, prior_values=prior_values, y=y, keys=keys, values=values);
+}
