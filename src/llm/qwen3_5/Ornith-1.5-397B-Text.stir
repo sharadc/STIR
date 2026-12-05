@@ -1,0 +1,80 @@
+// Ordinary causal text with KV and recurrent cache continuation for ornith-ai/Ornith-1.5-397B.
+
+from qwen3_5_decoder import qwen3_5_decoder;
+from ops import qwen3_5_moe;
+
+module qwen3_5_ornith_1_5_397b<B, Q, DECODE, CACHED>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, 248320]) {
+    static DECODER_PLAN = [
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1}
+    ];
+    decoder = qwen3_5_decoder<
+        D=4096, FFN_DIM=1024, QUERY_HEADS=32, KV_HEADS=2, HEAD_DIM=256,
+        ROPE_DIM=64, KH=16, VH=64, KD=128, VD=128,
+        KERNEL=4, CHUNK=64, VOCAB=248320, MAX_T=262144, MROPE_H=11, MROPE_W=10,
+        DECODE=DECODE, CACHED=CACHED, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:len(DECODER_PLAN)) {
+        replace decoder.layers[i].block.ffn with qwen3_5_moe<
+            MOE_DIM=1024, SHARED_DIM=1024, EXPERTS=512, TOP_K=10>;
+    }
+}
