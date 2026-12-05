@@ -1,0 +1,24 @@
+---
+title: ERNIE 5.5 Flash indexed MLA
+description: Select older keys with the lightning indexer and attend over them with the local window.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-Indexed-MLA.stir?raw';
+
+`ernie_55_flash_indexed_mla<B, Q>` runs the layer-seven attention in the
+Base and Preview BF16 releases. Supply normalized BF16 hidden rows, main
+rotary cosine and sine tables `[B, Q, 32]`, and the additive causal bias
+`[B, 1, Q, past + Q]`.
+
+The indexer scores older keys and selects up to 2,048 per query. The MLA
+attention combines those selected keys with the local 128-token window,
+then applies virtual-head mixing and the query gate. `selected` marks the
+remote picks and `weights` reports attention over the combined history.
+
+Start with empty latent, rotary, and index caches and `past=0`. Carry all
+three returned states forward and advance `past` by `Q` on each call.
+The three BF16 cases for each release covered prefill, independently
+prepared continuation, and the actual 2,048-key selection cap.
+
+<Code code={source} lang="stir" title="ERNIE-5.5-Flash-BF16-Indexed-MLA.stir" />
