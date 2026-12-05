@@ -1,0 +1,42 @@
+from "FLUNG-8B-Embedding-State.stir" import flung_expected_state;
+from torch.binary_ops import div, gt;
+from torch.creation_ops import full_like;
+from torch.nn_ops import softmax;
+from torch.order_ops import sort;
+from torch.reduction_ops import argmax, cumsum;
+from torch.selection_ops import scatter, where;
+from torch.shape_ops import select, select_scatter, slice, slice_scatter;
+
+// Convert a denoising readout into token IDs and the next clean estimate.
+module flung_8b_sample_readout<B, Q, NUCLEUS>(in logits[B, Q, 151936],
+    out token_ids[B, Q], out estimate[B, Q, 3584]) {
+    readout = flung_sample_readout<D=3584, NUCLEUS=NUCLEUS>(
+        logits=logits, token_ids=token_ids, estimate=estimate);
+}
+
+module flung_sample_readout<B, Q, V, D, NUCLEUS>(in logits[B, Q, V],
+    out token_ids[B, Q], out estimate[B, Q, D]) {
+    const sample_temperature[];
+    best = argmax<AXIS=2, KEEPDIM=0>(x=logits, y=token_ids);
+    tempered = div(a=logits, b=sample_temperature);
+    IF (NUCLEUS > 0) {
+        const threshold[];
+        const zero[];
+        const blocked[];
+        ranked = sort<AXIS=2, DESCENDING=1>(x=tempered.y);
+        probabilities = softmax<AXIS=2>(x=ranked.values);
+        mass = cumsum<AXIS=2>(x=probabilities.y);
+        exceeded = gt(a=mass.y, b=threshold);
+        before_last = slice<AXIS=2, START=0, STOP=V - 1, STEP=1>(x=exceeded.y);
+        shifted = slice_scatter<AXIS=2, START=1, STOP=V, STEP=1>(x=exceeded.y, src=before_last.y);
+        first = select<AXIS=2, INDEX=0>(x=exceeded.y);
+        keep_first = full_like(x=first.y, value=zero);
+        drop = select_scatter<AXIS=2, INDEX=0>(x=shifted.y, src=keep_first.y);
+        empty = full_like(x=tempered.y, value=zero);
+        mask = scatter<AXIS=2>(x=empty.y, indices=ranked.indices, values=drop.y);
+        filtered = where(condition=mask.y, a=blocked, b=tempered.y, y=distribution);
+    } else {
+        distribution = tempered.y;
+    }
+    clean = flung_expected_state<D=D>(logits=distribution, latent=estimate);
+}

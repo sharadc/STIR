@@ -7,6 +7,7 @@ import { Code } from '@astrojs/starlight/components';
 import decode from '../../../../../src/llm/flung/FLUNG-8B-Denoise-Decode.stir?raw';
 import block from '../../../../../src/llm/flung/FLUNG-8B-Denoiser-Block.stir?raw';
 import embedding from '../../../../../src/llm/flung/FLUNG-8B-Embedding-State.stir?raw';
+import readout from '../../../../../src/llm/flung/FLUNG-8B-Sample-Readout.stir?raw';
 
 FLUNG generates text with a language flow model. Its denoiser conditions each
 token on time and can attend to a cached prefix while refining the current block.
@@ -42,6 +43,17 @@ mask before calling it. Both entries matched their native BF16 outputs exactly,
 including zero embedding rows and masked vocabulary entries.
 
 <Code code={embedding} lang="stir" title="FLUNG-8B-Embedding-State.stir" />
+
+## Select tokens and estimate the clean state
+
+`flung_8b_sample_readout` takes vocabulary logits and returns their greedy
+token IDs together with the next clean-state estimate. The estimate applies
+temperature and, when `NUCLEUS=1`, keeps the ranked prefix through the first
+token that takes cumulative probability above the threshold. Set `NUCLEUS=0` to use the full
+distribution. The BF16 review checks both settings, including tied logits
+and rows that keep different numbers of tokens.
+
+<Code code={readout} lang="stir" title="FLUNG-8B-Sample-Readout.stir" />
 
 ## Standalone denoiser block
 
