@@ -8,6 +8,7 @@ import large from '../../../../../src/llm/perplexity/pplx_decider_27b_text.stir?
 import small from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_2_text.stir?raw';
 import isolated from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_3_isolated.stir?raw';
 import isolatedLarge from '../../../../../src/llm/perplexity/pplx_decider_27b_v1_3_isolated.stir?raw';
+import locate from '../../../../../src/llm/perplexity/pplx_decider_v1_3_locate.stir?raw';
 
 ## Separate questions
 
@@ -62,3 +63,21 @@ including unchanged outputs for an independent request in the same batch.
 ### 27B isolated entry
 
 <Code code={isolatedLarge} lang="stir" title="pplx_decider_27b_v1_3_isolated.stir" />
+
+## Locate token spans
+
+Use the Flash or 27B Locate proposal entry with prepared document vectors
+and the question-marker vector for each label. The proposal entry projects
+them in BF16 and returns up to 128 start and end candidates per label.
+
+For each label, prepare the width bucket for each inclusive start and end
+pair as `floor(log2(max(width, 1)))`. Pass the pair grid and the proposal
+outputs to `pplx_decider_v13_locate_span_grid`. It applies the released
+FP32 width biases, rejects inverted spans and spans longer than 128 tokens,
+and returns FP32 probabilities and a Boolean acceptance grid. Use the
+publisher’s row selection to compact the accepted pairs into token spans.
+
+Both releases matched the publisher’s token selection from prepared vectors
+for short documents and for documents that reach the 128-proposal cap.
+
+<Code code={locate} lang="stir" title="pplx_decider_v1_3_locate.stir" />
