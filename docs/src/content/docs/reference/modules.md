@@ -94,6 +94,8 @@ If a runtime-produced value supplies a primitive parameter, its producer must ru
 
 Import names with `from namespace import name;` and use `as` to give an imported definition a local name. A dotted namespace such as `math_ops.linear` maps to a source path such as `math_ops/linear.stir`. Imports apply to modules, parameter functions, and dimension functions. A module import brings its entire overload family. Imported names must be unique in the local scope.
 
+For a source filename with punctuation, quote the filename and its `.stir` extension, as in `from "Model-8B.stir" import decoder;`.
+
 An overload signature consists of the module name and the ordered input ranks and extent qualifiers. A generic input may capture a whole shape in place of a fixed rank. Scalars count as rank-zero inputs. All definitions with the same number of inputs must use the same input names in the same order, and a port name keeps its direction across the family.
 
 After collecting inline arguments and separate input connections, elaboration selects a definition in this order.
