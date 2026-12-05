@@ -1,0 +1,82 @@
+from qwen3_5_decoder import qwen3_5_decoder;
+from llm.deepseek.ops import yarn_rope_frequencies;
+
+module code2video_frequencies<ROPE_DIM>(out inv_freq[exact_div(ROPE_DIM, 2)]) {
+    frequencies = yarn_rope_frequencies<D=ROPE_DIM>(inv_freq=inv_freq);
+}
+
+module qwen3_5_sensenova_code2video_text<B, Q, DECODE, CACHED>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, 248320]) {
+    static DECODER_PLAN = [
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1},
+        {attention: 0},
+        {attention: 0},
+        {attention: 0},
+        {attention: 1}
+    ];
+    decoder = qwen3_5_decoder<
+        D=5120, FFN_DIM=17408, QUERY_HEADS=24, KV_HEADS=4, HEAD_DIM=256, ROPE_DIM=64, KH=16, VH=48,
+        KD=128, VD=128, KERNEL=4, CHUNK=64, VOCAB=248320, MAX_T=262144, MROPE_H=11, MROPE_W=10,
+        DECODE=DECODE, CACHED=CACHED, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+    replace decoder.frequencies with code2video_frequencies<ROPE_DIM=64>;
+}
