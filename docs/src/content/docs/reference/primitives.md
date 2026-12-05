@@ -43,6 +43,25 @@ module pad_sequence<D>(
 
 With `D=4`, `n=3`, and `right=2`, the input shape is `[3, 4]` and the output shape is `[5, 4]`. The imported contract uses `pad_dim` to add the nonnegative padding widths along axis zero. `AXIS` is static, while the unmarked parameter `RIGHT` uses a runtime scalar marked `in extent`. The primitive depends on the producer of any runtime parameter, even when that value has no corresponding tensor port. [Torch shape contracts](https://github.com/sharadc/STIR/blob/main/src/torch/shape_ops.stir)
 
+## Select entries along an axis
+
+The rank-four index contract replaces the selected dimension with the length of
+the index tensor. The other dimensions keep their order.
+
+```stir
+from torch.advanced_index_4d import index_axis;
+
+module select_heads<B, Q, H, D, R>(
+    in x[B, Q, H, D], in indices[R], out y[B, Q, R, D]
+) {
+    selected = index_axis<AXIS=2>(x=x, indices=indices, y=y);
+}
+```
+
+`AXIS=2` selects the head dimension when STIR elaborates the module. The
+integer values in `indices` choose the heads at runtime. Negative indices are
+relative to the end of that dimension. [Rank-four indexing contract](https://github.com/sharadc/STIR/blob/main/src/torch/advanced_index_4d.stir)
+
 ## Pass shape metadata and operation controls
 
 | Parameter | Accepted values |
