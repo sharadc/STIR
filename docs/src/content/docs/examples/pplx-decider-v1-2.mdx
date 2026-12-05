@@ -1,0 +1,27 @@
+---
+title: PPLX Decider v1.2 question readout
+description: Read question-marker scores from prepared hidden states and calibrate each question’s options.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/perplexity/pplx_decider_v1_2_readout.stir?raw';
+
+Each question in a joint request has a `<|fim_suffix|>` marker immediately
+after its options. Pass the final hidden states and the batch row and token
+column of each marker. Use `pplx_decider_flash_v12_readout` for Flash, which
+has hidden width 2,560, or `pplx_decider_v12_readout` for width 5,120.
+The shared BF16 projection yields 255 scores per marker and returns them as
+FP32 logits in the release’s decision-token order.
+
+For a question with `K` valid options, pass its first `K` logits to
+`pplx_decider_v12_probabilities<K>`. The entry divides by the checkpoint’s
+calibration temperature and normalizes across those options. A request with
+two-option and five-option questions therefore uses a separate softmax for
+each question.
+
+The BF16 review covered marker indexing, the published projection, per-question
+calibration, and publisher-formatted Boolean, choice, and score responses.
+Prepare the requests and final hidden states with the release’s attention and
+input protocol before calling the readout.
+
+<Code code={source} lang="stir" title="pplx_decider_v1_2_readout.stir" />

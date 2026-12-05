@@ -1,0 +1,36 @@
+from torch.binary_ops import div;
+from torch.nn_ops import linear, softmax;
+from torch.vision_primitives import index2d;
+
+// Each coordinate identifies one inline <|fim_suffix|> marker in final,
+// left-padded backbone hidden states. One sequence may contribute many markers.
+module pplx_decider_v12_marker_head<B, T, Q, D, CODES>(
+    in hidden[B, T, D], in rows[Q], in columns[Q], out logits[Q, CODES]) {
+    const weight[CODES, D];
+    markers = index2d(x=hidden, rows=rows, columns=columns);
+    scores = linear(x=markers.y, weight=weight, y=logits);
+}
+
+module pplx_decider_flash_v12_readout<B, T, Q>(
+    in hidden[B, T, 2560], in rows[Q], in columns[Q], out logits[Q, 255]) {
+    head = pplx_decider_v12_marker_head<D=2560, CODES=255>(
+        hidden=hidden, rows=rows, columns=columns, logits=logits);
+}
+
+module pplx_decider_v12_readout<B, T, Q>(
+    in hidden[B, T, 5120], in rows[Q], in columns[Q], out logits[Q, 255]) {
+    head = pplx_decider_v12_marker_head<D=5120, CODES=255>(
+        hidden=hidden, rows=rows, columns=columns, logits=logits);
+}
+
+// Pass the first K logits for one question, in its declared option order.
+// The release supplies the temperature. Calibration uses FP32 logits.
+module pplx_decider_v12_calibration<K>(in logits[K], out probabilities[K]) {
+    const temperature[];
+    scaled = div(a=logits, b=temperature);
+    normalized = softmax(x=scaled.y, y=probabilities);
+}
+
+module pplx_decider_v12_probabilities<K>(in logits[K], out probabilities[K]) {
+    calibration = pplx_decider_v12_calibration(logits=logits, probabilities=probabilities);
+}
