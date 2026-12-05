@@ -1,0 +1,35 @@
+---
+title: Holo2 sparse multimodal inference
+description: Run Holo2 with packed images and video, routed experts, and cached text continuation.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/qwen3_vl/Holo2-235B-A22B.stir?raw';
+
+Holo2-235B-A22B uses Qwen3-VL MoE with 94 text layers. Each layer routes
+text and media tokens to eight of its 128 experts. The 27-layer vision tower
+supplies DeepStack features from layers 8, 16, and 24.
+
+## Prefill
+
+Use `holo2_235b_a22b_prefill` for image-only or video-only media. Bind the
+placeholder token ID for that modality. Use `holo2_235b_a22b_mixed_prefill`
+when the prompt has both images and video. The mixed entry takes separate
+packed patch tensors, span boundaries, and interpolation data for each
+modality, with token IDs and rotary positions in prompt order.
+
+Start prefill with `past=0` and empty attention state. Supply a causal bias
+for the unpadded prompt. Each entry returns one vocabulary-logit row per
+input token.
+
+## Text and continuation
+
+Use `holo2_235b_a22b_continue` for a text-only prefill or cached text. Carry
+all 188 key and value state tensors, advance `past` by the consumed token
+count, and apply the media prompt's rotary offset to continuation positions.
+
+The CPU review uses synthetic BF16 weights and the stock batched expert
+implementation. It exercises text, image, video, and mixed prefill, plus
+single-token and chunk continuation.
+
+<Code code={model} lang="stir" title="Holo2-235B-A22B.stir" />

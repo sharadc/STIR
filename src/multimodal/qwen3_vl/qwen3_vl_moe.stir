@@ -1,0 +1,70 @@
+from qwen3_vl import qwen3_vl_prefill, qwen3_vl_continue;
+from qwen3_vl_mixed import qwen3_vl_mixed_prefill;
+from llm.qwen3_moe.ops import moe;
+from torch.shape_ops import flatten, unflatten;
+
+module qwen3_vl_routed_ffn<B, Q, D, MOE_DIM, EXPERTS, TOP_K>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    tokens = flatten<AXIS=0>(x=x);
+    routed = moe<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(x=tokens.y);
+    result = unflatten<AXIS=0, FACTOR=B>(x=routed.y, y=y);
+}
+
+module qwen3_vl_moe_prefill<B, Q, N, C, TP, PATCH, VD, VFFN, VH, VL, TABLE, MERGE, static TAPS,
+    VOCAB, D, FFN, H, KV, HD, L, H_SECTION, W_SECTION, MAX_T, MOE_DIM, EXPERTS, TOP_K>(
+    in extent past[], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, C * TP * PATCH * PATCH], in vision_positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q],
+    in bias[B, 1, Q, past + Q], out logits[B, Q, VOCAB]) {
+    model = qwen3_vl_prefill<
+        C=C, TP=TP, PATCH=PATCH, VD=VD, VFFN=VFFN, VH=VH, VL=VL, TABLE=TABLE, MERGE=MERGE,
+        TAPS=TAPS, VOCAB=VOCAB, D=D, FFN=FFN, H=H, KV=KV, HD=HD, L=L, H_SECTION=H_SECTION,
+        W_SECTION=W_SECTION, MAX_T=MAX_T>(
+        past=past, segments=segments, boundaries=boundaries, pixels=pixels,
+        vision_positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, ids=ids, positions=positions, bias=bias, logits=logits);
+    FOR (i in 0:L) {
+        replace model.decoder.layers[i].block.mlp with qwen3_vl_routed_ffn<
+            MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+    }
+}
+
+module qwen3_vl_moe_continue<B, Q, VOCAB, D, FFN, H, KV, HD, L, H_SECTION, W_SECTION, MAX_T,
+    MOE_DIM, EXPERTS, TOP_K>(
+    in extent past[], in ids[B, Q], in positions[3, B, Q], in bias[B, 1, Q, past + Q],
+    out logits[B, Q, VOCAB]) {
+    model = qwen3_vl_continue<
+        VOCAB=VOCAB, D=D, FFN=FFN, H=H, KV=KV, HD=HD, L=L, H_SECTION=H_SECTION, W_SECTION=W_SECTION,
+        MAX_T=MAX_T>(
+        past=past, ids=ids, positions=positions, bias=bias, logits=logits);
+    FOR (i in 0:L) {
+        replace model.decoder.layers[i].block.mlp with qwen3_vl_routed_ffn<
+            MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+    }
+}
+
+module qwen3_vl_moe_mixed_prefill<B, Q, NI, NV, C, TP, PATCH, VD, VFFN, VH, VL, TABLE, MERGE,
+    static TAPS,
+    VOCAB, D, FFN, H, KV, HD, L, H_SECTION, W_SECTION, MAX_T, MOE_DIM, EXPERTS, TOP_K>(
+    in extent past[], in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, C * TP * PATCH * PATCH], in image_positions[NI, 2],
+    in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, C * TP * PATCH * PATCH], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], in bias[B, 1, Q, past + Q], out logits[B, Q, VOCAB]) {
+    model = qwen3_vl_mixed_prefill<
+        C=C, TP=TP, PATCH=PATCH, VD=VD, VFFN=VFFN, VH=VH, VL=VL, TABLE=TABLE, MERGE=MERGE,
+        TAPS=TAPS, VOCAB=VOCAB, D=D, FFN=FFN, H=H, KV=KV, HD=HD, L=L, H_SECTION=H_SECTION,
+        W_SECTION=W_SECTION, MAX_T=MAX_T>(
+        past=past, image_segments=image_segments, image_boundaries=image_boundaries,
+        image_pixels=image_pixels, image_positions=image_positions, image_indices=image_indices,
+        image_weights=image_weights, video_segments=video_segments,
+        video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights,
+        ids=ids, positions=positions, bias=bias, logits=logits);
+    FOR (i in 0:L) {
+        replace model.decoder.layers[i].block.mlp with qwen3_vl_routed_ffn<
+            MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+    }
+}
