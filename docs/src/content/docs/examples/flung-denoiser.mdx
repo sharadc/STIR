@@ -100,6 +100,18 @@ append, including continuation from independently produced caches.
 
 <Code code={commit} lang="stir" title="FLUNG-8B-Clean-Cache-Commit.stir" />
 
+## Run a token-ID request
+
+Align the start of the reply to the next 128-token boundary. Commit the prompt
+in chunks on that grid, then refine each reply block with
+`flung_8b_sample_step`. Commit a sampled block before starting the next one.
+The caller stops at the reply budget or the end token and trims the returned
+reply to the first end token.
+
+The request review matched the publisher’s two-block budget case and a separate
+end-token case. It checked prompt alignment, cache commits, sampled token IDs,
+and reply metadata.
+
 ## Standalone denoiser block
 
 `flung_8b_denoiser_block` evaluates layer 0 using prepared hidden states, time
