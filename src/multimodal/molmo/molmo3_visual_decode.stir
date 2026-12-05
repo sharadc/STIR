@@ -1,0 +1,164 @@
+from llm.cohere_dense.ops import fc;
+from llm.llama.ops import apply_rope, default_rope_frequencies, rope_tensors;
+from llm.molmo.molmo3_text import molmo3_text_embeddings, molmo3_text_norm;
+from llm.qwen3.ops import head_rms_norm;
+from torch.binary_ops import add, bitwise_and, bitwise_or, eq, le, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import any, cumsum;
+from torch.scalar_creation import arange_interval;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, flatten, repeat_interleave, select, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, cos, silu, sin;
+
+module molmo3_visual_decode<Q, P, N, D, FFN, H, KV, HD, LAYERS, BASE_VOCAB, SPECIAL_VOCAB>(
+    in ids[1, Q], in image_features[N, D],
+    in prefix_keys[LAYERS, 1, KV, P, HD], in prefix_values[LAYERS, 1, KV, P, HD],
+    out logits[1, Q, BASE_VOCAB + SPECIAL_VOCAB],
+    out keys[LAYERS, 1, KV, P + Q, HD], out values[LAYERS, 1, KV, P + Q, HD]) {
+    const image_patch_id[];
+    const image_low_res_id[];
+    low = eq(a=ids, b=image_low_res_id);
+    remapped = where(condition=low.y, a=image_patch_id, b=ids);
+    embeddings = molmo3_text_embeddings<D=D, BASE_VOCAB=BASE_VOCAB, SPECIAL_VOCAB=SPECIAL_VOCAB>(
+        token_ids=remapped.y);
+    IF (P == 0) {
+        patches = eq(a=ids, b=image_patch_id);
+        replaced = bitwise_or(a=patches.y, b=low.y);
+        scatter_mask = unsqueeze<AXIS=2>(x=replaced.y);
+        image_prompt = masked_scatter(x=embeddings.y, mask=scatter_mask.y, source=image_features, y=prompt);
+    }
+    else {
+        prompt = embeddings.y;
+    }
+
+    positions = arange_interval<START=P, N=Q, STEP=1>();
+    query_positions = unsqueeze<AXIS=0>(x=positions.y);
+    tables = molmo3_visual_rotary<HD=HD>(positions=query_positions.y);
+    visibility = molmo3_visual_mask<P=P>(ids=ids, positions=query_positions.y);
+    FOR layers[i in 0:LAYERS] {
+        previous_keys = select<AXIS=0, INDEX=i>(x=prefix_keys);
+        previous_values = select<AXIS=0, INDEX=i>(x=prefix_values);
+        block = molmo3_visual_block<FFN=FFN, H=H>(x=i == 0 ? prompt : layers[i - 1].block.y,
+            rope=tables.rope, bias=visibility.bias, prefix_keys=previous_keys.y, prefix_values=previous_values.y);
+        key_row = unsqueeze<AXIS=0>(x=block.keys);
+        value_row = unsqueeze<AXIS=0>(x=block.values);
+        IF (i == 0) {
+            all_keys = key_row.y;
+            all_values = value_row.y;
+        }
+        else {
+            append_keys = cat<AXIS=0>(a=layers[i - 1].all_keys, b=key_row.y, y=all_keys);
+            append_values = cat<AXIS=0>(a=layers[i - 1].all_values, b=value_row.y, y=all_values);
+        }
+    }
+    keys = layers[LAYERS - 1].all_keys;
+    values = layers[LAYERS - 1].all_values;
+    final_norm = molmo3_text_norm(x=layers[LAYERS - 1].block.y);
+    lm_head = fc<OUTPUT_DIM=BASE_VOCAB + SPECIAL_VOCAB>(x=final_norm.y, y=logits);
+}
+
+module molmo3_visual_rotary<Q, HD>(in positions[1, Q], out rope: rope_tensors<1, Q, HD>) {
+    frequencies = default_rope_frequencies<D=HD>();
+    column = unsqueeze<AXIS=2>(x=positions);
+    phases = mul(a=column.y, b=frequencies.inv_freq);
+    duplicated = cat<AXIS=2>(a=phases.y, b=phases.y);
+    sine = sin(x=duplicated.y, y=rope.sine);
+    cosine = cos(x=duplicated.y, y=rope.cosine);
+}
+
+module molmo3_visual_mask<Q, P>(in ids[1, Q], in positions[1, Q], out bias[1, 1, Q, P + Q]) {
+    const zero[];
+    const minimum[];
+    indexes = arange<N=P + Q>();
+    key_rows = unsqueeze<AXIS=0>(x=indexes.y);
+    keys = unsqueeze<AXIS=1>(x=key_rows.y);
+    queries = unsqueeze<AXIS=2>(x=positions);
+    causal = le(a=keys.y, b=queries.y);
+    IF (P == 0) {
+        const vision_token_ids[8];
+        const frame_start_token_id[];
+        ids_column = unsqueeze<AXIS=2>(x=ids);
+        membership = eq(a=ids_column.y, b=vision_token_ids);
+        vision = any<AXIS=2, KEEPDIM=0>(x=membership.y);
+        nonvision = bitwise_not(x=vision.y);
+        frame = eq(a=ids, b=frame_start_token_id);
+        starts = bitwise_or(a=nonvision.y, b=frame.y);
+        spans = cumsum<AXIS=1>(x=starts.y);
+        query_span = unsqueeze<AXIS=2>(x=spans.y);
+        key_span = unsqueeze<AXIS=1>(x=spans.y);
+        same_span = eq(a=query_span.y, b=key_span.y);
+        query_vision = unsqueeze<AXIS=2>(x=vision.y);
+        key_vision = unsqueeze<AXIS=1>(x=vision.y);
+        vision_pair = bitwise_and(a=query_vision.y, b=key_vision.y);
+        bidirectional = bitwise_and(a=vision_pair.y, b=same_span.y);
+        active = bitwise_or(a=causal.y, b=bidirectional.y, y=allowed);
+    }
+    else {
+        allowed = causal.y;
+    }
+    selected = where(condition=allowed, a=zero, b=minimum);
+    head = unsqueeze<AXIS=1>(x=selected.y, y=bias);
+}
+
+module molmo3_visual_block<Q, P, D, FFN, H, KV, HD>(
+    in x[1, Q, D], in rope: rope_tensors<1, Q, HD>, in bias[1, 1, Q, P + Q],
+    in prefix_keys[1, KV, P, HD], in prefix_values[1, KV, P, HD],
+    out y[1, Q, D], out keys[1, KV, P + Q, HD], out values[1, KV, P + Q, HD]) {
+    attention_norm = molmo3_text_norm(x=x);
+    attention = molmo3_visual_attention<H=H>(x=attention_norm.y, rope=rope, bias=bias,
+        prefix_keys=prefix_keys, prefix_values=prefix_values, keys=keys, values=values);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = molmo3_text_norm(x=residual.y);
+    input_projection = fc<OUTPUT_DIM=2 * FFN>(x=ffn_norm.y);
+    parts = chunk<AXIS=2>(x=input_projection.y);
+    gate = silu(x=parts.right);
+    features = mul(a=gate.y, b=parts.left);
+    output_projection = fc<OUTPUT_DIM=D>(x=features.y);
+    result = add(a=residual.y, b=output_projection.y, y=y);
+}
+
+module molmo3_visual_attention<Q, P, D, H, KV, HD>(
+    in x[1, Q, D], in rope: rope_tensors<1, Q, HD>, in bias[1, 1, Q, P + Q],
+    in prefix_keys[1, KV, P, HD], in prefix_values[1, KV, P, HD],
+    out y[1, Q, D], out keys[1, KV, P + Q, HD], out values[1, KV, P + Q, HD]) {
+    projection = fc<OUTPUT_DIM=(H + 2 * KV) * HD>(x=x);
+    query_kv = split<AXIS=2, FIRST=H * HD>(x=projection.y);
+    kv = chunk<AXIS=2>(x=query_kv.second);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=query_kv.first);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=kv.left);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=kv.right);
+    q_norm = head_rms_norm(x=q_heads.y);
+    k_norm = head_rms_norm(x=k_heads.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = apply_rope(x=query.y, rope=rope);
+    k_rotary = apply_rope(x=key.y, rope=rope);
+    IF (P > 0) {
+        key_prefix = cat<AXIS=2>(a=prefix_keys, b=k_rotary.y, y=keys);
+        value_prefix = cat<AXIS=2>(a=prefix_values, b=value.y, y=values);
+    }
+    else {
+        keys = k_rotary.y;
+        values = value.y;
+    }
+    grouped_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=keys);
+    grouped_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=values);
+    scores = molmo3_visual_scores(q=q_rotary.y, k=grouped_keys.y);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=grouped_values.y);
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=token_context.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module molmo3_visual_scores<H, Q, T, HD>(in q[1, H, Q, HD], in k[1, H, T, HD], out y[1, H, Q, T]) {
+    const scale[];
+    transposed_keys = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=q, b=transposed_keys.y);
+    scaled = mul(a=product.y, b=scale, y=y);
+}

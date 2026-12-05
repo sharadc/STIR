@@ -1,0 +1,21 @@
+from molmo3_vision import molmo3_vision;
+from molmo3_visual_decode import molmo3_visual_decode;
+
+// Each prepared pooling window supplies one marker row to the unpadded prompt.
+module molmo3_patches_decode<Q, CROPS, WINDOWS, PATCHES, PIXELS, POOL, VISION_D, VISION_FFN,
+    HEADS, VISION_HD, VISION_LAYERS, FIRST_TAP, SECOND_TAP, POS_DIM, ADAPTER_FFN,
+    D, FFN, H, KV, HD, LAYERS, BASE_VOCAB, SPECIAL_VOCAB>(
+    in ids[1, Q], in pixel_values[1, CROPS, PATCHES, PIXELS],
+    in token_pooling[1, WINDOWS, POOL], in patch_pos_ids[1, CROPS, PATCHES, 3],
+    out logits[1, Q, BASE_VOCAB + SPECIAL_VOCAB],
+    out keys[LAYERS, 1, KV, Q, HD], out values[LAYERS, 1, KV, Q, HD]) {
+    const empty_prefix[LAYERS, 1, KV, 0, HD];
+    vision = molmo3_vision<B=1, PATCHES=PATCHES, PIXELS=PIXELS, POOL=POOL, VISION_D=VISION_D,
+        VISION_FFN=VISION_FFN, HEADS=HEADS, HD=VISION_HD, LAYERS=VISION_LAYERS,
+        FIRST_TAP=FIRST_TAP, SECOND_TAP=SECOND_TAP, POS_DIM=POS_DIM, ADAPTER_FFN=ADAPTER_FFN,
+        TEXT_D=D>(pixel_values=pixel_values, token_pooling=token_pooling, patch_pos_ids=patch_pos_ids);
+    text = molmo3_visual_decode<Q=Q, P=0, N=WINDOWS, D=D, FFN=FFN, H=H, KV=KV, HD=HD,
+        LAYERS=LAYERS, BASE_VOCAB=BASE_VOCAB, SPECIAL_VOCAB=SPECIAL_VOCAB>(
+        ids=ids, image_features=vision.image_features, prefix_keys=empty_prefix, prefix_values=empty_prefix,
+        logits=logits, keys=keys, values=values);
+}

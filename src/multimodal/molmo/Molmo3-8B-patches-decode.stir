@@ -1,0 +1,13 @@
+from molmo3_patches_decode import molmo3_patches_decode;
+
+// Each prepared pooling window needs a valid patch and corresponds to one patch marker.
+module molmo3_8b_patches_decode<Q, CROPS, WINDOWS>(
+    in ids[1, Q], in pixel_values[1, CROPS, 729, 588],
+    in token_pooling[1, WINDOWS, 9], in patch_pos_ids[1, CROPS, 729, 3],
+    out logits[1, Q, 152064], out keys[36, 1, 8, Q, 128], out values[36, 1, 8, Q, 128]) {
+    model = molmo3_patches_decode<PATCHES=729, PIXELS=588, POOL=9, VISION_D=1152,
+        VISION_FFN=4304, HEADS=16, VISION_HD=72, VISION_LAYERS=25, FIRST_TAP=24, SECOND_TAP=18,
+        POS_DIM=512, ADAPTER_FFN=12288, D=4096, FFN=12288, H=32, KV=8, HD=128,
+        LAYERS=36, BASE_VOCAB=151936, SPECIAL_VOCAB=128>(ids=ids, pixel_values=pixel_values,
+        token_pooling=token_pooling, patch_pos_ids=patch_pos_ids, logits=logits, keys=keys, values=values);
+}

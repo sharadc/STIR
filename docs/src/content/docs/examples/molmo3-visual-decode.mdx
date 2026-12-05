@@ -1,0 +1,47 @@
+---
+title: Molmo 3 visual decoding
+description: Prefill a prepared visual prompt and continue from its key and value cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/molmo/Molmo3-4B-visual-decode.stir?raw';
+import patches from '../../../../../src/multimodal/molmo/Molmo3-4B-patches-decode.stir?raw';
+
+## Prefill from RGB patches
+
+`molmo3_4b_patches_decode` and `molmo3_8b_patches_decode` combine the vision
+encoder and decoder in one prefill call. Pass unsigned 8-bit RGB patch
+vectors, patch coordinates, pooling windows, and the prompt IDs. Each
+pooling window needs at least one valid patch and corresponds to one
+patch marker.
+
+The call returns prompt logits and the cache for the text continuation.
+The review exercised both model sizes from prepared patches through
+image-derived cache handoff. Use the visual decoding entry below to advance
+that cache.
+
+<Code code={patches} lang="stir" title="Molmo3-4B-patches-decode.stir" />
+
+## Decode from projected features
+
+The visual decoder handles one unpadded request. For prefill, set `P=0`
+and pass the prompt IDs and one projected feature row for each image patch
+or low-resolution patch marker. The [image encoder](../molmo3-vision/)
+produces these rows from prepared patches.
+
+| Model | STIR entry | Feature width |
+| --- | --- | ---: |
+| Molmo 3 4B | `molmo3_4b_visual_decode` | 2,560 |
+| Molmo 3 8B | `molmo3_8b_visual_decode` | 4,096 |
+
+The decoder replaces the patch marker embeddings with the supplied features.
+Vision tokens can attend in both directions within their span during prefill.
+A text token or a frame-start token starts a new span. All ordinary text
+attention remains causal.
+
+Keep the returned keys and values for all 36 layers. For a text continuation,
+set `N=0`, set `P` to the saved length, and pass the last cache to the next
+token or chunk. The BF16 checks covered high- and low-resolution markers,
+adjacent frames, and continuation with independently produced caches.
+
+<Code code={model} lang="stir" title="Molmo3-4B-visual-decode.stir" />

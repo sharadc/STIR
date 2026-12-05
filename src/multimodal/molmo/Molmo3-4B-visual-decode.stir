@@ -1,0 +1,12 @@
+from molmo3_visual_decode import molmo3_visual_decode;
+
+// Batch-one unpadded visual prompts supply projected rows at patch-marker positions.
+// For cached text continuation use N=0 and pass the previously produced keys and values.
+module molmo3_4b_visual_decode<Q, P, N>(
+    in ids[1, Q], in image_features[N, 2560],
+    in prefix_keys[36, 1, 8, P, 128], in prefix_values[36, 1, 8, P, 128],
+    out logits[1, Q, 152064], out keys[36, 1, 8, P + Q, 128], out values[36, 1, 8, P + Q, 128]) {
+    decoder = molmo3_visual_decode<D=2560, FFN=9728, H=32, KV=8, HD=128, LAYERS=36,
+        BASE_VOCAB=151936, SPECIAL_VOCAB=128>(ids=ids, image_features=image_features,
+        prefix_keys=prefix_keys, prefix_values=prefix_values, logits=logits, keys=keys, values=values);
+}
