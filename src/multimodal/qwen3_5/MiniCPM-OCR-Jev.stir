@@ -1,0 +1,77 @@
+from multimodal.qwen.packed_vision import qwen_packed_vision;
+from llm.qwen3_5.qwen3_5_decoder import qwen3_5_block;
+from llm.qwen3_5.ops import fc, unit_norm;
+from qwen35_multimodal import qwen35_embeddings, multimodal_rope;
+from torch.binary_ops import eq, mul, ne;
+from torch.creation_ops import arange;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.reduction_ops import argmax;
+from torch.shape_ops import unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.vision_primitives import index2d;
+
+static PLAN = [
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1}
+];
+
+// The two image spans are the original region and the rendered candidate, in that order.
+// Supply one prepared unpadded prompt whose final token is the publisher's scoring token 271.
+module minicpm_ocr_jev_image_prefill<Q, N>(
+    in extent past[1], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[1, Q], in positions[3, 1, Q], out logits[1, 2]) {
+    model = jev_image_classifier<
+        VOCAB=248320, D=2048, FFN=6144, H=8, KV=2, HD=256, ROPE_DIM=64,
+        KH=16, VH=16, KD=128, VD=128, KERNEL=4, CHUNK=64, MAX_T=262144, MROPE_H=11, MROPE_W=10,
+        VC=3, VTP=2, PATCH=16, VDIM=1024, VFFN=4096, VHEADS=16, VLAYERS=24, TABLE=2304, MERGE=2,
+        PLAN=PLAN>(past=past, segments=segments, boundaries=boundaries, pixels=pixels,
+        vision_positions=vision_positions, interp_indices=interp_indices, interp_weights=interp_weights,
+        ids=ids, positions=positions, logits=logits);
+}
+
+module jev_image_classifier<B, Q, N, VOCAB, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, MAX_T, MROPE_H, MROPE_W, VC, VTP, PATCH, VDIM, VFFN, VHEADS, VLAYERS, TABLE, MERGE,
+    static PLAN>(in extent past[B], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VC * VTP * PATCH * PATCH], in vision_positions[N, 2], in interp_indices[N, 4],
+    in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q], out logits[B, 2]) {
+    const image_token_id[];
+    const pad_token_id[];
+    vision = qwen_packed_vision<C=VC, TP=VTP, PATCH=PATCH, D=VDIM, FFN=VFFN, H=VHEADS,
+        L=VLAYERS, TABLE=TABLE, MERGE=MERGE, OUTPUT=D>(segments=segments,
+        boundaries=boundaries, pixels=pixels, positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights);
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    marker = eq(a=ids, b=image_token_id);
+    mask = unsqueeze<AXIS=2>(x=marker.y);
+    merged = masked_scatter(x=embedded.y, mask=mask.y, source=vision.merged);
+    decoder = jev_decoder<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH,
+        KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T, MROPE_H=MROPE_H, MROPE_W=MROPE_W,
+        PLAN=PLAN>(past=past, x=merged.y, positions=positions);
+    score = fc<OUTPUT_DIM=2>(x=decoder.hidden);
+    valid = ne(a=ids, b=pad_token_id);
+    mask_values = to_index(x=valid.y);
+    token_positions = arange<N=Q>();
+    marked_positions = mul(a=token_positions.y, b=mask_values.y);
+    chosen = argmax<AXIS=1, KEEPDIM=0>(x=marked_positions.y);
+    rows = arange<N=B>();
+    pooled = index2d(x=score.y, rows=rows.y, columns=chosen.y, y=logits);
+}
+
+module jev_decoder<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK,
+    MAX_T, MROPE_H, MROPE_W, static PLAN>(in extent past[B], in x[B, Q, D], in positions[3, B, Q],
+    out hidden[B, Q, D]) {
+    tables = multimodal_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=positions);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = qwen3_5_block<FFN_DIM=FFN, QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD,
+            ROPE_DIM=ROPE_DIM, KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, MAX_T=MAX_T,
+            DECODE=0, CACHED=0, ATTENTION=CFG.attention>(past=past, rope=tables.rope,
+            x=i == 0 ? x : layers[i - 1].block.y);
+    }
+    final_norm = unit_norm(x=layers[len(PLAN) - 1].block.y, y=hidden);
+}

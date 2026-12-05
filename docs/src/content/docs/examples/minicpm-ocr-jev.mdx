@@ -1,0 +1,24 @@
+---
+title: MiniCPM-OCR-Jev paired-image classification
+description: Score a prepared pair containing a document crop and a rendered OCR candidate.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/qwen3_5/MiniCPM-OCR-Jev.stir?raw';
+
+`minicpm_ocr_jev_image_prefill<Q, N>` scores one candidate transcription. Pack the
+original document crop first and the rendered candidate second. Provide their
+patch vectors, vision positions, interpolation indices and weights, and segment
+boundaries. Supply one unpadded text prompt with image placeholders in the same
+order and the scoring token `271` last.
+
+The vision tower encodes both images and fills their placeholder spans. The text
+decoder applies the two-class scoring head and returns the raw logits `[1, 2]`
+from the last token. The caller prepares images and prompts and applies any
+score calibration.
+
+The BF16 review matched the stock classifier bit for bit on a reduced fixture
+with two distinct images. Source-size checks covered the released vision,
+decoder, and classifier tensor descriptors.
+
+<Code code={source} lang="stir" title="MiniCPM-OCR-Jev.stir" />
