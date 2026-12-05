@@ -1,0 +1,68 @@
+// Ordinary causal text for nvidia/NVIDIA-Nemotron-Nano-9B-v2-Japanese.
+
+from nemotron_decoder import nemotron_decoder;
+
+module nemotron3_nano_4b<B, Q, CACHED>(in extent past[B], in token_ids[B * Q], out logits) {
+    static DECODER_PLAN = [
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 1, heads: 40, kv_heads: 8, head_dim: 128, max_t: 131072},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 1, heads: 40, kv_heads: 8, head_dim: 128, max_t: 131072},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 1, heads: 40, kv_heads: 8, head_dim: 128, max_t: 131072},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 1, heads: 40, kv_heads: 8, head_dim: 128, max_t: 131072},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680},
+        {kind: 0},
+        {kind: 4, ffn_dim: 15680}
+    ];
+    decoder = nemotron_decoder<
+        D=4480, VOCAB=131072, MH=128, MP=80, GROUPS=8, STATE_DIM=128, KERNEL=4, CHUNK=128,
+        CACHED=CACHED, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
