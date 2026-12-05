@@ -1,0 +1,11 @@
+from minicpm_v47_vision import minicpm_v47_vision;
+
+module minicpm_v47_1b_vision<GH, GW, WINDOWED>(
+    in pixels[1, 3, 14, GH * GW * 14], in vision_positions[GH * GW],
+    in window_index[GH * GW], out features) {
+    model = minicpm_v47_vision<
+        GH=GH, GW=GW, PATCH=14, VDIM=1152, VFFN=4304, HEADS=16, LAYERS=27, INSERT=6, TABLE=4900,
+        OUTPUT=1024, WINDOWED=WINDOWED>(
+        pixels=pixels, vision_positions=vision_positions, window_index=window_index,
+        features=features);
+}
