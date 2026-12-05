@@ -1,0 +1,91 @@
+// Prepared unpadded Mamba2 mixer inputs and BF16 convolution history.
+
+from llm.qwen3.ops import head_rms_norm;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import conv1d;
+from torch.reduction_ops import sum;
+from torch.shape_ops import cat, flatten, pad, select_scatter, slice, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import exp, neg, silu;
+
+// Shift the retained convolution rows left by one before writing the new row.
+primitive module hqwen3_mamba2_roll<B, C, KERNEL>(in history[B, C, KERNEL], out y[B, C, KERNEL]);
+
+module hqwen3_mamba2_prepared<B, Q, D, H, KV, HD, KERNEL, STEP>(
+    in hidden[B, Q, D], out gate[B, Q, H * HD], out x[B, Q, KV * HD],
+    out key[B, Q, KV * HD], out readout[B, Q, H * HD],
+    out dt[B, Q, H], out a[H])
+{
+    static S = H * HD;
+    static R = KV * HD;
+    static C = S + 2 * R;
+    const conv_weight[C, 1, KERNEL];
+    const conv_bias[C];
+    const a_log[H];
+    state conv_history[B, C, KERNEL];
+
+    projection = fc<INPUT_DIM=D, OUTPUT_DIM=S + C + H>(x=hidden);
+    gate_slice = slice<AXIS=2, START=0, STOP=S, STEP=1>(x=projection.y, y=gate);
+    x_slice = slice<AXIS=2, START=S, STOP=S + R, STEP=1>(x=projection.y);
+    b_slice = slice<AXIS=2, START=S + R, STOP=S + 2 * R, STEP=1>(x=projection.y);
+    c_slice = slice<AXIS=2, START=S + 2 * R, STOP=S + C, STEP=1>(x=projection.y);
+    dt_slice = slice<AXIS=2, START=S + C, STOP=S + C + H, STEP=1>(x=projection.y, y=dt);
+    b_heads = unflatten<AXIS=2, FACTOR=KV>(x=b_slice.y);
+    c_heads = unflatten<AXIS=2, FACTOR=H>(x=c_slice.y);
+    b_norm = head_rms_norm<HEADS=KV, D=HD>(x=b_heads.y);
+    c_norm = head_rms_norm<HEADS=H, D=HD>(x=c_heads.y);
+    k = flatten<AXIS=2>(x=b_norm.y);
+    v = flatten<AXIS=2>(x=c_norm.y);
+    xb = cat<AXIS=2>(a=x_slice.y, b=k.y);
+    xbc = cat<AXIS=2>(a=xb.y, b=v.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=xbc.y);
+    IF (STEP == 1) {
+        previous = hqwen3_mamba2_roll(history=conv_history);
+        projected = squeeze<AXIS=2>(x=channels.y);
+        window = select_scatter<AXIS=2, INDEX=KERNEL - 1>(x=previous.y, src=projected.y);
+        next(conv_history) = window.y;
+        weights = squeeze<AXIS=1>(x=conv_weight);
+        terms = mul(a=window.y, b=weights.y);
+        total = sum<AXIS=2, KEEPDIM=0>(x=terms.y);
+        biased = add(a=total.y, b=conv_bias);
+        activated = silu(x=biased.y);
+        result = unsqueeze<AXIS=1>(x=activated.y, y=convolved);
+    }
+    else {
+        IF (Q < KERNEL) {
+            const zero[];
+            history = pad<AXIS=2, LEFT=KERNEL - Q, RIGHT=0>(x=channels.y, value=zero);
+            next(conv_history) = history.y;
+        }
+        else {
+            history = slice<AXIS=2, START=Q - KERNEL, STOP=Q, STEP=1>(x=channels.y);
+            next(conv_history) = history.y;
+        }
+        raw = conv1d<STRIDE=1, PADDING=KERNEL - 1, DILATION=1, GROUPS=C>(
+            x=channels.y, weight=conv_weight, bias=conv_bias);
+        tokens = swap_axis<AXIS0=1, AXIS1=2>(x=raw.y);
+        causal = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=tokens.y);
+        activated = silu(x=causal.y, y=convolved);
+    }
+    values = slice<AXIS=2, START=0, STOP=R, STEP=1>(x=convolved, y=x);
+    keys = slice<AXIS=2, START=R, STOP=2 * R, STEP=1>(x=convolved, y=key);
+    reads = slice<AXIS=2, START=2 * R, STOP=C, STEP=1>(x=convolved, y=readout);
+    magnitude = exp(x=a_log);
+    signed = neg(x=magnitude.y, y=a);
+}
+
+module amazon_hqwen3_8b_mamba2_prepare_prompt<B, Q>(
+    in hidden[B, Q, 4096], out gate[B, Q, 4096], out x[B, Q, 1024],
+    out key[B, Q, 1024], out readout[B, Q, 4096], out dt[B, Q, 32], out a[32])
+{
+    mixer = hqwen3_mamba2_prepared<D=4096, H=32, KV=8, HD=128, KERNEL=4, STEP=0>(
+        hidden=hidden, gate=gate, x=x, key=key, readout=readout, dt=dt, a=a);
+}
+
+module amazon_hqwen3_8b_mamba2_prepare_token<B>(
+    in hidden[B, 1, 4096], out gate[B, 1, 4096], out x[B, 1, 1024],
+    out key[B, 1, 1024], out readout[B, 1, 4096], out dt[B, 1, 32], out a[32])
+{
+    mixer = hqwen3_mamba2_prepared<Q=1, D=4096, H=32, KV=8, HD=128, KERNEL=4, STEP=1>(
+        hidden=hidden, gate=gate, x=x, key=key, readout=readout, dt=dt, a=a);
+}
