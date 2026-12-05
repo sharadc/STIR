@@ -1,0 +1,76 @@
+from falcon_decoder import falcon_projection;
+from llm.llama.ops import rope_tensors;
+from llm.phi.phi4_mini_decoder import phi4_mini_causal_bias as causal_bias;
+from llm.starcoder2.starcoder2_decoder import starcoder2_apply_rope as apply_rope;
+from llm.starcoder2.starcoder2_decoder import starcoder2_norm as normalized_features;
+from llm.starcoder2.starcoder2_decoder import starcoder2_rope as rope_tables;
+from torch.advanced_index_4d import index_axis;
+from torch.binary_ops import add, div;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import cat, flatten, slice, swap_axis, unflatten;
+from torch.unary_ops import gelu;
+
+module falcon_mqa_decoder<B, Q, D, FF, H, HD, LAYERS, VOCAB, MAX_T, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    rotary = rope_tables<Q=Q, HD=HD>(past=past);
+    mask = causal_bias<B=B, Q=Q>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = falcon_mqa_block<FF=FF, H=H, HD=HD, MAX_T=MAX_T>(past=past, rope=rotary.rope, bias=mask.bias);
+        block.x = (i == 0) ? embedded.y : layers[i - 1].block.y;
+    }
+    final_norm = normalized_features(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        visible = last.y;
+    }
+    else {
+        visible = final_norm.y;
+    }
+    output = linear(x=visible, weight=token_weight, y=logits);
+}
+
+module falcon_mqa_block<B, Q, D, FF, H, HD, MAX_T>(in extent past[], in x[B, Q, D],
+    in rope: rope_tensors<1, Q, HD>, in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    attention_norm = normalized_features(x=x);
+    attention = falcon_mqa_attention<H=H, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias);
+    expanded = falcon_projection<OUT=FF>(x=attention_norm.y);
+    activation = gelu<APPROXIMATE=0>(x=expanded.y);
+    contracted = falcon_projection<OUT=D>(x=activation.y);
+    combined = add(a=contracted.y, b=attention.y);
+    output = add(a=x, b=combined.y, y=y);
+}
+
+module falcon_mqa_attention<B, Q, D, H, HD, MAX_T>(in extent past[], in x[B, Q, D],
+    in rope: rope_tensors<1, Q, HD>, in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const divisor[];
+    state keys[B, 1, (past:MAX_T), HD];
+    state values[B, 1, (past:MAX_T), HD];
+    qkv = falcon_projection<OUT=(H + 2) * HD>(x=x);
+    packed = unflatten<AXIS=2, FACTOR=H + 2>(x=qkv.y);
+    queries = slice<AXIS=2, START=0, STOP=H, STEP=1>(x=packed.y);
+    key_index = arange_interval<START=-2, N=1, STEP=1>();
+    value_index = arange_interval<START=-1, N=1, STEP=1>();
+    key_head = index_axis<AXIS=2>(x=packed.y, indices=key_index.y);
+    value_head = index_axis<AXIS=2>(x=packed.y, indices=value_index.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=queries.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=key_head.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=value_head.y);
+    rotary_query = apply_rope(x=query.y, rope=rope);
+    rotary_key = apply_rope(x=key.y, rope=rope);
+    save_keys = cat<AXIS=2>(a=keys, b=rotary_key.y, y=next(keys));
+    save_values = cat<AXIS=2>(a=values, b=value.y, y=next(values));
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=next(keys));
+    scores = matmul(a=rotary_query.y, b=transposed.y);
+    scaled = div(a=scores.y, b=divisor);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=next(values));
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    projected = falcon_projection<OUT=D>(x=merged.y, y=y);
+}

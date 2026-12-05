@@ -1,0 +1,8 @@
+from falcon_mqa_decoder import falcon_mqa_decoder;
+
+module claire_7b<B, Q, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), 65024]) {
+    decoder = falcon_mqa_decoder<D=4544, FF=18176, H=71, HD=64, LAYERS=32,
+        VOCAB=65024, MAX_T=2048, LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+}
