@@ -1,0 +1,150 @@
+from "ERNIE-5.5-Flash-BF16-Layer-0.stir" import ernie_55_first_layer;
+from "ERNIE-5.5-Flash-Base-BF16-Layer-7.stir" import ernie_55_layer7;
+from "ERNIE-5.5-Flash-Base-BF16-Layer-7-FFN-Branch.stir" import ernie_55_layer7_ffn_branch;
+from "ERNIE-5.5-Flash-BF16-HCA.stir" import ernie_55_hca, retained_rows;
+from "ERNIE-5.5-Flash-BF16-HCA-Compression.stir" import closed_windows, trailing_rows, ernie_55_hca_norm;
+from "ERNIE-5.5-Flash-BF16-Residual-Streams.stir" import ernie_55_mhc_prepare, ernie_55_mhc_update;
+from "ERNIE-5.5-Flash-Base-BF16-Prefill.stir" import ernie_55_native_head_collapse;
+from ernie_55_multimax import ernie_55_multimax;
+from llm.llama.ops import rope_tensors;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import cat, expand, flatten, select, unflatten, unsqueeze;
+
+bundle ernie_55_hca_memory<N, B, LOCAL, PENDING, HISTORY, HD> {
+    local[N, B, 1, LOCAL, HD];
+    pending_kv[N, B, PENDING, HD];
+    pending_gate[N, B, PENDING, HD];
+    compressed[N, B, HISTORY, HD];
+}
+
+paramfn hca_layer_count(LAYERS) = LAYERS - floor_div(LAYERS - 1, 7);
+paramfn hca_layer(j) = j == 0 ? 0 : j + floor_div(j - 1, 6);
+
+// Feed back the HCA memory and indexed-layer state from a previous call.
+module ernie_55_flash_base_bf16_cached<B, Q, LOCAL, PENDING, HISTORY>(
+    in extent past[], in token_ids[B, Q], in position_ids[B, Q],
+    in attention_rope: rope_tensors<B, Q, 32>, in compression_rope: rope_tensors<B, Q, 32>,
+    in window_rope: rope_tensors<B, closed_windows(PENDING, Q, 128), 32>,
+    in causal_bias[B, 1, Q, past + Q], in local_bias[B, 1, Q, LOCAL + Q],
+    in memory: ernie_55_hca_memory<37, B, LOCAL, PENDING, HISTORY, 512>,
+    out next_memory: ernie_55_hca_memory<37, B, retained_rows(LOCAL, Q, 128),
+        trailing_rows(PENDING, Q, 128), HISTORY + closed_windows(PENDING, Q, 128), 512>,
+    out hidden[B, Q, 4096], out logits[B, Q, 201216]) {
+    model = ernie_55_text_cached<LAYERS=43, D=4096, HC=4, ITERATIONS=20, VOCAB=201216,
+        H=64, LATENT=1024, HD=512, NOPE=192, ROPE=64, VALUE=256, KR=512, IH=64, ID=128,
+        INDEX_TOP=2048, WINDOW=128, VIRTUAL=16, GROUPS=8, RANK=1024, RATE=128,
+        DENSE_F=14336, L=2048, F=2048, EXPERTS=512, EXPERT_TOP=10, SHARED=1, MAX_T=1048576>(
+        past=past, token_ids=token_ids, position_ids=position_ids, attention_rope=attention_rope,
+        compression_rope=compression_rope, window_rope=window_rope, causal_bias=causal_bias,
+        local_bias=local_bias, memory=memory, next_memory=next_memory, hidden=hidden, logits=logits);
+}
+
+module ernie_55_text_cached<B, Q, LAYERS, D, HC, ITERATIONS, VOCAB, H, LATENT, HD, NOPE, ROPE,
+    VALUE, KR, IH, ID, INDEX_TOP, WINDOW, VIRTUAL, GROUPS, RANK, RATE, DENSE_F, L, F, EXPERTS,
+    EXPERT_TOP, SHARED, MAX_T, LOCAL, PENDING, HISTORY>(
+    in extent past[], in token_ids[B, Q], in position_ids[B, Q],
+    in attention_rope: rope_tensors<B, Q, exact_div(ROPE, 2)>,
+    in compression_rope: rope_tensors<B, Q, exact_div(ROPE, 2)>,
+    in window_rope: rope_tensors<B, closed_windows(PENDING, Q, RATE), exact_div(ROPE, 2)>,
+    in causal_bias[B, 1, Q, past + Q], in local_bias[B, 1, Q, LOCAL + Q],
+    in memory: ernie_55_hca_memory<hca_layer_count(LAYERS), B, LOCAL, PENDING, HISTORY, HD>,
+    out next_memory: ernie_55_hca_memory<hca_layer_count(LAYERS), B, retained_rows(LOCAL, Q, WINDOW),
+        trailing_rows(PENDING, Q, RATE), HISTORY + closed_windows(PENDING, Q, RATE), HD>,
+    out hidden[B, Q, D], out logits[B, Q, VOCAB]) {
+    const embedding_weight[VOCAB, D];
+    const vocabulary_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=embedding_weight);
+    one_stream = unsqueeze<AXIS=2>(x=embedded.y);
+    expanded = expand<AXIS=2, SIZE=HC>(x=one_stream.y);
+    initial = contiguous(x=expanded.y);
+
+    FOR layers[i in 0:LAYERS] {
+        static indexed_layer = i == 0 ? 0 : (i % 7 == 0 ? 1 : 0);
+        IF (indexed_layer == 1) {
+            indexed = ernie_55_layer7<ITERATIONS=ITERATIONS, H=H, QR=LATENT, KR=KR, NOPE=NOPE,
+                ROPE=ROPE, V=VALUE, IH=IH, ID=ID, INDEX_TOP=INDEX_TOP, WINDOW=WINDOW, VIRTUAL=VIRTUAL,
+                MAX_T=MAX_T, L=L, F=F, EXPERTS=EXPERTS, EXPERT_TOP=EXPERT_TOP, SHARED=SHARED>(
+                past=past, streams=layers[i - 1].updated, rope=attention_rope,
+                bias=causal_bias, next_streams=updated);
+        }
+        else {
+            static j = i - floor_div(i, 7);
+            local = select<AXIS=0, INDEX=j>(x=memory.local);
+            prior = select<AXIS=0, INDEX=j>(x=memory.compressed);
+            pending = select<AXIS=0, INDEX=j>(x=memory.pending_kv);
+            gate = select<AXIS=0, INDEX=j>(x=memory.pending_gate);
+            IF (i == 0) {
+                dense = ernie_55_first_layer<ITERATIONS=ITERATIONS, LATENT=LATENT, H=H, HD=HD, ROPE=ROPE,
+                    VIRTUAL=VIRTUAL, GROUPS=GROUPS, RANK=RANK, RATE=RATE, WINDOW=WINDOW, F=DENSE_F>(
+                    streams=initial.y, position_ids=position_ids, cosine=compression_rope.cosine,
+                    sine=compression_rope.sine, local_bias=local_bias, local=local.y,
+                    pending_kv=pending.y, pending_gate=gate.y, prior=prior.y,
+                    window_cosine=window_rope.cosine, window_sine=window_rope.sine, y=updated,
+                    next_local=updated_local, next_kv=updated_kv, next_gate=updated_gate, compressed=updated_history);
+            }
+            else {
+                compressed = ernie_55_hca_sparse_cached<ITERATIONS=ITERATIONS, LATENT=LATENT, H=H, HD=HD,
+                    ROPE=ROPE, VIRTUAL=VIRTUAL, GROUPS=GROUPS, RANK=RANK, RATE=RATE, WINDOW=WINDOW, L=L,
+                    F=F, EXPERTS=EXPERTS, EXPERT_TOP=EXPERT_TOP, SHARED=SHARED>(
+                    streams=layers[i - 1].updated, position_ids=position_ids, rope=compression_rope,
+                    window_rope=window_rope, bias=local_bias, local=local.y, prior=prior.y,
+                    pending_kv=pending.y, pending_gate=gate.y, y=updated,
+                    next_local=updated_local, next_kv=updated_kv, next_gate=updated_gate, compressed=updated_history);
+            }
+        }
+    }
+
+    FOR rows[j in 0:hca_layer_count(LAYERS)] {
+        static layer = hca_layer(j);
+        local = unsqueeze<AXIS=0>(x=layers[layer].updated_local);
+        pending = unsqueeze<AXIS=0>(x=layers[layer].updated_kv);
+        gate = unsqueeze<AXIS=0>(x=layers[layer].updated_gate);
+        prior = unsqueeze<AXIS=0>(x=layers[layer].updated_history);
+        IF (j == 0) {
+            all_local = local.y;
+            all_pending = pending.y;
+            all_gate = gate.y;
+            all_prior = prior.y;
+        }
+        else {
+            local_rows = cat<AXIS=0>(a=rows[j - 1].all_local, b=local.y, y=all_local);
+            pending_rows = cat<AXIS=0>(a=rows[j - 1].all_pending, b=pending.y, y=all_pending);
+            gate_rows = cat<AXIS=0>(a=rows[j - 1].all_gate, b=gate.y, y=all_gate);
+            prior_rows = cat<AXIS=0>(a=rows[j - 1].all_prior, b=prior.y, y=all_prior);
+        }
+    }
+    static last = hca_layer_count(LAYERS) - 1;
+    next_memory.local = rows[last].all_local;
+    next_memory.pending_kv = rows[last].all_pending;
+    next_memory.pending_gate = rows[last].all_gate;
+    next_memory.compressed = rows[last].all_prior;
+    collapsed = ernie_55_native_head_collapse(x=layers[LAYERS - 1].updated);
+    norm = ernie_55_hca_norm(x=collapsed.y, y=hidden);
+    raw = linear(x=hidden, weight=vocabulary_weight);
+    flat = flatten<AXIS=0>(x=raw.y);
+    calibrated = ernie_55_multimax(logits=flat.y);
+    output = unflatten<AXIS=0, FACTOR=B>(x=calibrated.y, y=logits);
+}
+
+module ernie_55_hca_sparse_cached<B, Q, D, HC, ITERATIONS, LATENT, H, HD, ROPE,
+    VIRTUAL, GROUPS, RANK, RATE, WINDOW, L, F, EXPERTS, EXPERT_TOP, SHARED, LOCAL, PENDING, HISTORY>(
+    in streams[B, Q, HC, D], in position_ids[B, Q], in rope: rope_tensors<B, Q, exact_div(ROPE, 2)>,
+    in window_rope: rope_tensors<B, closed_windows(PENDING, Q, RATE), exact_div(ROPE, 2)>,
+    in bias[B, 1, Q, LOCAL + Q], in local[B, 1, LOCAL, HD], in prior[B, HISTORY, HD],
+    in pending_kv[B, PENDING, HD], in pending_gate[B, PENDING, HD], out y[B, Q, HC, D],
+    out next_local[B, 1, retained_rows(LOCAL, Q, WINDOW), HD],
+    out next_kv[B, trailing_rows(PENDING, Q, RATE), HD], out next_gate[B, trailing_rows(PENDING, Q, RATE), HD],
+    out compressed[B, HISTORY + closed_windows(PENDING, Q, RATE), HD]) {
+    prepare_attention = ernie_55_mhc_prepare<ITERATIONS=ITERATIONS>(streams=streams);
+    attention_input = ernie_55_hca_norm(x=prepare_attention.collapsed);
+    attention = ernie_55_hca<LATENT=LATENT, H=H, ROPE=ROPE, VIRTUAL=VIRTUAL, GROUPS=GROUPS, RANK=RANK,
+        RATE=RATE, WINDOW=WINDOW>(hidden=attention_input.y, position_ids=position_ids, cosine=rope.cosine,
+        sine=rope.sine, local_bias=bias, local=local, pending_kv=pending_kv, pending_gate=pending_gate,
+        prior=prior, window_cosine=window_rope.cosine, window_sine=window_rope.sine,
+        next_local=next_local, next_kv=next_kv, next_gate=next_gate, compressed=compressed);
+    after_attention = ernie_55_mhc_update(streams=streams, block_output=attention.y,
+        post=prepare_attention.post, mix=prepare_attention.mix);
+    feed_forward = ernie_55_layer7_ffn_branch<ITERATIONS=ITERATIONS, L=L, F=F, EXPERTS=EXPERTS,
+        TOP=EXPERT_TOP, SHARED=SHARED>(streams=after_attention.next_streams, next_streams=y);
+}

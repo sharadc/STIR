@@ -1,0 +1,49 @@
+---
+title: ERNIE 5.5 Flash Base cache continuation
+description: Continue an unpadded prompt through the full Base decoder with its compressed and indexed caches.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16-Cached.stir?raw';
+
+Use `ernie_55_flash_base_bf16_cached<B, Q, LOCAL, PENDING, HISTORY>`
+for a batch with a common prefix length. Supply the next `Q` token IDs,
+their absolute positions, and the main and compression rotary rows.
+The entry returns BF16 hidden rows and FP32 vocabulary logits.
+
+## Pass the cache
+
+Set `past` to the number of committed tokens. For a fresh prompt, use
+zero and empty cache tensors. Give each continuation the returned
+`next_memory` and the updated indexed-layer states from the prior call.
+The HCA bundle contains the following BF16 banks in layer order.
+
+| Field | Shape | Contents |
+| --- | --- | --- |
+| `local` | `[37, B, 1, LOCAL, 512]` | Recent shared keys and values, up to 127 rows per layer |
+| `pending_kv` | `[37, B, PENDING, 512]` | Projected rows in the unfinished window |
+| `pending_gate` | `[37, B, PENDING, 512]` | Gate projections for the same unfinished rows |
+| `compressed` | `[37, B, HISTORY, 512]` | One pooled row for each completed window |
+
+Layers 7, 14, 21, 28, 35, and 42 each keep latent keys, rotary keys,
+and indexer keys as STIR state. Supply a full additive causal bias for
+those layers and a local causal bias over the `LOCAL` retained rows and
+the new tokens for HCA.
+
+For a 255-token prefix and two new tokens, use `LOCAL=127`, `PENDING=127`,
+and `HISTORY=1`. Supply one compression rotary row for position 128 to
+close the second window. The next HCA memory retains 127 local rows,
+one pending row, and two compressed rows. Advance `past` to 257.
+
+## Verification
+
+The full-depth BF16 fixture retains all 43 layers at reduced widths.
+It starts from a native seven-token prompt and continues with two more
+tokens across a reduced compression boundary. Hidden states, logits,
+all four HCA banks, and the 18 indexed-layer state tensors match
+bitwise. A separate eight-layer fixture verifies both steps with
+independently generated native and STIR cache snapshots. The source-size
+audit covers 2,253 resources and all 18 indexed-layer state slots.
+[ERNIE Flash Base cold prefill](../ernie-5-5-flash-base-prefill/)
+
+<Code code={source} lang="stir" title="ERNIE-5.5-Flash-Base-BF16-Cached.stir" />
