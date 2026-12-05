@@ -1,0 +1,7 @@
+from llama_poro_long_decoder import llama_poro_long_decoder;
+
+module llama_poro_2_8b_long_math_reasoning_rl_preview<B, Q, LAST_ONLY>(in extent past[B], in token_ids[B, Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), 128384]) {
+    decoder = llama_poro_long_decoder<D=4096, FFN=14336, H=32, KV=8, HD=128, LAYERS=32,
+        VOCAB=128384, MAX_T=131072, LAST_ONLY=LAST_ONLY>(past=past, token_ids=token_ids, logits=logits);
+}

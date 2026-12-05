@@ -1,0 +1,42 @@
+from llm.granite.hy3_decoder import hy3_attention;
+from llm.granite.ops import identity_head, norm;
+from llm.llama.ops import rope_tables, rope_tensors;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import slice;
+
+module llama_poro_long_block<B, Q, D, FFN, H, KV, HD, MAX_T>(
+    in extent past[B], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    attention_norm = norm(x=x);
+    attention = hy3_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(past=past, x=attention_norm.y, rope=rope);
+    replace attention.q_norm with identity_head;
+    replace attention.k_norm with identity_head;
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = norm(x=attention_residual.y);
+    feedforward = ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    ffn_residual = add(a=attention_residual.y, b=feedforward.y, y=y);
+}
+
+module llama_poro_long_decoder<B, Q, D, FFN, H, KV, HD, LAYERS, VOCAB, MAX_T, LAST_ONLY>(
+    in extent past[B], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    const output_weight[VOCAB, D];
+    // The published short and long factors produce the same inverse frequencies.
+    const rotary_frequency[exact_div(HD, 2)];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=rotary_frequency);
+    FOR layers[i in 0:LAYERS] {
+        block = llama_poro_long_block<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+            past=past, rope=tables.rope, x=i == 0 ? embedded.y : layers[i - 1].block.y);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        visible = last.y;
+    }
+    else {
+        visible = final_norm.y;
+    }
+    output = linear(x=visible, weight=output_weight, y=logits);
+}
