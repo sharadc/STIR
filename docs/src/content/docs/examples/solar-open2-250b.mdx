@@ -42,8 +42,10 @@ output gate. The dot-product attention uses unrotated queries and keys.
 ## Run the KDA recurrence
 
 Call `solar_open2_250b_kda_cpu<B, Q, CACHED>` with normalized hidden rows
-and the padding mask. Set `CACHED=0` for a fresh prompt and pass the
-convolution and recurrent states back with `CACHED=1` on continuation.
+and the padding mask. For a fresh prompt, set `CACHED=0` and provide
+zero-initialized BF16 convolution state `[B, 24576, 4]` and FP32
+recurrent state `[B, 64, 128, 128]`. Pass the returned states back with
+`CACHED=1` on continuation.
 The CPU fallback clamps log decay and applies the learned write strength
 before projecting the gated output. The BF16 review covers a cold prompt,
 a cached chunk, and a one-token decode.
