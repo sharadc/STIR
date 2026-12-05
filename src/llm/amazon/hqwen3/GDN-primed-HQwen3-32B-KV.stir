@@ -1,0 +1,41 @@
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import flatten, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import silu;
+
+// Low-rank key or value expansion with a learned head-mixing residual.
+module hqwen3_expand_one<B, Q, KV, H, HD, RANK>(in x[B, Q, KV * HD], out y[B, Q, H, HD]) {
+    const mixing[H, KV];
+    down = fc<OUTPUT_DIM=RANK>(x=x);
+    activated = silu(x=down.y);
+    up = fc<OUTPUT_DIM=H * HD>(x=activated.y);
+    projected = unflatten<AXIS=2, FACTOR=H>(x=up.y);
+    input_heads = unflatten<AXIS=2, FACTOR=KV>(x=x);
+    head_rows = swap_axis<AXIS0=0, AXIS1=2>(x=input_heads.y);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=head_rows.y);
+    columns = flatten<AXIS=2>(x=ordered.y);
+    matrix = flatten<AXIS=1>(x=columns.y);
+    batched_mixing = unsqueeze<AXIS=0>(x=mixing);
+    batched_input = unsqueeze<AXIS=0>(x=matrix.y);
+    mixed = matmul(a=batched_mixing.y, b=batched_input.y);
+    unbatch = flatten<AXIS=0>(x=mixed.y);
+    batches = unflatten<AXIS=1, FACTOR=B>(x=unbatch.y);
+    tokens = unflatten<AXIS=2, FACTOR=Q>(x=batches.y);
+    batch_first = swap_axis<AXIS0=0, AXIS1=1>(x=tokens.y);
+    residual = swap_axis<AXIS0=1, AXIS1=2>(x=batch_first.y);
+    sum = add(a=projected.y, b=residual.y, y=y);
+}
+
+module hqwen3_low_rank_kv<B, Q, KV, H, HD, RANK>(in key[B, Q, KV * HD], in value[B, Q, KV * HD],
+    out expanded_key[B, Q, H, HD], out expanded_value[B, Q, H, HD]) {
+    keys = hqwen3_expand_one<KV=KV, H=H, HD=HD, RANK=RANK>(x=key, y=expanded_key);
+    values = hqwen3_expand_one<KV=KV, H=H, HD=HD, RANK=RANK>(x=value, y=expanded_value);
+}
+
+module hqwen3_32b_low_rank_kv<B, Q>(in key[B, Q, 1024], in value[B, Q, 1024],
+    out expanded_key[B, Q, 64, 128], out expanded_value[B, Q, 64, 128]) {
+    expansion = hqwen3_low_rank_kv<KV=8, H=64, HD=128, RANK=512>(
+        key=key, value=value, expanded_key=expanded_key, expanded_value=expanded_value);
+}
+
