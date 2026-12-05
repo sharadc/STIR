@@ -1,0 +1,8 @@
+from llama_variant_decoder import llama_variant_decoder;
+
+module speakleash_bielik_1_5b_v3<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = llama_variant_decoder<
+        D=1536, FFN_DIM=8960, QUERY_HEADS=12, KV_HEADS=2, HEAD_DIM=128, LAYERS=32, VOCAB=32000,
+        MAX_T=8192, ROPE=0, ATTENTION_BIAS=1, MLP_BIAS=1>(
+        past=past, token_ids=token_ids, logits=logits);
+}
