@@ -66,6 +66,18 @@ The three checkpoints have individual BF16 receipts for their mirrored
 configs. The entries take token IDs and cache state. Apply the chat
 template and stopping rules for the selected checkpoint.
 
+## Llama Poro 2 Long
+
+Pass batch-major `token_ids[B, Q]` and the absolute prefix lengths in
+`past[B]`. Set `LAST_ONLY=1` to return the last vocabulary row per batch
+item, or use `LAST_ONLY=0` for a row per input token. Carry the returned
+keys and values into the next call.
+
+The four Poro 2 Long releases use the same LongRoPE factors on either side
+of 8,192 tokens, with a capacity of 131,072. The cache remains valid through
+the threshold. The Base and Instruct decoders return 128,256 logits per row.
+The two Math Reasoning Preview decoders return 128,384.
+
 ## Llama 4 Maverick text
 
 `llama4_maverick` has 48 layers and returns 202,048 vocabulary logits per
