@@ -1,0 +1,82 @@
+from "FLUNG-8B-Denoiser-Block.stir" import flung_denoiser_block;
+from "FLUNG-8B-Flow-Heads.stir" import flung_flow_heads;
+from "FLUNG-8B-Input-Conditioning.stir" import flung_input_conditioning;
+from torch.binary_ops import div, mul, pow;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import cat, select, unflatten, unsqueeze;
+from torch.unary_ops import cos, neg, ones_like, sin;
+
+// Evaluate the current denoising block. Prefix caches are read-only.
+module flung_8b_denoise_decode<B, Q, P, REF, MASKED>(
+    in latent[B, Q, 3584], in self_conditioning[B, Q, 3584],
+    in timestep[B, Q], in target[B, Q], in position_ids[B, Q],
+    in prefix_keys[34, B, 56, P, 64], in prefix_values[34, B, 56, P, 64],
+    in prefix_mask[B, P], out logits[B, Q, 151936], out velocity[B, Q, 3584],
+    out keys[34, B, 56, Q, 64], out values[34, B, 56, Q, 64]) {
+    decode = flung_denoise_decode<LAYERS=34, D=3584, H=56, HD=64, FFN=9600,
+        F=256, V=151936, REF=REF, MASKED=MASKED>(
+        latent=latent, self_conditioning=self_conditioning, timestep=timestep, target=target,
+        position_ids=position_ids, prefix_keys=prefix_keys, prefix_values=prefix_values,
+        prefix_mask=prefix_mask, logits=logits, velocity=velocity, keys=keys, values=values);
+}
+
+module flung_denoise_decode<B, Q, P, LAYERS, D, H, HD, FFN, F, V, REF, MASKED>(
+    in latent[B, Q, D], in self_conditioning[B, Q, D],
+    in timestep[B, Q], in target[B, Q], in position_ids[B, Q],
+    in prefix_keys[LAYERS, B, H, P, HD], in prefix_values[LAYERS, B, H, P, HD],
+    in prefix_mask[B, P], out logits[B, Q, V], out velocity[B, Q, D],
+    out keys[LAYERS, B, H, Q, HD], out values[LAYERS, B, H, Q, HD]) {
+    conditioning = flung_input_conditioning<F=F, REF=REF>(latent=latent,
+        self_conditioning=self_conditioning, timestep=timestep, target=target);
+    rotary = flung_decode_rotary<HD=HD>(position_ids=position_ids);
+    active = ones_like(x=timestep);
+    mask_tokens = cat<AXIS=1>(a=prefix_mask, b=active.y);
+    mask_heads = unsqueeze<AXIS=1>(x=mask_tokens.y);
+    mask_queries = unsqueeze<AXIS=2>(x=mask_heads.y);
+
+    FOR layers[i in 0:LAYERS] {
+        past_keys = select<AXIS=0, INDEX=i>(x=prefix_keys);
+        past_values = select<AXIS=0, INDEX=i>(x=prefix_values);
+        block = flung_denoiser_block<D=D, H=H, HD=HD, FFN=FFN, MASKED=MASKED>(
+            x=(i == 0) ? conditioning.hidden : layers[i - 1].block.y,
+            condition=conditioning.condition, rotary=rotary.y,
+            prefix_keys=past_keys.y, prefix_values=past_values.y, attention_mask=mask_queries.y);
+        layer_keys = unsqueeze<AXIS=0>(x=block.keys);
+        layer_values = unsqueeze<AXIS=0>(x=block.values);
+        IF (i == 0) {
+            current_keys = layer_keys.y;
+            current_values = layer_values.y;
+        } else {
+            joined_keys = cat<AXIS=0>(a=layers[i - 1].current_keys, b=layer_keys.y, y=current_keys);
+            joined_values = cat<AXIS=0>(a=layers[i - 1].current_values, b=layer_values.y, y=current_values);
+        }
+    }
+
+    keys = layers[LAYERS - 1].current_keys;
+    values = layers[LAYERS - 1].current_values;
+    heads = flung_flow_heads<V=V, E=D>(hidden=layers[LAYERS - 1].block.y,
+        logits=logits, velocity=velocity);
+}
+
+module flung_decode_rotary<B, Q, HD>(in position_ids[B, Q],
+    out y[B, 1, Q, exact_div(HD, 2), 2, 2]) {
+    const theta[];
+    const one[];
+    channels = arange_interval<START=0, N=exact_div(HD, 2), STEP=2>();
+    exponents = div(a=channels.y, b=HD);
+    powers = pow(a=theta, b=exponents.y);
+    omega = div(a=one, b=powers.y);
+    positions = unsqueeze<AXIS=2>(x=position_ids);
+    angles = mul(a=positions.y, b=omega.y);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    minus_sine = neg(x=sine.y);
+    cos_column = unsqueeze<AXIS=3>(x=cosine.y);
+    sin_column = unsqueeze<AXIS=3>(x=sine.y);
+    minus_column = unsqueeze<AXIS=3>(x=minus_sine.y);
+    first = cat<AXIS=3>(a=cos_column.y, b=minus_column.y);
+    second = cat<AXIS=3>(a=sin_column.y, b=cos_column.y);
+    packed = cat<AXIS=3>(a=first.y, b=second.y);
+    matrix = unflatten<AXIS=3, FACTOR=2>(x=packed.y);
+    with_head = unsqueeze<AXIS=1>(x=matrix.y, y=y);
+}

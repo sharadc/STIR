@@ -1,21 +1,38 @@
 ---
-title: FLUNG 8B denoiser block
-description: Evaluate a flow denoiser block with prepared conditioning and an optional prefix cache.
+title: FLUNG 8B denoising decode
+description: Evaluate the FLUNG denoising stack with optional reference time and a read-only prefix cache.
 ---
 
 import { Code } from '@astrojs/starlight/components';
-import model from '../../../../../src/llm/flung/FLUNG-8B-Denoiser-Block.stir?raw';
+import decode from '../../../../../src/llm/flung/FLUNG-8B-Denoise-Decode.stir?raw';
+import block from '../../../../../src/llm/flung/FLUNG-8B-Denoiser-Block.stir?raw';
 
 FLUNG generates text with a language flow model. Its denoiser conditions each
 token on time and can attend to a cached prefix while refining the current block.
 
-The STIR entry evaluates layer 0 from prepared hidden states, time conditioning,
-rotary matrices, and an attention mask. It returns updated hidden states and the
-current block's keys and values. The prefix keys and values are read-only. The
-sampler commits a block's cache after evaluating the clean state at time zero.
+## Denoising decode
 
-The BF16 review covers a cold call and warm calls with and without a restricted
-attention mask. Time embedding, vocabulary projection, and the sampler have
-separate interfaces.
+`flung_8b_denoise_decode` takes latent states, self-conditioning vectors,
+timesteps, and position IDs. It applies the learned input projection, time
+embeddings, rotary position matrices, all 34 denoiser layers, and the vocabulary
+and flow-velocity heads. Supply zero self-conditioning vectors to omit the hint.
+Set `REF` to enable the reference-time embedding and `MASKED` to supply a
+restricted prefix mask.
 
-<Code code={model} lang="stir" title="FLUNG-8B-Denoiser-Block.stir" />
+The entry returns logits, flow velocity, and keys and values for the current
+block. Prefix keys and values are read-only. The sampler manages prefix commits
+after evaluating each clean block at time zero.
+
+BF16 checks on a reduced fixture cover cold start, warm prefix reuse, a
+restricted prefix mask, and single-token refinement. Source-size checks match
+the released checkpoint tensors used by decode.
+
+<Code code={decode} lang="stir" title="FLUNG-8B-Denoise-Decode.stir" />
+
+## Standalone denoiser block
+
+`flung_8b_denoiser_block` evaluates layer 0 using prepared hidden states, time
+conditioning, rotary matrices, and an optional attention mask. Its separate
+review covers cold and warm invocations, including a restricted prefix.
+
+<Code code={block} lang="stir" title="FLUNG-8B-Denoiser-Block.stir" />

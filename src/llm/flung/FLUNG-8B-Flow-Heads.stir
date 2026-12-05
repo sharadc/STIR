@@ -1,0 +1,21 @@
+from torch.nn_ops import layer_norm, linear;
+
+module flung_flow_heads<B, Q, D, V, E>(
+    in hidden[B, Q, D], out logits[B, Q, V], out velocity[B, Q, E]) {
+    const norm_epsilon[];
+    const output_epsilon[];
+    const logit_weight[V, D];
+    const logit_bias[V];
+    const velocity_weight[E, D];
+    const velocity_bias[E];
+
+    normalized = layer_norm(x=hidden, epsilon=norm_epsilon);
+    readout = layer_norm(x=normalized.y, epsilon=output_epsilon);
+    vocabulary = linear(x=readout.y, weight=logit_weight, bias=logit_bias, y=logits);
+    flow = linear(x=normalized.y, weight=velocity_weight, bias=velocity_bias, y=velocity);
+}
+
+module flung_8b_flow_heads<B, Q>(
+    in hidden[B, Q, 3584], out logits[B, Q, 151936], out velocity[B, Q, 3584]) {
+    heads = flung_flow_heads<V=151936, E=3584>(hidden=hidden, logits=logits, velocity=velocity);
+}

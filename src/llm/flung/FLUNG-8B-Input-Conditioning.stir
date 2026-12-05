@@ -1,0 +1,55 @@
+from torch.binary_ops import add, div, mul, ne;
+from torch.creation_ops import arange;
+from torch.nn_ops import linear;
+from torch.shape_ops import cat, unsqueeze;
+from torch.unary_ops import cos, exp, silu, sin;
+
+module flung_time_embedding<B, Q, D, F>(in timestep[B, Q], out y[B, Q, D]) {
+    const log_denominator[];
+    const first_weight[D, F];
+    const first_bias[D];
+    const second_weight[D, D];
+    const second_bias[D];
+
+    indices = arange<N=exact_div(F, 2)>();
+    numerator = mul(a=log_denominator, b=indices.y);
+    exponents = div(a=numerator.y, b=exact_div(F, 2));
+    frequencies = exp(x=exponents.y);
+    time = unsqueeze<AXIS=2>(x=timestep);
+    angles = mul(a=time.y, b=frequencies.y);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    encoded = cat<AXIS=2>(a=cosine.y, b=sine.y);
+    first = linear(x=encoded.y, weight=first_weight, bias=first_bias);
+    activated = silu(x=first.y);
+    second = linear(x=activated.y, weight=second_weight, bias=second_bias, y=y);
+}
+
+module flung_input_conditioning<B, Q, D, F, REF>(
+    in latent[B, Q, D], in self_conditioning[B, Q, D], in timestep[B, Q], in target[B, Q],
+    out hidden[B, Q, D], out condition[B, Q, D]) {
+    const self_weight[D, 2 * D];
+    const self_bias[D];
+
+    joined = cat<AXIS=2>(a=latent, b=self_conditioning);
+    input_projection = linear(x=joined.y, weight=self_weight, bias=self_bias, y=hidden);
+    base_time = flung_time_embedding<D=D, F=F>(timestep=timestep);
+    IF (REF > 0) {
+        const zero[];
+        target_time = flung_time_embedding<D=D, F=F>(timestep=target);
+        moving = ne(a=timestep, b=zero);
+        columns = unsqueeze<AXIS=2>(x=moving.y);
+        weighted_target = mul(a=target_time.y, b=columns.y);
+        total = add(a=base_time.y, b=weighted_target.y, y=condition);
+    } else {
+        condition = base_time.y;
+    }
+}
+
+module flung_8b_input_conditioning<B, Q, REF>(
+    in latent[B, Q, 3584], in self_conditioning[B, Q, 3584], in timestep[B, Q], in target[B, Q],
+    out hidden[B, Q, 3584], out condition[B, Q, 3584]) {
+    input_stage = flung_input_conditioning<F=256, REF=REF>(
+        latent=latent, self_conditioning=self_conditioning, timestep=timestep, target=target,
+        hidden=hidden, condition=condition);
+}
