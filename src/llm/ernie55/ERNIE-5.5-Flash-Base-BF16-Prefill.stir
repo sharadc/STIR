@@ -1,0 +1,126 @@
+from "ERNIE-5.5-Flash-BF16-Layer-0.stir" import ernie_55_first_layer;
+from "ERNIE-5.5-Flash-Base-BF16-Layer-7.stir" import ernie_55_layer7;
+from "ERNIE-5.5-Flash-Base-BF16-Layer-7-FFN-Branch.stir" import ernie_55_layer7_ffn_branch;
+from "ERNIE-5.5-Flash-BF16-HCA.stir" import ernie_55_hca;
+from "ERNIE-5.5-Flash-BF16-HCA-Compression.stir" import ernie_55_hca_norm;
+from "ERNIE-5.5-Flash-BF16-Residual-Streams.stir" import ernie_55_mhc_prepare, ernie_55_mhc_update;
+from ernie_55_multimax import ernie_55_multimax;
+from llm.llama.ops import rope_tensors;
+from torch.binary_ops import add, mul, pow;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding, linear;
+from torch.reduction_ops import mean, sum;
+from torch.shape_ops import expand, flatten, unflatten, unsqueeze;
+from torch.unary_ops import rsqrt, sigmoid;
+
+// Unpadded cold prefill with past=0 and empty indexed states. Supply the
+// publisher's rotary rows and additive causal masks.
+module ernie_55_flash_base_bf16_prefill<B, Q>(in extent past[], in token_ids[B, Q], in position_ids[B, Q],
+    in attention_rope: rope_tensors<B, Q, 32>, in compression_rope: rope_tensors<B, Q, 32>,
+    in window_rope: rope_tensors<B, floor_div(Q, 128), 32>,
+    in causal_bias[B, 1, Q, past + Q], in local_bias[B, 1, Q, Q],
+    in empty_local[B, 1, 0, 512], in empty_compressed[B, 0, 512],
+    out hidden[B, Q, 4096], out logits[B, Q, 201216]) {
+    model = ernie_55_text_prefill<LAYERS=43, D=4096, HC=4, ITERATIONS=20, VOCAB=201216,
+        H=64, LATENT=1024, HD=512, NOPE=192, ROPE=64, VALUE=256, KR=512, IH=64, ID=128,
+        INDEX_TOP=2048, WINDOW=128, VIRTUAL=16, GROUPS=8, RANK=1024, RATE=128,
+        DENSE_F=14336, L=2048, F=2048, EXPERTS=512, EXPERT_TOP=10, SHARED=1, MAX_T=1048576>(
+        past=past, token_ids=token_ids, position_ids=position_ids, attention_rope=attention_rope,
+        compression_rope=compression_rope, window_rope=window_rope,
+        causal_bias=causal_bias, local_bias=local_bias, empty_local=empty_local,
+        empty_compressed=empty_compressed, hidden=hidden, logits=logits);
+}
+
+module ernie_55_text_prefill<B, Q, LAYERS, D, HC, ITERATIONS, VOCAB, H, LATENT, HD, NOPE, ROPE,
+    VALUE, KR, IH, ID, INDEX_TOP, WINDOW, VIRTUAL, GROUPS, RANK, RATE, DENSE_F, L, F, EXPERTS,
+    EXPERT_TOP, SHARED, MAX_T>(in extent past[], in token_ids[B, Q], in position_ids[B, Q],
+    in attention_rope: rope_tensors<B, Q, exact_div(ROPE, 2)>,
+    in compression_rope: rope_tensors<B, Q, exact_div(ROPE, 2)>,
+    in window_rope: rope_tensors<B, floor_div(Q, RATE), exact_div(ROPE, 2)>,
+    in causal_bias[B, 1, Q, past + Q], in local_bias[B, 1, Q, Q],
+    in empty_local[B, 1, 0, HD], in empty_compressed[B, 0, HD],
+    out hidden[B, Q, D], out logits[B, Q, VOCAB]) {
+    const embedding_weight[VOCAB, D];
+    const vocabulary_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=embedding_weight);
+    one_stream = unsqueeze<AXIS=2>(x=embedded.y);
+    expanded = expand<AXIS=2, SIZE=HC>(x=one_stream.y);
+    initial = contiguous(x=expanded.y);
+
+    FOR layers[i in 0:LAYERS] {
+        IF (i == 0) {
+            dense = ernie_55_first_layer<ITERATIONS=ITERATIONS, LATENT=LATENT, H=H, HD=HD, ROPE=ROPE,
+                VIRTUAL=VIRTUAL, GROUPS=GROUPS, RANK=RANK, RATE=RATE, WINDOW=WINDOW, F=DENSE_F>(
+                streams=initial.y, position_ids=position_ids, cosine=compression_rope.cosine,
+                sine=compression_rope.sine, local_bias=local_bias, local=empty_local,
+                pending_kv=empty_compressed, pending_gate=empty_compressed, prior=empty_compressed,
+                window_cosine=window_rope.cosine, window_sine=window_rope.sine, y=updated);
+        }
+        else {
+            IF (i % 7 == 0) {
+                indexed = ernie_55_layer7<ITERATIONS=ITERATIONS, H=H, QR=LATENT, KR=KR, NOPE=NOPE,
+                    ROPE=ROPE, V=VALUE, IH=IH, ID=ID, INDEX_TOP=INDEX_TOP, WINDOW=WINDOW, VIRTUAL=VIRTUAL,
+                    MAX_T=MAX_T, L=L, F=F, EXPERTS=EXPERTS, EXPERT_TOP=EXPERT_TOP, SHARED=SHARED>(
+                    past=past, streams=layers[i - 1].updated, rope=attention_rope,
+                    bias=causal_bias, next_streams=updated);
+            }
+            else {
+                compressed = ernie_55_hca_sparse_prefill<ITERATIONS=ITERATIONS, LATENT=LATENT, H=H, HD=HD,
+                    ROPE=ROPE, VIRTUAL=VIRTUAL, GROUPS=GROUPS, RANK=RANK, RATE=RATE, WINDOW=WINDOW, L=L,
+                    F=F, EXPERTS=EXPERTS, EXPERT_TOP=EXPERT_TOP, SHARED=SHARED>(
+                    streams=layers[i - 1].updated, position_ids=position_ids, rope=compression_rope,
+                    window_rope=window_rope, bias=local_bias, empty_local=empty_local,
+                    empty_compressed=empty_compressed, y=updated);
+            }
+        }
+    }
+
+    collapsed = ernie_55_native_head_collapse(x=layers[LAYERS - 1].updated);
+    norm = ernie_55_hca_norm(x=collapsed.y, y=hidden);
+    raw = linear(x=hidden, weight=vocabulary_weight);
+    rows = flatten<AXIS=0>(x=raw.y);
+    calibrated = ernie_55_multimax(logits=rows.y);
+    output = unflatten<AXIS=0, FACTOR=B>(x=calibrated.y, y=logits);
+}
+
+module ernie_55_hca_sparse_prefill<B, Q, D, HC, ITERATIONS, LATENT, H, HD, ROPE,
+    VIRTUAL, GROUPS, RANK, RATE, WINDOW, L, F, EXPERTS, EXPERT_TOP, SHARED>(
+    in streams[B, Q, HC, D], in position_ids[B, Q], in rope: rope_tensors<B, Q, exact_div(ROPE, 2)>,
+    in window_rope: rope_tensors<B, floor_div(Q, RATE), exact_div(ROPE, 2)>,
+    in bias[B, 1, Q, Q], in empty_local[B, 1, 0, HD], in empty_compressed[B, 0, HD],
+    out y[B, Q, HC, D]) {
+    prepare_attention = ernie_55_mhc_prepare<ITERATIONS=ITERATIONS>(streams=streams);
+    attention_input = ernie_55_hca_norm(x=prepare_attention.collapsed);
+    attention = ernie_55_hca<LATENT=LATENT, H=H, ROPE=ROPE, VIRTUAL=VIRTUAL, GROUPS=GROUPS, RANK=RANK,
+        RATE=RATE, WINDOW=WINDOW>(hidden=attention_input.y, position_ids=position_ids, cosine=rope.cosine,
+        sine=rope.sine, local_bias=bias, local=empty_local, pending_kv=empty_compressed,
+        pending_gate=empty_compressed, prior=empty_compressed, window_cosine=window_rope.cosine,
+        window_sine=window_rope.sine);
+    after_attention = ernie_55_mhc_update(streams=streams, block_output=attention.y,
+        post=prepare_attention.post, mix=prepare_attention.mix);
+    feed_forward = ernie_55_layer7_ffn_branch<ITERATIONS=ITERATIONS, L=L, F=F, EXPERTS=EXPERTS,
+        TOP=EXPERT_TOP, SHARED=SHARED>(streams=after_attention.next_streams, next_streams=y);
+}
+
+module ernie_55_native_head_collapse<B, Q, HC, D>(in x[B, Q, HC, D], out y[B, Q, D]) {
+    const weight[HC, HC * D];
+    const scale[1];
+    const bias[HC];
+    const rms_eps[];
+    const hc_eps[];
+
+    flat = flatten<AXIS=2>(x=x);
+    squared = pow(a=flat.y, b=2);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=rms_eps);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=flat.y, b=inverse.y);
+    mixes = linear(x=normalized.y, weight=weight);
+    scaled = mul(a=mixes.y, b=scale);
+    biased = add(a=scaled.y, b=bias);
+    pre = sigmoid(x=biased.y);
+    stable = add(a=pre.y, b=hc_eps);
+    columns = unsqueeze<AXIS=3>(x=stable.y);
+    weighted = mul(a=columns.y, b=x);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=y);
+}

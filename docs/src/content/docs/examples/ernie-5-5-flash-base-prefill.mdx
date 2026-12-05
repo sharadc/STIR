@@ -1,0 +1,45 @@
+---
+title: ERNIE 5.5 Flash Base text prefill
+description: Run a new unpadded prompt through all 43 ordinary decoder layers and the Transformers vocabulary head.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16-Prefill.stir?raw';
+
+Use `ernie_55_flash_base_bf16_prefill<B, Q>` to get hidden states and
+logits for an unpadded text prompt. Set `past=0` and start with empty
+indexed states. Bind the ordinary Base checkpoint tensors.
+
+## Prepare the prefill inputs
+
+| Input | Contents |
+| --- | --- |
+| `token_ids`, `position_ids` | Int64 tensors of shape `[B, Q]`. Begin positions at zero for each sequence. |
+| `attention_rope` | BF16 main rotary cosine and sine for the indexed layers. Each field has shape `[B, Q, 32]`. |
+| `compression_rope` | BF16 compression rotary cosine and sine for the 37 HCA layers. Each field has shape `[B, Q, 32]`. |
+| `window_rope` | Compression rotary rows for the starts of completed windows at positions 0, 128, and so on. Supply `floor(Q / 128)` rows per sequence. |
+| `causal_bias`, `local_bias` | BF16 additive masks of shape `[B, 1, Q, Q]`. Supply one full causal mask and one 128-token local causal mask. |
+| `empty_local`, `empty_compressed` | BF16 tensors with shapes `[B, 1, 0, 512]` and `[B, 0, 512]`. |
+
+For a 129-token prompt, supply 129 main and compression rotary rows and
+one window rotary row for position zero. The entry starts with four BF16
+residual streams, runs the dense first layer, then applies the sparse
+feed-forward blocks. Layers 7, 14, 21, 28, 35, and 42 use indexed MLA.
+The other layers use heavily compressed attention.
+
+## Read the outputs
+
+The entry returns normalized BF16 `hidden[B, Q, 4096]` and FP32
+`logits[B, Q, 201216]`. The pinned Transformers decoder collapses the
+four streams before final RMS normalization. Its vocabulary head casts
+the BF16 weights and hidden states to FP32 for projection and applies
+the four MultiMax corrections.
+
+The one-thread BF16 fixture runs all 43 layers with reduced widths and
+checks the two outputs bitwise. Source-size bindings cover all 66,110
+ordinary checkpoint index names, with 1,612 representative shapes and
+datatypes confirmed from safetensors headers. The layer guides cover
+individual cache handoffs. The serving readout and ECHO guides cover the
+separate vLLM and draft paths. [First layer and HCA](../ernie-5-5-flash-hca-output/), [Indexed layer](../ernie-5-5-flash-layer-7/), [vLLM serving readout](../ernie-5-5-flash-readout/), [ECHO input](../ernie-5-5-flash-base-echo-input/), [Pinned Base release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base-BF16/tree/dfab899dadcff8f4d08af24b75a26c6d4d2e0b09)
+
+<Code code={source} lang="stir" title="ERNIE-5.5-Flash-Base-BF16-Prefill.stir" />
