@@ -1,0 +1,215 @@
+from llm.perplexity.pplx_decider_v1_2_readout import pplx_decider_v12_marker_head;
+from llm.qwen3_5.ops import fc, ffn, mrope_recomposition, partial_rope, rope_tensors_3, unit_norm;
+from multimodal.qwen3_5.qwen35_multimodal import qwen35_embeddings;
+from multimodal.singvl.singvl_decision import cold_prompt_delta;
+from torch.binary_ops import add, bitwise_and, bitwise_or, eq, ge, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import safe_softmax;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, chunk, expand, flatten, repeat_interleave, select, slice, swap_axis;
+from torch.shape_ops import unflatten, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import bitwise_not, cos, sin, sigmoid;
+
+// State is segment -1. Padding is excluded as keys, and padding queries
+// attend all valid keys so they have a defined SDPA result.
+module pplx_flash_v13_isolated_layout<B, Q>(
+    in valid[B, Q], in segments[B, Q], in boundaries[B], in offsets[B, Q],
+    out attention_mask[B, 1, Q, Q], out positions[3, B, Q]) {
+    queries = unsqueeze<AXIS=2>(x=segments);
+    keys = unsqueeze<AXIS=1>(x=segments);
+    state_queries = eq(a=queries.y, b=-1);
+    state_keys = eq(a=keys.y, b=-1);
+    own = eq(a=queries.y, b=keys.y);
+    state_and_own = bitwise_or(a=state_keys.y, b=own.y);
+    allowed = bitwise_or(a=state_and_own.y, b=state_queries.y);
+    active = to_mask(x=valid);
+    valid_queries = unsqueeze<AXIS=2>(x=active.y);
+    valid_keys = unsqueeze<AXIS=1>(x=active.y);
+    pad_queries = bitwise_not(x=valid_queries.y);
+    nonempty = bitwise_or(a=allowed.y, b=pad_queries.y);
+    filtered = bitwise_and(a=nonempty.y, b=valid_keys.y);
+    mask = unsqueeze<AXIS=1>(x=filtered.y, y=attention_mask);
+
+    index = arange<N=Q>();
+    position_row = unsqueeze<AXIS=0>(x=index.y);
+    base_positions = expand<AXIS=0, SIZE=B>(x=position_row.y);
+    context_last = sub(a=boundaries, b=1);
+    boundary_column = unsqueeze<AXIS=1>(x=context_last.y);
+    last = gather<AXIS=1>(x=base_positions.y, indices=boundary_column.y);
+    first = add(a=last.y, b=1);
+    restarted = add(a=first.y, b=offsets);
+    question = ge(a=segments, b=0);
+    reset = where(condition=question.y, a=restarted.y, b=base_positions.y);
+    plane = unsqueeze<AXIS=0>(x=reset.y);
+    rotary = expand<AXIS=0, SIZE=3>(x=plane.y, y=positions);
+}
+
+// Match the publisher's rank-two advanced index and functional row replacement.
+primitive module replay_gather<N, D, R, L>(in x[N, D], in indices[R, L], out y[R, L, D]);
+primitive module replay_write<N, D, K>(in x[N, D], in indices[K], in values[K, D], out y[N, D]);
+
+module pplx_flash_v13_isolated_scores<B, Q, H, KV, HD>(
+    in attention_mask[B, 1, Q, Q], in q[B, H, Q, HD], in k[B, KV, Q, HD], in v[B, KV, Q, HD],
+    out y[B, H, Q, HD]) {
+    const sqrt_scale[];
+    const zero[];
+    const blocked[];
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=k);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v);
+    scaled_query = mul(a=q, b=sqrt_scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scaled_key = mul(a=columns.y, b=sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_key.y);
+    bias = where(condition=attention_mask, a=zero, b=blocked);
+    biased = add(a=scores.y, b=bias.y);
+    probability = safe_softmax<AXIS=3>(x=biased.y);
+    context = matmul(a=probability.y, b=values.y, y=y);
+}
+
+module pplx_flash_v13_isolated_attention<B, Q, D, H, KV, HD, ROPE_DIM>(
+    in attention_mask[B, 1, Q, Q], in x[B, Q, D], in rope: rope_tensors_3<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    q_projection = fc<OUTPUT_DIM=H * HD * 2>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_gate_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    query_gate = chunk<AXIS=3>(x=query_gate_heads.y);
+    gate = flatten<AXIS=2>(x=query_gate.right);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = unit_norm(x=query_gate.left);
+    k_norm = unit_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_full = partial_rope(x=q.y, rope=rope);
+    k_full = partial_rope(x=k.y, rope=rope);
+    scores = pplx_flash_v13_isolated_scores(attention_mask=attention_mask, q=q_full.y, k=k_full.y, v=v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=scores.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_sigmoid = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=gate_sigmoid.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module pplx_flash_v13_restart_join<B, Q, D, R, L, N, static LENGTHS>(
+    in base[B, Q, D], in replayed[R, L, D], in targets[N], out y[B, Q, D]) {
+    FOR blocks[i in 0:R] {
+        row = select<AXIS=0, INDEX=i>(x=replayed);
+        suffix = slice<AXIS=0, START=L - LENGTHS[i].length, STOP=L, STEP=1>(x=row.y);
+        IF (i == 0) {
+            kept = suffix.y;
+        }
+        else {
+            merged = cat<AXIS=0>(a=blocks[i - 1].kept, b=suffix.y, y=kept);
+        }
+    }
+    flat = flatten<AXIS=0>(x=base);
+    written = replay_write(x=flat.y, indices=targets, values=blocks[R - 1].kept);
+    packed = unflatten<AXIS=0, FACTOR=B>(x=written.y, y=y);
+}
+
+module pplx_flash_v13_isolated_layer<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, FULL, MASK_GDN, R, L, N, static LENGTHS>(
+    in attention_mask[B, 1, Q, Q], in valid[B, Q, 1], in x[B, Q, D],
+    in replay_indices[R, L], in replay_valid[R, L], in targets[N],
+    in rope: rope_tensors_3<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    attention_norm = unit_norm(x=x);
+    IF (FULL) {
+        mixer = pplx_flash_v13_isolated_attention<H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM>(
+            attention_mask=attention_mask, x=attention_norm.y, rope=rope, y=mixed);
+    }
+    else {
+        IF (MASK_GDN) {
+            masked = mul(a=attention_norm.y, b=valid, y=linear_input);
+        }
+        else {
+            linear_input = attention_norm.y;
+        }
+        linear_attention = cold_prompt_delta<KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK>(
+            x=linear_input);
+        flat = flatten<AXIS=0>(x=attention_norm.y);
+        gathered = replay_gather(x=flat.y, indices=replay_indices);
+        replay_column = unsqueeze<AXIS=2>(x=replay_valid);
+        prepared = mul(a=gathered.y, b=replay_column.y);
+        masked_replay = mul(a=prepared.y, b=replay_column.y);
+        replay_attention = cold_prompt_delta<KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK>(
+            x=masked_replay.y);
+        joined = pplx_flash_v13_restart_join<LENGTHS=LENGTHS>(
+            base=linear_attention.y, replayed=replay_attention.y, targets=targets, y=mixed);
+    }
+    residual = add(a=x, b=mixed);
+    ffn_norm = unit_norm(x=residual.y);
+    mlp = ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    updated = add(a=residual.y, b=mlp.y, y=y);
+}
+
+// Keep the native rank-four outer-product layout when positions are runtime inputs.
+module pplx_flash_v13_isolated_rope<B, Q, ROPE_DIM, MROPE_H, MROPE_W>(
+    in positions[3, B, Q], out rope: rope_tensors_3<B, Q, ROPE_DIM>) {
+    const inv_freq[exact_div(ROPE_DIM, 2)];
+    const attention_factor[];
+    frequency_column = unsqueeze<AXIS=1>(x=inv_freq);
+    frequency_batch = unsqueeze<AXIS=0>(x=frequency_column.y);
+    frequency_plane = unsqueeze<AXIS=0>(x=frequency_batch.y);
+    planes = expand<AXIS=0, SIZE=3>(x=frequency_plane.y);
+    frequencies = expand<AXIS=1, SIZE=B>(x=planes.y);
+    position_rows = unsqueeze<AXIS=2>(x=positions);
+    phase = matmul(a=frequencies.y, b=position_rows.y);
+    angle = swap_axis<AXIS0=2, AXIS1=3>(x=phase.y);
+    cosines = cos(x=angle.y);
+    sines = sin(x=angle.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor);
+    scaled_sine = mul(a=sines.y, b=attention_factor);
+    cosine_planes = mrope_recomposition<H_SECTION=MROPE_H, W_SECTION=MROPE_W>(
+        x=scaled_cosine.y, y=rope.cosine);
+    sine_planes = mrope_recomposition<H_SECTION=MROPE_H, W_SECTION=MROPE_W>(
+        x=scaled_sine.y, y=rope.sine);
+}
+
+module pplx_flash_v13_isolated_decoder<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, LAYERS, GROUP, MROPE_H, MROPE_W, MASK_GDN, R, L, N, static LENGTHS>(
+    in attention_mask[B, 1, Q, Q], in valid[B, Q], in positions[3, B, Q], in x[B, Q, D],
+    in replay_indices[R, L], in replay_valid[R, L], in targets[N], out hidden[B, Q, D]) {
+    tables = pplx_flash_v13_isolated_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=positions);
+    mask_column = unsqueeze<AXIS=2>(x=valid);
+    FOR layers[i in 0:LAYERS] {
+        block = pplx_flash_v13_isolated_layer<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM,
+            KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, FULL=((i + 1) % GROUP == 0 ? 1 : 0),
+            MASK_GDN=MASK_GDN, LENGTHS=LENGTHS>(attention_mask=attention_mask, valid=mask_column.y,
+            x=i == 0 ? x : layers[i - 1].block.y, replay_indices=replay_indices, replay_valid=replay_valid,
+            targets=targets, rope=tables.rope);
+    }
+    final_norm = unit_norm(x=layers[LAYERS - 1].block.y, y=hidden);
+}
+
+module pplx_flash_v13_prepared_isolated<B, Q, M, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD,
+    KERNEL, CHUNK, LAYERS, GROUP, MROPE_H, MROPE_W, VOCAB, MASK_GDN, R, L, N, static LENGTHS>(
+    in ids[B, Q], in valid[B, Q], in attention_mask[B, 1, Q, Q], in positions[3, B, Q],
+    in replay_indices[R, L], in replay_valid[R, L], in targets[N], in rows[M], in columns[M],
+    out hidden[B, Q, D], out logits[M, 255]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    decoder = pplx_flash_v13_isolated_decoder<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM,
+        KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, LAYERS=LAYERS, GROUP=GROUP,
+        MROPE_H=MROPE_H, MROPE_W=MROPE_W, MASK_GDN=MASK_GDN, LENGTHS=LENGTHS>(
+        attention_mask=attention_mask, valid=valid, positions=positions, x=embedded.y,
+        replay_indices=replay_indices, replay_valid=replay_valid, targets=targets, hidden=hidden);
+    decisions = pplx_decider_v12_marker_head<CODES=255>(
+        hidden=hidden, rows=rows, columns=columns, logits=logits);
+}
+
+// Prepare one replay row per later question, with its context followed by the
+// question and left padding. LENGTHS gives only the question suffix lengths.
+// The replay batch fits the publisher's single-call convolution bound.
+module pplx_decider_flash_v13_isolated_text<B, Q, M, MASK_GDN, R, L, N, static LENGTHS>(
+    in ids[B, Q], in valid[B, Q], in attention_mask[B, 1, Q, Q], in positions[3, B, Q],
+    in replay_indices[R, L], in replay_valid[R, L], in targets[N], in rows[M], in columns[M],
+    out hidden[B, Q, 2560], out logits[M, 255]) {
+    text = pplx_flash_v13_prepared_isolated<D=2560, FFN=9216, H=16, KV=4, HD=256, ROPE_DIM=64,
+        KH=16, VH=32, KD=128, VD=128, KERNEL=4, CHUNK=64, LAYERS=32, GROUP=4, MROPE_H=11,
+        MROPE_W=10, VOCAB=248320, MASK_GDN=MASK_GDN, LENGTHS=LENGTHS>(
+        ids=ids, valid=valid, attention_mask=attention_mask, positions=positions,
+        replay_indices=replay_indices, replay_valid=replay_valid, targets=targets, rows=rows, columns=columns,
+        hidden=hidden, logits=logits);
+}

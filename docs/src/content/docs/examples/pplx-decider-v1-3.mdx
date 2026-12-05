@@ -1,11 +1,14 @@
 ---
-title: PPLX Decider v1.3 separate questions
-description: Prepare one sequence per question, read the decision marker, and calibrate its valid options.
+title: PPLX Decider v1.3
+description: Prepare separate or isolated questions, read the decision markers, and calibrate each question's valid options.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import large from '../../../../../src/llm/perplexity/pplx_decider_27b_text.stir?raw';
 import small from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_2_text.stir?raw';
+import isolated from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_3_isolated.stir?raw';
+
+## Separate questions
 
 The publisher’s default `separate` mode renders the shared state and one
 question per sequence. Provide the protocol v4 token IDs, each row’s left
@@ -29,10 +32,26 @@ synthetic fixtures and matched the prepared text forward and Boolean, choice,
 and score outputs. Changing one question left the other sequences’ outputs
 bitwise equal.
 
-## Flash entry
+### Flash entry
 
 <Code code={small} lang="stir" title="pplx_decider_flash_v1_2_text.stir" />
 
-## 27B entry
+### 27B entry
 
 <Code code={large} lang="stir" title="pplx_decider_27b_text.stir" />
+
+## Flash isolated questions
+
+`pplx_decider_flash_v13_isolated_text` takes one prepared isolated-mode
+sequence per request. Pass the validity mask, isolated attention mask,
+three rotary position planes, and the prepared GDN replay indices, lengths,
+validity mask, and destinations for one publisher convolution replay batch.
+Supply the batch row and token column of every marker to score.
+
+A question attends to its own tokens and the shared state. Shared-state
+queries can attend to all questions, which lets changes pass between
+questions through that state in later layers. The 32-layer BF16 check
+matched the publisher’s mask and replay, including unchanged outputs for
+an independent request in the same batch.
+
+<Code code={isolated} lang="stir" title="pplx_decider_flash_v1_3_isolated.stir" />
