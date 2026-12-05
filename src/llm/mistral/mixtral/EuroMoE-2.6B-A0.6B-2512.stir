@@ -1,0 +1,9 @@
+from mixtral_decoder import mixtral_decoder;
+
+module mixtral_variant_euromoe_2_6b_a0_6b_2512<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = mixtral_decoder<
+        D=1024, FFN_DIM=512, QUERY_HEADS=8, KV_HEADS=2, LAYERS=24, VOCAB=128000, MAX_T=4096,
+        EXPERTS=64, TOP_K=8>(
+        past=past, token_ids=token_ids, logits=logits);
+}
