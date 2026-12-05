@@ -5,6 +5,7 @@ description: Generate SVG token logits from unpadded text or a prepared visual p
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/unlimited_svg/Unlimited-SVG-text.stir?raw';
+import sam from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-SAM-Encoder.stir?raw';
 import image from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-Prepared-Vision.stir?raw';
 import composed from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-Prepared-Vision-Text.stir?raw';
 
@@ -40,6 +41,21 @@ cache handoff. The full geometry audit matched all 2,234 text checkpoint
 tensors and 24 attention cache tensors.
 
 <Code code={source} lang="stir" title="Unlimited-SVG-text.stir" />
+
+## Encode normalized image views
+
+`unlimited_svg_sam_encoder<B, IMAGE>` consumes normalized square BF16 RGB
+views `[B, 3, IMAGE, IMAGE]`. Pass one `1024 × 1024` global image view
+to produce a `16 × 16` compressed grid. Pass the `640 × 640` crops in a
+separate batch to produce one `10 × 10` grid per crop. Each grid has 1,024
+channels. Use the publisher’s image preprocessing to make the normalized
+views.
+
+The SAM entry includes all 12 attention blocks and both stride-2
+compressions. The BF16 comparison exercised the native-resolution
+position table and a resized grid that requires padded window attention.
+
+<Code code={sam} lang="stir" title="Unlimited-SVG-SAM-Encoder.stir" />
 
 ## Prepare a visual prompt
 
