@@ -1,0 +1,74 @@
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, div, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import rms_norm, softmax;
+from torch.shape_ops import cat, chunk, flatten, repeat_interleave, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import neg, tanh;
+
+module prepared_rotary_heads<B, H, Q, HD>(in x[B, H, Q, HD], in cosine[B, Q, HD],
+    in sine[B, Q, HD], out y[B, H, Q, HD]) {
+    c = unsqueeze<AXIS=1>(x=cosine);
+    s = unsqueeze<AXIS=1>(x=sine);
+    parts = chunk<AXIS=3>(x=x);
+    negative = neg(x=parts.right);
+    swapped = cat<AXIS=3>(a=negative.y, b=parts.left);
+    direct = mul(a=x, b=c.y);
+    rotated = mul(a=swapped.y, b=s.y);
+    combine = add(a=direct.y, b=rotated.y, y=y);
+}
+
+module prepared_head_norm<B, Q, H, HD>(in x[B, Q, H, HD], out y[B, Q, H, HD]) {
+    const weight[HD];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module prepared_rotary_attention<B, P, Q, D, H, KV, HD, QK_NORM, SOFTCAP>(
+    in hidden[B, Q, D], in cosine[B, Q, HD], in sine[B, Q, HD], in bias[B, 1, Q, P + Q],
+    in prior_keys[B, KV, P, HD], in prior_values[B, KV, P, HD], in cap[],
+    out y[B, Q, D], out keys[B, KV, P + Q, HD], out values[B, KV, P + Q, HD]
+) {
+    const scale[];
+    query = fc<OUTPUT_DIM=H * HD>(x=hidden);
+    key = fc<OUTPUT_DIM=KV * HD>(x=hidden);
+    value = fc<OUTPUT_DIM=KV * HD>(x=hidden);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    IF (QK_NORM > 0) {
+        q_norm = prepared_head_norm(x=query_heads.y, y=normalized_query);
+        k_norm = prepared_head_norm(x=key_heads.y, y=normalized_key);
+    }
+    else {
+        normalized_query = query_heads.y;
+        normalized_key = key_heads.y;
+    }
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=normalized_query);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=normalized_key);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    q_rope = prepared_rotary_heads(x=q.y, cosine=cosine, sine=sine);
+    k_rope = prepared_rotary_heads(x=k.y, cosine=cosine, sine=sine);
+    append_keys = cat<AXIS=2>(a=prior_keys, b=k_rope.y, y=keys);
+    append_values = cat<AXIS=2>(a=prior_values, b=v.y, y=values);
+    repeated_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=keys);
+    repeated_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=values);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=repeated_keys.y);
+    dot = matmul(a=q_rope.y, b=transposed.y);
+    scaled = mul(a=dot.y, b=scale);
+    IF (SOFTCAP > 0) {
+        divided = div(a=scaled.y, b=cap);
+        limited = tanh(x=divided.y);
+        restored = mul(a=limited.y, b=cap, y=attention_scores);
+    }
+    else {
+        attention_scores = scaled.y;
+    }
+    masked = add(a=attention_scores, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=repeated_values.y);
+    swap = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    rows = contiguous(x=swap.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

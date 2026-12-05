@@ -1,0 +1,12 @@
+---
+title: Kanana 2 Tiny attention
+description: Full and sliding grouped-query attention with rotating queries and cache continuation.
+---
+
+The two 1.3B releases use 32 query heads, eight key-value heads and per-head
+Q and K normalization. Attention consumes prepared rotary factors and a causal mask, then
+appends keys and values to the supplied cache.
+
+Verification uses the exact publisher PyTorch attention in a full-context prefill,
+a sliding-window chunk and a one-token continuation. The pinned checkpoint headers
+enumerate each layer’s learned attention resources.

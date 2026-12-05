@@ -1,0 +1,11 @@
+from llm.llama.prepared_rotary_attention import prepared_rotary_attention;
+
+module kanana_tiny_prepared_attention<B, P, Q, D, H, KV, HD>(
+    in hidden[B, Q, D], in cosine[B, Q, HD], in sine[B, Q, HD], in bias[B, 1, Q, P + Q],
+    in prior_keys[B, KV, P, HD], in prior_values[B, KV, P, HD],
+    out y[B, Q, D], out keys[B, KV, P + Q, HD], out values[B, KV, P + Q, HD]
+) {
+    attention = prepared_rotary_attention<H=H, KV=KV, HD=HD, QK_NORM=1, SOFTCAP=0>(
+        hidden=hidden, cosine=cosine, sine=sine, bias=bias, prior_keys=prior_keys, prior_values=prior_values,
+        cap=1, y=y, keys=keys, values=values);
+}

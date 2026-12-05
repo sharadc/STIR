@@ -1,0 +1,15 @@
+from llm.kanana.kanana_tiny_prepared_attention import kanana_tiny_prepared_attention;
+
+module kanana_2_1_3b_base_attention<B, P, Q>(
+    in hidden[B, Q, 1280],
+    in cosine[B, Q, 128],
+    in sine[B, Q, 128],
+    in bias[B, 1, Q, P + Q],
+    in prior_keys[B, 8, P, 128],
+    in prior_values[B, 8, P, 128],
+    out y[B, Q, 1280],
+    out keys[B, 8, P + Q, 128],
+    out values[B, 8, P + Q, 128]
+) {
+    part = kanana_tiny_prepared_attention<B=B, P=P, Q=Q, D=1280, H=32, KV=8, HD=128>(hidden=hidden, cosine=cosine, sine=sine, bias=bias, prior_keys=prior_keys, prior_values=prior_values, y=y, keys=keys, values=values);
+}
