@@ -1,0 +1,84 @@
+from llm.cohere_dense.ops import fc;
+from llm.ergo.ergo_dspark import dspark_rms, dspark_qk_norm, dspark_rope, dspark_rotate;
+from "MiniCPM-OCR-1.0-DSpark-Backbone.stir" import minicpm_ocr_dspark_backbone;
+from "MiniCPM-OCR-1.0-DSpark.stir" import minicpm_ocr_10_dspark_readout;
+from torch.nn_ops import linear;
+from torch.shape_ops import cat, select, slice, swap_axis, unflatten, unsqueeze;
+
+// Target taps are the after-layer streams 3, 7, 11, 15, 19 in that order.
+// Accepted target rows extend the committed K/V. Draft queries are transient.
+module minicpm_ocr_10_dspark_prepared_proposal<B, C, P>(
+    in accepted_features[B, C, 5120], in context_cosine[B, C, 128], in context_sine[B, C, 128],
+    in prefix_keys[5, B, 2, P, 256], in prefix_values[5, B, 2, P, 256],
+    in embeddings[B, 15, 1024], in draft_cosine[B, 15, 128], in draft_sine[B, 15, 128],
+    in anchor[B], out keys[5, B, 2, P + C, 256], out values[5, B, 2, P + C, 256],
+    out hidden[B, 15, 1024], out logits[B, 15, 114688], out target_ids[B, 15], out confidence[B, 15]) {
+    model = minicpm_ocr_dspark_proposal<LAYERS=5, FEATURES=5, H=8, HD=256, FFN=3584,
+        TARGET_VOCAB=248100, DRAFT_VOCAB=114688, RANK=256>(
+        accepted_features=accepted_features, context_rope.cosine=context_cosine, context_rope.sine=context_sine,
+        prefix_keys=prefix_keys, prefix_values=prefix_values, embeddings=embeddings,
+        draft_rope.cosine=draft_cosine, draft_rope.sine=draft_sine, anchor=anchor,
+        keys=keys, values=values, hidden=hidden, logits=logits, target_ids=target_ids, confidence=confidence);
+}
+
+module minicpm_ocr_dspark_proposal<B, C, P, Q, D, FFN, H, KV, HD, LAYERS, FEATURES,
+    TARGET_VOCAB, DRAFT_VOCAB, RANK>(
+    in accepted_features[B, C, FEATURES * D], in context_rope: dspark_rope<B, C, HD>,
+    in prefix_keys[LAYERS, B, KV, P, HD], in prefix_values[LAYERS, B, KV, P, HD],
+    in embeddings[B, Q, D], in draft_rope: dspark_rope<B, Q, HD>, in anchor[B],
+    out keys[LAYERS, B, KV, P + C, HD], out values[LAYERS, B, KV, P + C, HD],
+    out hidden[B, Q, D], out logits[B, Q, DRAFT_VOCAB], out target_ids[B, Q], out confidence[B, Q]) {
+    context = minicpm_ocr_dspark_commit<D=D, H=H, FEATURES=FEATURES>(
+        accepted_features=accepted_features, rope=context_rope, prefix_keys=prefix_keys, prefix_values=prefix_values,
+        keys=keys, values=values);
+    backbone = minicpm_ocr_dspark_backbone<FFN=FFN, H=H>(embeddings=embeddings, rope=draft_rope,
+        committed_keys=keys, committed_values=values, hidden=hidden);
+    readout = minicpm_ocr_10_dspark_readout<TARGET_VOCAB=TARGET_VOCAB,DRAFT_VOCAB=DRAFT_VOCAB,RANK=RANK>(
+        hidden=hidden, anchor=anchor, base_logits=logits, target_ids=target_ids, confidence=confidence);
+}
+
+module minicpm_ocr_dspark_commit<B, C, P, D, H, KV, HD, LAYERS, FEATURES>(
+    in accepted_features[B, C, FEATURES * D], in rope: dspark_rope<B, C, HD>,
+    in prefix_keys[LAYERS, B, KV, P, HD], in prefix_values[LAYERS, B, KV, P, HD],
+    out keys[LAYERS, B, KV, P + C, HD], out values[LAYERS, B, KV, P + C, HD]) {
+    projected = fc<OUTPUT_DIM=D>(x=accepted_features);
+    normalized = dspark_rms(x=projected.y);
+    FOR layers[i in 0:LAYERS] {
+        context = minicpm_ocr_dspark_context_kv<H=H, KV=KV, HD=HD>(x=normalized.y, rope=rope);
+        old_k = select<AXIS=0, INDEX=i>(x=prefix_keys);
+        old_v = select<AXIS=0, INDEX=i>(x=prefix_values);
+        joined_k = cat<AXIS=2>(a=old_k.y, b=context.key);
+        joined_v = cat<AXIS=2>(a=old_v.y, b=context.value);
+        key_row = unsqueeze<AXIS=0>(x=joined_k.y);
+        value_row = unsqueeze<AXIS=0>(x=joined_v.y);
+        IF (i == 0) {
+            all_k = key_row.y;
+            all_v = value_row.y;
+        }
+        else {
+            key_stack = cat<AXIS=0>(a=layers[i - 1].all_k, b=key_row.y, y=all_k);
+            value_stack = cat<AXIS=0>(a=layers[i - 1].all_v, b=value_row.y, y=all_v);
+        }
+    }
+    keys = layers[LAYERS - 1].all_k;
+    values = layers[LAYERS - 1].all_v;
+}
+
+module minicpm_ocr_dspark_context_kv<B, C, D, H, KV, HD>(
+    in x[B, C, D], in rope: dspark_rope<B, C, HD>,
+    out key[B, KV, C, HD], out value[B, KV, C, HD]) {
+    const q_weight[H * HD, D];
+    const k_weight[KV * HD, D];
+    const v_weight[KV * HD, D];
+    const k_norm_weight[HD];
+    kv_weights = cat<AXIS=0>(a=k_weight, b=v_weight);
+    packed_weights = cat<AXIS=0>(a=q_weight, b=kv_weights.y);
+    qkv = linear(x=x, weight=packed_weights.y);
+    key_rows = slice<AXIS=2, START=H * HD, STOP=(H + KV) * HD, STEP=1>(x=qkv.y);
+    value_rows = slice<AXIS=2, START=(H + KV) * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=qkv.y);
+    normalized = dspark_qk_norm<H=KV, HD=HD>(x=key_rows.y, weight=k_norm_weight);
+    rotated = dspark_rotate(x=normalized.y, rope=rope);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value_rows.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=rotated.y, y=key);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y, y=value);
+}

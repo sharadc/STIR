@@ -1,11 +1,33 @@
 ---
 title: MiniCPM-OCR-1.0 DSpark greedy proposals
-description: Use the cropped-vocabulary readout to score draft rows and propose tokens for MiniCPM-OCR.
+description: Prepare the committed cache and generate speculative proposals for MiniCPM-OCR.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/multimodal/minicpm_ocr/MiniCPM-OCR-1.0-DSpark.stir?raw';
 import backbone from '../../../../../src/multimodal/minicpm_ocr/MiniCPM-OCR-1.0-DSpark-Backbone.stir?raw';
+import proposal from '../../../../../src/multimodal/minicpm_ocr/MiniCPM-OCR-1.0-DSpark-Proposal.stir?raw';
+
+## Prepare a proposal block
+
+Call `minicpm_ocr_10_dspark_prepared_proposal<B, C, P>` with five target
+hidden-state taps for each of `C` newly committed rows. Concatenate the
+taps in order after layers 3, 7, 11, 15, and 19 using zero-based layer
+indices. Supply the previous cache of `P` rows, 15 prepared draft query
+embeddings, the corresponding rotary rows, and the target anchor.
+
+The entry appends the newly committed keys and values and returns the
+draft hidden rows, cropped logits, proposed target IDs, and confidence.
+It keeps the provisional draft cache private to the proposal. The BF16
+check matched the first four committed rows and a follow-on append of
+three rows from independent native and STIR cache snapshots.
+
+The portable Torch context check uses one K-normalization weight per
+layer, as in the pinned CUDA implementation. The compiled CPU kernel at
+that vLLM revision uses its first weight row for all layers.
+[Grouped CUDA normalization](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/csrc/layernorm_kernels.cu), [CPU normalization](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/csrc/cpu/layernorm.cpp)
+
+<Code code={proposal} lang="stir" title="MiniCPM-OCR-1.0-DSpark-Proposal.stir" />
 
 ## Run the draft transformer
 
