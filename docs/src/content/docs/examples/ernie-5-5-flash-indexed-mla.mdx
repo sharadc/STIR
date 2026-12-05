@@ -5,6 +5,9 @@ description: Select older keys with the lightning indexer and attend over them w
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-Indexed-MLA.stir?raw';
+import branch from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-Layer-7-Attention-Branch.stir?raw';
+
+## Run attention on normalized hidden rows
 
 `ernie_55_flash_indexed_mla<B, Q>` runs the layer-seven attention in the
 Base and Preview BF16 releases. Supply normalized BF16 hidden rows, main
@@ -22,3 +25,16 @@ The three BF16 cases for each release covered prefill, independently
 prepared continuation, and the actual 2,048-key selection cap.
 
 <Code code={source} lang="stir" title="ERNIE-5.5-Flash-BF16-Indexed-MLA.stir" />
+
+## Run the layer-seven attention branch
+
+`ernie_55_flash_layer7_attention_branch` takes all four BF16 residual
+streams. It prepares the attention hyper-connection, normalizes the
+collapsed rows, runs indexed MLA, and mixes the attention output back
+into the four streams. Pass the updated streams to the layer’s
+feed-forward sublayer. Carry all three attention cache states forward.
+
+Prefill and warm continuation matched the pinned native attention branch
+for both releases, including bitwise updates to all four streams.
+
+<Code code={branch} lang="stir" title="ERNIE-5.5-Flash-BF16-Layer-7-Attention-Branch.stir" />

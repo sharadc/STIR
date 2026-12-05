@@ -1,0 +1,31 @@
+from "ERNIE-5.5-Flash-BF16-Residual-Streams.stir" import ernie_55_mhc_prepare, ernie_55_mhc_update;
+from "ERNIE-5.5-Flash-BF16-Indexed-MLA.stir" import ernie_55_indexed_mla;
+from "ERNIE-5.5-Flash-BF16-HCA-Compression.stir" import ernie_55_hca_norm;
+from llm.llama.ops import rope_tensors;
+
+// Layer 7 attention of both BF16 releases. Pass the four residual streams and
+// the main RoPE and additive causal bias. The output is the FFN-side boundary.
+module ernie_55_flash_layer7_attention_branch<B, Q>(
+    in extent past[], in streams[B, Q, 4, 4096], in rope: rope_tensors<B, Q, 32>,
+    in bias[B, 1, Q, past + Q], out next_streams[B, Q, 4, 4096],
+    out selected[B, Q, past + Q], out weights[B, 64, Q, past + Q]) {
+    branch = ernie_55_layer7_attention_branch<D=4096, HC=4, ITERATIONS=20, H=64, QR=1024, KR=512,
+        NOPE=192, ROPE=64, V=256, IH=64, ID=128, TOP=2048, WINDOW=128, VIRTUAL=16, MAX_T=1048576>(
+        past=past, streams=streams, rope=rope, bias=bias,
+        next_streams=next_streams, selected=selected, weights=weights);
+}
+
+module ernie_55_layer7_attention_branch<B, Q, D, HC, ITERATIONS, H, QR, KR, NOPE, ROPE, V,
+    IH, ID, TOP, WINDOW, VIRTUAL, MAX_T>(
+    in extent past[], in streams[B, Q, HC, D], in rope: rope_tensors<B, Q, exact_div(ROPE, 2)>,
+    in bias[B, 1, Q, past + Q], out next_streams[B, Q, HC, D],
+    out selected[B, Q, past + Q], out weights[B, H, Q, past + Q]) {
+    prepare = ernie_55_mhc_prepare<ITERATIONS=ITERATIONS>(streams=streams);
+    pre_attention = ernie_55_hca_norm(x=prepare.collapsed);
+    attention = ernie_55_indexed_mla<H=H, QR=QR, KR=KR, NOPE=NOPE, ROPE=ROPE,
+        V=V, IH=IH, ID=ID, TOP=TOP, WINDOW=WINDOW, VIRTUAL=VIRTUAL, MAX_T=MAX_T>(
+        past=past, hidden=pre_attention.y, rope=rope, bias=bias,
+        selected=selected, weights=weights);
+    update = ernie_55_mhc_update(streams=streams, block_output=attention.y, post=prepare.post,
+        mix=prepare.mix, next_streams=next_streams);
+}
