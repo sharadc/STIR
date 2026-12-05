@@ -1,0 +1,147 @@
+from llm.hunyuan.hy3_decoder import cache_tensors;
+from llm.hunyuan.ops import norm;
+from llm.lfm2.moe.ops import packed_experts, routing_tensors_2;
+from llm.raon.drafts.raon_dflash2_backbone import raon_dflash2_add_norm, raon_dflash2_ffn,
+    raon_dflash2_rotate, rotary_halves;
+from torch.binary_ops import add, div, le, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, topk, where;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import cos, sigmoid, sin;
+
+module hy_simulmt_tables<B, Q, HD>(in extent past[B], out positions[B, Q],
+    out rope: rotary_halves<B, Q, exact_div(HD, 2)>) {
+    const inv_freq[exact_div(HD, 2)];
+    offsets = arange<N=Q>();
+    offset_row = unsqueeze<AXIS=0>(x=offsets.y);
+    prefix = unsqueeze<AXIS=1>(x=past);
+    position_rows = add(a=prefix.y, b=offset_row.y, y=positions);
+    position_column = unsqueeze<AXIS=2>(x=positions);
+    angles = mul(a=position_column.y, b=inv_freq);
+    cosine = cos(x=angles.y, y=rope.cosine);
+    sine = sin(x=angles.y, y=rope.sine);
+}
+
+module hy_simulmt_attention<B, Q, D, H, KV, HD, MAX_T>(
+    in extent past[B], in x[B, Q, D], in positions[B, Q],
+    in rope: rotary_halves<B, Q, exact_div(HD, 2)>, out y[B, Q, D]
+) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, KV, jagged(past), MAX_T, HD>;
+    const qkv_weight[(H + 2 * KV) * HD, D];
+    const output_weight[D, H * HD];
+    const scale[];
+    const excluded[];
+
+    rows = flatten<AXIS=0>(x=x);
+    qkv = linear(x=rows.y, weight=qkv_weight);
+    q_slice = slice<AXIS=1, START=0, STOP=H * HD, STEP=1>(x=qkv.y);
+    k_slice = slice<AXIS=1, START=H * HD, STOP=(H + KV) * HD, STEP=1>(x=qkv.y);
+    v_slice = slice<AXIS=1, START=(H + KV) * HD, STOP=(H + 2 * KV) * HD, STEP=1>(x=qkv.y);
+    q_heads = unflatten<AXIS=1, FACTOR=H>(x=q_slice.y);
+    k_heads = unflatten<AXIS=1, FACTOR=KV>(x=k_slice.y);
+    v_heads = unflatten<AXIS=1, FACTOR=KV>(x=v_slice.y);
+    q_norm = norm(x=q_heads.y);
+    k_norm = norm(x=k_heads.y);
+    q_rows = unflatten<AXIS=0, FACTOR=B>(x=q_norm.y);
+    k_rows = unflatten<AXIS=0, FACTOR=B>(x=k_norm.y);
+    v_rows = unflatten<AXIS=0, FACTOR=B>(x=v_heads.y);
+    rotated_q = raon_dflash2_rotate(x=q_rows.y, rope=rope);
+    rotated_k = raon_dflash2_rotate(x=k_rows.y, rope=rope);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=rotated_q.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=rotated_k.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=v_rows.y);
+    append_key = cat<AXIS=2>(a=cache.keys, b=key.y, y=next(cache.keys));
+    append_value = cat<AXIS=2>(a=cache.values, b=value.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.values));
+    key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scaled_query = mul(a=query.y, b=scale);
+    logits = matmul(a=scaled_query.y, b=key_columns.y);
+    key_positions = arange(lengths=total.y);
+    key_position_rows = unsqueeze<AXIS=1>(x=key_positions.y);
+    query_position_columns = unsqueeze<AXIS=2>(x=positions);
+    causal = le(a=key_position_rows.y, b=query_position_columns.y);
+    visible = unsqueeze<AXIS=1>(x=causal.y);
+    allowed = where(condition=visible.y, a=logits.y, b=excluded);
+    probabilities = softmax<AXIS=3>(x=allowed.y);
+    attended = matmul(a=probabilities.y, b=values.y);
+    token_order = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    joined = flatten<AXIS=2>(x=token_order.y);
+    output_rows = flatten<AXIS=0>(x=joined.y);
+    projected = linear(x=output_rows.y, weight=output_weight);
+    restore_shape = unflatten<AXIS=0, FACTOR=B>(x=projected.y, y=y);
+}
+
+// The release selects the only expert group. The router uses the biased
+// scores for selection and normalizes the original sigmoid weights.
+module hy_simulmt_router<N, D, EXPERTS, TOP_K>(in x[N, D], in bias[EXPERTS],
+    out routing: routing_tensors_2<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    const scale[];
+    gate = linear(x=x, weight=weight);
+    probabilities = sigmoid(x=gate.y);
+    bias_row = unsqueeze<AXIS=0>(x=bias);
+    biased = add(a=probabilities.y, b=bias_row.y);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=0>(x=biased.y);
+    unbiased = gather<AXIS=1>(x=probabilities.y, indices=selected.indices);
+    sum_weights = sum<AXIS=1, KEEPDIM=1>(x=unbiased.y);
+    normalized = div(a=unbiased.y, b=sum_weights.y);
+    scaled = mul(a=normalized.y, b=scale, y=routing.weights);
+    expert_ids = to_index(x=selected.indices, y=routing.indices);
+}
+
+module hy_simulmt_moe<B, Q, D, MOE_DIM, EXPERTS, TOP_K, SHARED>(in x[B, Q, D], out y[B, Q, D]) {
+    const correction_bias[EXPERTS];
+    rows = flatten<AXIS=0>(x=x);
+    router = hy_simulmt_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y, bias=correction_bias);
+    experts = packed_experts<FFN_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>(x=rows.y, routing=router.routing);
+    shared = raon_dflash2_ffn<FFN=MOE_DIM * SHARED>(x=x);
+    routed = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
+    combined = add(a=shared.y, b=routed.y, y=y);
+}
+
+module hy_simulmt_block<B, Q, D, FFN, H, KV, HD, MOE_DIM, EXPERTS, TOP_K, SHARED, MAX_T, FIRST, DENSE>(
+    in extent past[B], in x[B, Q, D], in residual[B, Q, D], in positions[B, Q],
+    in rope: rotary_halves<B, Q, exact_div(HD, 2)>, out hidden[B, Q, D], out carry[B, Q, D]
+) {
+    IF (FIRST) {
+        input_norm = norm(x=x);
+        attention_input = input_norm.y;
+        skip = x;
+    } else {
+        input_with_residual = raon_dflash2_add_norm(x=x, residual=residual);
+        attention_input = input_with_residual.y;
+        skip = input_with_residual.residual_out;
+    }
+    attention = hy_simulmt_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_input, positions=positions, rope=rope);
+    post_attention = raon_dflash2_add_norm(x=attention.y, residual=skip, residual_out=carry);
+    IF (DENSE) {
+        dense = raon_dflash2_ffn<FFN=FFN>(x=post_attention.y, y=hidden);
+    } else {
+        sparse = hy_simulmt_moe<MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED>(
+            x=post_attention.y, y=hidden);
+    }
+}
+
+module hy_simulmt_language<B, Q, D, VOCAB, FFN, H, KV, HD, MOE_DIM, EXPERTS, TOP_K, SHARED, MAX_T,
+    LAYERS, FIRST_DENSE>(in extent past[B], in x[B, Q, D], out logits[B * Q, VOCAB]) {
+    const lm_head[VOCAB, D];
+    positions = hy_simulmt_tables<B=B, Q=Q, HD=HD>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = hy_simulmt_block<FFN=FFN, H=H, KV=KV, HD=HD, MOE_DIM=MOE_DIM,
+            EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED, MAX_T=MAX_T, FIRST=(i == 0), DENSE=(i < FIRST_DENSE)>(
+            past=past, x=(i == 0 ? x : layers[i - 1].block.hidden),
+            residual=(i == 0 ? x : layers[i - 1].block.carry),
+            positions=positions.positions, rope=positions.rope);
+    }
+    last = add(a=layers[LAYERS - 1].block.hidden, b=layers[LAYERS - 1].block.carry);
+    final_norm = norm(x=last.y);
+    rows = flatten<AXIS=0>(x=final_norm.y);
+    output = linear(x=rows.y, weight=lm_head, y=logits);
+}

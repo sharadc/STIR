@@ -1,0 +1,45 @@
+---
+title: Hy-SimulMT audio to translation logits
+description: Insert prepared speech embeddings into a Hy-SimulMT prompt and carry its BF16 decoder cache across audio and text calls.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/hy_simulmt/Hy-SimulMT-30B-A3B-Translation.stir?raw';
+
+`hy_simulmt_30b_a3b_translate<Q, M>` takes one prepared BF16 mel
+spectrogram `mel[128, M]` and `Q` token IDs for one unpadded request.
+Expand the audio placeholder ID `120023` into one consecutive run in the
+prompt. Its length must match the number of rows produced by the
+[prepared audio tower](../hy-simulmt-audio/). For example, a 109-frame
+spectrogram needs eight placeholder positions. The tower's output replaces
+those token embeddings in order. The other prompt positions keep their
+ordinary token embeddings.
+
+Begin with `past[0] = 0` and empty caches. The entry returns BF16
+`logits[Q, 120832]` for all current token rows, and commits full keys and
+values for the 48 decoder layers. Each layer stores its keys after rotary
+embedding, plus its values. With `P` previous rows, the next cache contains
+`P + Q` rows with four key/value heads of width 128. Supply the returned
+state and `past[0] = P + Q` on the next call.
+
+Call `hy_simulmt_30b_a3b_translate` again with another prepared mel chunk
+and its expanded prompt rows when more audio arrives. Call
+`hy_simulmt_30b_a3b_continue<Q>` for text-only rows, including the next
+sampled token. Both entries use the same cache layout and compute rotary
+positions from the retained prefix length.
+
+The two released Hy-SimulMT checkpoints share this interface and tensor
+layout. Each checkpoint supplies its own learned parameters. The base and
+Interleave services use different policies for formatting and retaining
+source and target text in the prompt history. The caller handles that
+history, audio preprocessing, token sampling, and speech synthesis.
+
+The offline review checks the publisher's placeholder assignment and
+pinned vLLM CPU forward with BF16 logits and caches. The text checkpoint
+also stores 47 FP32 expert correction biases, one per routed layer. The
+checks include a later audio chunk and one- and three-token continuations
+starting from independently produced caches.
+
+[Pinned Hy-SimulMT release](https://huggingface.co/tencent/Hy-SimulMT-30B-A3B/tree/56c233df75bf09e386aa6282b01730b461afc83f), [Pinned Interleave release](https://huggingface.co/tencent/Hy-SimulMT-30B-A3B-Interleave/tree/e988e52e19ec4002e2763ec46fdff997c68fe859), [Pinned vLLM text implementation](https://github.com/vllm-project/vllm/blob/b22c701209c97a14e21ccd7b7c653aa31479b584/vllm/model_executor/models/hy_v3.py), [Publisher audio wrapper](https://pypi.org/project/simulst/0.1.0/)
+
+<Code code={source} lang="stir" title="Hy-SimulMT-30B-A3B-Translation.stir" />

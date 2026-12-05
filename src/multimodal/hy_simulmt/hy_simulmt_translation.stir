@@ -1,0 +1,35 @@
+from hy_simulmt_audio import hy_simulmt_audio;
+from hy_simulmt_language import hy_simulmt_language;
+from torch.binary_ops import eq;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding;
+from torch.shape_ops import unsqueeze;
+
+module hy_simulmt_translation_audio<Q, M, D, VOCAB, FFN, H, KV, HD, MOE_DIM, EXPERTS, TOP_K, SHARED,
+    MAX_T, LAYERS, FIRST_DENSE, MELS, CONV, AUDIO_D, GRID, BLOCKS, MAX_POS, AUDIO_H, AUDIO_HD,
+    AUDIO_FFN, ENC, FSK, AUDIO_LAYERS>(
+    in extent past[1], in token_ids[Q], in mel[MELS, M], out logits[Q, VOCAB]
+) {
+    const words[VOCAB, D];
+    const audio_id[];
+    audio = hy_simulmt_audio<CONV=CONV, D=AUDIO_D, GRID=GRID, BLOCKS=BLOCKS, MAX_POS=MAX_POS,
+        H=AUDIO_H, HD=AUDIO_HD, FFN=AUDIO_FFN, ENC=ENC, OUT=D, FSK=FSK, LAYERS=AUDIO_LAYERS>(mel=mel);
+    token_embeddings = embedding(indices=token_ids, weight=words);
+    audio_slots = eq(a=token_ids, b=audio_id);
+    scatter_mask = unsqueeze<AXIS=1>(x=audio_slots.y);
+    merged = masked_scatter(x=token_embeddings.y, mask=scatter_mask.y, source=audio.speech);
+    rows = unsqueeze<AXIS=0>(x=merged.y);
+    language = hy_simulmt_language<VOCAB=VOCAB, FFN=FFN, H=H, KV=KV, HD=HD, MOE_DIM=MOE_DIM,
+        EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED, MAX_T=MAX_T, LAYERS=LAYERS, FIRST_DENSE=FIRST_DENSE>(
+        past=past, x=rows.y, logits=logits);
+}
+
+module hy_simulmt_translation_text<Q, D, VOCAB, FFN, H, KV, HD, MOE_DIM, EXPERTS, TOP_K, SHARED,
+    MAX_T, LAYERS, FIRST_DENSE>(in extent past[1], in token_ids[Q], out logits[Q, VOCAB]) {
+    const words[VOCAB, D];
+    embeddings = embedding(indices=token_ids, weight=words);
+    rows = unsqueeze<AXIS=0>(x=embeddings.y);
+    language = hy_simulmt_language<VOCAB=VOCAB, FFN=FFN, H=H, KV=KV, HD=HD, MOE_DIM=MOE_DIM,
+        EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED, MAX_T=MAX_T, LAYERS=LAYERS, FIRST_DENSE=FIRST_DENSE>(
+        past=past, x=rows.y, logits=logits);
+}

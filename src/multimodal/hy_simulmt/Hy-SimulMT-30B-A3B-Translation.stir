@@ -1,0 +1,16 @@
+from hy_simulmt_translation import hy_simulmt_translation_audio, hy_simulmt_translation_text;
+
+module hy_simulmt_30b_a3b_translate<Q, M>(
+    in extent past[1], in token_ids[Q], in mel[128, M], out logits[Q, 120832]
+) {
+    translation = hy_simulmt_translation_audio<D=2048, VOCAB=120832, FFN=6912, H=32, KV=4, HD=128,
+        MOE_DIM=768, EXPERTS=128, TOP_K=8, SHARED=1, MAX_T=262144, LAYERS=48, FIRST_DENSE=1,
+        CONV=480, AUDIO_D=1024, GRID=100, BLOCKS=8, MAX_POS=1500, AUDIO_H=16, AUDIO_HD=64,
+        AUDIO_FFN=4096, ENC=2048, FSK=2, AUDIO_LAYERS=24>(past=past, token_ids=token_ids, mel=mel, logits=logits);
+}
+
+module hy_simulmt_30b_a3b_continue<Q>(in extent past[1], in token_ids[Q], out logits[Q, 120832]) {
+    translation = hy_simulmt_translation_text<D=2048, VOCAB=120832, FFN=6912, H=32, KV=4, HD=128,
+        MOE_DIM=768, EXPERTS=128, TOP_K=8, SHARED=1, MAX_T=262144, LAYERS=48, FIRST_DENSE=1>(
+        past=past, token_ids=token_ids, logits=logits);
+}
