@@ -1,0 +1,133 @@
+from torch.binary_ops import add, mul, pow, sub;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import layer_norm, linear, rms_norm;
+from torch.shape_ops import cat, chunk, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import relu, tanh;
+
+bundle recurloop_router_weights<D> {
+    alpha[2, 3];
+    beta[2];
+    alpha_fn[D, 3];
+    beta_fn[D];
+    alpha_scale[1];
+    beta_scale[1];
+    norm_weight[D];
+    norm_bias[D];
+}
+
+bundle recurloop_block_weights<D> {
+    attention_router: recurloop_router_weights<D>;
+    mlp_router: recurloop_router_weights<D>;
+    attention_norm[D];
+    mlp_norm[D];
+    q_weight[D, D];
+    k_weight[D, D];
+    v_weight[D, D];
+    o_weight[D, D];
+    up_weight[4 * D, D];
+    down_weight[D, 4 * D];
+}
+
+// Publishers use native unweighted Torch RMS normalization on rotated heads.
+primitive module recurloop_head_norm<B, Q, H>(in x[B, Q, H, 128], out y[B, Q, H, 128]);
+
+// Native Torch SDPA on token-major Q and cache. Cold is causal; a warm query uses all stored positions.
+primitive module recurloop_sdpa<static CAUSAL, B, Q, L, H>(
+    in query[B, Q, H, 128], in keys[B, L, H, 128], in values[B, L, H, 128], out y[B, Q, H, 128]);
+
+module recurloop_read<B, Q, D>(
+    in x[B, Q, 2, D], in weights: recurloop_router_weights<D>, in epsilon[],
+    out message[B, Q, D], out residual[B, Q, 2, D], out beta[B, Q, 2]) {
+    z = layer_norm(x=x, weight=weights.norm_weight, bias=weights.norm_bias, epsilon=epsilon);
+    alpha_projection = matmul(a=z.y, b=weights.alpha_fn);
+    beta_projection = matmul(a=z.y, b=weights.beta_fn);
+    alpha_nonlinearity = tanh(x=alpha_projection.y);
+    beta_nonlinearity = tanh(x=beta_projection.y);
+    alpha_update = mul(a=weights.alpha_scale, b=alpha_nonlinearity.y);
+    beta_update = mul(a=weights.beta_scale, b=beta_nonlinearity.y);
+    alpha = add(a=weights.alpha, b=alpha_update.y);
+    gates = add(a=weights.beta, b=beta_update.y, y=beta);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=alpha.y);
+    mixed = matmul(a=transposed.y, b=x);
+    read = select<AXIS=2, INDEX=0>(x=mixed.y, y=message);
+    lanes = slice<AXIS=2, START=1, STOP=3, STEP=1>(x=mixed.y, y=residual);
+}
+
+module recurloop_write<B, Q, D>(
+    in x[B, Q, 2, D], in update[B, Q, D], in residual[B, Q, 2, D], in beta[B, Q, 2],
+    out y[B, Q, 2, D]) {
+    gate = unsqueeze<AXIS=3>(x=beta);
+    message = unsqueeze<AXIS=2>(x=update);
+    weighted = mul(a=gate.y, b=message.y);
+    write = add(a=residual, b=weighted.y, y=y);
+}
+
+module recurloop_rotate<B, Q, H>(
+    in q[B, Q, H, 128], in k[B, Q, H, 128], in frequency[1, Q, 1, 64, 2],
+    out query[B, Q, H, 128], out key[B, Q, H, 128]) {
+    joined = cat<AXIS=2>(a=q, b=k);
+    complex_pairs = unflatten<AXIS=3, FACTOR=64>(x=joined.y);
+    a = select<AXIS=4, INDEX=0>(x=complex_pairs.y);
+    b = select<AXIS=4, INDEX=1>(x=complex_pairs.y);
+    c = select<AXIS=4, INDEX=0>(x=frequency);
+    s = select<AXIS=4, INDEX=1>(x=frequency);
+    ac = mul(a=a.y, b=c.y);
+    bs = mul(a=b.y, b=s.y);
+    as_ = mul(a=a.y, b=s.y);
+    bc = mul(a=b.y, b=c.y);
+    real = sub(a=ac.y, b=bs.y);
+    imag = add(a=as_.y, b=bc.y);
+    real_component = unsqueeze<AXIS=4>(x=real.y);
+    imag_component = unsqueeze<AXIS=4>(x=imag.y);
+    rotated = cat<AXIS=4>(a=real_component.y, b=imag_component.y);
+    combined = flatten<AXIS=3>(x=rotated.y);
+    pair = chunk<AXIS=2>(x=combined.y, left=query, right=key);
+}
+
+module recurloop_attention<B, Q, P, D, H>(
+    in x[B, Q, D], in frequency[1, Q, 1, 64, 2], in weights: recurloop_block_weights<D>,
+    in prefix_k[B, P, H, 128], in prefix_v[B, P, H, 128],
+    out y[B, Q, D], out keys[B, P + Q, H, 128], out values[B, P + Q, H, 128]) {
+    query = linear(x=x, weight=weights.q_weight);
+    key = linear(x=x, weight=weights.k_weight);
+    value = linear(x=x, weight=weights.v_weight);
+    q = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    k = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    v = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    rotated = recurloop_rotate(q=q.y, k=k.y, frequency=frequency);
+    q_norm = recurloop_head_norm(x=rotated.query);
+    k_norm = recurloop_head_norm(x=rotated.key);
+    IF (P == 0) {
+        keys = k_norm.y;
+        values = v.y;
+    }
+    else {
+        key_cache = cat<AXIS=1>(a=prefix_k, b=k_norm.y, y=keys);
+        value_cache = cat<AXIS=1>(a=prefix_v, b=v.y, y=values);
+    }
+    attention = recurloop_sdpa<CAUSAL=(P == 0)>(query=q_norm.y, keys=keys, values=values);
+    collapsed = flatten<AXIS=2>(x=attention.y);
+    output = linear(x=collapsed.y, weight=weights.o_weight, y=y);
+}
+
+module recurloop_block<B, Q, P, D, H>(
+    in x[B, Q, 2, D], in frequency[1, Q, 1, 64, 2], in weights: recurloop_block_weights<D>,
+    in epsilon[], in router_epsilon[], in mlp_scale[],
+    in prefix_k[B, P, H, 128], in prefix_v[B, P, H, 128],
+    out y[B, Q, 2, D], out keys[B, P + Q, H, 128], out values[B, P + Q, H, 128]) {
+    attention_read = recurloop_read(x=x, weights=weights.attention_router, epsilon=router_epsilon);
+    attention_norm = rms_norm(x=attention_read.message, weight=weights.attention_norm, epsilon=epsilon);
+    attention = recurloop_attention(x=attention_norm.y, frequency=frequency, weights=weights,
+        prefix_k=prefix_k, prefix_v=prefix_v, keys=keys, values=values);
+    attention_write = recurloop_write(x=x, update=attention.y,
+        residual=attention_read.residual, beta=attention_read.beta);
+    mlp_read = recurloop_read(x=attention_write.y, weights=weights.mlp_router, epsilon=router_epsilon);
+    mlp_norm = rms_norm(x=mlp_read.message, weight=weights.mlp_norm, epsilon=epsilon);
+    up = linear(x=mlp_norm.y, weight=weights.up_weight);
+    positive = relu(x=up.y);
+    squared = pow(a=positive.y, b=2);
+    scaled = mul(a=squared.y, b=mlp_scale);
+    down = linear(x=scaled.y, weight=weights.down_weight);
+    mlp_write = recurloop_write(x=attention_write.y, update=down.y,
+        residual=mlp_read.residual, beta=mlp_read.beta, y=y);
+}

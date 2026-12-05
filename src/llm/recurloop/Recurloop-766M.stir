@@ -1,0 +1,15 @@
+from recurloop_decoder import recurloop_parallel_kv;
+
+// Batch-one published two-pass Parallel KV, including the preceding pass-0 token state.
+// Supply the checkpoint rotary slice and corresponding slices from both initial-state banks.
+module recurloop_766m<Q, P>(
+    in ids[1, Q], in noise[2, Q, 1792], in frequency[1, Q, 1, 64, 2],
+    in previous[1, 1, 1792], in previous_token[1, 1],
+    in prefix_k[60, 2, P, 14, 128], in prefix_v[60, 2, P, 14, 128],
+    out logits[1, 32768], out carry[1, 1, 1792], out last_token[1, 1],
+    out keys[60, 2, P + Q, 14, 128], out values[60, 2, P + Q, 14, 128]) {
+    model = recurloop_parallel_kv<Q=Q, P=P, D=1792, H=14, S=6, T=8, V=32768>(
+        ids=ids, noise=noise, frequency=frequency, previous=previous, previous_token=previous_token,
+        prefix_k=prefix_k, prefix_v=prefix_v, logits=logits, carry=carry, last_token=last_token,
+        keys=keys, values=values);
+}

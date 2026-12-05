@@ -1,0 +1,195 @@
+from recurloop_block import recurloop_block, recurloop_block_weights;
+from torch.binary_ops import add, eq, mul, pow;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, rms_norm;
+from torch.reduction_ops import mean, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, pad, select, slice, swap_axis, unsqueeze;
+from torch.unary_ops import exp, neg, sigmoid, softplus, sqrt;
+
+primitive module recurloop_feedback_norm<B, Q, D>(in x[B, Q, D], in epsilon[], out y[B, Q, D]);
+
+module recurloop_feedback<B, Q, D>(
+    in embedded[B, Q, D], in previous[B, Q, D], in boundary[B, Q],
+    in u[D, D], in g[D, D], in epsilon[], in strength[], in zero[], out y[B, Q, D]) {
+    normalized = recurloop_feedback_norm(x=embedded, epsilon=epsilon);
+    gate_projection = linear(x=normalized.y, weight=g);
+    gate = sigmoid(x=gate_projection.y);
+    transfer = linear(x=previous, weight=u);
+    filtered = mul(a=transfer.y, b=gate.y);
+    direction = recurloop_feedback_norm(x=filtered.y, epsilon=epsilon);
+    energy = pow(a=embedded, b=2);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=energy.y);
+    stabilized = add(a=variance.y, b=epsilon);
+    scale = sqrt(x=stabilized.y);
+    rescaled = mul(a=direction.y, b=scale.y);
+    reset = unsqueeze<AXIS=2>(x=boundary);
+    active = where(condition=reset.y, a=zero, b=rescaled.y);
+    feedback = mul(a=active.y, b=strength);
+    output = add(a=embedded, b=feedback.y, y=y);
+}
+
+module recurloop_injection<B, Q, D>(
+    in x[B, Q, 2, D], in prelude[B, Q, 2, D], in dt_bias[D], in A_log[D], in weights[D, D],
+    out y[B, Q, 2, D]) {
+    dt = softplus(x=dt_bias);
+    eigenvalue = exp(x=A_log);
+    negative_dt = neg(x=dt.y);
+    log_decay = mul(a=negative_dt.y, b=eigenvalue.y);
+    decay = exp(x=log_decay.y);
+    residual = mul(a=x, b=decay.y);
+    transposed = swap_axis<AXIS0=0, AXIS1=1>(x=weights);
+    projected = matmul(a=prelude, b=transposed.y);
+    write = mul(a=dt.y, b=projected.y);
+    output = add(a=residual.y, b=write.y, y=y);
+}
+
+// Batch-one Parallel KV. P=0 consumes a prompt; P>0 consumes one token.
+// The two noise rows are corresponding slices of the published pass-specific RNG banks.
+module recurloop_parallel_kv<Q, P, D, H, S, T, V>(
+    in ids[1, Q], in noise[2, Q, D], in frequency[1, Q, 1, 64, 2],
+    in previous[1, 1, D], in previous_token[1, 1],
+    in prefix_k[(T + 2) * S, 2, P, H, 128], in prefix_v[(T + 2) * S, 2, P, H, 128],
+    out logits[1, V], out carry[1, 1, D], out last_token[1, 1],
+    out keys[(T + 2) * S, 2, P + Q, H, 128], out values[(T + 2) * S, 2, P + Q, H, 128]) {
+    static VISITS = (T + 2) * S;
+    static CODA = (T + 1) * S;
+    static RUNS = P == 0 ? 2 : 1;
+    const token_weight[V, D];
+    const prelude_norm[D];
+    const final_norm[D];
+    const adapter_dt[D];
+    const adapter_A[D];
+    const adapter_weight[D, D];
+    const coda_weight[D, D];
+    const feedback_U[D, D];
+    const feedback_G[D, D];
+    const epsilon[];
+    const router_epsilon[];
+    const mlp_scale[];
+    const feedback_strength[];
+    const eos[];
+    const reset_start[];
+    const zero[];
+
+    FOR physical[i in 0:3 * S] {
+        const weights: recurloop_block_weights<D>;
+    }
+
+    embedded = embedding(indices=ids, weight=token_weight);
+    current = unsqueeze<AXIS=2>(x=embedded.y);
+    token = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=ids, y=last_token);
+    IF (P == 0) {
+        earlier_tokens = slice<AXIS=1, START=0, STOP=Q - 1, STEP=1>(x=ids);
+        earlier_eos = eq(a=earlier_tokens.y, b=eos);
+        boundary = pad<AXIS=1, LEFT=1, RIGHT=0>(x=earlier_eos.y, value=reset_start, y=reset);
+    }
+    else {
+        boundary = eq(a=previous_token, b=eos, y=reset);
+    }
+
+    FOR runs[r in 0:RUNS] {
+        IF (P > 0) {
+            feedback = recurloop_feedback(embedded=embedded.y, previous=previous, boundary=reset,
+                u=feedback_U, g=feedback_G, epsilon=epsilon, strength=feedback_strength, zero=zero);
+            conditioned = unsqueeze<AXIS=2>(x=feedback.y);
+            first_pass = cat<AXIS=2>(a=current.y, b=current.y);
+            next_pass = cat<AXIS=2>(a=current.y, b=conditioned.y);
+            pairs = cat<AXIS=0>(a=first_pass.y, b=next_pass.y, y=streams);
+            seed = noise;
+        }
+        else {
+            IF (r == 0) {
+                pairs = cat<AXIS=2>(a=current.y, b=current.y, y=streams);
+            }
+            else {
+                earlier_hidden = slice<AXIS=1, START=0, STOP=Q - 1, STEP=1>(x=runs[0].hidden);
+                shifted = pad<AXIS=1, LEFT=1, RIGHT=0>(x=earlier_hidden.y, value=zero);
+                feedback = recurloop_feedback(embedded=embedded.y, previous=shifted.y, boundary=reset,
+                    u=feedback_U, g=feedback_G, epsilon=epsilon, strength=feedback_strength, zero=zero);
+                conditioned = unsqueeze<AXIS=2>(x=feedback.y);
+                pairs = cat<AXIS=2>(a=current.y, b=conditioned.y, y=streams);
+            }
+            bank = slice<AXIS=0, START=r, STOP=r + 1, STEP=1>(x=noise, y=seed);
+        }
+        seed_lane = unsqueeze<AXIS=2>(x=seed);
+        init = cat<AXIS=2>(a=seed_lane.y, b=seed_lane.y);
+
+        FOR visits[j in 0:VISITS] {
+            static LAYER = j < S ? j : (j < CODA ? S + ((j - S) % S) : 2 * S + j - CODA);
+            IF (j == 0) {
+                block_input = streams;
+            }
+            else {
+                IF (j == S) {
+                    prelude = rms_norm(x=visits[j - 1].block.y, weight=prelude_norm, epsilon=epsilon);
+                    injected = recurloop_injection(x=init.y, prelude=prelude.y, dt_bias=adapter_dt,
+                        A_log=adapter_A, weights=adapter_weight, y=block_input);
+                }
+                else {
+                    IF ((j < CODA) ? ((j % S) == 0) : 0) {
+                        injected = recurloop_injection(x=visits[j - 1].block.y, prelude=visits[S].prelude.y,
+                            dt_bias=adapter_dt, A_log=adapter_A, weights=adapter_weight, y=block_input);
+                    }
+                    else {
+                        IF (j == CODA) {
+                            projected = linear(x=visits[j - 1].block.y, weight=coda_weight, y=block_input);
+                        }
+                        else {
+                            block_input = visits[j - 1].block.y;
+                        }
+                    }
+                }
+            }
+            key_bank = select<AXIS=0, INDEX=j>(x=prefix_k);
+            value_bank = select<AXIS=0, INDEX=j>(x=prefix_v);
+            IF (P == 0) {
+                past_k = slice<AXIS=0, START=r, STOP=r + 1, STEP=1>(x=key_bank.y, y=k);
+                past_v = slice<AXIS=0, START=r, STOP=r + 1, STEP=1>(x=value_bank.y, y=v);
+            }
+            else {
+                k = key_bank.y;
+                v = value_bank.y;
+            }
+            block = recurloop_block<Q=Q, P=P, D=D, H=H>(x=block_input, frequency=frequency,
+                weights=physical[LAYER].weights, epsilon=epsilon, router_epsilon=router_epsilon,
+                mlp_scale=mlp_scale, prefix_k=k, prefix_v=v);
+        }
+        joined = sum<AXIS=2, KEEPDIM=0>(x=visits[VISITS - 1].block.y);
+        normalized = rms_norm(x=joined.y, weight=final_norm, epsilon=epsilon, y=hidden);
+    }
+
+    IF (P == 0) {
+        carry_token = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=runs[0].hidden, y=carry);
+        final_token = select<AXIS=1, INDEX=Q - 1>(x=runs[1].hidden, y=decoded);
+    }
+    else {
+        carry_pass = slice<AXIS=0, START=0, STOP=1, STEP=1>(x=runs[0].hidden, y=carry);
+        final_pass = select<AXIS=0, INDEX=1>(x=runs[0].hidden, y=decoded);
+    }
+    vocabulary = swap_axis<AXIS0=0, AXIS1=1>(x=token_weight);
+    projection = matmul(a=decoded, b=vocabulary.y, y=logits);
+
+    FOR cache[j in 0:VISITS] {
+        IF (P == 0) {
+            joined_k = cat<AXIS=0>(a=runs[0].visits[j].block.keys, b=runs[1].visits[j].block.keys, y=k);
+            joined_v = cat<AXIS=0>(a=runs[0].visits[j].block.values, b=runs[1].visits[j].block.values, y=v);
+        }
+        else {
+            k = runs[0].visits[j].block.keys;
+            v = runs[0].visits[j].block.values;
+        }
+        row_k = unsqueeze<AXIS=0>(x=k);
+        row_v = unsqueeze<AXIS=0>(x=v);
+        IF (j == 0) {
+            all_k = row_k.y;
+            all_v = row_v.y;
+        }
+        else {
+            append_k = cat<AXIS=0>(a=cache[j - 1].all_k, b=row_k.y, y=all_k);
+            append_v = cat<AXIS=0>(a=cache[j - 1].all_v, b=row_v.y, y=all_v);
+        }
+    }
+    keys = cache[VISITS - 1].all_k;
+    values = cache[VISITS - 1].all_v;
+}
