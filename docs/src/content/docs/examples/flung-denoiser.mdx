@@ -1,0 +1,21 @@
+---
+title: FLUNG 8B denoiser block
+description: Evaluate a flow denoiser block with prepared conditioning and an optional prefix cache.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/flung/FLUNG-8B-Denoiser-Block.stir?raw';
+
+FLUNG generates text with a language flow model. Its denoiser conditions each
+token on time and can attend to a cached prefix while refining the current block.
+
+The STIR entry evaluates layer 0 from prepared hidden states, time conditioning,
+rotary matrices, and an attention mask. It returns updated hidden states and the
+current block's keys and values. The prefix keys and values are read-only. The
+sampler commits a block's cache after evaluating the clean state at time zero.
+
+The BF16 review covers a cold call and warm calls with and without a restricted
+attention mask. Time embedding, vocabulary projection, and the sampler have
+separate interfaces.
+
+<Code code={model} lang="stir" title="FLUNG-8B-Denoiser-Block.stir" />
