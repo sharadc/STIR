@@ -1,0 +1,26 @@
+---
+title: ERNIE 5.5 Flash serving readout
+description: Collapse four streams and project ordinary or ECHO logits using the target vocabulary head.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-Readout.stir?raw';
+
+`ernie_55_flash_bf16_readout<N>` takes `N` prepared rows of four BF16
+residual streams, each of width 4096. It returns the normalized BF16
+hidden rows, the raw BF16 vocabulary projection, and the BF16 logits
+after the learned MultiMax transform. Both logit outputs have shape
+`[N, 201216]`.
+
+For ordinary Base and Preview, bind the checkpoint’s stream-collapse
+parameters and final RMSNorm. For Base ECHO, bind the ECHO layer’s own
+stream-collapse parameters and RMSNorm, then use the target model’s
+shared vocabulary projection and MultiMax controls.
+
+The CPU check uses the pinned serving kernel’s two-pass stream-collapse
+equations with FP32 statistics and ordered accumulation. It matches the
+published CPU normalization and vocabulary projection, and the ordinary
+or ECHO logits driver. The source audit checks the physical transpose of
+the FP32 collapse weight and BF16 storage of the MultiMax controls.
+
+<Code code={source} lang="stir" title="ERNIE-5.5-Flash-BF16-Readout.stir" />
