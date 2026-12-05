@@ -1,0 +1,164 @@
+from torch.binary_ops import add, eq, floor_divide;
+from torch.cnn_primitives import conv2d;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import layer_norm, linear;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, pad, permute, select, slice, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu, silu;
+
+paramfn conv_frames(FRAMES) = floor_div(FRAMES + 7, 8);
+paramfn chunk_count(M, GRID) = floor_div(M + GRID - 1, GRID);
+paramfn encoded_frames(M, GRID) =
+    floor_div(M, GRID) * conv_frames(GRID) + conv_frames(M - floor_div(M, GRID) * GRID);
+
+module hy_simulmt_linear<N, INS, OUTS>(in x[N, INS], out y[N, OUTS]) {
+    const weight[OUTS, INS];
+    const bias[OUTS];
+    projected = linear(x=x, weight=weight, bias=bias, y=y);
+}
+
+module hy_simulmt_norm<N, D>(in x[N, D], out y[N, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    normalized = layer_norm(x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module hy_simulmt_conv<CN, CIN, COUT, MEL, T>(in x[CN, CIN, MEL, T],
+    out y[CN, COUT, floor_div(MEL + 1, 2), floor_div(T + 1, 2)]) {
+    const weight[COUT, CIN, 3, 3];
+    const bias[COUT];
+    convolution = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=1>(x=x, weight=weight, bias=bias);
+    activated = gelu<APPROXIMATE=0>(x=convolution.y, y=y);
+}
+
+module hy_simulmt_mel_projection<MELS, M, CONV, D, GRID, MAX_POS>(
+    in mel[MELS, M], out y[encoded_frames(M, GRID), D]
+) {
+    static CHUNKS = chunk_count(M, GRID);
+    static WIDTH = minimum(M, GRID);
+    static FRAMES = conv_frames(WIDTH);
+    static VALID = encoded_frames(M, GRID);
+    const weight[D, CONV * conv_frames(MELS)];
+    const position_table[MAX_POS, D];
+
+    by_time = swap_axis<AXIS0=0, AXIS1=1>(x=mel);
+    padded = pad<AXIS=0, LEFT=0, RIGHT=CHUNKS * WIDTH - M>(x=by_time.y, value=0);
+    windows = unflatten<AXIS=0, FACTOR=CHUNKS>(x=padded.y);
+    bins_first = swap_axis<AXIS0=1, AXIS1=2>(x=windows.y);
+    convolution_input = unsqueeze<AXIS=1>(x=bins_first.y);
+    conv1 = hy_simulmt_conv<COUT=CONV>(x=convolution_input.y);
+    conv2 = hy_simulmt_conv<COUT=CONV>(x=conv1.y);
+    conv3 = hy_simulmt_conv<COUT=CONV>(x=conv2.y);
+    frames_first = permute<ORDER=(0, 3, 1, 2)>(x=conv3.y);
+    contiguous_frames = contiguous(x=frames_first.y);
+    channels = flatten<AXIS=2>(x=contiguous_frames.y);
+    features = linear(x=channels.y, weight=weight);
+    position_rows = slice<AXIS=0, START=0, STOP=FRAMES, STEP=1>(x=position_table);
+    positions = unsqueeze<AXIS=0>(x=position_rows.y);
+    encoded = add(a=features.y, b=positions.y);
+    IF (VALID < CHUNKS * FRAMES) {
+        complete = slice<AXIS=0, START=0, STOP=CHUNKS - 1, STEP=1>(x=encoded.y);
+        prefix = flatten<AXIS=0>(x=complete.y);
+        tail = select<AXIS=0, INDEX=CHUNKS - 1>(x=encoded.y);
+        valid_tail = slice<AXIS=0, START=0, STOP=VALID - (CHUNKS - 1) * FRAMES, STEP=1>(x=tail.y);
+        aligned = cat<AXIS=0>(a=prefix.y, b=valid_tail.y, y=y);
+    }
+    else {
+        flattened = flatten<AXIS=0>(x=encoded.y, y=y);
+    }
+}
+
+module hy_simulmt_attention_mask<T, WINDOW>(out y[1, 1, T, T]) {
+    const blocked[];
+    const visible[];
+    positions = arange<N=T>();
+    blocks = floor_divide(a=positions.y, b=WINDOW);
+    rows = unsqueeze<AXIS=1>(x=blocks.y);
+    columns = unsqueeze<AXIS=0>(x=blocks.y);
+    matching = eq(a=rows.y, b=columns.y);
+    weights = where(condition=matching.y, a=visible, b=blocked);
+    heads = unsqueeze<AXIS=0>(x=weights.y);
+    batch = unsqueeze<AXIS=0>(x=heads.y, y=y);
+}
+
+primitive module hy_simulmt_sdpa<T, H, HD>(
+    in q[1, H, T, HD], in k[1, H, T, HD], in v[1, H, T, HD],
+    in mask[1, 1, T, T], in scale[], out y[1, H, T, HD]);
+
+module hy_simulmt_attention<T, D, H, HD>(in x[T, D], in mask[1, 1, T, T], out y[T, D]) {
+    const scale[];
+    q = hy_simulmt_linear<OUTS=H * HD>(x=x);
+    k = hy_simulmt_linear<OUTS=H * HD>(x=x);
+    v = hy_simulmt_linear<OUTS=H * HD>(x=x);
+    q_heads = unflatten<AXIS=1, FACTOR=H>(x=q.y);
+    k_heads = unflatten<AXIS=1, FACTOR=H>(x=k.y);
+    v_heads = unflatten<AXIS=1, FACTOR=H>(x=v.y);
+    query_rows = swap_axis<AXIS0=0, AXIS1=1>(x=q_heads.y);
+    key_rows = swap_axis<AXIS0=0, AXIS1=1>(x=k_heads.y);
+    value_rows = swap_axis<AXIS0=0, AXIS1=1>(x=v_heads.y);
+    queries = unsqueeze<AXIS=0>(x=query_rows.y);
+    keys = unsqueeze<AXIS=0>(x=key_rows.y);
+    values = unsqueeze<AXIS=0>(x=value_rows.y);
+    attend = hy_simulmt_sdpa(q=queries.y, k=keys.y, v=values.y, mask=mask, scale=scale);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=attend.y);
+    dense = contiguous(x=ordered.y);
+    first = squeeze<AXIS=0>(x=dense.y);
+    features = flatten<AXIS=1>(x=first.y);
+    projected = hy_simulmt_linear<OUTS=D>(x=features.y, y=y);
+}
+
+module hy_simulmt_layer<T, D, H, HD, FFN>(in x[T, D], in mask[1, 1, T, T], out y[T, D]) {
+    attention_norm = hy_simulmt_norm(x=x);
+    attention = hy_simulmt_attention<H=H, HD=HD>(x=attention_norm.y, mask=mask);
+    after_attention = add(a=x, b=attention.y);
+    final_norm = hy_simulmt_norm(x=after_attention.y);
+    expanded = hy_simulmt_linear<OUTS=FFN>(x=final_norm.y);
+    activation = gelu<APPROXIMATE=0>(x=expanded.y);
+    compressed = hy_simulmt_linear<OUTS=D>(x=activation.y);
+    after_ffn = add(a=after_attention.y, b=compressed.y, y=y);
+}
+
+module hy_simulmt_adapter<T, ENC, OUT, FSK>(in x[T, ENC], out y[floor_div(T + FSK - 1, FSK), OUT]) {
+    static COUNT = floor_div(T + FSK - 1, FSK);
+    const in_weight[OUT, FSK * ENC];
+    const in_bias[OUT];
+    const out_weight[OUT, OUT];
+    const out_bias[OUT];
+    const norm_weight[OUT];
+    const norm_bias[OUT];
+    const epsilon[];
+    batch = unsqueeze<AXIS=0>(x=x);
+    IF (COUNT * FSK > T) {
+        padded = pad<AXIS=1, LEFT=0, RIGHT=COUNT * FSK - T>(x=batch.y, value=0);
+        aligned = padded.y;
+    }
+    else {
+        aligned = batch.y;
+    }
+    pairs = unflatten<AXIS=1, FACTOR=COUNT>(x=aligned);
+    stacked = flatten<AXIS=2>(x=pairs.y);
+    projected = linear(x=stacked.y, weight=in_weight, bias=in_bias);
+    activated = silu(x=projected.y);
+    output = linear(x=activated.y, weight=out_weight, bias=out_bias);
+    normalized = layer_norm(x=output.y, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+    unpadded = squeeze<AXIS=0>(x=normalized.y, y=y);
+}
+
+module hy_simulmt_audio<MELS, M, CONV, D, GRID, BLOCKS, MAX_POS, H, HD, FFN, ENC, OUT, FSK, LAYERS>(
+    in mel[MELS, M], out speech[floor_div(encoded_frames(M, GRID) + FSK - 1, FSK), OUT]
+) {
+    static T = encoded_frames(M, GRID);
+    projected = hy_simulmt_mel_projection<CONV=CONV, D=D, GRID=GRID, MAX_POS=MAX_POS>(mel=mel);
+    mask = hy_simulmt_attention_mask<T=T, WINDOW=conv_frames(minimum(M, GRID)) * BLOCKS>();
+    FOR layers[i in 0:LAYERS] {
+        block = hy_simulmt_layer<H=H, HD=HD, FFN=FFN>(
+            x=i == 0 ? projected.y : layers[i - 1].block.y, mask=mask.y);
+    }
+    post_norm = hy_simulmt_norm(x=layers[LAYERS - 1].block.y);
+    first = hy_simulmt_linear<OUTS=D>(x=post_norm.y);
+    activation = gelu<APPROXIMATE=0>(x=first.y);
+    second = hy_simulmt_linear<OUTS=ENC>(x=activation.y);
+    speech_adapter = hy_simulmt_adapter<OUT=OUT, FSK=FSK>(x=second.y, y=speech);
+}

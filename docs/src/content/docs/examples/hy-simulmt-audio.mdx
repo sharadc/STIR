@@ -1,0 +1,29 @@
+---
+title: Hy-SimulMT prepared audio
+description: Encode one prepared mel spectrogram as BF16 speech embeddings for Tencent’s translation model.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/hy_simulmt/Hy-SimulMT-30B-A3B-Audio.stir?raw';
+
+`hy_simulmt_30b_a3b_audio<M>` accepts one prepared BF16 mel spectrogram
+`mel[128, M]`, with `1 ≤ M ≤ 3000`. Use the publisher’s audio frontend to
+produce the mel frames for each clip. Call the entry separately for each
+clip so its convolution padding agrees with the publisher’s one-item path.
+
+The tower downsamples the mel frames, applies 24 encoder blocks with
+block-diagonal attention, and stacks neighboring encoder rows in pairs.
+It appends a zero row when the encoder length is odd. The output
+`speech[T, 2048]` gives the BF16 embedding for each of the `T` audio
+placeholders in the translation prompt. A 109-frame mel input produces
+15 encoder rows and 8 speech embeddings.
+
+The two Hy-SimulMT releases share the prepared audio interface and all 403
+learned tensor shapes, names, and BF16 storage types. Bind the audio tower
+weights from the checkpoint being used. The Interleave service controls
+when source and target tokens enter the prompt history. The caller handles
+placeholder insertion, text decoding, and translation scheduling.
+
+[Pinned Hy-SimulMT release](https://huggingface.co/tencent/Hy-SimulMT-30B-A3B/tree/56c233df75bf09e386aa6282b01730b461afc83f), [Pinned Interleave release](https://huggingface.co/tencent/Hy-SimulMT-30B-A3B-Interleave/tree/e988e52e19ec4002e2763ec46fdff997c68fe859), [Publisher audio tower](https://pypi.org/project/simulst/0.1.0/), [Publisher translation scheduler](https://github.com/Tencent-Hunyuan/Hy-SimulMT/blob/7efcb18c521a7025b37d4bc2230a1df8ade83950/SimulInfer/simulinfer/translation.py)
+
+<Code code={source} lang="stir" title="Hy-SimulMT-30B-A3B-Audio.stir" />

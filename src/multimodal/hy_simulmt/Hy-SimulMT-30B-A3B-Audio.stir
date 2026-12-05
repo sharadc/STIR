@@ -1,0 +1,9 @@
+from multimodal.hy_simulmt.hy_simulmt_audio import hy_simulmt_audio, encoded_frames;
+
+module hy_simulmt_30b_a3b_audio<M>(
+    in mel[128, M], out speech[floor_div(encoded_frames(M, 100) + 1, 2), 2048]
+) {
+    audio = hy_simulmt_audio<CONV=480, D=1024, GRID=100, BLOCKS=8, MAX_POS=1500,
+                            H=16, HD=64, FFN=4096, ENC=2048, OUT=2048, FSK=2, LAYERS=24>(
+        mel=mel, speech=speech);
+}
