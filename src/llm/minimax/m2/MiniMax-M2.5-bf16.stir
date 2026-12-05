@@ -1,0 +1,10 @@
+// Ordinary causal text for PrimeIntellect/MiniMax-M2.5-bf16.
+
+from minimax_decoder import minimax_decoder;
+
+module minimax_m2_5<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = minimax_decoder<
+        D=3072, FFN_DIM=1536, H=48, KV=8, HD=128, ROTARY=64, LAYERS=62, VOCAB=200064, MAX_T=196608,
+        EXPERTS=256, TOP_K=8>(
+        past=past, token_ids=token_ids, logits=logits);
+}
