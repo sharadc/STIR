@@ -1,0 +1,8 @@
+from qwen3_scaled_decoder import qwen3_scaled_decoder;
+
+module kakaocorp_kanana_2_3b_base<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = qwen3_scaled_decoder<
+        D=2560, FFN_DIM=8192, QUERY_HEADS=32, KV_HEADS=8, HEAD_DIM=128, LAYERS=32, VOCAB=128256,
+        MAX_T=32768, YARN=1>(
+        past=past, token_ids=token_ids, logits=logits);
+}
