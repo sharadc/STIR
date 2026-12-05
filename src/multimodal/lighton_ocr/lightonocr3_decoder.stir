@@ -1,0 +1,47 @@
+from llm.llama.ops import default_rope_frequencies, rope_tables, rms_norm;
+from llm.qwen3.qwen3_decoder import qwen3_block;
+from multimodal.lighton_ocr.lightonocr3_vision import lightonocr3_image_encoder;
+from torch.binary_ops import eq;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import flatten, unflatten, unsqueeze;
+
+module lightonocr3_text_stack<B, Q, D, FFN, H, KV, HD, L, MAX_T>(
+    in extent past[B], in embedded[B, Q, D], out hidden[B, Q, D]) {
+    tokens = flatten<AXIS=0>(x=embedded);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:L] {
+        block = qwen3_block<FFN_DIM=FFN, QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD, MAX_T=MAX_T>(
+            past=past, rope=tables.rope, x=i == 0 ? tokens.y : layers[i - 1].block.y);
+    }
+    final_norm = rms_norm(x=layers[L - 1].block.y);
+    unpack = unflatten<AXIS=0, FACTOR=B>(x=final_norm.y, y=hidden);
+}
+
+module lightonocr3_text<B, Q, VOCAB, D, FFN, H, KV, HD, L, MAX_T>(
+    in extent past[B], in ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    token_embeddings = embedding(indices=ids, weight=token_weight);
+    text = lightonocr3_text_stack<FFN=FFN, H=H, KV=KV, HD=HD, L=L, MAX_T=MAX_T>(
+        past=past, embedded=token_embeddings.y);
+    scores = linear(x=text.hidden, weight=token_weight, y=logits);
+}
+
+module lightonocr3_image<B, Q, I, PH, PW, N, M, C, PATCH, VD, VH, VHD, VF, VL, MERGE,
+    IMAGE_ID, VOCAB, D, FFN, H, KV, HD, L, MAX_T>(
+    in extent past[B], in ids[B, Q], in pixels[I, C, PH * PATCH, PW * PATCH],
+    in packed_indices[N], in patch_positions[N, 2], in image_ids[N], in merge_indices[M, MERGE * MERGE],
+    out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    encoder = lightonocr3_image_encoder<PATCH=PATCH, VD=VD, VH=VH, VHD=VHD, VF=VF, VL=VL, MERGE=MERGE, D=D>(
+        pixels=pixels, packed_indices=packed_indices, patch_positions=patch_positions,
+        image_ids=image_ids, merge_indices=merge_indices);
+    token_embeddings = embedding(indices=ids, weight=token_weight);
+    placeholders = eq(a=ids, b=IMAGE_ID);
+    mask = unsqueeze<AXIS=2>(x=placeholders.y);
+    with_images = masked_scatter(x=token_embeddings.y, mask=mask.y, source=encoder.features);
+    text = lightonocr3_text_stack<FFN=FFN, H=H, KV=KV, HD=HD, L=L, MAX_T=MAX_T>(
+        past=past, embedded=with_images.y);
+    scores = linear(x=text.hidden, weight=token_weight, y=logits);
+}

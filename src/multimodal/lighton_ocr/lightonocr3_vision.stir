@@ -1,0 +1,30 @@
+from llm.qwen3_5.ops import fc;
+from multimodal.nemotron_rerank.encoder import rerank_norm;
+from multimodal.nemotron_rerank.pixtral import rerank_pixtral;
+from torch.nn_ops import embedding;
+from torch.shape_ops import flatten, squeeze, swap_axis;
+from torch.unary_ops import gelu;
+
+module lightonocr3_projector<N, M, D, MERGE, OUT>(
+    in x[1, N, D], in merge_indices[M, MERGE * MERGE], out features[M, OUT]) {
+    normalize = rerank_norm(x=x);
+    patches = squeeze<AXIS=0>(x=normalize.y);
+    neighborhoods = embedding(indices=merge_indices, weight=patches.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=neighborhoods.y);
+    groups = flatten<AXIS=1>(x=channels.y);
+    merge = fc<OUTPUT_DIM=D>(x=groups.y);
+    up = fc<OUTPUT_DIM=OUT>(x=merge.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = fc<OUTPUT_DIM=OUT>(x=activated.y, y=features);
+}
+
+// M counts complete merge cells. The vision tower still sees the unmerged edge patches.
+module lightonocr3_image_encoder<I, PH, PW, N, M, C, PATCH, VD, VH, VHD, VF, VL, MERGE, D>(
+    in pixels[I, C, PH * PATCH, PW * PATCH], in packed_indices[N],
+    in patch_positions[N, 2], in image_ids[N], in merge_indices[M, MERGE * MERGE],
+    out features[M, D]) {
+    vision = rerank_pixtral<P=PATCH, D=VD, H=VH, HD=VHD, F=VF, L=VL>(
+        pixels=pixels, packed_indices=packed_indices, positions=patch_positions, image_ids=image_ids);
+    projector = lightonocr3_projector<MERGE=MERGE, OUT=D>(
+        x=vision.features, merge_indices=merge_indices, features=features);
+}

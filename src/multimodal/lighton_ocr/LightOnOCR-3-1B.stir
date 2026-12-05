@@ -1,0 +1,16 @@
+from multimodal.lighton_ocr.lightonocr3_decoder import lightonocr3_text, lightonocr3_image;
+
+module lightonocr3_1b_text<B, Q>(in extent past[B], in ids[B, Q], out logits[B, Q, 151936]) {
+    model = lightonocr3_text<VOCAB=151936, D=1024, FFN=3072, H=16, KV=8, HD=128, L=28, MAX_T=16384>(
+        past=past, ids=ids, logits=logits);
+}
+
+module lightonocr3_1b_image<B, Q, I, PH, PW, N, M>(
+    in extent past[B], in ids[B, Q], in pixels[I, 3, PH * 14, PW * 14],
+    in packed_indices[N], in patch_positions[N, 2], in image_ids[N], in merge_indices[M, 4],
+    out logits[B, Q, 151936]) {
+    model = lightonocr3_image<PATCH=14, VD=1024, VH=16, VHD=64, VF=4096, VL=24, MERGE=2, IMAGE_ID=151655,
+        VOCAB=151936, D=1024, FFN=3072, H=16, KV=8, HD=128, L=28, MAX_T=16384>(
+        past=past, ids=ids, pixels=pixels, packed_indices=packed_indices, patch_positions=patch_positions,
+        image_ids=image_ids, merge_indices=merge_indices, logits=logits);
+}

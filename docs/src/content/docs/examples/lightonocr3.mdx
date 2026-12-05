@@ -1,0 +1,10 @@
+---
+title: LightOnOCR 3 1B
+description: Pixtral image projection and cached Qwen3 text generation for LightOnOCR 3.
+---
+
+`LightOnOCR-3-1B-Vision.stir` maps prepared RGB pixels to rows in the decoder embedding space. It packs each image's valid 14×14 patches in row-major order, runs Pixtral with axial positions and per-image attention, then projects each complete 2×2 patch group. An incomplete right or bottom edge still participates in the vision tower.
+
+`LightOnOCR-3-1B.stir` accepts unpadded token IDs. The image entry also takes prepared pixel and patch metadata. It replaces token ID 151655 with projected image rows in prompt order. Use one image per prompt and supply one placeholder for every projected row. The text entry accepts ordinary token IDs for prefill and for continuation after either entry.
+
+The image and text entries return logits shaped `[B, Q, 151936]` and carry the decoder's BF16 key and value states. Supply the current cache length in `past` and pass each layer's updated state into the next call. Image resizing, prompt construction, and token sampling take place outside these entries.
