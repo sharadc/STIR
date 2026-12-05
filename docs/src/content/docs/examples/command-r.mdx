@@ -1,6 +1,6 @@
 ---
-title: Command R 08-2024 text decoder
-description: Run Command R with shared input and output embeddings and full causal attention.
+title: Command R and Command A text decoders
+description: Run the dense Cohere decoders with shared embeddings and explicit cache state.
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -23,3 +23,10 @@ tests used synthetic weights for prefill, token decode, cached chunks, and
 cache handoff. The release stores its checkpoint weights in FP16.
 
 <Code code={source} lang="stir" title="c4ai-command-r-08-2024.stir" />
+
+## Command A
+
+The Command A entries use the same token and cache-length inputs. Their
+layer plan repeats three sliding-window blocks with rotary positions
+followed by a full-attention block without rotary positions. Use the
+entry for your checkpoint to select its configured window and cache capacity.
