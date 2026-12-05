@@ -1,0 +1,35 @@
+from torch.binary_ops import add, div;
+from torch.linalg_ops import bmm;
+from torch.reduction_ops import sum;
+from torch.selection_ops import index_lookup, where;
+from torch.shape_ops import squeeze, unsqueeze;
+from torch.unary_ops import clamp;
+
+// Merge supplied word and n-gram embeddings in the publisher's local Torch path.
+module longcat_2_5_over_encoding<T>(
+    in ids[T], in word[T, 8192], in ngrams[16, T, 512], out y[T, 8192]) {
+    merge = longcat_over_encoding<V=163840, D=8192, G=16, K=512>(
+        ids=ids, word=word, ngrams=ngrams, y=y);
+}
+
+module longcat_over_encoding<T, V, D, G, K>(
+    in ids[T], in word[T, D], in ngrams[G, T, K], out y[T, D]) {
+    // Per-slot checkpoint weights are transposed and divided by scale in BF16.
+    const projection[G, K, D];
+    const ignore[V];
+    const scale[];
+    const min_id[];
+    const max_id[];
+
+    word_term = div(a=word, b=scale);
+    projected = bmm(a=ngrams, b=projection);
+    grams_term = sum<AXIS=0, KEEPDIM=0>(x=projected.y);
+    blended = add(a=word_term.y, b=grams_term.y);
+
+    bounded = clamp(x=ids, minimum=min_id, maximum=max_id);
+    batched_ids = unsqueeze<AXIS=0>(x=bounded.y);
+    batched_markers = index_lookup(x=ignore, indices=batched_ids.y);
+    markers = squeeze<AXIS=0>(x=batched_markers.y);
+    keep_word = unsqueeze<AXIS=1>(x=markers.y);
+    output = where(condition=keep_word.y, a=word, b=blended.y, y=y);
+}

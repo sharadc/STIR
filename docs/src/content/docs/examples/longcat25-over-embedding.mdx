@@ -1,0 +1,25 @@
+---
+title: LongCat-2.5 over-embedding
+description: Merge supplied word and n-gram embeddings using the publisher's BF16 over-embedding projections.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/longcat/LongCat-2.5-Over-Encoding.stir?raw';
+
+The `longcat_2_5_over_encoding` entry combines one word embedding and sixteen
+n-gram embeddings per token. It takes token IDs and vectors from the caller's
+lookup stage. Each n-gram slot has its own learned projection from 512 features
+to the model width of 8,192.
+
+The publisher's loader transposes and divides the projection bank by 17 in
+BF16. The merge also divides the word vectors by 17, reduces the projected
+n-gram terms, and adds the word term. The configured markers bypass the merge
+and return the original word vectors.
+
+The BF16 review checks all sixteen projections, the twenty-five configured
+marker IDs, and the vocabulary bounds. Token hashing, table lookup, and the
+decoder run outside this entry.
+
+<Code code={model} lang="stir" title="LongCat-2.5-Over-Encoding.stir" />
+
+[Publisher model card](https://huggingface.co/meituan-longcat/LongCat-2.5/blob/60032d966e6369b822f0e61d2eff01368d38b111/README.md)
