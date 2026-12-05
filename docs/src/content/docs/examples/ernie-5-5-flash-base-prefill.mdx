@@ -1,5 +1,5 @@
 ---
-title: ERNIE 5.5 Flash Base text prefill
+title: ERNIE 5.5 Flash text prefill
 description: Run a new unpadded prompt through all 43 ordinary decoder layers and the Transformers vocabulary head.
 ---
 
@@ -8,7 +8,8 @@ import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16-Pre
 
 Use `ernie_55_flash_base_bf16_prefill<B, Q>` to get hidden states and
 logits for an unpadded text prompt. Set `past=0` and start with empty
-indexed states. Bind the ordinary Base checkpoint tensors.
+indexed states. Base and Preview share this ordinary text entry. Bind
+the tensors from the release you are using.
 
 ## Prepare the prefill inputs
 
@@ -35,12 +36,17 @@ four streams before final RMS normalization. Its vocabulary head casts
 the BF16 weights and hidden states to FP32 for projection and applies
 the four MultiMax corrections.
 
-The one-thread BF16 fixture runs all 43 layers with reduced widths and
-checks the two outputs bitwise. Source-size bindings cover all 66,110
-ordinary checkpoint index names, with 1,612 representative shapes and
-datatypes confirmed from safetensors headers. The layer guides cover
-individual cache handoffs. The serving readout and ECHO guides cover the
-separate vLLM and draft paths. [First layer and HCA](../ernie-5-5-flash-hca-output/), [Indexed layer](../ernie-5-5-flash-layer-7/), [vLLM serving readout](../ernie-5-5-flash-readout/), [ECHO input](../ernie-5-5-flash-base-echo-input/), [Pinned Base release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base-BF16/tree/dfab899dadcff8f4d08af24b75a26c6d4d2e0b09)
+The Base and Preview BF16 fixtures both run all 43 layers at reduced
+widths and match hidden states and logits bitwise. The Preview fixture
+runs 129 tokens across the published 128-token window. Its synthetic
+expert weights use signed powers of two to keep the comparison stable
+across the two CPU matrix multiplication layouts.
+
+Each source-size audit covers 66,110 ordinary checkpoint index names.
+The safetensors headers confirm 1,612 representative Base descriptors
+and 2,619 Preview descriptors. The layer guides cover individual cache
+handoffs. The serving readout and ECHO guides cover separate serving
+and draft paths. [First layer and HCA](../ernie-5-5-flash-hca-output/), [Indexed layer](../ernie-5-5-flash-layer-7/), [vLLM serving readout](../ernie-5-5-flash-readout/), [ECHO input](../ernie-5-5-flash-base-echo-input/), [Pinned Base release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base-BF16/tree/dfab899dadcff8f4d08af24b75a26c6d4d2e0b09), [Pinned Preview release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-BF16/tree/33a9925b17506c5ff57accac2b31a6520c951c4e)
 
 Use the cached Base entry to retain the full decoder state for later
 chunks. [ERNIE Flash Base cache continuation](../ernie-5-5-flash-base-cached/)
