@@ -1,0 +1,143 @@
+from "ERNIE-5.5-Flash-BF16-HCA-Compression.stir" import closed_windows, trailing_rows;
+from "ERNIE-5.5-Flash-BF16-HCA-Compression.stir" import ernie_55_hca_compression, ernie_55_hca_norm, ernie_55_hca_rope;
+from "ERNIE-5.5-Flash-BF16-HCA-Output.stir" import ernie_55_hca_output;
+from torch.binary_ops import add, floor_divide, ge, mul, pow, sub;
+from torch.codec_primitives import max;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import mean;
+from torch.shape_ops import cat, expand, flatten, pad, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import neg, rsqrt;
+
+paramfn retained_rows(LOCAL, Q, WINDOW) = LOCAL + Q < WINDOW ? LOCAL + Q : WINDOW - 1;
+
+// Layer-zero HCA with prepared rotary rows and an additive local causal bias.
+// LOCAL is the retained shared KV length and PENDING is the unfinished compression window length.
+module ernie_55_flash_hca<B, Q, LOCAL, PENDING, HISTORY>(in hidden[B, Q, 4096], in position_ids[B, Q],
+    in cosine[B, Q, 32], in sine[B, Q, 32], in local_bias[B, 1, Q, LOCAL + Q],
+    in local[B, 1, LOCAL, 512], in pending_kv[B, PENDING, 512], in pending_gate[B, PENDING, 512],
+    in prior[B, HISTORY, 512], in window_cosine[B, closed_windows(PENDING, Q, 128), 32],
+    in window_sine[B, closed_windows(PENDING, Q, 128), 32], out y[B, Q, 4096],
+    out weights[B, 64, Q, LOCAL + Q + HISTORY + closed_windows(PENDING, Q, 128)],
+    out next_local[B, 1, retained_rows(LOCAL, Q, 128), 512],
+    out compressed[B, HISTORY + closed_windows(PENDING, Q, 128), 512],
+    out next_kv[B, trailing_rows(PENDING, Q, 128), 512], out next_gate[B, trailing_rows(PENDING, Q, 128), 512]) {
+    attention = ernie_55_hca<D=4096, LATENT=1024, H=64, HD=512, ROPE=64, VIRTUAL=16, GROUPS=8,
+        RANK=1024, RATE=128, WINDOW=128>(hidden=hidden, position_ids=position_ids, cosine=cosine, sine=sine,
+        local_bias=local_bias, local=local, pending_kv=pending_kv, pending_gate=pending_gate, prior=prior,
+        window_cosine=window_cosine, window_sine=window_sine, y=y, weights=weights, next_local=next_local,
+        compressed=compressed, next_kv=next_kv, next_gate=next_gate);
+}
+
+module ernie_55_hca<B, Q, D, LATENT, H, HD, ROPE, VIRTUAL, GROUPS, RANK, RATE, WINDOW, LOCAL, PENDING, HISTORY>(
+    in hidden[B, Q, D], in position_ids[B, Q], in cosine[B, Q, exact_div(ROPE, 2)],
+    in sine[B, Q, exact_div(ROPE, 2)], in local_bias[B, 1, Q, LOCAL + Q], in local[B, 1, LOCAL, HD],
+    in pending_kv[B, PENDING, HD], in pending_gate[B, PENDING, HD], in prior[B, HISTORY, HD],
+    in window_cosine[B, closed_windows(PENDING, Q, RATE), exact_div(ROPE, 2)],
+    in window_sine[B, closed_windows(PENDING, Q, RATE), exact_div(ROPE, 2)],
+    out y[B, Q, D], out weights[B, H, Q, LOCAL + Q + HISTORY + closed_windows(PENDING, Q, RATE)],
+    out next_local[B, 1, retained_rows(LOCAL, Q, WINDOW), HD],
+    out compressed[B, HISTORY + closed_windows(PENDING, Q, RATE), HD],
+    out next_kv[B, trailing_rows(PENDING, Q, RATE), HD], out next_gate[B, trailing_rows(PENDING, Q, RATE), HD]) {
+    static GLOBAL = HISTORY + closed_windows(PENDING, Q, RATE);
+    const query_down_weight[LATENT, D];
+    const query_up_weight[H * HD, LATENT];
+    const kv_weight[HD, D];
+
+    query_latent = linear(x=hidden, weight=query_down_weight);
+    query_norm = ernie_55_hca_norm(x=query_latent.y);
+    query_high = linear(x=query_norm.y, weight=query_up_weight);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_high.y);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    head_norm = ernie_55_hca_head_norm(x=queries.y);
+    query = ernie_55_hca_rope<ROPE=ROPE>(x=head_norm.y, cosine=cosine, sine=sine);
+
+    projected = linear(x=hidden, weight=kv_weight);
+    kv_norm = ernie_55_hca_norm(x=projected.y);
+    kv_heads = unsqueeze<AXIS=1>(x=kv_norm.y);
+    kv = ernie_55_hca_rope<ROPE=ROPE>(x=kv_heads.y, cosine=cosine, sine=sine);
+    local_context = cat<AXIS=2>(a=local, b=kv.y);
+    kept = slice<AXIS=2, START=LOCAL + Q - retained_rows(LOCAL, Q, WINDOW), STOP=LOCAL + Q, STEP=1>(
+        x=local_context.y, y=next_local);
+
+    compression = ernie_55_hca_compression<ROPE=ROPE, RATE=RATE>(hidden=hidden, pending_kv=pending_kv,
+        pending_gate=pending_gate, prior=prior, cosine=window_cosine, sine=window_sine,
+        compressed=compressed, next_kv=next_kv, next_gate=next_gate);
+    global_context = unsqueeze<AXIS=1>(x=compression.compressed);
+    memory = cat<AXIS=2>(a=local_context.y, b=global_context.y);
+    IF (GLOBAL > 0) {
+        IF (Q == 1) {
+            extended = pad<AXIS=3, LEFT=0, RIGHT=GLOBAL>(x=local_bias, value=0, y=attention_bias);
+        }
+        else {
+            global_bias = ernie_55_hca_compressed_bias<RATE=RATE>(positions=position_ids, x=global_context.y);
+            extended = cat<AXIS=3>(a=local_bias, b=global_bias.y, y=attention_bias);
+        }
+    }
+    else {
+        attention_bias = local_bias;
+    }
+
+    attention = ernie_55_hca_sink_attention(q=query.y, kv=memory.y, bias=attention_bias, weights=weights);
+    inverse_sine = neg(x=sine);
+    restored = ernie_55_hca_rope<ROPE=ROPE>(x=attention.y, cosine=cosine, sine=inverse_sine.y);
+    attended = swap_axis<AXIS0=1, AXIS1=2>(x=restored.y);
+    output = ernie_55_hca_output<D=D, VIRTUAL=VIRTUAL, GROUPS=GROUPS, RANK=RANK>(
+        attended=attended.y, query_latent=query_norm.y, y=y);
+}
+
+module ernie_55_hca_head_norm<B, H, Q, HD>(in x[B, H, Q, HD], out y[B, H, Q, HD]) {
+    const eps[];
+    squared = pow(a=x, b=2);
+    variance = mean<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=eps);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module ernie_55_hca_compressed_bias<B, Q, C, HD, RATE>(in positions[B, Q], in x[B, 1, C, HD], out y[B, 1, Q, C]) {
+    after = add(a=positions, b=1);
+    threshold = floor_divide(a=after.y, b=RATE);
+    head_query = unsqueeze<AXIS=1>(x=threshold.y);
+    threshold_column = unsqueeze<AXIS=3>(x=head_query.y);
+    indices = arange<N=C>();
+    index_query = unsqueeze<AXIS=0>(x=indices.y);
+    index_head = unsqueeze<AXIS=0>(x=index_query.y);
+    index_batch = unsqueeze<AXIS=0>(x=index_head.y);
+    invisible = ge(a=index_batch.y, b=threshold_column.y);
+    fill = ernie_55_hca_negative_bias(x=x, invisible=invisible.y, y=y);
+}
+
+// Allocate zeros in the KV dtype and fill invalid compressed-window positions with negative infinity.
+primitive module ernie_55_hca_negative_bias<B, Q, C, HD>(in x[B, 1, C, HD],
+    in invisible[B, 1, Q, C], out y[B, 1, Q, C]);
+
+module ernie_55_hca_sink_attention<B, H, Q, K, HD>(in q[B, H, Q, HD], in kv[B, 1, K, HD],
+    in bias[B, 1, Q, K], out weights[B, H, Q, K], out y[B, H, Q, HD]) {
+    const sink[H];
+    const scale[];
+    grouped = unsqueeze<AXIS=2>(x=kv);
+    expanded = expand<AXIS=2, SIZE=H>(x=grouped.y);
+    repeated = flatten<AXIS=1>(x=expanded.y);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=repeated.y);
+    raw = matmul(a=q, b=columns.y);
+    scaled = mul(a=raw.y, b=scale);
+    biased = add(a=scaled.y, b=bias);
+
+    sink_batch = unsqueeze<AXIS=0>(x=sink);
+    sink_query = unsqueeze<AXIS=2>(x=sink_batch.y);
+    sink_column = unsqueeze<AXIS=3>(x=sink_query.y);
+    sink_batches = expand<AXIS=0, SIZE=B>(x=sink_column.y);
+    sink_queries = expand<AXIS=2, SIZE=Q>(x=sink_batches.y);
+    combined = cat<AXIS=3>(a=biased.y, b=sink_queries.y);
+    peak = max<AXIS=3, KEEPDIM=1>(x=combined.y);
+    stabilized = sub(a=combined.y, b=peak.values);
+    probabilities = softmax<AXIS=3>(x=stabilized.y);
+    ordinary = slice<AXIS=3, START=0, STOP=K, STEP=1>(x=probabilities.y, y=weights);
+    context = matmul(a=weights, b=repeated.y);
+    token_heads = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    packed = contiguous(x=token_heads.y);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=packed.y, y=y);
+}

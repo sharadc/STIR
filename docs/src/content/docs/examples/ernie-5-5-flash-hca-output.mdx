@@ -1,11 +1,33 @@
 ---
 title: ERNIE 5.5 Flash heavily compressed attention
-description: Compress completed key and value windows, then mix and gate the attention output.
+description: Run layer-zero HCA with local keys, compressed history, and prepared rotary rows.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-HCA-Output.stir?raw';
 import compression from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-HCA-Compression.stir?raw';
+import attention from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-HCA.stir?raw';
+
+## Run the attention sublayer
+
+`ernie_55_flash_hca` takes BF16 hidden rows after input normalization,
+Int64 positions, and prepared BF16 rotary tables and local causal bias.
+It returns the BF16 attention update, the attention weights, and the
+state for the next call. Start with empty local, compressed, and pending
+buffers. For continuation, pass the returned buffers as `local`, `prior`,
+`pending_kv`, and `pending_gate`.
+
+The local bias covers the retained local rows followed by the current
+rows. The entry adds compressed history in a separate suffix and lets
+each query see only windows that have already closed. It includes the
+FP32 per-head sink in the softmax and returns weights for the actual keys.
+The next local buffer retains up to 127 rows for the 128-token window.
+
+BF16 checks covered empty and continuing caches, including the published
+128-token boundary. Full-size descriptor checks matched all 15 physical
+attention tensors in each release.
+
+<Code code={attention} lang="stir" title="ERNIE-5.5-Flash-BF16-HCA.stir" />
 
 ## Compress completed windows
 
@@ -16,10 +38,10 @@ with `PENDING=127` and `Q=2`, the entry appends one row to the compressed
 history and retains one projected row for the next call.
 
 Pass the cosine and sine rows for the absolute positions at the start of
-each newly completed window. The entry applies the learned FP32 positional
-bias and pooling probabilities, then returns BF16 compressed history and
-the two BF16 pending buffers. Cold, continued, incomplete-window, and
-128-row boundary cases matched the pinned CPU implementation.
+each newly completed window. The entry adds the learned FP32 positional
+bias, computes the pooling probabilities in FP32, and casts them to BF16
+before weighting the projected rows. It returns BF16 compressed history
+and the two BF16 pending buffers.
 
 <Code code={compression} lang="stir" title="ERNIE-5.5-Flash-BF16-HCA-Compression.stir" />
 
