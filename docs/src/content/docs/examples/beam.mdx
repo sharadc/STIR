@@ -24,4 +24,17 @@ attention uses absolute-position query scaling and keeps the complete prefix.
 The final block always uses full attention. The vocabulary projection applies
 a logit softcap and returns FP32 logits under the BF16 binding.
 
+## Score DFlash2 draft candidates
+
+Use `beam_1_0_dflash2_scores<B, L>` with the target's complete-vocabulary
+logits, BF16 draft hidden rows, and the previous token. `L` is the number
+of predicted positions after the anchor. Each row selects 16 candidates
+and returns a 16×16 matrix of FP32 transition scores. The first transition
+is conditioned on the anchor token.
+
+The seven- and fifteen-position checks compare candidate IDs and scores
+with the pinned vLLM CPU reference. The runtime supplies the draft hidden
+rows and consumes the scores for proposal selection and acceptance.
+[Beam DFlash2 source](https://github.com/vllm-project/vllm/blob/b0d61e5d26561f865bf89688eb0aea5000133a42/vllm/models/beam/nvidia/dflash2.py)
+
 <Code code={beam} lang="stir" title="Beam-1.0-501B-A23B.stir" />

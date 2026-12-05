@@ -1,0 +1,34 @@
+from llm.raon.drafts.raon_dflash2_ops import raon_dflash2_selector;
+from torch.binary_ops import add, div, mul;
+from torch.selection_ops import topk;
+from torch.shape_ops import flatten, unflatten;
+from torch.unary_ops import tanh;
+
+module beam_dflash2_scores<B, L, D, VOCAB, RANK, K>(
+    in head_logits[B, L, VOCAB], in x[B, L, D], in anchor_ids[B],
+    out candidate_ids[B, L, K], out scores[B, L, K, K]
+) {
+    const vocabulary_start[];
+    const logit_cap[];
+
+    logits = flatten<AXIS=0>(x=head_logits);
+    chosen = topk<AXIS=1, K=K, SORTED=1>(x=logits.y);
+    global_ids = add(a=chosen.indices, b=vocabulary_start);
+    candidates = unflatten<AXIS=0, FACTOR=B>(x=global_ids.y, y=candidate_ids);
+    divided = div(a=chosen.values, b=logit_cap);
+    bounded = tanh(x=divided.y);
+    clipped = mul(a=bounded.y, b=logit_cap);
+    unary = unflatten<AXIS=0, FACTOR=B>(x=clipped.y);
+    selector = raon_dflash2_selector<VOCAB=VOCAB, RANK=RANK>(x=x, candidate_ids=candidates.y,
+        unary_logits=unary.y, anchor_ids=anchor_ids, scores=scores);
+}
+
+// Supply the shared target vocabulary's logits and draft hidden prediction rows.
+// L is the number of predictions following the anchor, up to 15.
+module beam_1_0_dflash2_scores<B, L>(
+    in head_logits[B, L, 151936], in x[B, L, 5120], in anchor_ids[B],
+    out candidate_ids[B, L, 16], out scores[B, L, 16, 16]
+) {
+    scoring = beam_dflash2_scores<VOCAB=151936, RANK=256, K=16>(head_logits=head_logits,
+        x=x, anchor_ids=anchor_ids, candidate_ids=candidate_ids, scores=scores);
+}
