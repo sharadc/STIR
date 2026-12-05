@@ -1,0 +1,129 @@
+from llm.llama.ops import embedding, default_rope_frequencies, rope_tables, apply_rope, qk_scores;
+from llm.qwen3_5.ops import fc;
+from llm.gemma4.ops import attention_mask;
+from ops import norm, input_scale, dense_ffn, sparse_moe;
+from torch.binary_ops import add, sub, mul, minimum;
+from torch.unary_ops import sigmoid;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import unflatten, flatten, swap_axis, cat, slice, repeat_interleave;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+
+module trinity_decoder<B, Q, D, VOCAB, H, KV, HD, FFN_DIM, MOE_DIM, SHARED, EXPERTS, TOP_K, WINDOW,
+    MAX_T, static PLAN>(in extent past[B],
+    in token_ids[B * Q], out logits) {
+    static LAYERS = len(PLAN);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    scaled = input_scale(x=rows.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    extent local_past = minimum(a=past, b=WINDOW - 1);
+    extent local_total = add(a=local_past.y, b=Q);
+    extent local_keep = minimum(a=local_total.y, b=WINDOW - 1);
+    extent global_total = add(a=past, b=Q);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = trinity_block<
+            H=H, KV=KV, HD=HD, FFN_DIM=FFN_DIM, WINDOW=WINDOW, LOCAL=CFG.local, MAX_T=MAX_T>(
+            past=((CFG.local == 0) ? past : local_past.y),
+            total=((CFG.local == 0) ? global_total.y : local_total.y),
+            keep=((CFG.local == 0) ? global_total.y : local_keep.y),
+            x=((i == 0) ? scaled.y : layers[(i - 1)].block.y), rope=tables.rope);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    flat = flatten<AXIS=0>(x=output_projection.y, y=logits);
+    FOR (i in 0:len(PLAN)) {
+        static CFG = PLAN[i];
+        IF (CFG.sparse_ffn) {
+            replace layers[i].block.ffn with sparse_moe<
+                FFN_DIM=MOE_DIM, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+        }
+    }
+}
+
+module trinity_block<B, Q, D, H, KV, HD, FFN_DIM, WINDOW, LOCAL, MAX_T>(
+    in extent past[B],
+    in extent total[B],
+    in extent keep[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>,
+    out y[B, Q, D]
+) {
+    attention_norm = norm(x=x);
+    attention = trinity_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, LOCAL=LOCAL, MAX_T=MAX_T>(
+        past=past, total=total, keep=keep, x=attention_norm.y, rope=rope);
+    attention_output_norm = norm(x=attention.y);
+    attention_residual = add(a=x, b=attention_output_norm.y);
+    ffn_norm = norm(x=attention_residual.y);
+    ffn = dense_ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    ffn_output_norm = norm(x=ffn.y);
+    residual = add(a=attention_residual.y, b=ffn_output_norm.y, y=y);
+}
+
+module trinity_attention<B, Q, D, H, KV, HD, WINDOW, LOCAL, MAX_T>(
+    in extent past[B],
+    in extent total[B],
+    in extent keep[B],
+    in x[B, Q, D],
+    in rope: rope_tensors<B, Q, HD>,
+    out y[B, Q, D]
+) {
+    state cache: cache_tensors<B, KV, jagged(past), MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = norm(x=q_heads.y);
+    k_norm = norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    IF (LOCAL > 0) {
+        q_rotary = apply_rope(x=q.y, rope=rope, y=queries);
+        k_rotary = apply_rope(x=k.y, rope=rope, y=current_keys);
+    }
+    else {
+        queries = q.y;
+        current_keys = k.y;
+    }
+    append_k = cat<AXIS=2>(a=cache.keys, b=current_keys);
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y);
+    IF (LOCAL > 0) {
+        extent start = sub(a=total, b=keep);
+        save_k = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total), STEP=1>(
+            x=append_k.y, y=next(cache.keys));
+        save_v = slice<AXIS=2, START=jagged(start.y), STOP=jagged(total), STEP=1>(
+            x=append_v.y, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = append_k.y;
+        next(cache.values) = append_v.y;
+    }
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    scores = qk_scores(total=total, q=queries, k=keys.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=LOCAL>(past=past, total=total, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    gate = sigmoid(x=gate_projection.y);
+    gated = mul(a=merged.y, b=gate.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
