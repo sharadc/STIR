@@ -8,6 +8,7 @@ import decode from '../../../../../src/llm/flung/FLUNG-8B-Denoise-Decode.stir?ra
 import block from '../../../../../src/llm/flung/FLUNG-8B-Denoiser-Block.stir?raw';
 import embedding from '../../../../../src/llm/flung/FLUNG-8B-Embedding-State.stir?raw';
 import readout from '../../../../../src/llm/flung/FLUNG-8B-Sample-Readout.stir?raw';
+import commit from '../../../../../src/llm/flung/FLUNG-8B-Clean-Cache-Commit.stir?raw';
 
 FLUNG generates text with a language flow model. Its denoiser conditions each
 token on time and can attend to a cached prefix while refining the current block.
@@ -54,6 +55,16 @@ distribution. The BF16 review checks both settings, including tied logits
 and rows that keep different numbers of tokens.
 
 <Code code={readout} lang="stir" title="FLUNG-8B-Sample-Readout.stir" />
+
+## Commit clean tokens to the cache
+
+`flung_8b_clean_cache_commit` takes token IDs, their positions, and any saved
+prefix keys and values. It uses the clean embedding as both the input latent
+and the self-conditioning hint, runs the denoiser at time zero, and appends
+the resulting keys and values. BF16 checks cover an empty prefix and a warm
+append, including continuation from independently produced caches.
+
+<Code code={commit} lang="stir" title="FLUNG-8B-Clean-Cache-Commit.stir" />
 
 ## Standalone denoiser block
 
