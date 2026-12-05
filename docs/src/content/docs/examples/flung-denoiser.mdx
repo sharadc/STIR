@@ -9,6 +9,7 @@ import block from '../../../../../src/llm/flung/FLUNG-8B-Denoiser-Block.stir?raw
 import embedding from '../../../../../src/llm/flung/FLUNG-8B-Embedding-State.stir?raw';
 import readout from '../../../../../src/llm/flung/FLUNG-8B-Sample-Readout.stir?raw';
 import commit from '../../../../../src/llm/flung/FLUNG-8B-Clean-Cache-Commit.stir?raw';
+import noise from '../../../../../src/llm/flung/FLUNG-8B-Noise-Steps.stir?raw';
 
 FLUNG generates text with a language flow model. Its denoiser conditions each
 token on time and can attend to a cached prefix while refining the current block.
@@ -55,6 +56,20 @@ distribution. The BF16 review checks both settings, including tied logits
 and rows that keep different numbers of tokens.
 
 <Code code={readout} lang="stir" title="FLUNG-8B-Sample-Readout.stir" />
+
+## Prepare the next noise level
+
+`flung_8b_backtrack` takes the current FP32 latent, a fresh Gaussian draw, and
+two scalar times. It returns the perturbed latent and the adjusted FP32 time
+at each token. The scalar coefficient calculation uses FP64 to match the
+publisher's host arithmetic.
+
+`flung_8b_noise_arrival` combines the BF16 clean-state estimate with a fresh
+FP32 draw at the target time. Its result feeds the next refinement step.
+Both transitions matched the publisher across every time pair in the default
+64-step schedule. The caller supplies the draws and handles early stopping.
+
+<Code code={noise} lang="stir" title="FLUNG-8B-Noise-Steps.stir" />
 
 ## Commit clean tokens to the cache
 

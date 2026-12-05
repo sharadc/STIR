@@ -1,0 +1,55 @@
+from torch.binary_ops import add, mul, pow, sub;
+from torch.creation_ops import full_like;
+from torch.shape_ops import select;
+from torch.unary_ops import clamp, clamp_min, sqrt;
+
+// Re-noise the current latent and prepare the adjusted time for the denoiser.
+module flung_8b_backtrack<B, Q>(in latent[B, Q, 3584], in noise[B, Q, 3584],
+    in time[], in target[], out noisy[B, Q, 3584], out timestep[B, Q]) {
+    step = flung_backtrack(latent=latent, noise=noise, time=time, target=target,
+        noisy=noisy, timestep=timestep);
+}
+
+module flung_backtrack<B, Q, D>(in latent[B, Q, D], in noise[B, Q, D],
+    in time[], in target[], out noisy[B, Q, D], out timestep[B, Q]) {
+    const zero[];
+    const one[];
+    const two[];
+    const gamma[];
+    gap = sub(a=time, b=target);
+    forward_gap = clamp_min(x=gap.y, minimum=zero);
+    scaled_gap = mul(a=gamma, b=forward_gap.y);
+    unbounded_mix = sub(a=one, b=scaled_gap.y);
+    mix = clamp(x=unbounded_mix.y, minimum=zero, maximum=one);
+
+    remaining = sub(a=one, b=time);
+    retained = mul(a=mix.y, b=remaining.y);
+    raised = sub(a=one, b=retained.y);
+    attenuated = mul(a=mix.y, b=time);
+    retained_variance = pow(a=attenuated.y, b=two);
+    raised_variance = mul(a=raised.y, b=raised.y);
+    difference = sub(a=raised_variance.y, b=retained_variance.y);
+    variance = clamp_min(x=difference.y, minimum=zero);
+    deviation = sqrt(x=variance.y);
+    prior = mul(a=mix.y, b=latent);
+    fresh = mul(a=deviation.y, b=noise);
+    perturbed = add(a=prior.y, b=fresh.y, y=noisy);
+
+    positions = select<AXIS=2, INDEX=0>(x=latent);
+    per_token = full_like(x=positions.y, value=raised.y, y=timestep);
+}
+
+// Arrive at the next noisy level using the clean estimate and a fresh draw.
+module flung_8b_noise_arrival<B, Q>(in clean[B, Q, 3584], in noise[B, Q, 3584],
+    in target[], out latent[B, Q, 3584]) {
+    arrival = flung_noise_arrival(clean=clean, noise=noise, target=target, latent=latent);
+}
+
+module flung_noise_arrival<B, Q, D>(in clean[B, Q, D], in noise[B, Q, D],
+    in target[], out latent[B, Q, D]) {
+    const unit[];
+    remaining = sub(a=unit, b=target);
+    scaled_clean = mul(a=remaining.y, b=clean);
+    scaled_noise = mul(a=target, b=noise);
+    mixed = add(a=scaled_clean.y, b=scaled_noise.y, y=latent);
+}
