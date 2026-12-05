@@ -1,0 +1,10 @@
+from hy4_vision import hy4_vision;
+
+// GRID records hold t, h, w and the cumulative patch stop for each item.
+// FRAMES has one cumulative patch stop per frame, in the same order.
+module hy4_vision_encode<static GRID, static FRAMES>(
+    in pixels[GRID[len(GRID) - 1].stop, 768], out features
+) {
+    vision = hy4_vision<C=3, PATCH=16, D=1536, EDGE=128, LAYERS=40,
+        H=16, FFN=6144, OUT=6144, MERGE=2, GRID=GRID, FRAMES=FRAMES>(pixels=pixels, y=features);
+}

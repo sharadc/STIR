@@ -1,0 +1,44 @@
+---
+title: Hy4 prepared image and video encoder
+description: Encode packed RGB patches with the Hy4 vision tower and its newline-aware connector.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/hunyuan/Hy4-Vision.stir?raw';
+
+The `hy4_vision_encode` entry accepts BF16 RGB patches prepared for
+`tencent/Hy4`. Its 40 vision layers run attention separately within each
+frame. The connector merges 2×2 patch regions, projects them to the
+6,144-wide text embedding space, and appends a learned newline after each
+merged row.
+
+## Prepare packed patches
+
+Provide `pixels[N, 768]` in media, frame, patch-row, and patch-column
+order. Each vector holds the three channels of a 16×16 patch in
+channel-first layout. Use the model's image or video processor to
+prepare the pixel values and frame grids.
+
+| Static parameter | Contents |
+| --- | --- |
+| `GRID` | One `{t, h, w, stop}` record per media item. `t` is the frame count, `h` and `w` are the patch-grid dimensions, and `stop` is the cumulative patch count. |
+| `FRAMES` | One `{stop}` record per frame, in the same order. Each stop advances by `h * w` patches for its media item. |
+
+Supply at least one media item with positive frame counts and even
+`h` and `w` between 2 and 128. For an image with a 4×6 patch grid, use
+`GRID=[{t:1,h:4,w:6,stop:24}]`, `FRAMES=[{stop:24}]`, and `pixels[24,768]`.
+The connector returns eight BF16 feature rows with width 6,144.
+
+## Read the feature rows
+
+Each item emits `t * (h / 2) * (w / 2 + 1)` rows in frame order. The last
+position in each merged row is the learned newline. Callers take these
+image or video feature rows to the prompt's media-placement step and
+prepare the transformer positions for multimodal decoding. The
+[ordinary text entry](../hy4-text/) accepts unpadded text token IDs.
+
+The BF16 checks use the released vision tensor descriptors and compare a
+rectangular image, a three-frame video, and heterogeneous packed media
+against the stock vision tower. [Pinned Hy4 release](https://huggingface.co/tencent/Hy4/tree/d5189e504c89ca3bcf58a2d1b58e5a9f2ecdbe3d), [Pinned Transformers vision implementation](https://github.com/huggingface/transformers/blob/100a003cfc8854ef2d743c259304ae05d4b97b1e/src/transformers/models/hy_v4_vl/modeling_hy_v4_vl.py)
+
+<Code code={source} lang="stir" title="Hy4-Vision.stir" />

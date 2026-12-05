@@ -1,0 +1,151 @@
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from torch.cnn_primitives import conv2d;
+from torch.scaled_resize_primitives import bilinear2d_scale;
+from torch.shape_ops import flatten, unflatten, squeeze, unsqueeze, permute, expand;
+from torch.shape_ops import cat, slice, repeat, swap_axis;
+from torch.binary_ops import add, mul, sub;
+from torch.unary_ops import gelu;
+from torch.reduction_ops import amax;
+from torch.nn_ops import softmax, rms_norm;
+from torch.linalg_ops import matmul;
+
+module hy4_vision_positions<EDGE, D, static GRID>(out y) {
+    const weight[EDGE * EDGE + 1, D];
+    FOR grids[i in 0:len(GRID)] {
+        static MEDIA = GRID[i];
+        patches = slice<AXIS=0, START=1, STOP=EDGE * EDGE + 1, STEP=1>(x=weight);
+        spatial = unflatten<AXIS=0, FACTOR=EDGE>(x=patches.y);
+        lattice = unsqueeze<AXIS=0>(x=spatial.y);
+        channels = permute<ORDER=(0, 3, 1, 2)>(x=lattice.y);
+        sampled = bilinear2d_scale<
+            H_NUM=10 * MEDIA.h + 1, H_DEN=10 * EDGE, W_NUM=10 * MEDIA.w + 1, W_DEN=10 * EDGE>(
+            x=channels.y);
+        ordered = permute<ORDER=(0, 2, 3, 1)>(x=sampled.y);
+        flattened = flatten<AXIS=1>(x=ordered.y);
+        grid = squeeze<AXIS=0>(x=flattened.y);
+        frames = repeat<REPEATS=(MEDIA.t, 1)>(x=grid.y);
+        IF (i == 0) {
+            joined = frames.y;
+        }
+        else {
+            packed = cat<AXIS=0>(a=grids[i - 1].joined, b=frames.y);
+            joined = packed.y;
+        }
+    }
+    batch = unsqueeze<AXIS=0>(x=grids[len(GRID) - 1].joined, y=y);
+}
+
+module hy4_vision_patch_embed<N, C, PATCH, D, EDGE, static GRID>(
+    in pixels[N, C * PATCH * PATCH], out y[1, N, D]) {
+    const weight[D, C, PATCH, PATCH];
+    const bias[D];
+    channels = unflatten<AXIS=1, FACTOR=C>(x=pixels);
+    patches = unflatten<AXIS=2, FACTOR=PATCH>(x=channels.y);
+    projected = conv2d<SH=PATCH, SW=PATCH, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(
+        x=patches.y, weight=weight, bias=bias);
+    columns = squeeze<AXIS=3>(x=projected.y);
+    features = squeeze<AXIS=2>(x=columns.y);
+    tokens = unsqueeze<AXIS=0>(x=features.y);
+    positions = hy4_vision_positions<EDGE=EDGE, D=D, GRID=GRID>();
+    embedded = add(a=tokens.y, b=positions.y, y=y);
+}
+
+module hy4_vision_attention<N, D, H, static FRAMES>(in x[1, N, D], out y[1, N, D]) {
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    FOR frames[i in 0:len(FRAMES)] {
+        static START = i == 0 ? 0 : FRAMES[i - 1].stop;
+        static STOP = FRAMES[i].stop;
+        q = slice<AXIS=2, START=START, STOP=STOP, STEP=1>(x=queries.y);
+        k = slice<AXIS=2, START=START, STOP=STOP, STEP=1>(x=keys.y);
+        v = slice<AXIS=2, START=START, STOP=STOP, STEP=1>(x=values.y);
+        kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+        attention = matmul(a=q.y, b=kt.y);
+        scaled = mul(a=attention.y, b=scale);
+        peak = amax<AXIS=3, KEEPDIM=1>(x=scaled.y);
+        centered = sub(a=scaled.y, b=peak.y);
+        probability = softmax<AXIS=3>(x=centered.y);
+        context = matmul(a=probability.y, b=v.y);
+        rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+        IF (i == 0) {
+            joined = rows.y;
+        }
+        else {
+            packed = cat<AXIS=1>(a=frames[i - 1].joined, b=rows.y);
+            joined = packed.y;
+        }
+    }
+    merged = flatten<AXIS=2>(x=frames[len(FRAMES) - 1].joined);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module hy4_vision_block<N, D, H, FFN, static FRAMES>(in x[1, N, D], out y[1, N, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = hy4_vision_attention<H=H, FRAMES=FRAMES>(x=attention_norm.y);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=mlp_norm.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module hy4_vision_projector<N, D, OUT, MERGE, static GRID>(in x[1, N, D], out y) {
+    const merge_weight[D * MERGE * MERGE, D, MERGE, MERGE];
+    const merge_bias[D * MERGE * MERGE];
+    const output_weight[OUT, D * MERGE * MERGE, 1, 1];
+    const output_bias[OUT];
+    const image_newline[OUT];
+    const norm_weight[D];
+    const norm_epsilon[];
+    newline_vector = unsqueeze<AXIS=0>(x=image_newline);
+    newline_column = unsqueeze<AXIS=2>(x=newline_vector.y);
+    newline = unsqueeze<AXIS=3>(x=newline_column.y);
+    FOR grids[i in 0:len(GRID)] {
+        static MEDIA = GRID[i];
+        static START = i == 0 ? 0 : GRID[i - 1].stop;
+        static RH = exact_div(MEDIA.h, MERGE);
+        span = slice<AXIS=1, START=START, STOP=MEDIA.stop, STEP=1>(x=x);
+        normalized = rms_norm(x=span.y, weight=norm_weight, epsilon=norm_epsilon);
+        packed_frames = unflatten<AXIS=1, FACTOR=MEDIA.t>(x=normalized.y);
+        frames_by_patch = squeeze<AXIS=0>(x=packed_frames.y);
+        frame_rows = unflatten<AXIS=1, FACTOR=MEDIA.h>(x=frames_by_patch.y);
+        channels = permute<ORDER=(0, 3, 1, 2)>(x=frame_rows.y);
+        blocks = conv2d<SH=MERGE, SW=MERGE, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(
+            x=channels.y, weight=merge_weight, bias=merge_bias);
+        activated = gelu<APPROXIMATE=0>(x=blocks.y);
+        projected = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(
+            x=activated.y, weight=output_weight, bias=output_bias);
+        frames = expand<AXIS=0, SIZE=MEDIA.t>(x=newline.y);
+        line_ends = expand<AXIS=2, SIZE=RH>(x=frames.y);
+        with_newlines = cat<AXIS=3>(a=projected.y, b=line_ends.y);
+        spatial_rows = flatten<AXIS=2>(x=with_newlines.y);
+        ordered = permute<ORDER=(0, 2, 1)>(x=spatial_rows.y);
+        tokens = flatten<AXIS=0>(x=ordered.y);
+        IF (i == 0) {
+            joined = tokens.y;
+        }
+        else {
+            packed = cat<AXIS=0>(a=grids[i - 1].joined, b=tokens.y);
+            joined = packed.y;
+        }
+    }
+    y = grids[len(GRID) - 1].joined;
+}
+
+module hy4_vision<N, C, PATCH, D, EDGE, LAYERS, H, FFN, OUT, MERGE, static GRID, static FRAMES>(
+    in pixels[N, C * PATCH * PATCH], out y) {
+    embedded = hy4_vision_patch_embed<C=C, PATCH=PATCH, D=D, EDGE=EDGE, GRID=GRID>(pixels=pixels);
+    FOR layers[i in 0:LAYERS] {
+        block = hy4_vision_block<H=H, FFN=FFN, FRAMES=FRAMES>(
+            x=i == 0 ? embedded.y : layers[i - 1].block.y);
+    }
+    merger = hy4_vision_projector<OUT=OUT, MERGE=MERGE, GRID=GRID>(
+        x=layers[LAYERS - 1].block.y, y=y);
+}
