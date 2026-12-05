@@ -1,0 +1,7 @@
+from llm.gigachat4.gdn_bf16_block import gigachat4_gdn_bf16_block;
+
+module gigachat4_37b_gdn_bf16_block<B, Q, CACHED>(
+    in x[B, Q, 2560], in qkvz[B, Q, 12288], out y[B, Q, 4096]) {
+    block = gigachat4_gdn_bf16_block<KH=16, VH=32, KD=128, VD=128, KERNEL=4, CACHED=CACHED>(
+        x=x, qkvz=qkvz, y=y);
+}

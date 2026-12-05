@@ -1,0 +1,35 @@
+from llm.gigachat4.gdn_bf16 import gigachat4_gdn_gate, gigachat4_gdn_prepare;
+from llm.olmo.olmicro.olmicro_delta_core import chunk_delta, recurrent_delta;
+from llm.qwen3_5.ops import delta_chunk;
+from torch.binary_ops import gt;
+from torch.creation_ops import arange;
+from torch.selection_ops import where;
+from torch.shape_ops import unsqueeze;
+
+module gigachat4_gdn_causal_chunk<B, H, C, KD, VD>(
+    in state[B, H, KD, VD], in query[B, H, C, KD], in key[B, H, C, KD],
+    in attention[B, H, C, C], in values[B, H, C, VD], in k_cumulative[B, H, C, KD],
+    in decay[B, H, 1, 1], out y[B, H, C, VD], out new_state[B, H, KD, VD]) {
+    const zero[];
+    columns = arange<N=C>();
+    rows = unsqueeze<AXIS=1>(x=columns.y);
+    future = gt(a=columns.y, b=rows.y);
+    masked = where(condition=future.y, a=zero, b=attention);
+    step = delta_chunk(state=state, query=query, key=key, attention=masked.y,
+        values=values, k_cumulative=k_cumulative, decay=decay, y=y, new_state=new_state);
+}
+
+module gigachat4_gdn_bf16_block<B, Q, D, KH, VH, KD, VD, KERNEL, CACHED>(
+    in x[B, Q, D], in qkvz[B, Q, 2 * KH * KD + 2 * VH * VD], out y[B, Q, VH * VD]) {
+    state memory[B, VH, KD, VD];
+    prepare = gigachat4_gdn_prepare<KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CACHED=CACHED>(x=x, qkvz=qkvz);
+    recurrence = chunk_delta<CACHED=CACHED, CHUNK=64>(query=prepare.query, key=prepare.key,
+        value=prepare.value, g=prepare.decay, beta=prepare.beta, previous=memory, new_state=next(memory));
+    IF ((Q == 1) * (CACHED > 0)) {
+        replace recurrence with recurrent_delta;
+    }
+    else {
+        replace recurrence.chunks[*].step with gigachat4_gdn_causal_chunk;
+    }
+    readout = gigachat4_gdn_gate(x=recurrence.y, gate=prepare.gate, y=y);
+}

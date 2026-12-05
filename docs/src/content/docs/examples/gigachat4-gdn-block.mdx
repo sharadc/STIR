@@ -1,0 +1,10 @@
+---
+title: GigaChat4 prepared BF16 GDN block
+description: Gated DeltaNet with prepared QKVZ and separate causal convolution and recurrence states.
+---
+
+`gigachat4_37b_gdn_bf16_block` takes a BF16 residual `[B, Q, 2560]` and the prepared grouped QKVZ projection `[B, Q, 12288]`. It returns the BF16 gated output `[B, Q, 4096]` before the checkpoint's output projection.
+
+For a cold call, set `CACHED` to zero. Subsequent calls set it to one and carry the BF16 convolution history `[B, 8192, 4]` and the FP32 recurrent memory `[B, 32, 128, 128]`. A cached single token takes the recurrent path. Other calls use the publisher's 64-token chunk path.
+
+The five learned resources in this block are BF16 in all 24 GDN layers of GigaChat4-37B-A4B. The outer QKVZ and output projections store FP8 E4M3 weights and FP32 block scales. Supply prepared projection values at the input boundary and apply the output projection separately.

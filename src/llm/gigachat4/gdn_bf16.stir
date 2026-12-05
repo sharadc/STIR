@@ -1,0 +1,80 @@
+from llm.qwen3_5.ops import fc;
+from llm.qwen3_next.ops import unpack_projections;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import conv1d, rms_norm;
+from torch.shape_ops import cat, flatten, pad, slice, split, swap_axis, unflatten, repeat_interleave;
+from torch.unary_ops import exp, neg, sigmoid, silu, softplus;
+
+module gigachat4_bf16_convolution<B, Q, C, KERNEL, CACHED>(in x[B, Q, C], out y[B, Q, C]) {
+    const weight[C, 1, KERNEL];
+    state history[B, C, KERNEL];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    IF (CACHED > 0) {
+        joined = cat<AXIS=2>(a=history, b=channels.y);
+        save = slice<AXIS=2, START=Q, STOP=Q + KERNEL, STEP=1>(x=joined.y, y=next(history));
+        filtered = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=C>(x=joined.y, weight=weight);
+        current = slice<AXIS=2, START=1, STOP=Q + 1, STEP=1>(x=filtered.y, y=causal);
+    }
+    else {
+        IF (Q < KERNEL) {
+            const zero[];
+            save = pad<AXIS=2, LEFT=KERNEL - Q, RIGHT=0>(x=channels.y, value=zero, y=next(history));
+        }
+        else {
+            save = slice<AXIS=2, START=Q - KERNEL, STOP=Q, STEP=1>(x=channels.y, y=next(history));
+        }
+        filtered = conv1d<STRIDE=1, PADDING=KERNEL - 1, DILATION=1, GROUPS=C>(x=channels.y, weight=weight);
+        current = slice<AXIS=2, START=0, STOP=Q, STEP=1>(x=filtered.y, y=causal);
+    }
+    activated = silu(x=causal);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y, y=y);
+}
+
+module gigachat4_gdn_prepare<B, Q, D, KH, VH, KD, VD, KERNEL, CACHED>(
+    in x[B, Q, D], in qkvz[B, Q, 2 * KH * KD + 2 * VH * VD],
+    out query[B, Q, VH, KD], out key[B, Q, VH, KD],
+    out value[B, Q, VH, VD], out gate[B, Q, VH, VD], out beta[B, Q, VH], out decay[B, Q, VH]) {
+    const A_log[VH];
+    const dt_bias[VH];
+
+    projected_ba = fc<OUTPUT_DIM=2 * VH>(x=x);
+    unpacked = unpack_projections<KH=KH, VH=VH, KD=KD, VD=VD>(qkvz=qkvz, ba=projected_ba.y, z=gate);
+    q = flatten<AXIS=2>(x=unpacked.query);
+    k = flatten<AXIS=2>(x=unpacked.key);
+    v = flatten<AXIS=2>(x=unpacked.value);
+    qk = cat<AXIS=2>(a=q.y, b=k.y);
+    qkv = cat<AXIS=2>(a=qk.y, b=v.y);
+    convolution = gigachat4_bf16_convolution<KERNEL=KERNEL, CACHED=CACHED>(x=qkv.y);
+    first = split<AXIS=2, FIRST=KH * KD>(x=convolution.y);
+    rest = split<AXIS=2, FIRST=KH * KD>(x=first.second);
+    q_heads = unflatten<AXIS=2, FACTOR=KH>(x=first.first);
+    k_heads = unflatten<AXIS=2, FACTOR=KH>(x=rest.first);
+    v_heads = unflatten<AXIS=2, FACTOR=VH>(x=rest.second, y=value);
+    query_groups = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=q_heads.y, y=query);
+    key_groups = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=k_heads.y, y=key);
+    beta_gate = sigmoid(x=unpacked.b, y=beta);
+    time_bias = add(a=unpacked.a, b=dt_bias);
+    time_step = softplus(x=time_bias.y);
+    exponent = exp(x=A_log);
+    negative = neg(x=exponent.y);
+    log_decay = mul(a=negative.y, b=time_step.y, y=decay);
+}
+
+module gigachat4_gdn_gate<B, Q, VH, VD>(
+    in x[B, Q, VH, VD], in gate[B, Q, VH, VD], out y[B, Q, VH * VD]) {
+    const weight[VD];
+    const epsilon[];
+    const scale[];
+    x_rows = flatten<AXIS=0>(x=x);
+    x_heads = flatten<AXIS=0>(x=x_rows.y);
+    gate_rows = flatten<AXIS=0>(x=gate);
+    gate_heads = flatten<AXIS=0>(x=gate_rows.y);
+    normalized = rms_norm(x=x_heads.y, epsilon=epsilon);
+    weighted = mul(a=weight, b=normalized.y);
+    activation = sigmoid(x=gate_heads.y);
+    gated = mul(a=weighted.y, b=activation.y);
+    scaled = mul(a=gated.y, b=scale);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=scaled.y);
+    tokens = unflatten<AXIS=1, FACTOR=Q>(x=batches.y);
+    merged = flatten<AXIS=2>(x=tokens.y, y=y);
+}
