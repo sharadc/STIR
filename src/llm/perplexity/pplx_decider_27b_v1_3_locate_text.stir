@@ -1,0 +1,15 @@
+from llm.perplexity.pplx_decider_flash_v1_3_locate_text import pplx_flash_v13_locate_text_body;
+
+// Supply one unpadded Locate request with a replay row for each later label.
+// The prepared rows fit one publisher convolution call.
+module pplx_decider_27b_v13_locate_text<Q, S, M, R, L, N, static LENGTHS>(
+    in ids[1, Q], in valid[1, Q], in attention_mask[1, 1, Q, Q], in positions[3, 1, Q],
+    in replay_indices[R, L], in replay_valid[R, L], in targets[N], in document_indices[S],
+    in marker_indices[M], out hidden[1, Q, 5120], out document[S, 5120], out labels[M, 5120]) {
+    text = pplx_flash_v13_locate_text_body<D=5120, FFN=17408, H=24, KV=4, HD=256, ROPE_DIM=64,
+        KH=16, VH=48, KD=128, VD=128, KERNEL=4, CHUNK=64, LAYERS=64, GROUP=4, MROPE_H=11,
+        MROPE_W=10, VOCAB=248320, RANK=64, LENGTHS=LENGTHS>(
+        ids=ids, valid=valid, attention_mask=attention_mask, positions=positions, replay_indices=replay_indices,
+        replay_valid=replay_valid, targets=targets, document_indices=document_indices, marker_indices=marker_indices,
+        hidden=hidden, document=document, labels=labels);
+}
