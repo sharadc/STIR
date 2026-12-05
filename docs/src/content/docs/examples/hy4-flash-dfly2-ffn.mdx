@@ -1,0 +1,33 @@
+---
+title: Hy4-flash DFly2 routed feed-forward blocks
+description: Evaluate the three released Hy4-flash DFly2 B6 routed feed-forward blocks with independently prepared draft rows.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/hunyuan/drafts/Hy4-flash-DFly2-B6-FFN.stir?raw';
+
+`hy4_flash_dfly2_b6_ffn<B>` takes three BF16 tensors
+`x0`, `x1`, and `x2`, each shaped `[B, 6, 3072]`.
+Pass the prepared, normalized input to each draft layer's feed-forward
+block. The entry returns the respective updates `y0`, `y1`, and `y2`,
+each with the same shape. For example, `B=2` evaluates two six-slot
+draft blocks at each layer. Apply the layer residual outside this
+entry.
+
+Each layer selects three of its 128 routed experts using a FP32 sigmoid
+router and a learned FP32 correction bias. The weights are taken from
+the original sigmoid scores, normalized and scaled, then converted to
+BF16. The routed branch projects to width 1536 and applies the routed
+SwiGLU limits before accumulating expert contributions in expert ID
+order. A separate shared expert sees the full hidden width. The block
+normalizes the sum of the routed and shared branches.
+
+The comparison uses the pinned AngelSpec CPU expert loop and verifies
+the released packed weight layout independently for all three layers.
+The surrounding draft pipeline supplies attention residuals, target
+cache selection, anchor fusion, hidden correction, and proposal
+scoring.
+
+[Pinned Hy4-flash DFly2 release](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6/tree/0124b55995600047285a720d7b8c46905029db0f), [Pinned AngelSpec CPU MoE](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/mtp.py), [Pinned AngelSpec expert packing](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/tools/assemble_hy4_mtp_served.py)
+
+<Code code={source} lang="stir" title="Hy4-flash-DFly2-B6-FFN.stir" />

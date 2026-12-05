@@ -1,0 +1,57 @@
+from llm.deepseek.ops import routing_tensors;
+from llm.hunyuan.flash.experts import hy4_flash_ordered_experts;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add, div, mul;
+from torch.nn_ops import linear, rms_norm;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, topk;
+from torch.shape_ops import flatten, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+module hy4_dfly2_router<N, D, EXPERTS, TOP>(
+    in x[N, D], out routing: routing_tensors<N, TOP>
+) {
+    const weight[EXPERTS, D];
+    const correction[EXPERTS];
+    const epsilon[];
+    const scale[];
+
+    logits = linear(x=x, weight=weight);
+    scores = sigmoid(x=logits.y);
+    bias = unsqueeze<AXIS=0>(x=correction);
+    choices = add(a=scores.y, b=bias.y);
+    chosen = topk<AXIS=1, K=TOP, SORTED=1>(x=choices.y, indices=routing.indices);
+    unbiased = gather<AXIS=1>(x=scores.y, indices=chosen.indices);
+    denominator = sum<AXIS=1, KEEPDIM=1>(x=unbiased.y);
+    stabilized = add(a=denominator.y, b=epsilon);
+    normalized = div(a=unbiased.y, b=stabilized.y);
+    scaled = mul(a=normalized.y, b=scale, y=routing.weights);
+}
+
+module hy4_dfly2_mixture<B, Q, D, LATENT, WIDTH, EXPERTS, TOP>(
+    in x[B, Q, D], out y[B, Q, D]
+) {
+    const routed_down[LATENT, D];
+    const routed_up[D, LATENT];
+    const norm_weight[D];
+    const norm_epsilon[];
+    tokens = flatten<AXIS=0>(x=x);
+    router = hy4_dfly2_router<EXPERTS=EXPERTS, TOP=TOP>(x=tokens.y);
+    latent = linear(x=tokens.y, weight=routed_down);
+    experts = hy4_flash_ordered_experts<WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(
+        x=latent.y, routing=router.routing);
+    expanded = linear(x=experts.y, weight=routed_up);
+    shared = ffn<FFN_DIM=WIDTH>(x=tokens.y);
+    combined = add(a=expanded.y, b=shared.y);
+    normalized = rms_norm(x=combined.y, weight=norm_weight, epsilon=norm_epsilon);
+    blocks = unflatten<AXIS=0, FACTOR=B>(x=normalized.y, y=y);
+}
+
+module hy4_dfly2_ffn_triplet<B, Q, D, LATENT, WIDTH, EXPERTS, TOP>(
+    in x0[B, Q, D], in x1[B, Q, D], in x2[B, Q, D],
+    out y0[B, Q, D], out y1[B, Q, D], out y2[B, Q, D]
+) {
+    layer0 = hy4_dfly2_mixture<LATENT=LATENT, WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(x=x0, y=y0);
+    layer1 = hy4_dfly2_mixture<LATENT=LATENT, WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(x=x1, y=y1);
+    layer2 = hy4_dfly2_mixture<LATENT=LATENT, WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(x=x2, y=y2);
+}
