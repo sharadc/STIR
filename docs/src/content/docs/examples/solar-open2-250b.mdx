@@ -1,0 +1,64 @@
+---
+title: Solar-Open2-250B prepared decoder components
+description: Run Solar-Open2's gated full attention, KDA recurrence, and routed feed-forward block.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import gqa from '../../../../../src/llm/solar/open2/Solar-Open2-250B-Gated-Attention.stir?raw';
+import kda from '../../../../../src/llm/solar/open2/Solar-Open2-250B-KDA-CPU.stir?raw';
+import moe from '../../../../../src/llm/solar/open2/Solar-Open2-250B-MoE.stir?raw';
+import layer from '../../../../../src/llm/solar/open2/Solar-Open2-250B-Layer-0.stir?raw';
+
+Solar-Open2-250B places gated full attention at layers 0, 4, 8, and every
+fourth layer through 44. The other layers use Kimi Delta Attention (KDA).
+Both STIR attention entries take prepared BF16 hidden rows.
+[Pinned Solar-Open2-250B release](https://huggingface.co/upstage/Solar-Open2-250B/tree/9190fbe63a2ad8e17fc766ccceb36de7c66f004b)
+
+## Run the complete first layer
+
+Call `solar_open2_250b_layer0<B, Q>` with the input residual rows, the
+prefix length, and the additive attention bias. It applies both RMS
+normalizations and residual updates, gated full attention, and the
+batched expert feed-forward block. Keep the BF16 key and value state
+for the next call.
+
+The strict checks match the layer output, both cache tensors, and
+routing outputs for padded prefill and one-token continuation. The
+full-size audit matches 972 checkpoint index names, including 170
+physical descriptor samples from the released headers.
+
+<Code code={layer} lang="stir" title="Solar-Open2-250B-Layer-0.stir" />
+
+## Run gated full attention
+
+Call `solar_open2_250b_gated_attention<B, Q>` with normalized hidden rows,
+the prefix length `past`, and additive causal bias for the retained and
+current tokens. Carry the updated BF16 keys and values into the next
+call. The layer uses 64 query heads, eight KV heads, and a learned
+output gate. The dot-product attention uses unrotated queries and keys.
+
+<Code code={gqa} lang="stir" title="Solar-Open2-250B-Gated-Attention.stir" />
+
+## Run the KDA recurrence
+
+Call `solar_open2_250b_kda_cpu<B, Q, CACHED>` with normalized hidden rows
+and the padding mask. Set `CACHED=0` for a fresh prompt and pass the
+convolution and recurrent states back with `CACHED=1` on continuation.
+The CPU fallback clamps log decay and applies the learned write strength
+before projecting the gated output. The BF16 review covers a cold prompt,
+a cached chunk, and a one-token decode.
+
+<Code code={kda} lang="stir" title="Solar-Open2-250B-KDA-CPU.stir" />
+
+## Run the batched expert feed-forward block
+
+`solar_open2_250b_moe<B, Q>` accepts normalized BF16 hidden rows. It
+routes each token to eight of 320 experts using corrected sigmoid
+scores and exposes the expert IDs and normalized weights.
+
+This entry follows the publisher's `batched_mm` setting. It combines
+routed contributions in FP32, casts the sum to BF16, and adds the output
+of the shared expert. The BF16 comparison checks the FFN output, router
+logits, expert IDs, and mixture weights bitwise.
+
+<Code code={moe} lang="stir" title="Solar-Open2-250B-MoE.stir" />

@@ -1,0 +1,208 @@
+from torch.binary_ops import add, mul, sub;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import conv1d, linear, rms_norm;
+from torch.reduction_ops import sum;
+from torch.shape_ops import cat, flatten, pad, select, select_scatter, slice, split;
+from torch.shape_ops import squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import clamp_min, exp, neg, rsqrt, sigmoid, silu, softplus;
+
+// Upstage's PyTorch KDA fallback, including its clamped log-decay.
+module solar_open2_250b_kda_cpu<B, Q, CACHED>(in x[B, Q, 4096], in padding[B, Q], out y[B, Q, 4096]) {
+    kda = solar_open2_kda_cpu<D=4096, H=64, HD=128, KERNEL=4, CACHED=CACHED>(
+        x=x, padding=padding, y=y);
+}
+
+module solar_open2_kda_cpu<B, Q, D, H, HD, KERNEL, CACHED>(
+    in x[B, Q, D], in padding[B, Q], out y[B, Q, D]) {
+    const query_weight[H * HD, D];
+    const key_weight[H * HD, D];
+    const value_weight[H * HD, D];
+    const beta_weight[H, D];
+    const beta_factor[];
+    const decay_in[HD, D];
+    const decay_out[H * HD, HD];
+    const output_gate_in[HD, D];
+    const output_gate_out[H * HD, HD];
+    const output_weight[D, H * HD];
+    state recurrent[B, H, HD, HD];
+
+    IF (B > 1) {
+        IF (Q > 1) {
+            token_mask = unsqueeze<AXIS=2>(x=padding);
+            masked = mul(a=x, b=token_mask.y, y=hidden);
+        }
+        else {
+            hidden = x;
+        }
+    }
+    else {
+        hidden = x;
+    }
+    query_projection = linear(x=hidden, weight=query_weight);
+    key_projection = linear(x=hidden, weight=key_weight);
+    value_projection = linear(x=hidden, weight=value_weight);
+    qk = cat<AXIS=2>(a=query_projection.y, b=key_projection.y);
+    qkv = cat<AXIS=2>(a=qk.y, b=value_projection.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=qkv.y);
+    mixed = solar_open2_kda_convolution<WIDTH=H * HD, KERNEL=KERNEL, CACHED=CACHED>(x=channels.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    query_part = split<AXIS=2, FIRST=H * HD>(x=tokens.y);
+    key_value = split<AXIS=2, FIRST=H * HD>(x=query_part.second);
+    query = unflatten<AXIS=2, FACTOR=H>(x=query_part.first);
+    key = unflatten<AXIS=2, FACTOR=H>(x=key_value.first);
+    value = unflatten<AXIS=2, FACTOR=H>(x=key_value.second);
+
+    decay_reduced = linear(x=hidden, weight=decay_in);
+    decay_expanded = linear(x=decay_reduced.y, weight=decay_out);
+    decay_heads = unflatten<AXIS=2, FACTOR=H>(x=decay_expanded.y);
+    log_decay = solar_open2_kda_log_decay(x=decay_heads.y);
+    beta_projection = linear(x=hidden, weight=beta_weight);
+    beta = sigmoid(x=beta_projection.y);
+    write_strength = mul(a=beta.y, b=beta_factor);
+
+    core = solar_open2_kda_recurrence<CACHED=CACHED>(
+        query=query.y, key=key.y, value=value.y, decay=log_decay.y, beta=write_strength.y,
+        previous=recurrent, next_state=next(recurrent));
+    gate_reduced = linear(x=hidden, weight=output_gate_in);
+    gate_expanded = linear(x=gate_reduced.y, weight=output_gate_out);
+    gate_heads = unflatten<AXIS=2, FACTOR=H>(x=gate_expanded.y);
+    gated = solar_open2_kda_output_gate(x=core.y, gate=gate_heads.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    projection = linear(x=merged.y, weight=output_weight, y=y);
+}
+
+module solar_open2_kda_convolution<B, Q, WIDTH, KERNEL, CACHED>(
+    in x[B, 3 * WIDTH, Q], out y[B, 3 * WIDTH, Q]) {
+    const query_kernel[WIDTH, 1, KERNEL];
+    const key_kernel[WIDTH, 1, KERNEL];
+    const value_kernel[WIDTH, 1, KERNEL];
+    state convolution[B, 3 * WIDTH, KERNEL];
+    static HISTORY = CACHED > 0 ? KERNEL : 0;
+    static LENGTH = HISTORY + Q;
+    static DECODE = Q == 1 ? CACHED : 0;
+
+    query_key = cat<AXIS=0>(a=query_kernel, b=key_kernel);
+    weights = cat<AXIS=0>(a=query_key.y, b=value_kernel);
+    IF (CACHED > 0) {
+        joined = cat<AXIS=2>(a=convolution, b=x, y=window);
+    }
+    else {
+        window = x;
+    }
+    IF (LENGTH < KERNEL) {
+        save = pad<AXIS=2, LEFT=KERNEL - LENGTH, RIGHT=0>(x=window, value=0, y=next(convolution));
+    }
+    else {
+        save = slice<AXIS=2, START=LENGTH - KERNEL, STOP=LENGTH, STEP=1>(
+            x=window, y=next(convolution));
+    }
+    IF (DECODE > 0) {
+        filter = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=3 * WIDTH>(x=window, weight=weights.y);
+        current = slice<AXIS=2, START=1, STOP=2, STEP=1>(x=filter.y);
+        activated = silu(x=current.y, y=y);
+    }
+    else {
+        filter = conv1d<STRIDE=1, PADDING=KERNEL - 1, DILATION=1, GROUPS=3 * WIDTH>(
+            x=window, weight=weights.y);
+        causal = slice<AXIS=2, START=0, STOP=LENGTH, STEP=1>(x=filter.y);
+        activated = silu(x=causal.y);
+        current = slice<AXIS=2, START=HISTORY, STOP=LENGTH, STEP=1>(x=activated.y, y=y);
+    }
+}
+
+module solar_open2_kda_log_decay<B, Q, H, HD>(in x[B, Q, H, HD], out y[B, Q, H, HD]) {
+    const A_log[1, 1, H, 1];
+    const dt_bias[H * HD];
+    const lower_bound[];
+    bias = unflatten<AXIS=0, FACTOR=H>(x=dt_bias);
+    shifted = add(a=x, b=bias.y);
+    smooth = softplus(x=shifted.y);
+    log_scale = squeeze<AXIS=0>(x=A_log);
+    scale_heads = squeeze<AXIS=0>(x=log_scale.y);
+    factor = exp(x=scale_heads.y);
+    negative = neg(x=factor.y);
+    log_decay = mul(a=negative.y, b=smooth.y);
+    bounded = clamp_min(x=log_decay.y, minimum=lower_bound, y=y);
+}
+
+module solar_open2_kda_l2<B, Q, H, HD>(in x[B, Q, H, HD], out y[B, Q, H, HD]) {
+    const epsilon[];
+    square = mul(a=x, b=x);
+    magnitude = sum<AXIS=3, KEEPDIM=1>(x=square.y);
+    stabilized = add(a=magnitude.y, b=epsilon);
+    inverse = rsqrt(x=stabilized.y);
+    normalized = mul(a=x, b=inverse.y, y=y);
+}
+
+module solar_open2_kda_recurrence<B, Q, H, HD, CACHED>(
+    in query[B, Q, H, HD], in key[B, Q, H, HD], in value[B, Q, H, HD],
+    in decay[B, Q, H, HD], in beta[B, Q, H], in previous[B, H, HD, HD],
+    out y[B, Q, H, HD], out next_state[B, H, HD, HD]) {
+    const scale[];
+    normalized_query = solar_open2_kda_l2(x=query);
+    normalized_key = solar_open2_kda_l2(x=key);
+    q_heads = swap_axis<AXIS0=1, AXIS1=2>(x=normalized_query.y);
+    k_heads = swap_axis<AXIS0=1, AXIS1=2>(x=normalized_key.y);
+    v_heads = swap_axis<AXIS0=1, AXIS1=2>(x=value);
+    g_heads = swap_axis<AXIS0=1, AXIS1=2>(x=decay);
+    beta_heads = swap_axis<AXIS0=1, AXIS1=2>(x=beta);
+    q_rows = contiguous(x=q_heads.y);
+    k_rows = contiguous(x=k_heads.y);
+    v_rows = contiguous(x=v_heads.y);
+    g_rows = contiguous(x=g_heads.y);
+    beta_rows = contiguous(x=beta_heads.y);
+    scaled = mul(a=q_rows.y, b=scale);
+
+    IF (CACHED > 0) {
+        initial = previous;
+    }
+    else {
+        empty = full_like(x=previous, value=0, y=initial);
+    }
+    blank = full_like(x=v_rows.y, value=0);
+    FOR tokens[i in 0:Q] {
+        q = select<AXIS=2, INDEX=i>(x=scaled.y);
+        k = select<AXIS=2, INDEX=i>(x=k_rows.y);
+        v = select<AXIS=2, INDEX=i>(x=v_rows.y);
+        g = select<AXIS=2, INDEX=i>(x=g_rows.y);
+        b = select<AXIS=2, INDEX=i>(x=beta_rows.y);
+        step = solar_open2_kda_row(query=q.y, key=k.y, value=v.y, decay=g.y, beta=b.y,
+            previous=(i == 0 ? initial : tokens[i - 1].step.next_state));
+        write = select_scatter<AXIS=2, INDEX=i>(
+            x=(i == 0 ? blank.y : tokens[i - 1].write.y), src=step.y);
+    }
+    next_state = tokens[Q - 1].step.next_state;
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=tokens[Q - 1].write.y);
+    output = contiguous(x=rows.y, y=y);
+}
+
+module solar_open2_kda_row<B, H, HD>(
+    in query[B, H, HD], in key[B, H, HD], in value[B, H, HD],
+    in decay[B, H, HD], in beta[B, H], in previous[B, H, HD, HD],
+    out y[B, H, HD], out next_state[B, H, HD, HD]) {
+    factor = exp(x=decay);
+    column = unsqueeze<AXIS=3>(x=factor.y);
+    decayed = mul(a=previous, b=column.y);
+    key_column = unsqueeze<AXIS=3>(x=key);
+    memory_product = mul(a=decayed.y, b=key_column.y);
+    memory = sum<AXIS=2, KEEPDIM=0>(x=memory_product.y);
+    difference = sub(a=value, b=memory.y);
+    strength = unsqueeze<AXIS=2>(x=beta);
+    delta = mul(a=difference.y, b=strength.y);
+    delta_row = unsqueeze<AXIS=2>(x=delta.y);
+    update = mul(a=key_column.y, b=delta_row.y);
+    updated = add(a=decayed.y, b=update.y, y=next_state);
+    query_column = unsqueeze<AXIS=3>(x=query);
+    read_product = mul(a=next_state, b=query_column.y);
+    output = sum<AXIS=2, KEEPDIM=0>(x=read_product.y, y=y);
+}
+
+module solar_open2_kda_output_gate<B, Q, H, HD>(
+    in x[B, Q, H, HD], in gate[B, Q, H, HD], out y[B, Q, H, HD]) {
+    const weight[HD];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon);
+    activated = sigmoid(x=gate);
+    output = mul(a=normalized.y, b=activated.y, y=y);
+}

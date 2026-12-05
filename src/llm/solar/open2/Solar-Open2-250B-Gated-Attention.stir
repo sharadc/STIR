@@ -1,0 +1,50 @@
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.shape_ops import cat, flatten, repeat_interleave, swap_axis, unflatten;
+from torch.unary_ops import sigmoid;
+
+// Gated full attention given normalized hidden states and an additive attention bias.
+module solar_open2_250b_gated_attention<B, Q>(in extent past[], in x[B, Q, 4096],
+    in bias[B, 1, Q, past + Q], out y[B, Q, 4096]) {
+    attention = solar_open2_gated_attention<D=4096, H=64, KV=8, HD=128, MAX_T=1048576>(
+        past=past, x=x, bias=bias, y=y);
+}
+
+module solar_open2_gated_attention<B, Q, D, H, KV, HD, MAX_T>(
+    in extent past[], in x[B, Q, D], in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const query_weight[H * HD, D];
+    const key_weight[KV * HD, D];
+    const value_weight[KV * HD, D];
+    const gate_weight[H * HD, D];
+    const output_weight[D, H * HD];
+    const scale[];
+    state keys[B, KV, (past:MAX_T), HD];
+    state values[B, KV, (past:MAX_T), HD];
+
+    q_projection = linear(x=x, weight=query_weight);
+    k_projection = linear(x=x, weight=key_weight);
+    v_projection = linear(x=x, weight=value_weight);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    append_keys = cat<AXIS=2>(a=keys, b=key.y, y=next(keys));
+    append_values = cat<AXIS=2>(a=values, b=value.y, y=next(values));
+    expanded_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(keys));
+    expanded_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(values));
+    transposed_keys = swap_axis<AXIS0=2, AXIS1=3>(x=expanded_keys.y);
+    dots = matmul(a=query.y, b=transposed_keys.y);
+    scaled = mul(a=dots.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=expanded_values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_projection = linear(x=x, weight=gate_weight);
+    gate = sigmoid(x=gate_projection.y);
+    gated = mul(a=merged.y, b=gate.y);
+    projected = linear(x=gated.y, weight=output_weight, y=y);
+}

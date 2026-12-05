@@ -1,0 +1,45 @@
+from llm.deepseek.ops import r1_router;
+from llm.lfm2.moe.ops import expert_fc;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add, mul;
+from torch.reduction_ops import sum;
+from torch.shape_ops import chunk, flatten, repeat_interleave, unflatten, unsqueeze;
+from torch.unary_ops import clamp, silu;
+
+module solar_open2_batched_experts<N, D, F, E, K>(in x[N, D], in ids[N, K], in weights[N, K],
+    out y[N, D]) {
+    repeated = repeat_interleave<AXIS=0, REPEATS=K>(x=x);
+    flat_ids = flatten<AXIS=0>(x=ids);
+    bounded = clamp(x=flat_ids.y, minimum=0, maximum=E - 1);
+    gate_up = expert_fc<EXPERTS=E, OUTPUT_DIM=2 * F>(x=repeated.y, indices=bounded.y);
+    split = chunk<AXIS=1>(x=gate_up.y);
+    activated = silu(x=split.left);
+    product = mul(a=activated.y, b=split.right);
+    down = expert_fc<EXPERTS=E, OUTPUT_DIM=D>(x=product.y, indices=bounded.y);
+    flat_weights = flatten<AXIS=0>(x=weights);
+    columns = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down.y, b=columns.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=choices.y, y=y);
+}
+
+module solar_open2_moe<B, Q, D, F, E, K, GROUPS, TOP_GROUPS, SHARED>(in x[B, Q, D],
+    out y[B, Q, D], out router_logits[B * Q, E], out expert_ids[B * Q, K], out expert_weights[B * Q, K]) {
+    rows = flatten<AXIS=0>(x=x);
+    router = r1_router<EXPERTS=E, TOP_K=K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS>(
+        x=rows.y, logits=router_logits);
+    expert_ids = router.routing.indices;
+    expert_weights = router.routing.weights;
+    routed = solar_open2_batched_experts<F=F, E=E, K=K>(x=rows.y, ids=expert_ids, weights=expert_weights);
+    routed_states = unflatten<AXIS=0, FACTOR=B>(x=routed.y);
+    shared = ffn<FFN_DIM=F * SHARED>(x=x);
+    combined = add(a=routed_states.y, b=shared.y, y=y);
+}
+
+// A released routed/shared FFN, taking normalized hidden states. The expert reducer follows the
+// publisher's batched_mm execution mode, using FP32 weighted sums and a BF16 cast before the shared add.
+module solar_open2_250b_moe<B, Q>(in x[B, Q, 4096], out y[B, Q, 4096],
+    out router_logits[B * Q, 320], out expert_ids[B * Q, 8], out expert_weights[B * Q, 8]) {
+    moe = solar_open2_moe<F=1280, E=320, K=8, GROUPS=1, TOP_GROUPS=1, SHARED=1>(x=x, y=y,
+        router_logits=router_logits, expert_ids=expert_ids, expert_weights=expert_weights);
+}

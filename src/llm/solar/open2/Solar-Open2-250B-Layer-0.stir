@@ -1,0 +1,30 @@
+from "Solar-Open2-250B-Gated-Attention.stir" import solar_open2_gated_attention;
+from "Solar-Open2-250B-MoE.stir" import solar_open2_moe;
+from torch.binary_ops import add;
+from torch.nn_ops import rms_norm;
+
+module solar_open2_layer0<B, Q, D, H, KV, HD, MAX_T, F, E, K, GROUPS, TOP_GROUPS, SHARED>(
+    in extent past[], in x[B, Q, D], in bias[B, 1, Q, past + Q],
+    out y[B, Q, D], out router_logits[B * Q, E], out expert_ids[B * Q, K], out expert_weights[B * Q, K]) {
+    const input_weight[D];
+    const input_epsilon[];
+    const post_attention_weight[D];
+    const post_attention_epsilon[];
+
+    input_norm = rms_norm(x=x, weight=input_weight, epsilon=input_epsilon);
+    attention = solar_open2_gated_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+        past=past, x=input_norm.y, bias=bias);
+    attention_residual = add(a=x, b=attention.y);
+    post_attention_norm = rms_norm(x=attention_residual.y, weight=post_attention_weight, epsilon=post_attention_epsilon);
+    mlp = solar_open2_moe<F=F, E=E, K=K, GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS, SHARED=SHARED>(
+        x=post_attention_norm.y, router_logits=router_logits, expert_ids=expert_ids, expert_weights=expert_weights);
+    output = add(a=attention_residual.y, b=mlp.y, y=y);
+}
+
+// Layer 0 uses NoPE gated full attention and the batched_mm routed/shared FFN, with explicit KV state.
+module solar_open2_250b_layer0<B, Q>(in extent past[], in x[B, Q, 4096], in bias[B, 1, Q, past + Q],
+    out y[B, Q, 4096], out router_logits[B * Q, 320], out expert_ids[B * Q, 8], out expert_weights[B * Q, 8]) {
+    layer = solar_open2_layer0<H=64, KV=8, HD=128, MAX_T=1048576, F=1280,
+        E=320, K=8, GROUPS=1, TOP_GROUPS=1, SHARED=1>(past=past, x=x, bias=bias, y=y,
+        router_logits=router_logits, expert_ids=expert_ids, expert_weights=expert_weights);
+}
