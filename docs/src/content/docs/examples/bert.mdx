@@ -12,21 +12,23 @@ of shape `[B, Q, 30522]` and next-sentence logits of shape `[B, 2]`.
 The caller tokenizes the input and supplies position and segment IDs. Set the
 mask to `true` for positions that remain visible to attention.
 
-## Choose a model shape
+## Choose a model entry
 
-The compact model name gives the number of encoder layers (`L`), residual
-width (`H`), and attention heads (`A`). For `google/bert_uncased_L-4_H-256_A-4`,
-instantiate `bert_compact` with `LAYERS=4`, `D=256`, and `HEADS=4`. The
-feed-forward layer has width `4 * D`. BERT Tiny provides a separate entry
-with its two-layer, 128-wide configuration already selected.
+Each Compact BERT entry takes the batch size `B` and sequence length `Q`.
+For `google/bert_uncased_L-4_H-256_A-4`, use `bert_compact_l4_h256_a4<B, Q>`.
+The name identifies 4 encoder layers, a residual width of 256, and 4
+attention heads. The feed-forward width is four times the residual width.
+BERT Tiny uses `bert_tiny<B, Q>`.
 
-<Code code={source} lang="stir" title="BERT-Compact.stir" />
+<details>
+  <summary>Compact BERT source</summary>
+  <Code code={source} lang="stir" title="BERT-Compact.stir" />
+</details>
 
-MultiBERTs uses `LAYERS=12`, `D=768`, and `HEADS=12` for each published seed.
-The [MultiBERTs catalog entry](../../models/#google/multiberts-seed_0) lists the
-Hugging Face checkpoint IDs that map to `bert_compact` through
-`google/multiberts-seed_0`. These checkpoints use the same STIR specialization
-and their own learned parameters.
+MultiBERTs uses `bert_compact_l12_h768_a12<B, Q>` for each published seed.
+These checkpoints share the STIR entry and have their own learned
+parameters. For custom compact configurations, use the reusable
+`bert_compact<B, Q, LAYERS, D, HEADS>` module.
 
 ## Read the outputs
 
