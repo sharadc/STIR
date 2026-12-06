@@ -1,0 +1,20 @@
+---
+title: MedGemma 2 text decoders
+description: Use the MedGemma 2 E4B and 26B-A4B text decoders with explicit KV state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import dense from '../../../../../src/llm/gemma4/MedGemma-2-E4B-it.stir?raw';
+import moe from '../../../../../src/llm/gemma4/MedGemma-2-26B-A4B-it.stir?raw';
+
+Both entries accept flattened text token IDs and the committed prefix length `past[B]`. Each returns one logit row per token and updated KV state. Start with zero prefixes and empty caches. For each continuation, pass the previous call’s updated state and advance `past` by the query length.
+
+| Model | Entry | Layers | Attention and feed-forward |
+| --- | --- | ---: | --- |
+| MedGemma 2 E4B | `gemma4_medgemma2_e4b` | 42 | Per-layer inputs, local and global attention, and shared KV |
+| MedGemma 2 26B-A4B | `gemma4_medgemma2_26b_a4b` | 30 | Local and global attention with dense and routed feed-forward blocks |
+
+The scope is native text logits and BF16 KV state. Media encoders and generation policies sit outside these entries. [MedGemma 2 E4B](https://huggingface.co/google/medgemma-2-E4B-it/tree/394ee9f08c07a240872abc64a7b63e0bb8cbc13b) · [MedGemma 2 26B-A4B](https://huggingface.co/google/medgemma-2-26B-A4B-it/tree/7b3cfd24a9016d61812993108993b225c840f38e)
+
+<Code code={dense} lang="stir" title="MedGemma-2-E4B-it.stir" />
+<Code code={moe} lang="stir" title="MedGemma-2-26B-A4B-it.stir" />
