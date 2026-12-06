@@ -35,3 +35,27 @@ weights. It checks both batch sizes one and two. The noise and schedule use
 FP64, and the final logits use FP32.
 
 <Code code={model} lang="stir" title="Nemotron-Labs-Sigma-distill-3B-nfe4.stir" />
+
+## Fixed-step release entries
+
+The catalogue has separate entries for each distilled evaluation schedule.
+The 3B checkpoint has 26 layers and width 3,072. The 8B checkpoint has 34 layers
+and width 4,096. Both generate 32-token blocks from 16-dimensional continuous
+embeddings with a 4,096-position total budget.
+
+The fixed-step wrappers use an entry name of the form
+`nemotron_labs_sigma_<size>_nfe<steps>_prefill`, with matching `_commit` and
+`_final` entries. The 3B nfe4 example above uses its own entry names.
+
+1. Pass `token_ids[B,Q]` and `past=0` to `_prefill` with empty state. Keep the
+   updated cache and advance `past` by `Q`.
+2. For each block, pass `initial_noise[B,32,16]` and
+   `transition_noise[steps,B,32,16]`. Each transition uses one new noise tensor
+   and the block finishes with one more denoiser call.
+3. Call `_commit` when another block follows. Carry its updated cache and
+   advance `past` by 32. Use `_final` for the last block to leave the prefix
+   state as it was.
+
+Each wrapper returns FP32 vocabulary logits and greedy token IDs. The BF16
+checks compare prefill, commit, final and cache handoff using synthetic
+weights, including generation with one and two batch rows.
