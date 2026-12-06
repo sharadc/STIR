@@ -35,7 +35,7 @@ export const publicModelGroups = groupSections(models, (model) => developerLabel
     })),
   }));
 
-type QuantizedRelease = { id: string; base: string; format: string };
+type QuantizedRelease = { id: string; base: string; format: string; formats?: string[] };
 type HuggingFaceMapping = Pick<PublicModel, 'id' | 'entry' | 'source' | 'family'> & {
   kind: 'direct' | 'alias' | 'quantized';
   provider: string;
@@ -54,14 +54,14 @@ const directAndAliased = models.flatMap(({ id, aliases, entry, source, family })
 );
 const namedBases = new Map(directAndAliased.map((mapping) => [mapping.id, mapping]));
 const seen = new Set(namedBases.keys());
-const quantized = (quantizedModels as QuantizedRelease[]).map(({ id, base, format }): HuggingFaceMapping => {
+const quantized = (quantizedModels as QuantizedRelease[]).map(({ id, base, format, formats }): HuggingFaceMapping => {
   const mapping = namedBases.get(base);
   if (!mapping || seen.has(id)) {
     throw new Error(`Invalid quantized model mapping for ${id} to ${base}`);
   }
   seen.add(id);
   const { entry, source, family } = mapping;
-  return { id, entry, source, family, kind: 'quantized', provider: providerOf(id), quantization: { base, format } };
+  return { id, entry, source, family, kind: 'quantized', provider: providerOf(id), quantization: { base, format, formats } };
 });
 const mappings = [...directAndAliased, ...quantized];
 
