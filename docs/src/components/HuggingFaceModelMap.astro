@@ -12,14 +12,20 @@ const encodePath = (path: string) => path.split('/').map(encodeURIComponent).joi
 
 <table>
   <thead>
-    <tr><th scope="col">Hugging Face model ID</th><th scope="col">STIR entry point</th><th scope="col">STIR source</th></tr>
+    <tr>
+      <th scope="col">Hugging Face model ID</th><th scope="col">STIR entry point</th>
+      <th scope="col">STIR source</th><th scope="col">Quantized</th>
+    </tr>
   </thead>
   <tbody>
-    {mappings.map(({ id, entry, source }) => (
+    {mappings.map(({ id, entry, source, quantization }) => (
       <tr id={id}>
         <th scope="row"><a href={`https://huggingface.co/${encodePath(id)}`}><code>{id}</code></a></th>
         <td><code>{entry}</code></td>
         <td><a href={`https://github.com/sharadc/STIR/blob/main/src/${encodePath(source)}`}><code>src/{source}</code></a></td>
+        <td>{quantization ? (
+          <>{quantization.format}<br />Base <a href={`https://huggingface.co/${encodePath(quantization.base)}`}><code>{quantization.base}</code></a></>
+        ) : '—'}</td>
       </tr>
     ))}
   </tbody>

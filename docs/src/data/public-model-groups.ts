@@ -1,4 +1,5 @@
 import models from './public-models.json';
+import quantizedModels from './quantized-models.json';
 
 type PublicModel = (typeof models)[number];
 
@@ -34,26 +35,46 @@ export const publicModelGroups = groupSections(models, (model) => developerLabel
     })),
   }));
 
-type HuggingFaceMapping = Pick<PublicModel, 'id' | 'entry' | 'source' | 'family'>;
+type QuantizedRelease = { id: string; base: string; format: string };
+type HuggingFaceMapping = Pick<PublicModel, 'id' | 'entry' | 'source' | 'family'> & {
+  kind: 'direct' | 'alias' | 'quantized';
+  provider: string;
+  quantization?: Omit<QuantizedRelease, 'id'>;
+};
 
 const publisher = (id: string) => id.split('/')[0];
 const providerLabels = new Map(models.map(({ id, developer }) => [publisher(id), developerLabel(developer)]));
-const mappings = models.flatMap(({ id, aliases, entry, source, family }) =>
-  [id, ...(aliases ?? [])].map((modelId) => ({
-    id: modelId, entry, source, family, isAlias: modelId !== id,
-    provider: providerLabels.get(publisher(modelId)) ?? publisher(modelId),
+const providerOf = (id: string) => providerLabels.get(publisher(id)) ?? publisher(id);
+const directAndAliased = models.flatMap(({ id, aliases, entry, source, family }) =>
+  [id, ...(aliases ?? [])].map((modelId): HuggingFaceMapping => ({
+    id: modelId, entry, source, family,
+    kind: modelId === id ? 'direct' : 'alias',
+    provider: providerOf(modelId),
   })),
 );
+const namedBases = new Map(directAndAliased.map((mapping) => [mapping.id, mapping]));
+const seen = new Set(namedBases.keys());
+const quantized = (quantizedModels as QuantizedRelease[]).map(({ id, base, format }): HuggingFaceMapping => {
+  const mapping = namedBases.get(base);
+  if (!mapping || seen.has(id)) {
+    throw new Error(`Invalid quantized model mapping for ${id} to ${base}`);
+  }
+  seen.add(id);
+  const { entry, source, family } = mapping;
+  return { id, entry, source, family, kind: 'quantized', provider: providerOf(id), quantization: { base, format } };
+});
+const mappings = [...directAndAliased, ...quantized];
 
 export const huggingFaceProviders = groupSections(mappings, ({ provider }) => provider)
   .map(({ label: name, slug, models }) => {
-    const aliasCount = models.filter(({ isAlias }) => isAlias).length;
+    const counts = Object.groupBy(models, ({ kind }) => kind);
     return {
       name,
       slug,
       mappedCount: models.length,
-      directCount: models.length - aliasCount,
-      aliasCount,
+      directCount: counts.direct?.length ?? 0,
+      aliasCount: counts.alias?.length ?? 0,
+      quantizedCount: counts.quantized?.length ?? 0,
       families: groupSections(models, ({ family }) => family).map(({ label, slug, models }) => ({
         name: label,
         id: `family-${slug}`,

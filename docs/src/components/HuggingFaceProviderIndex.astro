@@ -3,27 +3,30 @@ import { huggingFaceProviders } from '../data/public-model-groups';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const mappedTotal = huggingFaceProviders.reduce((total, provider) => total + provider.mappedCount, 0);
+const directTotal = huggingFaceProviders.reduce((total, provider) => total + provider.directCount, 0);
 const aliasTotal = huggingFaceProviders.reduce((total, provider) => total + provider.aliasCount, 0);
-const directTotal = mappedTotal - aliasTotal;
+const quantizedTotal = huggingFaceProviders.reduce((total, provider) => total + provider.quantizedCount, 0);
 ---
 
 <p><strong>{mappedTotal.toLocaleString('en-US')}</strong> mapped Hugging Face model IDs
   (<strong>{directTotal.toLocaleString('en-US')}</strong> direct,
-  <strong>{aliasTotal.toLocaleString('en-US')}</strong> aliases).</p>
+  <strong>{aliasTotal.toLocaleString('en-US')}</strong> aliases,
+  <strong>{quantizedTotal.toLocaleString('en-US')}</strong> quantized).</p>
 
 <table>
   <thead>
     <tr>
       <th scope="col">Provider</th><th scope="col">Direct mappings</th>
-      <th scope="col">Aliases</th><th scope="col">Total</th>
+      <th scope="col">Aliases</th><th scope="col">Quantized</th><th scope="col">Total</th>
     </tr>
   </thead>
   <tbody>
-    {huggingFaceProviders.map(({ name, slug, directCount, aliasCount, mappedCount }) => (
+    {huggingFaceProviders.map(({ name, slug, directCount, aliasCount, quantizedCount, mappedCount }) => (
       <tr>
         <th scope="row"><a href={`${base}/models/hugging-face/${encodeURIComponent(slug)}/`}>{name}</a></th>
         <td>{directCount}</td>
         <td>{aliasCount}</td>
+        <td>{quantizedCount}</td>
         <td>{mappedCount}</td>
       </tr>
     ))}
