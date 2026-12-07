@@ -1,0 +1,124 @@
+from autotrust_vision_27b import autotrust_vision_system1_text, autotrust_vision_system1_image;
+from qwen35_multimodal import qwen35_image_prefill, qwen35_continue;
+
+static TEXT = {VOCAB: 248320, D: 5120, FFN: 17408, H: 24, KV: 4, HD: 256, ROPE_DIM: 64, KH: 16,
+    VH: 48, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, MAX_T: 262144, MROPE_H: 11, MROPE_W: 10};
+static VISION = {C: 3, TP: 2, PATCH: 16, D: 1152, FFN: 4304, H: 16, L: 27, TABLE: 2304, MERGE: 2};
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+
+// The publisher enables a rank-32 adapter over the language model and LM head.
+module autotrust_decider_pro_vision_27b_system1_text<B, Q>(in ids[B, Q], in kind[B],
+    in choice_count[B],
+    out probabilities[B, 256], out choice_index[B], out active_count[B]) {
+    model = autotrust_vision_system1_text<RANK=32, CHOICES=256, TEXT=TEXT, PLAN=PLAN>(
+        ids=ids, kind=kind, choice_count=choice_count, probabilities=probabilities,
+        choice_index=choice_index, active_count=active_count);
+}
+
+module autotrust_decider_pro_vision_27b_system1_image<B, Q, N>(in extent segments[],
+    in extent boundaries[segments + 1], in pixels[N, 1536], in vision_positions[N, 2],
+        in interp_indices[N, 4],
+    in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q], in kind[B], in choice_count[B],
+    out probabilities[B, 256], out choice_index[B], out active_count[B]) {
+    model = autotrust_vision_system1_image<
+        RANK=32, CHOICES=256, TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, positions=positions,
+        kind=kind, choice_count=choice_count, probabilities=probabilities,
+        choice_index=choice_index, active_count=active_count);
+}
+
+module autotrust_decider_pro_vision_27b_system2_image<B, Q, N>(in extent past[B],
+    in extent segments[],
+    in extent boundaries[segments + 1], in pixels[N, 1536], in vision_positions[N, 2],
+        in interp_indices[N, 4],
+    in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q], out logits[B, Q, 248320],
+        out rope_delta[B, 1]) {
+    model = qwen35_image_prefill<
+        VOCAB=TEXT.VOCAB, D=TEXT.D, FFN=TEXT.FFN, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD,
+        ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL,
+        CHUNK=TEXT.CHUNK, MAX_T=TEXT.MAX_T, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W, VC=VISION.C,
+        VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D, VFFN=VISION.FFN, VHEADS=VISION.H,
+        VLAYERS=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE, PLAN=PLAN>(
+        past=past, segments=segments, boundaries=boundaries, pixels=pixels,
+        vision_positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, ids=ids, positions=positions, logits=logits,
+        rope_delta=rope_delta);
+}
+
+// Set the initial rotary shift to zero for an unadapted text prompt. Image
+// continuation carries the shift returned by the unadapted image prefill.
+module autotrust_decider_pro_vision_27b_system2_continue<B, Q, CACHED>(in extent past[B],
+    in ids[B, Q], in rope_delta[B, 1], out logits[B, Q, 248320]) {
+    model = qwen35_continue<
+        VOCAB=TEXT.VOCAB, D=TEXT.D, FFN=TEXT.FFN, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD,
+        ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL,
+        CHUNK=TEXT.CHUNK, MAX_T=TEXT.MAX_T, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W,
+        CACHED=CACHED, PLAN=PLAN>(
+        past=past, ids=ids, rope_delta=rope_delta, logits=logits);
+}

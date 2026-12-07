@@ -1,0 +1,76 @@
+from llm.qwen3_5.autotrust_27b import autotrust_lora_projection;
+from autotrust_s1 import autotrust_s1_readout;
+from qwen35_media import qwen35_insert_media;
+from qwen35_multimodal import qwen35_embeddings;
+from qwen35_prompt_hidden import qwen35_prompt_hidden, qwen35_text_positions;
+from torch.shape_ops import select, unsqueeze;
+
+module autotrust_vision_adapted<B, Q, RANK, CHOICES, static TEXT, static PLAN>(
+    in x[B, Q, TEXT.D], in positions[3, B, Q], in kind[B], in choice_count[B],
+    out probabilities[B, CHOICES], out choice_index[B], out active_count[B]) {
+    const extent empty_past[B];
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(past=empty_past, x=x, positions=positions);
+    FOR (i in 0:len(PLAN)) {
+        replace decoder.layers[i].block.ffn.gate with autotrust_lora_projection<
+            OUTPUT_DIM=TEXT.FFN, RANK=RANK, MERGED=0>;
+        replace decoder.layers[i].block.ffn.up with autotrust_lora_projection<
+            OUTPUT_DIM=TEXT.FFN, RANK=RANK, MERGED=0>;
+        replace decoder.layers[i].block.ffn.down with autotrust_lora_projection<
+            OUTPUT_DIM=TEXT.D, RANK=RANK, MERGED=0>;
+        IF (PLAN[i].attention) {
+            replace decoder.layers[i].block.mixer.q_projection with autotrust_lora_projection<
+                OUTPUT_DIM=2 * TEXT.H * TEXT.HD, RANK=RANK, MERGED=0>;
+            replace decoder.layers[i].block.mixer.k_projection with autotrust_lora_projection<
+                OUTPUT_DIM=TEXT.KV * TEXT.HD, RANK=RANK, MERGED=0>;
+            replace decoder.layers[i].block.mixer.v_projection with autotrust_lora_projection<
+                OUTPUT_DIM=TEXT.KV * TEXT.HD, RANK=RANK, MERGED=0>;
+            replace decoder.layers[i].block.mixer.output_projection with autotrust_lora_projection<
+                OUTPUT_DIM=TEXT.D, RANK=RANK, MERGED=0>;
+        }
+        else {
+            replace decoder.layers[i].block.linear_attention.qkv_projection with
+                autotrust_lora_projection<
+                OUTPUT_DIM=2 * TEXT.KH * TEXT.KD + TEXT.VH * TEXT.VD, RANK=RANK, MERGED=0>;
+            replace decoder.layers[i].block.linear_attention.z_projection with
+                autotrust_lora_projection<
+                OUTPUT_DIM=TEXT.VH * TEXT.VD, RANK=RANK, MERGED=0>;
+            replace decoder.layers[i].block.linear_attention.output_projection with
+                autotrust_lora_projection<
+                OUTPUT_DIM=TEXT.D, RANK=RANK, MERGED=0>;
+        }
+    }
+    last = select<AXIS=1, INDEX=Q - 1>(x=decoder.hidden);
+    row = unsqueeze<AXIS=1>(x=last.y);
+    lm_head = autotrust_lora_projection<OUTPUT_DIM=TEXT.VOCAB, RANK=RANK, MERGED=0>(x=row.y);
+    decision = autotrust_s1_readout<CHOICES=CHOICES>(
+        logits=lm_head.y, kind=kind, choice_count=choice_count, probabilities=probabilities,
+        choice_index=choice_index, active_count=active_count);
+}
+
+module autotrust_vision_system1_text<B, Q, RANK, CHOICES, static TEXT, static PLAN>(
+    in ids[B, Q], in kind[B], in choice_count[B], out probabilities[B, CHOICES],
+    out choice_index[B], out active_count[B]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    positions = qwen35_text_positions<B=B, Q=Q>();
+    adapted = autotrust_vision_adapted<RANK=RANK, CHOICES=CHOICES, TEXT=TEXT, PLAN=PLAN>(
+        x=embedded.y, positions=positions.positions, kind=kind, choice_count=choice_count,
+        probabilities=probabilities, choice_index=choice_index, active_count=active_count);
+}
+
+module autotrust_vision_system1_image<B, Q, N, RANK, CHOICES, static TEXT, static VISION,
+    static PLAN>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], in kind[B], in choice_count[B],
+    out probabilities[B, CHOICES], out choice_index[B], out active_count[B]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    media = qwen35_insert_media<
+        VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D, VFFN=VISION.FFN,
+        VHEADS=VISION.H, VLAYERS=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, x=embedded.y);
+    adapted = autotrust_vision_adapted<RANK=RANK, CHOICES=CHOICES, TEXT=TEXT, PLAN=PLAN>(
+        x=media.y, positions=positions, kind=kind, choice_count=choice_count,
+        probabilities=probabilities, choice_index=choice_index, active_count=active_count);
+}
