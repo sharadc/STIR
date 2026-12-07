@@ -1,0 +1,13 @@
+---
+title: Liquid d1-3B text decisions
+description: Score multiple questions over a shared text state with one packed LFM2 pass.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/lfm2/D1-3B.stir?raw';
+
+`d1_3b` takes a rendered state and one or more rendered questions. Pass the state as `state_ids[S]`, concatenate the questions into `question_ids[T]`, and pass each question's length in `question_lengths[N]`. The lengths sum to `T` and each question supplies its final answer-slot token. Each branch can use the state and its own earlier tokens. [Pinned publisher inference source](https://huggingface.co/LiquidAI/d1-3B/blob/051bcc464b01b9f92942b364d9586b0ef5912432/modeling_d1.py)
+
+The caller supplies up to three token forms per option in `option_ids[N, O, 3]` and marks active forms in `option_forms[N, O, 3]`. The entry reads the shared vocabulary projection at every answer slot, takes the highest log probability among each option's token forms, and returns `probabilities[N, O]`. Inactive options receive zero probability. The publisher orders Yes before No and uses ascending levels for scores. [Pinned publisher verbalizer](https://huggingface.co/LiquidAI/d1-3B/blob/051bcc464b01b9f92942b364d9586b0ef5912432/prompt.py)
+
+<Code code={source} lang="stir" title="D1-3B.stir" />
