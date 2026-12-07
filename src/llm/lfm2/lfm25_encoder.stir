@@ -1,0 +1,106 @@
+from llm.lfm2.ops import fc, ffn, head_norm, norm;
+from llm.llama.ops import apply_rope, rope_tensors;
+from torch.binary_ops import add, eq, mul;
+from torch.creation_ops import full_like;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import conv1d, embedding, linear, softmax;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, sin;
+
+module lfm25_encoder_rope<B, Q, HD>(in positions[B, Q], out rope: rope_tensors<B, Q, HD>) {
+    const inv_freq[exact_div(HD, 2)];
+    const attention_factor[];
+    columns = unsqueeze<AXIS=2>(x=positions);
+    angles = mul(a=columns.y, b=inv_freq);
+    repeated = cat<AXIS=2>(a=angles.y, b=angles.y);
+    cosine = cos(x=repeated.y);
+    sine = sin(x=repeated.y);
+    scaled_cosine = mul(a=cosine.y, b=attention_factor, y=rope.cosine);
+    scaled_sine = mul(a=sine.y, b=attention_factor, y=rope.sine);
+}
+
+module lfm25_encoder_padding<B, Q>(in valid[B, Q], out bias[B, 1, Q, Q]) {
+    const penalty[];
+    flags = eq(a=valid, b=0);
+    penalized = mul(a=flags.y, b=penalty);
+    columns = unsqueeze<AXIS=1>(x=penalized.y);
+    keys = unsqueeze<AXIS=2>(x=columns.y);
+    rows = expand<AXIS=2, SIZE=Q>(x=keys.y);
+    blank = full_like(x=rows.y, value=0);
+    padded = add(a=blank.y, b=keys.y, y=bias);
+}
+
+module lfm25_encoder_attention<B, Q, D, H, KV, HD>(
+    in x[B, Q, D], in bias[B, 1, Q, Q], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    const scale[];
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = head_norm(x=q_heads.y);
+    k_norm = head_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    rotated_q = apply_rope(x=q.y, rope=rope);
+    rotated_k = apply_rope(x=k.y, rope=rope);
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=rotated_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scores = matmul(a=rotated_q.y, b=transposed.y);
+    scaled = mul(a=scores.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    mixed = matmul(a=probabilities.y, b=values.y);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    tokens = flatten<AXIS=2>(x=heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=tokens.y, y=y);
+}
+
+module lfm25_encoder_conv<B, Q, D, KERNEL>(in x[B, Q, D], in valid[B, Q], out y[B, Q, D]) {
+    const weight[D, 1, KERNEL];
+    validity = unsqueeze<AXIS=2>(x=valid);
+    masked = mul(a=x, b=validity.y);
+    input_projection = fc<OUTPUT_DIM=3 * D>(x=masked.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=input_projection.y);
+    first = split<AXIS=1, FIRST=D>(x=channels.y);
+    rest = split<AXIS=1, FIRST=D>(x=first.second);
+    gated_input = mul(a=first.first, b=rest.second);
+    filtered = conv1d<STRIDE=1, PADDING=exact_div(KERNEL - 1, 2), DILATION=1, GROUPS=D>(
+        x=gated_input.y, weight=weight);
+    gated_output = mul(a=rest.first, b=filtered.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=gated_output.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=tokens.y, y=y);
+}
+
+module lfm25_encoder_layer<B, Q, D, H, KV, HD, F, KERNEL, ATTENTION>(
+    in x[B, Q, D], in valid[B, Q], in bias[B, 1, Q, Q], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    operator_norm = norm(x=x);
+    IF (ATTENTION > 0) {
+        attention = lfm25_encoder_attention<H=H, KV=KV>(x=operator_norm.y, bias=bias, rope=rope, y=operator);
+    }
+    else {
+        conv = lfm25_encoder_conv<KERNEL=KERNEL>(x=operator_norm.y, valid=valid, y=operator);
+    }
+    attended = add(a=operator, b=x);
+    ffn_norm = norm(x=attended.y);
+    feed_forward = ffn<FFN_DIM=F>(x=ffn_norm.y);
+    residual = add(a=attended.y, b=feed_forward.y, y=y);
+}
+
+module lfm25_masked_lm<B, Q, D, H, KV, HD, F, KERNEL, VOCAB, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, VOCAB]) {
+    const weight[VOCAB, D];
+    tokens = embedding(indices=ids, weight=weight);
+    tables = lfm25_encoder_rope<HD=HD>(positions=positions);
+    mask = lfm25_encoder_padding(valid=valid);
+    FOR layers[i in 0:len(PLAN)] {
+        static layer = PLAN[i];
+        block = lfm25_encoder_layer<B=B, Q=Q, D=D, H=H, KV=KV, HD=HD, F=F, KERNEL=KERNEL, ATTENTION=layer.attention>(
+            x=i == 0 ? tokens.y : layers[i - 1].block.y, valid=valid, bias=mask.bias, rope=tables.rope);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y);
+    readout = linear(x=final_norm.y, weight=weight, y=logits);
+}

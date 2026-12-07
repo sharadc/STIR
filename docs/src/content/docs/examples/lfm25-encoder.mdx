@@ -1,0 +1,33 @@
+---
+title: Liquid AI LFM2.5 encoders
+description: Run masked-token inference with the 230M and 350M bidirectional LFM2.5 encoders.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import small from '../../../../../src/llm/lfm2/LFM2.5-Encoder-230M.stir?raw';
+import large from '../../../../../src/llm/lfm2/LFM2.5-Encoder-350M.stir?raw';
+
+| Release | STIR entry | Layers | Attention layers |
+| --- | --- | ---: | ---: |
+| LFM2.5-Encoder-230M | `lfm25_encoder_230m` | 14 | 6 |
+| LFM2.5-Encoder-350M | `lfm25_encoder_350m` | 16 | 7 |
+
+Pass token IDs, a validity mask and position IDs as `[B,Q]` tensors. Set the
+validity mask to `1` for live tokens, including mask tokens, and `0` for
+padding. Give each row at least one live token. Read the logits at the masked
+positions from `[B,Q,65536]`.
+
+The encoders alternate centered short convolutions with bidirectional
+attention. Padding contributes zero convolution input and receives no
+attention weight. The output projection shares the input embedding matrix.
+Each invocation processes a complete sequence with no KV or convolution
+state.
+
+The BF16 verification compares synthetic parameters with the pinned
+publisher implementation on padded batches, unpadded batches and single-token
+inputs. The checkpoint descriptor checks cover the published FP32 storage.
+[230M release](https://huggingface.co/LiquidAI/LFM2.5-Encoder-230M/tree/0b649ad0c684378b03d4d8304f7577a662ab89bc)
+· [350M release](https://huggingface.co/LiquidAI/LFM2.5-Encoder-350M/tree/b886781f7c6f10ca9b7096e21b83e30a073c2f39)
+
+<Code code={small} lang="stir" title="LFM2.5-Encoder-230M.stir" />
+<Code code={large} lang="stir" title="LFM2.5-Encoder-350M.stir" />

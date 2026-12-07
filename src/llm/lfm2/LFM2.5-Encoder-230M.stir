@@ -1,0 +1,11 @@
+from lfm25_encoder import lfm25_masked_lm;
+
+module lfm25_encoder_230m<B, Q>(in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, 65536]) {
+    static PLAN = [
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0},
+        {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0},
+        {attention: 1}, {attention: 0}
+    ];
+    model = lfm25_masked_lm<D=1024, H=16, KV=8, HD=64, F=2560, KERNEL=3, VOCAB=65536, PLAN=PLAN>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}
