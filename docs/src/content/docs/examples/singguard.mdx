@@ -1,0 +1,33 @@
+---
+title: SingGuard policy-conditioned generation
+description: Run the earlier SingGuard releases with prepared text, image, and video prompts.
+---
+
+Use the checkpoint's chat template to prepare a moderation prompt. The
+publisher's `policy` and `thinking_type` options change the token sequence
+for the requested policy and reasoning mode. Supply the resulting tokens
+and media inputs to the corresponding SingGuard entry.
+[Pinned publisher guide](https://huggingface.co/inclusionAI/SingGuard-0.8b/blob/1dc748ecbd06aaa6d61eca5cf75edb24a0ffb0c5/README.md)
+
+| Release | Entry prefix | Backbone | Logit width |
+| --- | --- | --- | ---: |
+| SingGuard-0.8b | `singguard_08b` | Qwen3.5 | 248,320 |
+| SingGuard-2b | `singguard_2b` | Qwen3-VL | 151,936 |
+| SingGuard-4b | `singguard_4b` | Qwen3-VL | 151,936 |
+| SingGuard-8b | `singguard_8b` | Qwen3-VL | 151,936 |
+
+For 0.8b, use `singguard_08b_continue` for text prefill and continuation.
+Use the image, video, or mixed prefill entry for a media prompt. Carry the
+returned rotary offset and the updated attention and DeltaNet state into
+the next call.
+[Qwen3.5 media preparation](../qwen3-5-multimodal/#prepare-media)
+
+For 2b, 4b, and 8b, use the matching `_continue` entry for text and
+cached continuation. The `_prefill` entry accepts one media modality.
+The binding selects the image or video placeholder token. Use `_mixed`
+when a prompt has both. Supply the position planes and causal bias and
+carry the key and value snapshots into continuation.
+[Pinned Qwen3-VL SingGuard usage](https://huggingface.co/inclusionAI/SingGuard-2b/blob/401cda3fb88177750cb1ff995d45d787de234aa6/README.md)
+
+Each entry produces vocabulary logits. Decode the generated sequence
+with the checkpoint's tokenizer to obtain the moderation result.
