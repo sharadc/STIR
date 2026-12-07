@@ -1,0 +1,58 @@
+from singguard_nsfa import singguard_classify, singguard_generate;
+
+static TEXT = {VOCAB: 248081, D: 2560, FFN: 9216, H: 16, KV: 4, HD: 256, ROPE_DIM: 64,
+    KH: 16, VH: 32, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, MAX_T: 262144,
+    MROPE_H: 11, MROPE_W: 10};
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+
+// The result axis follows the publisher's sorted query-head order.
+module singguard_nsfa_4b_query<B, Q>(in ids[B, Q], in last_positions[B], out probabilities[5, B, 2]) {
+    model = singguard_classify<HEADS=5, WIDTH=64, TEXT=TEXT, PLAN=PLAN>(
+        ids=ids, last_positions=last_positions, probabilities=probabilities);
+}
+
+// The result axis follows the publisher's sorted response-head order.
+module singguard_nsfa_4b_response<B, Q>(in ids[B, Q], in last_positions[B], out probabilities[2, B,
+    2]) {
+    model = singguard_classify<HEADS=2, WIDTH=64, TEXT=TEXT, PLAN=PLAN>(
+        ids=ids, last_positions=last_positions, probabilities=probabilities);
+}
+
+module singguard_nsfa_4b_generate<B, Q, CACHED>(in extent past[B], in ids[B, Q],
+    out logits[B, Q, 248081]) {
+    model = singguard_generate<CACHED=CACHED, TEXT=TEXT, PLAN=PLAN>(
+        past=past, ids=ids, logits=logits);
+}
