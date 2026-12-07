@@ -1,0 +1,61 @@
+from uembed import uembed_text, uembed_media, uembed_mixed;
+
+static TEXT = {VOCAB: 248320, D: 2560, FFN: 9216, H: 16, KV: 4, HD: 256, ROPE_DIM: 64,
+    KH: 16, VH: 32, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, MAX_T: 262144,
+    MROPE_H: 11, MROPE_W: 10};
+static VISION = {C: 3, TP: 2, PATCH: 16, D: 1024, FFN: 4096, H: 16, L: 24,
+    TABLE: 2304, MERGE: 2};
+static PLAN = [
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1}
+];
+static WIDTHS = [
+    {width: 7026}, {width: 9838}, {width: 10378}, {width: 13468}, {width: 15676}, {width: 5718}, {width: 9426}, {width: 16228},
+    {width: 7811}, {width: 16548}, {width: 11954}, {width: 9360}, {width: 15726}, {width: 9825}, {width: 13241}, {width: 11793}
+];
+
+// Input tokens include the EOS followed by the 16 reserved sparse tokens.
+module uembed_4b_text<B, Q>(in ids[B, Q], out dense[B, 2560], out sparse[B, 184016]) {
+    model = uembed_text<W=184016, TEXT=TEXT, PLAN=PLAN, WIDTHS=WIDTHS>(
+        ids=ids, dense=dense, sparse=sparse);
+}
+
+module uembed_4b_image<B, Q, N>(in extent segments[],
+    in extent boundaries[segments + 1], in pixels[N, 1536],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], out dense[B, 2560], out sparse[B, 184016]) {
+    model = uembed_media<W=184016, TEXT=TEXT, PLAN=PLAN, VISION=VISION, WIDTHS=WIDTHS>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, positions=positions,
+        dense=dense, sparse=sparse);
+}
+
+module uembed_4b_video<B, Q, N>(in extent segments[],
+    in extent boundaries[segments + 1], in pixels[N, 1536],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], out dense[B, 2560], out sparse[B, 184016]) {
+    model = uembed_media<W=184016, TEXT=TEXT, PLAN=PLAN, VISION=VISION, WIDTHS=WIDTHS>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, positions=positions,
+        dense=dense, sparse=sparse);
+}
+
+module uembed_4b_mixed<B, Q, NI, NV>(
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, 1536], in image_positions[NI, 2], in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2], in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out dense[B, 2560], out sparse[B, 184016]) {
+    model = uembed_mixed<W=184016, TEXT=TEXT, PLAN=PLAN, VISION=VISION, WIDTHS=WIDTHS>(
+        segments=image_segments, boundaries=image_boundaries, pixels=image_pixels,
+        vision_positions=image_positions, interp_indices=image_indices, interp_weights=image_weights,
+        video_segments=video_segments, video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights,
+        ids=ids, positions=positions, dense=dense, sparse=sparse);
+}

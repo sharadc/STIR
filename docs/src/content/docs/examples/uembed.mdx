@@ -1,0 +1,36 @@
+---
+title: UEmbed dense and sparse embeddings
+description: Run the causal UEmbed path for text, images, video, and mixed prompts.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/multimodal/qwen3_5/UEmbed-2B.stir?raw';
+
+Use the checkpoint processor to prepare unpadded `ids[B, Q]`. Keep the dense
+readout EOS and the 16 sparse tokens that follow it at the end of each row.
+Each STIR entry runs the causal Qwen3.5 backbone once from empty state.
+[Pinned publisher usage guide](https://huggingface.co/Alibaba-NLP/UEmbed-2B/blob/d02beb2d8b975f8140ebb035bd0e1dbf8afe98c4/README.md)
+
+## Choose an entry
+
+| Checkpoint | Entry prefix | Dense width |
+| --- | --- | ---: |
+| UEmbed-2B | `uembed_2b` | 2,048 |
+| UEmbed-4B | `uembed_4b` | 2,560 |
+| UEmbed-9B | `uembed_9b` | 4,096 |
+
+Use `_text` for tokens alone, `_image` for image prompts, `_video` for video
+prompts, or `_mixed` when a prompt contains both. Media entries also take the
+three position planes, packed patches, span boundaries, and interpolation
+indices and weights. The mixed entry takes these patch inputs separately for
+each modality. [Qwen3.5 media preparation](../qwen3-5-multimodal/#prepare-media)
+
+## Read the embeddings
+
+`dense` is the L2-normalized hidden state at the readout EOS. `sparse` has
+shape `[B, 184016]`. The model projects the final 16 token states into their
+vocabulary clusters, concatenates the scores in checkpoint order, and applies
+`log1p(relu(scores))`. Use the checkpoint's `sparse_info.json` to map columns
+to tokenizer IDs. [Pinned sparse vocabulary metadata](https://huggingface.co/Alibaba-NLP/UEmbed-2B/blob/d02beb2d8b975f8140ebb035bd0e1dbf8afe98c4/sparse_info.json)
+
+<Code code={source} lang="stir" title="UEmbed-2B.stir" />

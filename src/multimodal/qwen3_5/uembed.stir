@@ -1,0 +1,95 @@
+from qwen35_media import qwen35_insert_media;
+from qwen35_multimodal import qwen35_embeddings;
+from qwen35_prompt_hidden import qwen35_prompt_hidden, qwen35_text_positions;
+from torch.binary_ops import div;
+from torch.nn_ops import linear;
+from torch.reduction_ops import norm;
+from torch.shape_ops import cat, expand, select;
+from torch.unary_ops import clamp_min, log1p, relu;
+
+module uembed_projection<B, D, WIDTH>(in x[B, D], out y[B, WIDTH]) {
+    const weight[WIDTH, D];
+    const bias[WIDTH];
+    projected = linear(x=x, weight=weight, bias=bias, y=y);
+}
+
+// An unpadded prompt ends with the dense readout token and all sparse EOS tokens.
+module uembed_readout<B, Q, D, W, static WIDTHS>(in hidden[B, Q, D],
+    out dense[B, D], out sparse[B, W]) {
+    const epsilon[];
+    static EOS = len(WIDTHS);
+    dense_token = select<AXIS=1, INDEX=Q - EOS - 1>(x=hidden);
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=dense_token.y);
+    denominator = clamp_min(x=magnitude.y, minimum=epsilon);
+    expanded = expand<AXIS=1, SIZE=D>(x=denominator.y);
+    normalized = div(a=dense_token.y, b=expanded.y, y=dense);
+    FOR clusters[i in 0:EOS] {
+        sparse_token = select<AXIS=1, INDEX=Q - EOS + i>(x=hidden);
+        head = uembed_projection<WIDTH=WIDTHS[i].width>(x=sparse_token.y);
+        IF (i == 0) {
+            ordered = head.y;
+        }
+        else {
+            joined = cat<AXIS=1>(a=clusters[i - 1].ordered, b=head.y, y=ordered);
+        }
+    }
+    active = relu(x=clusters[EOS - 1].ordered);
+    lexical = log1p(x=active.y, y=sparse);
+}
+
+module uembed_text<B, Q, W, static TEXT, static PLAN, static WIDTHS>(in ids[B, Q],
+    out dense[B, TEXT.D], out sparse[B, W]) {
+    const extent empty_past[B];
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    positions = qwen35_text_positions<B=B, Q=Q>();
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, x=embedded.y, positions=positions.positions);
+    embeddings = uembed_readout<W=W, WIDTHS=WIDTHS>(
+        hidden=decoder.hidden, dense=dense, sparse=sparse);
+}
+
+module uembed_media<B, Q, N, W, static TEXT, static VISION, static PLAN, static WIDTHS>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], out dense[B, TEXT.D], out sparse[B, W]) {
+    const extent empty_past[B];
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    media = qwen35_insert_media<
+        VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D,
+        VFFN=VISION.FFN, VHEADS=VISION.H, VLAYERS=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, x=embedded.y);
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, x=media.y, positions=positions);
+    embeddings = uembed_readout<W=W, WIDTHS=WIDTHS>(
+        hidden=decoder.hidden, dense=dense, sparse=sparse);
+}
+
+module uembed_mixed<B, Q, NI, NV, W, static TEXT, static VISION, static PLAN, static WIDTHS>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[NI, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in vision_positions[NI, 2], in interp_indices[NI, 4], in interp_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in video_positions[NV, 2], in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in positions[3, B, Q], out dense[B, TEXT.D], out sparse[B, W]) {
+    const extent empty_past[B];
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    image = qwen35_insert_media<
+        VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D,
+        VFFN=VISION.FFN, VHEADS=VISION.H, VLAYERS=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=segments, boundaries=boundaries, pixels=pixels,
+        vision_positions=vision_positions, interp_indices=interp_indices, interp_weights=interp_weights,
+        ids=ids, x=embedded.y);
+    video = qwen35_insert_media<
+        VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D,
+        VFFN=VISION.FFN, VHEADS=VISION.H, VLAYERS=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=video_segments, boundaries=video_boundaries, pixels=video_pixels,
+        vision_positions=video_positions, interp_indices=video_indices, interp_weights=video_weights,
+        ids=ids, x=image.y);
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, x=video.y, positions=positions);
+    embeddings = uembed_readout<W=W, WIDTHS=WIDTHS>(
+        hidden=decoder.hidden, dense=dense, sparse=sparse);
+}
