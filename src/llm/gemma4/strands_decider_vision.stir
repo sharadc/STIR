@@ -1,0 +1,145 @@
+from ops import bare_norm, fc, ffn, norm, token_rope;
+from strands_decider_text import strands_rotary_table;
+from llm.llama.ops import default_rope_frequencies, rope_tensors;
+from torch.binary_ops import add, eq, floor_divide, maximum, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import all, amax;
+from torch.selection_ops import index_select, where;
+from torch.shape_ops import cat, chunk, flatten, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, log;
+
+module strands_patch_embedding<I, P, PIXELS, POSITIONS, VD>(in pixel_values[I, P, PIXELS],
+    in x[I, P], in y[I, P], in valid[I, P], out hidden[I, P, VD]) {
+    const position_table[2, POSITIONS, VD];
+    const zero[];
+    const half[];
+    centered = sub(a=pixel_values, b=half);
+    scaled = mul(a=centered.y, b=2);
+    pixels = fc<OUTPUT_DIM=VD>(x=scaled.y);
+    horizontal = select<AXIS=0, INDEX=0>(x=position_table);
+    vertical = select<AXIS=0, INDEX=1>(x=position_table);
+    position_x = embedding(indices=x, weight=horizontal.y);
+    position_y = embedding(indices=y, weight=vertical.y);
+    combined = add(a=position_x.y, b=position_y.y);
+    rows = unsqueeze<AXIS=2>(x=valid);
+    position = where(condition=rows.y, a=combined.y, b=zero);
+    embed_patch = add(a=pixels.y, b=position.y, y=hidden);
+}
+
+module strands_axial_rope<I, P, VH, HD>(in x[I, P, VH, HD],
+    in horizontal: rope_tensors<I, P, exact_div(HD, 2)>,
+    in vertical: rope_tensors<I, P, exact_div(HD, 2)>, out y[I, P, VH, HD]) {
+    halves = chunk<AXIS=3>(x=x);
+    rotated_x = token_rope(x=halves.left, rope=horizontal);
+    rotated_y = token_rope(x=halves.right, rope=vertical);
+    together = cat<AXIS=3>(a=rotated_x.y, b=rotated_y.y, y=y);
+}
+
+module strands_vision_attention<I, P, VD, VH, HD>(in x[I, P, VD],
+    in horizontal: rope_tensors<I, P, exact_div(HD, 2)>,
+    in vertical: rope_tensors<I, P, exact_div(HD, 2)>, in bias[I, 1, 1, P], out y[I, P, VD]) {
+    q_projection = fc<OUTPUT_DIM=VH * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=VH * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=VH * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=VH>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=VH>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=VH>(x=v_projection.y);
+    q_norm = norm(x=q_heads.y);
+    k_norm = norm(x=k_heads.y);
+    v_norm = bare_norm(x=v_heads.y);
+    q_rope = strands_axial_rope(x=q_norm.y, horizontal=horizontal, vertical=vertical);
+    k_rope = strands_axial_rope(x=k_norm.y, horizontal=horizontal, vertical=vertical);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=q_rope.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=k_rope.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=v_norm.y);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    dots = matmul(a=queries.y, b=columns.y);
+    masked = add(a=dots.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=VD>(x=merged.y, y=y);
+}
+
+module strands_vision_block<I, P, VD, VH, HD, VFFN>(in x[I, P, VD],
+    in horizontal: rope_tensors<I, P, exact_div(HD, 2)>,
+    in vertical: rope_tensors<I, P, exact_div(HD, 2)>, in bias[I, 1, 1, P], out y[I, P, VD]) {
+    attention_norm = norm(x=x);
+    attention = strands_vision_attention<VH=VH, HD=HD>(x=attention_norm.y,
+        horizontal=horizontal, vertical=vertical, bias=bias);
+    post_attention_norm = norm(x=attention.y);
+    residual = add(a=x, b=post_attention_norm.y);
+    ffn_norm = norm(x=residual.y);
+    mlp = ffn<FFN_DIM=VFFN>(x=ffn_norm.y);
+    post_ffn_norm = norm(x=mlp.y);
+    tail = add(a=residual.y, b=post_ffn_norm.y, y=y);
+}
+
+module strands_spatial_pool<I, P, VD, POOL, N>(in x[I, P], in y[I, P], in valid[I, P],
+    in hidden[I, P, VD], in soft_token_indices[N], out pooled[N, VD]) {
+    static WINDOWS = exact_div(P, POOL * POOL);
+    const zero[];
+    const inverse_area[];
+    const root_width[];
+    const std_bias[VD];
+    const std_scale[VD];
+    stride = amax<AXIS=1, KEEPDIM=1>(x=x);
+    columns = add(a=stride.y, b=1);
+    groups_per_row = floor_divide(a=columns.y, b=POOL);
+    groups_x = floor_divide(a=x, b=POOL);
+    groups_y = floor_divide(a=y, b=POOL);
+    row_offset = mul(a=groups_y.y, b=groups_per_row.y);
+    combined = add(a=groups_x.y, b=row_offset.y);
+    ids = unsqueeze<AXIS=2>(x=combined.y);
+    windows = arange<N=WINDOWS>();
+    membership = eq(a=ids.y, b=windows.y);
+    weights = mul(a=membership.y, b=inverse_area);
+    column_weights = swap_axis<AXIS0=1, AXIS1=2>(x=weights.y);
+    valid_columns = unsqueeze<AXIS=2>(x=valid);
+    clean = where(condition=valid_columns.y, a=hidden, b=zero);
+    means = matmul(a=column_weights.y, b=clean.y);
+    rows = flatten<AXIS=0>(x=means.y);
+    active = index_select<AXIS=0>(x=rows.y, indices=soft_token_indices);
+    enlarged = mul(a=active.y, b=root_width);
+    centered = sub(a=enlarged.y, b=std_bias);
+    standardized = mul(a=centered.y, b=std_scale, y=pooled);
+}
+
+module strands_image_projection<I, P, PIXELS, D, VD, VH, HD, VFFN, VLAYERS, POSITIONS, POOL, N>(
+    in pixel_values[I, P, PIXELS], in image_positions[I, P, 2], in soft_token_indices[N],
+    out projected[N, D]) {
+    const zero_index[];
+    const zero[];
+    const pad_position[];
+    padded_axes = eq(a=image_positions, b=pad_position);
+    padded = all<AXIS=2, KEEPDIM=0>(x=padded_axes.y);
+    valid = bitwise_not(x=padded.y);
+    clamped = maximum(a=image_positions, b=zero_index);
+    x = select<AXIS=2, INDEX=0>(x=clamped.y);
+    y = select<AXIS=2, INDEX=1>(x=clamped.y);
+    embedded = strands_patch_embedding<POSITIONS=POSITIONS, VD=VD>(pixel_values=pixel_values,
+        x=x.y, y=y.y, valid=valid.y);
+    original_x = select<AXIS=2, INDEX=0>(x=image_positions);
+    original_y = select<AXIS=2, INDEX=1>(x=image_positions);
+    frequencies = default_rope_frequencies<D=exact_div(HD, 2)>();
+    horizontal = strands_rotary_table<HD=exact_div(HD, 2)>(
+        positions=original_x.y, frequencies=frequencies.inv_freq);
+    vertical = strands_rotary_table<HD=exact_div(HD, 2)>(
+        positions=original_y.y, frequencies=frequencies.inv_freq);
+    by_head = unsqueeze<AXIS=1>(x=valid.y);
+    by_query = unsqueeze<AXIS=2>(x=by_head.y);
+    blocked = log(x=zero);
+    bias = where(condition=by_query.y, a=zero, b=blocked.y);
+    FOR layers[i in 0:VLAYERS] {
+        block = strands_vision_block<VH=VH, HD=HD, VFFN=VFFN>(
+            x=((i == 0) ? embedded.hidden : layers[i - 1].block.y), bias=bias.y,
+            horizontal=horizontal.rope, vertical=vertical.rope);
+    }
+    pooled = strands_spatial_pool<POOL=POOL>(x=x.y, y=y.y, valid=valid.y,
+        hidden=layers[VLAYERS - 1].block.y, soft_token_indices=soft_token_indices);
+    normalized = bare_norm(x=pooled.pooled);
+    projection = fc<OUTPUT_DIM=D>(x=normalized.y, y=projected);
+}

@@ -1,0 +1,34 @@
+from strands_decider_text import strands_token_rows, strands_image_token_rows, strands_decision_decoder;
+from strands_decider_vision import strands_image_projection;
+
+module strands_decider_31b<B, S, Q>(in state_ids[S], in question_ids[B, Q],
+    in extent question_lengths[B], in extent option_counts[B], out probabilities[B, 255]) {
+    tokens = strands_token_rows<VOCAB=262144, D=5376>(state_ids=state_ids, question_ids=question_ids);
+    decisions = strands_decision_decoder<B=B, S=S, Q=Q, D=5376, FFN=21504, H=32, LOCAL_KV=16,
+        GLOBAL_KV=4, LOCAL_HD=256, GLOBAL_HD=512, GLOBAL_ROTATED=128, CODES=255, LAYERS=60>(
+        hidden=tokens.hidden, question_lengths=question_lengths, option_counts=option_counts,
+        probabilities=probabilities);
+}
+
+// The image rows come from the Gemma 4 vision tower and its text-space projection.
+module strands_decider_31b_image_embeddings<B, S, Q, N>(in state_ids[S], in question_ids[B, Q],
+    in image_embeddings[N, 5376], in extent question_lengths[B], in extent option_counts[B],
+    out probabilities[B, 255]) {
+    tokens = strands_image_token_rows<VOCAB=262144, D=5376>(
+        state_ids=state_ids, question_ids=question_ids, image_embeddings=image_embeddings);
+    decisions = strands_decision_decoder<B=B, S=S, Q=Q, D=5376, FFN=21504, H=32, LOCAL_KV=16,
+        GLOBAL_KV=4, LOCAL_HD=256, GLOBAL_HD=512, GLOBAL_ROTATED=128, CODES=255, LAYERS=60>(
+        hidden=tokens.hidden, question_lengths=question_lengths, option_counts=option_counts,
+        probabilities=probabilities);
+}
+
+module strands_decider_31b_image<B, S, Q, I, P, N>(in state_ids[S], in question_ids[B, Q],
+    in extent question_lengths[B], in extent option_counts[B], in soft_token_indices[N],
+    in pixel_values[I, P, 768], in image_positions[I, P, 2], out probabilities[B, 255]) {
+    vision = strands_image_projection<D=5376, VD=1152, VH=16, HD=72, VFFN=4304, VLAYERS=27,
+        POSITIONS=10240, POOL=3>(
+        soft_token_indices=soft_token_indices, pixel_values=pixel_values, image_positions=image_positions);
+    decisions = strands_decider_31b_image_embeddings(state_ids=state_ids,
+        question_ids=question_ids, image_embeddings=vision.projected,
+        question_lengths=question_lengths, option_counts=option_counts, probabilities=probabilities);
+}
