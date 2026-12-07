@@ -1,6 +1,6 @@
 ---
 title: GEV 26B Decide
-description: Score text decisions with a LoRA-adapted Gemma 4 decoder and the calibrated GEV head.
+description: Score text and image decisions with a LoRA-adapted Gemma 4 decoder and the calibrated GEV head.
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -20,7 +20,11 @@ Use `choice_counts[B]` for choice rows and `calibration[B]` to select the defaul
 
 During binding, use `gev_26b_merge_adapter` for each selected rank-32 projection. The update is `base + (B @ A) * 2` in FP32, with one conversion back to BF16 for storage. System 1 uses the merged BF16 decoder and the learned FP32 head, followed by an FP32 tanh cap, temperature, and softmax.
 
-The BF16 review covers all three text task kinds with synthetic weights, including the independent PEFT merge and both calibration tables. The projected-image and prepared-patch entries have separate verification boundaries.
+The BF16 review covers all three text task kinds with synthetic weights, including the independent PEFT merge and both calibration tables.
+
+## Projected images
+
+`gev_26b_decide_image_embeddings` accepts BF16 `image_rows[N, 2816]` from a Gemma 4 vision encoder. In batch and token order, supply one projected row for each image placeholder. The decoder enables bidirectional attention inside a contiguous image group in its local layers. Global layers keep causal attention. The projected-image BF16 review checks embedding placement and visibility against the native Gemma 4 decoder. The prepared-patch vision tower has a separate verification boundary.
 
 ## Reasoning and larger choice sets
 
