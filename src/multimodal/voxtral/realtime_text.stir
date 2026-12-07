@@ -1,0 +1,55 @@
+from realtime_attention import voxtral_attention, voxtral_positions;
+from llm.granite.ops import norm;
+from llm.llama.ops import rope_tensors;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import cat, unsqueeze;
+from torch.unary_ops import cos, gelu, sin;
+
+module voxtral_delay<D>(in delay[1], out y[1, D]) {
+    const inverse_frequency[exact_div(D, 2)];
+    phase = mul(a=delay, b=inverse_frequency);
+    a = cos(x=phase.y);
+    b = sin(x=phase.y);
+    joined = cat(a=a.y, b=b.y);
+    row = unsqueeze<AXIS=0>(x=joined.y, y=y);
+}
+
+module voxtral_text_block<B, Q, D, H, KV, HD, FFN, WINDOW>(
+    in extent past[], in x[B, Q, D], in time[1, D],
+    in rope: rope_tensors<B, Q, HD>, in mask[B, 1, Q, minimum(past, WINDOW - 1) + Q],
+    out y[B, Q, D]) {
+    const condition_down[32, D];
+    const condition_up[D, 32];
+    const one[];
+    attention_norm = norm(x=x);
+    attention = voxtral_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, BIASED=0>(
+        past=past, x=attention_norm.y, tables=rope, bias=mask);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = norm(x=residual.y);
+    narrowed = linear(x=time, weight=condition_down);
+    activated = gelu<APPROXIMATE=0>(x=narrowed.y);
+    conditioning = linear(x=activated.y, weight=condition_up);
+    amplitude = add(a=one, b=conditioning.y);
+    modulated = mul(a=ffn_norm.y, b=amplitude.y);
+    feed_forward = ffn<FFN_DIM=FFN>(x=modulated.y);
+    updated = add(a=residual.y, b=feed_forward.y, y=y);
+}
+
+module voxtral_text<B, Q, D, H, KV, HD, FFN, WINDOW, LAYERS, VOCAB>(
+    in extent past[], in token_ids[B, Q], in projected_audio[B, Q, D], in delay[1],
+    out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    words = embedding(indices=token_ids, weight=token_weight);
+    combined = add(a=words.y, b=projected_audio);
+    position = voxtral_positions<B=B, Q=Q, HD=HD, WINDOW=WINDOW>(past=past);
+    clock = voxtral_delay<D=D>(delay=delay);
+    FOR layers[i in 0:LAYERS] {
+        block = voxtral_text_block<H=H, KV=KV, HD=HD, FFN=FFN, WINDOW=WINDOW>(
+            past=past, x=(i == 0 ? combined.y : layers[i - 1].block.y),
+            time=clock.y, rope=position.tables, mask=position.bias);
+    }
+    normalized = norm(x=layers[LAYERS - 1].block.y);
+    readout = linear(x=normalized.y, weight=token_weight, y=logits);
+}

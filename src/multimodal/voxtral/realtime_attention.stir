@@ -1,0 +1,111 @@
+from llm.llama.ops import apply_rope, rope_tensors;
+from llm.ling.ling_31_mla import ling_31_rope;
+from torch.binary_ops import add, bitwise_and, gt, le, minimum, mul, sub;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, slice, swap_axis, unflatten, unsqueeze;
+
+bundle voxtral_kv<B, KV, T, CAPACITY, HD> {
+    keys[B, KV, (T:CAPACITY), HD];
+    values[B, KV, (T:CAPACITY), HD];
+}
+
+module voxtral_positions<B, Q, HD, WINDOW>(
+    in extent past[], out tables: rope_tensors<B, Q, HD>,
+    out bias[B, 1, Q, minimum(past, WINDOW - 1) + Q]) {
+    const zero[];
+    const minimum_bias[];
+    extent retained = minimum(a=past, b=WINDOW - 1);
+    extent total = add(a=retained.y, b=Q);
+    extent offset = sub(a=past, b=retained.y);
+    steps = arange<N=Q>();
+    absolute = add(a=steps.y, b=past);
+    row = unsqueeze<AXIS=0>(x=absolute.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    rope = ling_31_rope<R=HD>(positions=positions.y, tables=tables);
+
+    keys = arange<N=total.y>();
+    key_positions = add(a=keys.y, b=offset.y);
+    queries = unsqueeze<AXIS=2>(x=positions.y);
+    causal = le(a=key_positions.y, b=queries.y);
+    oldest = sub(a=queries.y, b=WINDOW);
+    local = gt(a=key_positions.y, b=oldest.y);
+    visible = bitwise_and(a=causal.y, b=local.y);
+    mask = where(condition=visible.y, a=zero, b=minimum_bias);
+    head = unsqueeze<AXIS=1>(x=mask.y, y=bias);
+}
+
+module voxtral_attention<B, Q, D, H, KV, HD, WINDOW, BIASED>(
+    in extent past[], in x[B, Q, D], in tables: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, minimum(past, WINDOW - 1) + Q], out y[B, Q, D]) {
+    const query_weight[H * HD, D];
+    const key_weight[KV * HD, D];
+    const value_weight[KV * HD, D];
+    const output_weight[D, H * HD];
+    const scale[];
+
+    extent retained = minimum(a=past, b=WINDOW - 1);
+    extent total = add(a=retained.y, b=Q);
+    extent keep = minimum(a=total.y, b=WINDOW - 1);
+    extent start = sub(a=total.y, b=keep.y);
+    state cache: voxtral_kv<B, KV, retained.y, WINDOW - 1, HD>;
+
+    IF (BIASED) {
+        const query_bias[H * HD];
+        const value_bias[KV * HD];
+        q = linear(x=x, weight=query_weight, bias=query_bias, y=query);
+        v = linear(x=x, weight=value_weight, bias=value_bias, y=value);
+    }
+    else {
+        q = linear(x=x, weight=query_weight, y=query);
+        v = linear(x=x, weight=value_weight, y=value);
+    }
+    k = linear(x=x, weight=key_weight);
+
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=query);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=value);
+    q_rows = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k_rows = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v_rows = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = apply_rope(x=q_rows.y, rope=tables);
+    k_rotary = apply_rope(x=k_rows.y, rope=tables);
+    full_keys = cat<AXIS=2>(a=cache.keys, b=k_rotary.y);
+    full_values = cat<AXIS=2>(a=cache.values, b=v_rows.y);
+    save_k = slice<AXIS=2, START=start.y, STOP=total.y, STEP=1>(
+        x=full_keys.y, y=next(cache.keys));
+    save_v = slice<AXIS=2, START=start.y, STOP=total.y, STEP=1>(
+        x=full_values.y, y=next(cache.values));
+
+    IF (H == KV) {
+        keys = full_keys.y;
+        values = full_values.y;
+    }
+    else {
+        key_groups = unsqueeze<AXIS=2>(x=full_keys.y);
+        value_groups = unsqueeze<AXIS=2>(x=full_values.y);
+        expanded_keys = expand<AXIS=2, SIZE=exact_div(H, KV)>(x=key_groups.y);
+        expanded_values = expand<AXIS=2, SIZE=exact_div(H, KV)>(x=value_groups.y);
+        key_heads = flatten<AXIS=1>(x=expanded_keys.y, y=keys);
+        value_heads = flatten<AXIS=1>(x=expanded_values.y, y=values);
+    }
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
+    dots = matmul(a=q_rotary.y, b=columns.y);
+    scores = mul(a=dots.y, b=scale);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    rows = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    IF (BIASED) {
+        const output_bias[D];
+        output = linear(x=merged.y, weight=output_weight, bias=output_bias, y=y);
+    }
+    else {
+        output = linear(x=merged.y, weight=output_weight, y=y);
+    }
+}

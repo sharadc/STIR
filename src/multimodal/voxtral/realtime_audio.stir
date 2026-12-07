@@ -1,0 +1,69 @@
+from realtime_attention import voxtral_attention, voxtral_positions;
+from llm.granite.ops import norm;
+from llm.llama.ops import rope_tensors;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import conv1d, linear;
+from torch.shape_ops import cat, flatten, slice, swap_axis, unflatten;
+from torch.unary_ops import gelu, silu;
+
+module voxtral_audio_frontend<B, Q, MEL, A>(in features[B, MEL, 8 * Q], out y[B, 4 * Q, A]) {
+    const conv1_weight[A, MEL, 3];
+    const conv1_bias[A];
+    const conv2_weight[A, A, 3];
+    const conv2_bias[A];
+    state mel_history[B, MEL, 2];
+    state hidden_history[B, A, 1];
+    keep_mel = slice<AXIS=2, START=(8 * Q - 2), STOP=8 * Q, STEP=1>(
+        x=features, y=next(mel_history));
+    conv1_input = cat<AXIS=2>(a=mel_history, b=features);
+    conv1 = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+        x=conv1_input.y, weight=conv1_weight, bias=conv1_bias);
+    activated = gelu<APPROXIMATE=0>(x=conv1.y);
+
+    keep_hidden = slice<AXIS=2, START=(8 * Q - 1), STOP=8 * Q, STEP=1>(
+        x=activated.y, y=next(hidden_history));
+    conv2_input = cat<AXIS=2>(a=hidden_history, b=activated.y);
+    conv2 = conv1d<STRIDE=2, PADDING=0, DILATION=1, GROUPS=1>(
+        x=conv2_input.y, weight=conv2_weight, bias=conv2_bias);
+    output = gelu<APPROXIMATE=0>(x=conv2.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=output.y, y=y);
+}
+
+module voxtral_audio_block<B, T, A, H, HD, FFN, WINDOW>(
+    in extent past[], in x[B, T, A], in rope: rope_tensors<B, T, HD>,
+    in mask[B, 1, T, minimum(past, WINDOW - 1) + T], out y[B, T, A]) {
+    const down_weight[A, FFN];
+    const down_bias[A];
+    attention_norm = norm(x=x);
+    attention = voxtral_attention<H=H, KV=H, HD=HD, WINDOW=WINDOW, BIASED=1>(
+        past=past, x=attention_norm.y, tables=rope, bias=mask);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = norm(x=residual.y);
+    gate = fc<OUTPUT_DIM=FFN>(x=ffn_norm.y);
+    up = fc<OUTPUT_DIM=FFN>(x=ffn_norm.y);
+    activated = silu(x=gate.y);
+    features = mul(a=activated.y, b=up.y);
+    down = linear(x=features.y, weight=down_weight, bias=down_bias);
+    updated = add(a=residual.y, b=down.y, y=y);
+}
+
+module voxtral_audio<B, Q, MEL, A, H, HD, FFN, WINDOW, LAYERS, D>(
+    in extent past[], in features[B, MEL, 8 * Q], out projected[B, Q, D]) {
+    const project_in[D, 4 * A];
+    const project_out[D, D];
+    extent frames_past = mul(a=past, b=4);
+    frontend = voxtral_audio_frontend<B=B, Q=Q, MEL=MEL, A=A>(features=features);
+    position = voxtral_positions<B=B, Q=4 * Q, HD=HD, WINDOW=WINDOW>(past=frames_past.y);
+    FOR layers[i in 0:LAYERS] {
+        block = voxtral_audio_block<H=H, HD=HD, FFN=FFN, WINDOW=WINDOW>(
+            past=frames_past.y, x=(i == 0 ? frontend.y : layers[i - 1].block.y),
+            rope=position.tables, mask=position.bias);
+    }
+    normalized = norm(x=layers[LAYERS - 1].block.y);
+    grouped = unflatten<AXIS=1, FACTOR=Q>(x=normalized.y);
+    packed = flatten<AXIS=2>(x=grouped.y);
+    hidden = linear(x=packed.y, weight=project_in);
+    activated = gelu<APPROXIMATE=0>(x=hidden.y);
+    output = linear(x=activated.y, weight=project_out, y=projected);
+}

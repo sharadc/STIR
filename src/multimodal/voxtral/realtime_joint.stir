@@ -1,0 +1,13 @@
+from realtime_audio import voxtral_audio;
+from realtime_text import voxtral_text;
+
+module voxtral_realtime<B, Q, MEL, A, AH, AHD, AFFN, AWINDOW, ALAYERS,
+                        D, H, KV, HD, FFN, WINDOW, LAYERS, VOCAB>(
+    in extent past[], in token_ids[B, Q], in features[B, MEL, 8 * Q], in delay[1],
+    out logits[B, Q, VOCAB]) {
+    audio = voxtral_audio<A=A, H=AH, HD=AHD, FFN=AFFN, WINDOW=AWINDOW, LAYERS=ALAYERS, D=D>(
+        past=past, features=features);
+    text = voxtral_text<D=D, H=H, KV=KV, HD=HD, FFN=FFN, WINDOW=WINDOW,
+                        LAYERS=LAYERS, VOCAB=VOCAB>(
+        past=past, token_ids=token_ids, projected_audio=audio.projected, delay=delay, logits=logits);
+}

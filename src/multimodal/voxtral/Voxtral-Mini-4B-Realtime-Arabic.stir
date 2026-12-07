@@ -1,0 +1,10 @@
+from realtime_joint import voxtral_realtime;
+
+module voxtral_mini_4b_realtime_arabic<B, Q>(
+    in extent past[], in token_ids[B, Q], in features[B, 128, 8 * Q], in delay[1],
+    out logits[B, Q, 131072]) {
+    stream = voxtral_realtime<A=1280, AH=32, AHD=64, AFFN=5120, AWINDOW=750, ALAYERS=32,
+                              D=3072, H=32, KV=8, HD=128, FFN=9216, WINDOW=8192,
+                              LAYERS=26, VOCAB=131072>(
+        past=past, token_ids=token_ids, features=features, delay=delay, logits=logits);
+}
