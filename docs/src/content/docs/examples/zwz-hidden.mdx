@@ -1,0 +1,28 @@
+---
+title: ZwZ hidden states
+description: Run prepared text or image prompts and carry the verified Qwen3-VL key and value state.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import entries from '../../../../../src/multimodal/qwen3_vl/ZwZ-Prefix.stir?raw';
+
+| Release | Text and continuation | Image prompt | Hidden width |
+| --- | --- | --- | ---: |
+| ZwZ 2B | `zwz_2b_hidden` | `zwz_2b_image_hidden` | 2,048 |
+| ZwZ 4B | `zwz_4b_hidden` | `zwz_4b_image_hidden` | 2,560 |
+
+Supply token IDs, the three rotary position planes, and the causal attention
+bias. Set `past` to the number of cached token positions. For a new request,
+start with empty key and value state. For a continuation, supply the returned
+state and advance `past` by the preceding query length.
+
+The image entry also accepts packed pixel patches, span boundaries, patch
+positions, and position interpolation coordinates. The vision tower supplies
+three DeepStack features to the text decoder. Use the text entry for
+subsequent token positions from the updated cache.
+
+The entries return the final normalized hidden states. The released configs
+declare tied embeddings, and both checkpoints store an additional vocabulary
+tensor. Vocabulary projection is outside this verified component.
+
+<Code code={entries} lang="stir" title="ZwZ-Prefix.stir" />

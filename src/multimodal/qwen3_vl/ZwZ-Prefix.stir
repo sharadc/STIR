@@ -1,0 +1,41 @@
+from qwen3_vl_prefix import qwen3_vl_hidden_prefill, qwen3_vl_hidden_continue;
+
+module zwz_2b_hidden<B, Q>(in extent past[], in ids[B, Q],
+    in positions[3, B, Q], in bias[B, 1, Q, past + Q], out hidden[B, Q, 2048]) {
+    model = qwen3_vl_hidden_continue<VOCAB=151936, D=2048, FFN=6144, H=16, KV=8, HD=128,
+        L=28, H_SECTION=20, W_SECTION=20, MAX_T=262144>(
+        past=past, ids=ids, positions=positions, bias=bias, hidden=hidden);
+}
+
+module zwz_2b_image_hidden<B, Q, N>(
+    in extent past[], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4],
+    in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q],
+    in bias[B, 1, Q, past + Q], out hidden[B, Q, 2048]) {
+    model = qwen3_vl_hidden_prefill<C=3, TP=2, PATCH=16, VD=1024, VFFN=4096, VH=16, VL=24,
+        TABLE=2304, MERGE=2, TAPS=[{layer: 5}, {layer: 11}, {layer: 17}], VOCAB=151936,
+        D=2048, FFN=6144, H=16, KV=8, HD=128, L=28, H_SECTION=20, W_SECTION=20, MAX_T=262144>(
+        past=past, segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, positions=positions,
+        bias=bias, hidden=hidden);
+}
+
+module zwz_4b_hidden<B, Q>(in extent past[], in ids[B, Q],
+    in positions[3, B, Q], in bias[B, 1, Q, past + Q], out hidden[B, Q, 2560]) {
+    model = qwen3_vl_hidden_continue<VOCAB=151936, D=2560, FFN=9728, H=32, KV=8, HD=128,
+        L=36, H_SECTION=20, W_SECTION=20, MAX_T=262144>(
+        past=past, ids=ids, positions=positions, bias=bias, hidden=hidden);
+}
+
+module zwz_4b_image_hidden<B, Q, N>(
+    in extent past[], in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4],
+    in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q],
+    in bias[B, 1, Q, past + Q], out hidden[B, Q, 2560]) {
+    model = qwen3_vl_hidden_prefill<C=3, TP=2, PATCH=16, VD=1024, VFFN=4096, VH=16, VL=24,
+        TABLE=2304, MERGE=2, TAPS=[{layer: 5}, {layer: 11}, {layer: 17}], VOCAB=151936,
+        D=2560, FFN=9728, H=32, KV=8, HD=128, L=36, H_SECTION=20, W_SECTION=20, MAX_T=262144>(
+        past=past, segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, positions=positions,
+        bias=bias, hidden=hidden);
+}
