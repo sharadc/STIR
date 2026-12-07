@@ -1,0 +1,56 @@
+from multimodal.nemotron_rerank.encoder import rerank_block, rerank_norm, rerank_text_mask, rerank_text_positions;
+from multimodal.nemotron_rerank.pixtral import rerank_pixtral, rerank_projector;
+from torch.binary_ops import div, eq, mul;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding;
+from torch.reduction_ops import norm, sum;
+from torch.shape_ops import expand, unsqueeze;
+from torch.unary_ops import clamp_min;
+
+module nemotron_embed_mistral<B, Q, D, H, KV, HD, F, L>(
+    in x[B, Q, D], in valid[B, Q], in positions[B, Q], out embeddings[B, D]) {
+    const norm_epsilon[];
+    tables = rerank_text_positions<HD=HD>(positions=positions);
+    mask = rerank_text_mask(valid=valid);
+    FOR layers[i in 0:L] {
+        block = rerank_block<B=B, Q=Q, D=D, H=H, KV=KV, HD=HD, F=F, QUERY_SCALE=1>(
+            x=i == 0 ? x : layers[i - 1].block.y, bias=mask.bias,
+            rotary=tables.rotary, query_scale=tables.query_scale);
+    }
+    final_norm = rerank_norm(x=layers[L - 1].block.y);
+    feature_mask = unsqueeze<AXIS=2>(x=valid);
+    masked = mul(a=final_norm.y, b=feature_mask.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=masked.y);
+    count = sum<AXIS=1, KEEPDIM=0>(x=feature_mask.y);
+    average = div(a=total.y, b=count.y);
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=average.y);
+    minimum = clamp_min(x=magnitude.y, minimum=norm_epsilon);
+    rows = expand<AXIS=1, SIZE=D>(x=minimum.y);
+    normalized = div(a=average.y, b=rows.y, y=embeddings);
+}
+
+module nemotron_embed_text<B, Q, VOCAB, D, H, KV, HD, F, L>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out embeddings[B, D]) {
+    const token_weight[VOCAB, D];
+    tokens = embedding(indices=ids, weight=token_weight);
+    text = nemotron_embed_mistral<H=H, KV=KV, HD=HD, F=F, L=L>(
+        x=tokens.y, valid=valid, positions=positions, embeddings=embeddings);
+}
+
+module nemotron_embed_visual<B, Q, I, PH, PW, N, VOCAB, D, H, KV, HD, F, L,
+    C, PATCH, VD, VH, VHD, VF, VL, MERGE, IMAGE_ID>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q],
+    in pixels[I, C, PH * PATCH, PW * PATCH], in packed_indices[N],
+    in patch_positions[N, 2], in image_ids[N], in merge_indices[exact_div(N, MERGE * MERGE), MERGE * MERGE],
+    out embeddings[B, D]) {
+    const token_weight[VOCAB, D];
+    vision = rerank_pixtral<P=PATCH, D=VD, H=VH, HD=VHD, F=VF, L=VL>(
+        pixels=pixels, packed_indices=packed_indices, positions=patch_positions, image_ids=image_ids);
+    projector = rerank_projector<MERGE=MERGE, OUT=D>(x=vision.features, merge_indices=merge_indices);
+    tokens = embedding(indices=ids, weight=token_weight);
+    placeholders = eq(a=ids, b=IMAGE_ID);
+    mask = unsqueeze<AXIS=2>(x=placeholders.y);
+    with_images = masked_scatter(x=tokens.y, mask=mask.y, source=projector.features);
+    text = nemotron_embed_mistral<H=H, KV=KV, HD=HD, F=F, L=L>(
+        x=with_images.y, valid=valid, positions=positions, embeddings=embeddings);
+}

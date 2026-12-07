@@ -1,26 +1,28 @@
 ---
-title: Nemotron 3.5 Rerank 1B BF16
-description: Score queries paired with text documents, page images, or mixed documents.
+title: Nemotron 3.5 retrieval
+description: Score query–document pairs and embed text, page images or both.
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/multimodal/nemotron_rerank/Nemotron-3.5-Rerank-1B-BF16.stir?raw';
+import embeddings from '../../../../../src/multimodal/nemotron_rerank/Nemotron-3.5-Embed-1B-BF16.stir?raw';
 
 The reranker returns an FP32 relevance logit for each query–document pair.
-Both entries process a complete batch and carry zero cache state.
+Both sizes process a complete batch and carry zero cache state.
 
-| Document | STIR entry |
-| --- | --- |
-| Text | `nemotron35_rerank_text<B, Q>` |
-| Images or images with text | `nemotron35_rerank_visual<B, Q, I, PH, PW, N>` |
+| Release | Text entry | Image and mixed entry |
+| --- | --- | --- |
+| Rerank 1B | `nemotron35_rerank_text` | `nemotron35_rerank_visual` |
+| Rerank 8B | `nemotron35_rerank_8b_text` | `nemotron35_rerank_8b_visual` |
 
 ## Score a text pair
 
 Use the checkpoint processor to format and tokenize each pair. Pass token IDs,
 positions, and a validity mask as `[B, Q]` tensors. Use `1` for prompt tokens and
-`0` for padding. Each row needs at least one valid token. All 16 text layers use
-bidirectional attention. The scorer averages the final hidden rows over valid
-tokens before applying the FP32 linear head.
+`0` for padding. Each row needs at least one valid token. The 1B and 8B
+checkpoints use 16 and 34 bidirectional text layers, respectively. The scorer
+averages the final hidden rows over valid tokens before applying the FP32
+linear head.
 
 ## Score images with a text query
 
@@ -44,3 +46,22 @@ prompts in feature order. The text decoder scores the prompts after the projecte
 features replace those tokens.
 
 <Code code={model} lang="stir" title="Nemotron-3.5-Rerank-1B-BF16.stir" />
+
+## Embed queries and documents
+
+Use the checkpoint processor with the appropriate query or passage prefix.
+The embedding entries accept the same text and image tensors as the rerank
+entries. Each averages the final BF16 hidden rows over valid tokens and
+L2-normalizes the resulting vector in FP32, following NVIDIA's Transformers
+example. The normalized vectors can be compared with a dot product.
+
+| Release | Text entry | Image and mixed entry | Output width |
+| --- | --- | --- | ---: |
+| Embed 1B | `nemotron35_embed_1b_text` | `nemotron35_embed_1b_visual` | 2,048 |
+| Embed 8B | `nemotron35_embed_8b_text` | `nemotron35_embed_8b_visual` | 4,096 |
+
+The BF16 reviews check text, image and mixed prompts using synthetic weights.
+[Embed 1B release](https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16/tree/e24ca1e346bcc53572bd7bdc02b3e8ebf66c197c)
+· [Embed 8B release](https://huggingface.co/nvidia/Nemotron-3.5-Embed-8B-BF16/tree/781e779ee4ca9c2d2a4f38321993556baeab49a1)
+
+<Code code={embeddings} lang="stir" title="Nemotron-3.5-Embed-1B-BF16.stir" />

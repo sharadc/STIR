@@ -1,0 +1,19 @@
+from embedding import nemotron_embed_text, nemotron_embed_visual;
+
+module nemotron35_embed_1b_text<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out embeddings[B, 2048]) {
+    model = nemotron_embed_text<VOCAB=131072, D=2048, H=24, KV=8, HD=128, F=6144, L=16>(
+        ids=ids, valid=valid, positions=positions, embeddings=embeddings);
+}
+
+module nemotron35_embed_1b_visual<B, Q, I, PH, PW, N>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q],
+    in pixels[I, 3, PH * 14, PW * 14], in packed_indices[N],
+    in patch_positions[N, 2], in image_ids[N], in merge_indices[exact_div(N, 4), 4],
+    out embeddings[B, 2048]) {
+    model = nemotron_embed_visual<VOCAB=131072, D=2048, H=24, KV=8, HD=128, F=6144, L=16,
+        C=3, PATCH=14, VD=1024, VH=16, VHD=64, VF=4096, VL=24, MERGE=2, IMAGE_ID=10>(
+        ids=ids, valid=valid, positions=positions, pixels=pixels, packed_indices=packed_indices,
+        patch_positions=patch_positions, image_ids=image_ids, merge_indices=merge_indices,
+        embeddings=embeddings);
+}
