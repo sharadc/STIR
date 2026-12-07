@@ -1,0 +1,46 @@
+from autotrust_27b import autotrust_vllm_decision, autotrust_peft_decision, autotrust_system2_decoder;
+
+static TEXT = {D: 5120, FFN: 17408, H: 24, KV: 4, HD: 256, ROPE_DIM: 64,
+    KH: 16, VH: 48, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, VOCAB: 248320,
+    MAX_T: 262144, MROPE_H: 11, MROPE_W: 10};
+static PLAN = [
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1}
+];
+
+// System 1 with the published rank-32 vLLM adapter and up to 256 choices.
+module autotrust_decider_pro_27b_system1<B, Q>(in token_ids[B * Q], in kind[B],
+    in choice_count[B], out probabilities[B, 256], out choice_index[B], out active_count[B]) {
+    model = autotrust_vllm_decision<B=B, Q=Q, RANK=32, CHOICES=256, TEXT=TEXT, PLAN=PLAN>(
+        token_ids=token_ids, kind=kind, choice_count=choice_count, probabilities=probabilities,
+        choice_index=choice_index, active_count=active_count);
+}
+
+// The publisher's offline PEFT route merges the rank-16 backbone update and uses the FP32 head.
+module autotrust_decider_pro_27b_peft<B, Q>(in token_ids[B * Q], in kind[B],
+    in choice_count[B], out probabilities[B, 16], out choice_index[B], out active_count[B]) {
+    model = autotrust_peft_decision<B=B, Q=Q, RANK=16, TEXT=TEXT, PLAN=PLAN>(
+        token_ids=token_ids, kind=kind, choice_count=choice_count, probabilities=probabilities,
+        choice_index=choice_index, active_count=active_count);
+}
+
+// The unadapted System 2 path exposes causal logits and continuation state.
+module autotrust_decider_pro_27b_system2<B, Q, DECODE, CACHED>(in extent past[B],
+    in token_ids[B * Q], out logits[B * Q, 248320]) {
+    model = autotrust_system2_decoder<B=B, Q=Q, DECODE=DECODE, CACHED=CACHED, TEXT=TEXT, PLAN=PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

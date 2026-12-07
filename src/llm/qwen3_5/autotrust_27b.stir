@@ -1,0 +1,135 @@
+from qwen3_5_decoder import qwen3_5_block, qwen3_5_decoder;
+from ops import qwen_rope_tables, unit_norm;
+from llm.llama.ops import embedding, default_rope_frequencies;
+from multimodal.qwen3_5.autotrust_s1 import autotrust_s1_readout;
+from torch.binary_ops import add, div, eq, lt, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import argmax;
+from torch.selection_ops import gather, index_lookup, where;
+from torch.shape_ops import select, unsqueeze, unflatten;
+from torch.unary_ops import log;
+
+module autotrust_lora_projection<B, Q, INPUT_DIM, OUTPUT_DIM, RANK, MERGED>(
+    in x[B, Q, INPUT_DIM], out y[B, Q, OUTPUT_DIM]) {
+    const weight[OUTPUT_DIM, INPUT_DIM];
+    const lora_a[RANK, INPUT_DIM];
+    const lora_b[OUTPUT_DIM, RANK];
+    const scale[];
+    IF (MERGED) {
+        delta = matmul(a=lora_b, b=lora_a);
+        scaled = mul(a=delta.y, b=scale);
+        merged = add(a=weight, b=scaled.y);
+        projected = linear(x=x, weight=merged.y, y=y);
+    }
+    else {
+        base = linear(x=x, weight=weight);
+        low_rank = linear(x=x, weight=lora_a);
+        update = linear(x=low_rank.y, weight=lora_b);
+        scaled = mul(a=update.y, b=scale);
+        projected = add(a=base.y, b=scaled.y, y=y);
+    }
+}
+
+module autotrust_adapted_prompt<B, Q, RANK, MERGED, static TEXT, static PLAN>(
+    in token_ids[B * Q], out hidden[B, Q, TEXT.D]) {
+    const extent empty_past[B];
+    embedded = embedding<ROWS=TEXT.VOCAB, D=TEXT.D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    frequencies = default_rope_frequencies<D=TEXT.ROPE_DIM>();
+    tables = qwen_rope_tables<Q=Q, D=TEXT.ROPE_DIM, H_SECTION=TEXT.MROPE_H, W_SECTION=TEXT.MROPE_W>(
+        past=empty_past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:len(PLAN)] {
+        block = qwen3_5_block<FFN_DIM=TEXT.FFN, QUERY_HEADS=TEXT.H, KV_HEADS=TEXT.KV, HEAD_DIM=TEXT.HD,
+            ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD,
+            KERNEL=TEXT.KERNEL, CHUNK=TEXT.CHUNK, MAX_T=TEXT.MAX_T, DECODE=0, CACHED=0,
+            ATTENTION=PLAN[i].attention>(past=empty_past, rope=tables.rope,
+            x=((i == 0) ? rows.y : layers[i - 1].block.y));
+    }
+    FOR (i in 0:len(PLAN)) {
+        replace layers[i].block.ffn.gate with autotrust_lora_projection<OUTPUT_DIM=TEXT.FFN, RANK=RANK, MERGED=MERGED>;
+        replace layers[i].block.ffn.up with autotrust_lora_projection<OUTPUT_DIM=TEXT.FFN, RANK=RANK, MERGED=MERGED>;
+        replace layers[i].block.ffn.down with autotrust_lora_projection<OUTPUT_DIM=TEXT.D, RANK=RANK, MERGED=MERGED>;
+        IF (PLAN[i].attention) {
+            replace layers[i].block.mixer.q_projection with autotrust_lora_projection<
+                OUTPUT_DIM=2 * TEXT.H * TEXT.HD, RANK=RANK, MERGED=MERGED>;
+            replace layers[i].block.mixer.k_projection with autotrust_lora_projection<
+                OUTPUT_DIM=TEXT.KV * TEXT.HD, RANK=RANK, MERGED=MERGED>;
+            replace layers[i].block.mixer.v_projection with autotrust_lora_projection<
+                OUTPUT_DIM=TEXT.KV * TEXT.HD, RANK=RANK, MERGED=MERGED>;
+            replace layers[i].block.mixer.output_projection with autotrust_lora_projection<
+                OUTPUT_DIM=TEXT.D, RANK=RANK, MERGED=MERGED>;
+        }
+        else {
+            replace layers[i].block.linear_attention.qkv_projection with autotrust_lora_projection<
+                OUTPUT_DIM=2 * TEXT.KH * TEXT.KD + TEXT.VH * TEXT.VD, RANK=RANK, MERGED=MERGED>;
+            replace layers[i].block.linear_attention.z_projection with autotrust_lora_projection<
+                OUTPUT_DIM=TEXT.VH * TEXT.VD, RANK=RANK, MERGED=MERGED>;
+            replace layers[i].block.linear_attention.output_projection with autotrust_lora_projection<
+                OUTPUT_DIM=TEXT.D, RANK=RANK, MERGED=MERGED>;
+        }
+    }
+    final_norm = unit_norm(x=layers[len(PLAN) - 1].block.y, y=hidden);
+}
+
+module autotrust_vllm_decision<B, Q, RANK, CHOICES, static TEXT, static PLAN>(
+    in token_ids[B * Q], in kind[B], in choice_count[B], out probabilities[B, CHOICES],
+    out choice_index[B], out active_count[B]) {
+    decoder = autotrust_adapted_prompt<B=B, Q=Q, RANK=RANK, MERGED=0, TEXT=TEXT, PLAN=PLAN>(
+        token_ids=token_ids);
+    last = select<AXIS=1, INDEX=Q - 1>(x=decoder.hidden);
+    row = unsqueeze<AXIS=1>(x=last.y);
+    lm_head = autotrust_lora_projection<OUTPUT_DIM=TEXT.VOCAB, RANK=RANK, MERGED=0>(x=row.y);
+    decision = autotrust_s1_readout<CHOICES=CHOICES>(logits=lm_head.y, kind=kind,
+        choice_count=choice_count, probabilities=probabilities, choice_index=choice_index,
+        active_count=active_count);
+}
+
+module autotrust_peft_readout<B, Q, D>(in hidden[B, Q, D], in kind[B], in choice_count[B],
+    out probabilities[B, 16], out choice_index[B], out active_count[B]) {
+    const head_weight[24, D];
+    const head_bias[24];
+    const temperatures[3];
+    const slot_starts[3];
+    const fixed_counts[3];
+    const zero[];
+    last = select<AXIS=1, INDEX=Q - 1>(x=hidden);
+    projected = linear(x=last.y, weight=head_weight);
+    logits = add(a=projected.y, b=head_bias);
+    column = unsqueeze<AXIS=1>(x=kind);
+    starts = index_lookup(x=slot_starts, indices=column.y);
+    sizes = index_lookup(x=fixed_counts, indices=column.y);
+    fixed = select<AXIS=1, INDEX=0>(x=sizes.y);
+    is_choice = eq(a=kind, b=2);
+    counts = where(condition=is_choice.y, a=choice_count, b=fixed.y, y=active_count);
+    ends = unsqueeze<AXIS=1>(x=active_count);
+    positions = arange<N=16>();
+    active = lt(a=positions.y, b=ends.y);
+    indices = add(a=positions.y, b=starts.y);
+    selected = gather<AXIS=1>(x=logits.y, indices=indices.y);
+    temperature = index_lookup(x=temperatures, indices=column.y);
+    calibrated = div(a=selected.y, b=temperature.y);
+    blocked = log(x=zero);
+    masked = where(condition=active.y, a=calibrated.y, b=blocked.y);
+    result = softmax<AXIS=1>(x=masked.y, y=probabilities);
+    best = argmax<AXIS=1, KEEPDIM=0>(x=probabilities, y=choice_index);
+}
+
+module autotrust_peft_decision<B, Q, RANK, static TEXT, static PLAN>(
+    in token_ids[B * Q], in kind[B], in choice_count[B], out probabilities[B, 16],
+    out choice_index[B], out active_count[B]) {
+    decoder = autotrust_adapted_prompt<B=B, Q=Q, RANK=RANK, MERGED=1, TEXT=TEXT, PLAN=PLAN>(
+        token_ids=token_ids);
+    decision = autotrust_peft_readout(hidden=decoder.hidden, kind=kind, choice_count=choice_count,
+        probabilities=probabilities, choice_index=choice_index, active_count=active_count);
+}
+
+module autotrust_system2_decoder<B, Q, DECODE, CACHED, static TEXT, static PLAN>(in extent past[B],
+    in token_ids[B * Q], out logits[B * Q, TEXT.VOCAB]) {
+    decoder = qwen3_5_decoder<D=TEXT.D, FFN_DIM=TEXT.FFN, QUERY_HEADS=TEXT.H, KV_HEADS=TEXT.KV,
+        HEAD_DIM=TEXT.HD, ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD,
+        KERNEL=TEXT.KERNEL, CHUNK=TEXT.CHUNK, VOCAB=TEXT.VOCAB, MAX_T=TEXT.MAX_T,
+        MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W, DECODE=DECODE, CACHED=CACHED, PLAN=PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
