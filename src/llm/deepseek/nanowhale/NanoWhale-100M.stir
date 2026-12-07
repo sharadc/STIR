@@ -1,0 +1,7 @@
+from forward import nanowhale_forward;
+
+// Supply one rotary position per token, shared across unpadded batch rows.
+module nanowhale_100m<B, Q>(in token_ids[B, Q], in positions[Q], out logits[B, Q, 129280]) {
+    model = nanowhale_forward<D=320, H=8, HD=96, RD=32, QR=160, G=2, OR=80, HC=4, ITERATIONS=2,
+        F=640, E=4, TOP=2, L=8, V=129280, MAX_T=2048>(token_ids=token_ids, positions=positions, logits=logits);
+}
