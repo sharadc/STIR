@@ -59,3 +59,27 @@ The fixed-step wrappers use an entry name of the form
 Each wrapper returns FP32 vocabulary logits and greedy token IDs. The BF16
 checks compare prefill, commit, final and cache handoff using synthetic
 weights, including generation with one and two batch rows.
+
+## Self-speculative decoding
+
+The 3B and 8B self-speculative releases process one unpadded prompt per call.
+Their entry names begin with `nemotron_labs_sigma_spec_3b` and
+`nemotron_labs_sigma_spec_8b`.
+
+1. Call `_prefill` with the prompt and an empty cache. Keep the clean-prefix
+   cache and `next_ar`, the autoregressive prediction for the first new token.
+2. Call `_draft` with that cache and FP64 Gaussian noise of shape `[1,32,16]`.
+   One diffusion evaluation proposes 32 tokens.
+3. Call `_verify` with the draft tokens, `next_ar` and the prefix cache.
+   It returns `accepted`, the number of consecutively matching tokens, an
+   autoregressive bonus token and provisional state for all 32 draft tokens.
+4. Set `take` to the smaller of `accepted + 1` and the remaining token budget.
+   Call `_trim` to keep the original prefix and `min(accepted, take)` draft
+   tokens. If `take == accepted + 1`, apply `_prefill<Q=1>` to the bonus token
+   and carry its `next_ar` forward. Otherwise the retained draft tokens fill
+   the budget.
+
+Reserve room for all 32 provisional positions within the 4,096-position
+context before each verifier call. The BF16 reviews cover zero, partial
+and full acceptance, token-budget truncation and the persistent cache.
+[NVIDIA self-speculative releases](https://huggingface.co/collections/nvidia/nemotron-labs-sigma)

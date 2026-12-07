@@ -1,0 +1,91 @@
+from llm.deepseek.ops import yarn_rope_frequencies;
+from sigma_backbone import sigma_cache, sigma_weights, sigma_positions, sigma_layer;
+from sigma_decoder import sigma_prefill;
+from sigma_diffusion import time_frequencies, sigma_embedding_matrix, sigma_features,
+    sigma_time_condition, sigma_posterior;
+from torch.binary_ops import add, eq, ne;
+from torch.nn_ops import linear, rms_norm;
+from torch.reduction_ops import argmax, cummax, sum;
+from torch.selection_ops import gather;
+from torch.shape_ops import cat, select, slice, unsqueeze;
+from torch.tensor_primitives import to_index;
+
+// Prefill the unpadded prompt or append the verifier's bonus token.
+module sigma_spec_prefill<Q, D, F, H, KV, HD, VOCAB, LAYERS, MAX_T, ORIGINAL_MAX>(
+    in extent past[], in token_ids[1, Q], out next_ar[1, 1]) {
+    const ar_projection[VOCAB, D];
+    clean = sigma_prefill<B=1, D=D, F=F, H=H, KV=KV, HD=HD, VOCAB=VOCAB, LAYERS=LAYERS,
+        MAX_T=MAX_T, ORIGINAL_MAX=ORIGINAL_MAX>(past=past, token_ids=token_ids);
+    last = select<AXIS=1, INDEX=Q - 1>(x=clean.hidden);
+    logits = linear(x=last.y, weight=ar_projection);
+    prediction = argmax<AXIS=1, KEEPDIM=0>(x=logits.y);
+    column = unsqueeze<AXIS=1>(x=prediction.y, y=next_ar);
+}
+
+// The published self-speculative route makes one denoiser call from pure noise.
+module sigma_spec_draft<Q, D, F, H, KV, HD, VOCAB, LAYERS, E, MAX_T, ORIGINAL_MAX>(
+    in extent past[], in initial_noise[1, Q, E], out draft[1, Q], out logits[1, Q, VOCAB]) {
+    const final_norm[D];
+    const epsilon[];
+    const gamma_bounds[2];
+    const spherical_embeddings[VOCAB, E];
+    const noisy_projection[D, E];
+    const time_projection[D, 64];
+    const diffusion_projection[VOCAB, D];
+    extent total = add(a=past, b=Q);
+    frequencies = yarn_rope_frequencies<D=HD>();
+    positions = sigma_positions<B=1, Q=Q, HD=HD, ORIGINAL_MAX=ORIGINAL_MAX>(
+        past=past, inv_freq=frequencies.inv_freq);
+    noisy = select<AXIS=0, INDEX=1>(x=gamma_bounds);
+    time = time_frequencies<FREQ=32>();
+    normalized_embeddings = sigma_embedding_matrix(matrix=spherical_embeddings);
+    features = sigma_features(z=initial_noise, gamma=noisy.y, weight=noisy_projection);
+    time_conditioning = sigma_time_condition(
+        gamma=features.token_gamma, frequencies=time.y, weight=time_projection);
+    condition = add(a=features.h, b=time_conditioning.y);
+    FOR layers[i in 0:LAYERS] {
+        const weights: sigma_weights<D, F, H, KV, HD>;
+        state cache: sigma_cache<1, KV, past, MAX_T, HD>;
+        block = sigma_layer<D=D, F=F, H=H, KV=KV, HD=HD, MAX_T=MAX_T, CAUSAL=0>(
+            past=past, total=total.y, x=((i == 0) ? condition.y : layers[i - 1].block.y),
+            rope=positions.rope, query_scale=positions.query_scale, weights=weights, cache=cache);
+    }
+    hidden = rms_norm(x=layers[LAYERS - 1].block.y, weight=final_norm, epsilon=epsilon);
+    posterior = sigma_posterior(hidden=hidden.y, z=initial_noise, prior_scale=features.prior_scale,
+        embedding=normalized_embeddings.y, weight=diffusion_projection, logits=logits);
+    candidates = argmax<AXIS=2, KEEPDIM=0>(x=logits, y=draft);
+}
+
+module sigma_spec_accept<Q>(in draft[1, Q], in next_ar[1, 1], in ar_pred[1, Q],
+    out accepted[1, 1], out bonus[1, 1]) {
+    predictions = cat<AXIS=1>(a=next_ar, b=ar_pred);
+    expected = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=predictions.y);
+    mismatch = ne(a=draft, b=expected.y);
+    flags = to_index(x=mismatch.y);
+    seen_mismatch = cummax<AXIS=1>(x=flags.y);
+    prefix = eq(a=seen_mismatch.values, b=0);
+    count = sum<AXIS=1, KEEPDIM=1>(x=prefix.y, y=accepted);
+    following = gather<AXIS=1>(x=predictions.y, indices=accepted, y=bonus);
+}
+
+// The verifier writes provisional KV entries for the whole draft.
+module sigma_spec_verify<Q, D, F, H, KV, HD, VOCAB, LAYERS, MAX_T, ORIGINAL_MAX>(
+    in extent past[], in draft[1, Q], in next_ar[1, 1],
+    out accepted[1, 1], out bonus[1, 1], out ar_pred[1, Q]) {
+    const ar_projection[VOCAB, D];
+    clean = sigma_prefill<B=1, D=D, F=F, H=H, KV=KV, HD=HD, VOCAB=VOCAB, LAYERS=LAYERS,
+        MAX_T=MAX_T, ORIGINAL_MAX=ORIGINAL_MAX>(past=past, token_ids=draft);
+    logits = linear(x=clean.hidden, weight=ar_projection);
+    predictions = argmax<AXIS=2, KEEPDIM=0>(x=logits.y, y=ar_pred);
+    accept = sigma_spec_accept(draft=draft, next_ar=next_ar, ar_pred=ar_pred,
+        accepted=accepted, bonus=bonus);
+}
+
+// Retain the accepted prefix of every cache before encoding a bonus token.
+module sigma_spec_trim<KV, HD, LAYERS, MAX_T>(in extent verified[], in extent kept[]) {
+    FOR layers[i in 0:LAYERS] {
+        state cache: sigma_cache<1, KV, verified, MAX_T, HD>;
+        keys = slice<AXIS=2, START=0, STOP=kept, STEP=1>(x=cache.keys, y=next(cache.keys));
+        values = slice<AXIS=2, START=0, STOP=kept, STEP=1>(x=cache.values, y=next(cache.values));
+    }
+}

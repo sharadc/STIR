@@ -1,0 +1,25 @@
+from sigma_speculative import sigma_spec_prefill, sigma_spec_draft, sigma_spec_verify, sigma_spec_trim;
+
+module nemotron_labs_sigma_spec_8b_prefill<Q>(in extent past[], in token_ids[1, Q],
+    out next_ar[1, 1]) {
+    model = sigma_spec_prefill<D=4096, F=14336, H=32, KV=8, HD=128, VOCAB=131072, LAYERS=34,
+        MAX_T=4096, ORIGINAL_MAX=16384>(past=past, token_ids=token_ids, next_ar=next_ar);
+}
+
+module nemotron_labs_sigma_spec_8b_draft(in extent past[], in initial_noise[1, 32, 16],
+    out draft[1, 32], out logits[1, 32, 131072]) {
+    model = sigma_spec_draft<D=4096, F=14336, H=32, KV=8, HD=128, VOCAB=131072, LAYERS=34,
+        MAX_T=4096, ORIGINAL_MAX=16384>(past=past, initial_noise=initial_noise,
+        draft=draft, logits=logits);
+}
+
+module nemotron_labs_sigma_spec_8b_verify(in extent past[], in draft[1, 32], in next_ar[1, 1],
+    out accepted[1, 1], out bonus[1, 1], out ar_pred[1, 32]) {
+    model = sigma_spec_verify<D=4096, F=14336, H=32, KV=8, HD=128, VOCAB=131072, LAYERS=34,
+        MAX_T=4096, ORIGINAL_MAX=16384>(past=past, draft=draft, next_ar=next_ar,
+        accepted=accepted, bonus=bonus, ar_pred=ar_pred);
+}
+
+module nemotron_labs_sigma_spec_8b_trim(in extent verified[], in extent kept[]) {
+    model = sigma_spec_trim<KV=8, HD=128, LAYERS=34, MAX_T=4096>(verified=verified, kept=kept);
+}
