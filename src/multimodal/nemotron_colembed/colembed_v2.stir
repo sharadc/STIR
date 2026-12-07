@@ -1,0 +1,86 @@
+from multimodal.qwen3_vl.qwen3_vl import token_embeddings;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import retrieval_attention, retrieval_text_positions;
+from multimodal.qwen3_vl.qwen3_vl_text import deepstack_update, interleaved_rope, qwen_block;
+from torch.binary_ops import div, eq, mul;
+from torch.linalg_ops import matmul;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.reduction_ops import amax, norm, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import expand, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import clamp_min;
+
+module colembed_v2_padding<B, Q>(in attention_mask[B, Q], out bias[B, 1, Q, Q]) {
+    const zero[];
+    const minimum[];
+    valid = eq(a=attention_mask, b=1);
+    values = where(condition=valid.y, a=zero, b=minimum);
+    head = unsqueeze<AXIS=1>(x=values.y);
+    row = unsqueeze<AXIS=2>(x=head.y);
+    repeated = expand<AXIS=2, SIZE=Q>(x=row.y, y=bias);
+}
+
+// The publisher uses the last block's residual output before the final RMSNorm.
+module colembed_v2_encoder<B, Q, D, H, KV, HD, F, L, DEEP, M>(in x[B, Q, D],
+    in attention_mask[B, Q], in positions[3, B, Q], in visual_mask[B, Q], in deep[DEEP, M, D], out hidden[B, Q, D]) {
+    mask = colembed_v2_padding(attention_mask=attention_mask);
+    rope = interleaved_rope<HD=HD, H_SECTION=20, W_SECTION=20>(positions=positions);
+    FOR layers[i in 0:L] {
+        block = qwen_block<FFN=F, H=H, KV=KV, HD=HD, MAX_T=262144>(
+            past=0, x=(i == 0 ? x : layers[i - 1].y), rope=rope.rope, bias=mask.bias);
+        replace block.attention with retrieval_attention<H=H, KV=KV, HD=HD, MAX_T=262144>;
+        IF (i < DEEP) {
+            features = select<AXIS=0, INDEX=i>(x=deep);
+            injection = deepstack_update(x=block.y, mask=visual_mask, features=features.y, y=y);
+        }
+        else {
+            y = block.y;
+        }
+    }
+    hidden = layers[L - 1].y;
+}
+
+module colembed_v2_normalize<B, Q, D>(in hidden[B, Q, D], in attention_mask[B, Q], out embeddings[B, Q, D]) {
+    const epsilon[];
+    columns = unsqueeze<AXIS=2>(x=attention_mask);
+    masked = mul(a=hidden, b=columns.y);
+    magnitude = norm<AXIS=2, KEEPDIM=1>(x=masked.y);
+    denominator = clamp_min(x=magnitude.y, minimum=epsilon);
+    broadcast = expand<AXIS=2, SIZE=D>(x=denominator.y);
+    normalized = div(a=masked.y, b=broadcast.y, y=embeddings);
+}
+
+module colembed_v2_text<B, Q, V, D, H, KV, HD, F, L>(in ids[B, Q], in attention_mask[B, Q],
+    out embeddings[B, Q, D]) {
+    words = token_embeddings<VOCAB=V, D=D>(ids=ids);
+    positions = retrieval_text_positions(attention_mask=attention_mask);
+    no_media = eq(a=ids, b=-1);
+    empty_batch = slice<AXIS=0, START=0, STOP=0, STEP=1>(x=words.y);
+    empty_deep = slice<AXIS=1, START=0, STOP=0, STEP=1>(x=empty_batch.y);
+    encoder = colembed_v2_encoder<H=H, KV=KV, HD=HD, F=F, L=L>(x=words.y, attention_mask=attention_mask,
+        positions=positions.positions, visual_mask=no_media.y, deep=empty_deep.y);
+    readout = colembed_v2_normalize(hidden=encoder.hidden, attention_mask=attention_mask, embeddings=embeddings);
+}
+
+module colembed_v2_document<B, Q, M, V, D, H, KV, HD, F, L>(in ids[B, Q], in attention_mask[B, Q],
+    in positions[3, B, Q], in features[M, D], in deep[3, M, D], out embeddings[B, Q, D]) {
+    words = token_embeddings<VOCAB=V, D=D>(ids=ids);
+    image = eq(a=ids, b=151655);
+    columns = unsqueeze<AXIS=2>(x=image.y);
+    merged = masked_scatter(x=words.y, mask=columns.y, source=features);
+    encoder = colembed_v2_encoder<H=H, KV=KV, HD=HD, F=F, L=L>(x=merged.y, attention_mask=attention_mask,
+        positions=positions, visual_mask=image.y, deep=deep);
+    readout = colembed_v2_normalize(hidden=encoder.hidden, attention_mask=attention_mask, embeddings=embeddings);
+}
+
+// Query and document batches carry the publisher's zero padding into MaxSim.
+module colembed_v2_scores<B, C, Q, S, D>(in queries[B, Q, D], in documents[C, S, D], out scores[B, C]) {
+    query_rows = flatten<AXIS=0>(x=queries);
+    document_rows = flatten<AXIS=0>(x=documents);
+    document_columns = swap_axis<AXIS0=0, AXIS1=1>(x=document_rows.y);
+    similarity = matmul(a=query_rows.y, b=document_columns.y);
+    query_tokens = unflatten<AXIS=0, FACTOR=B>(x=similarity.y);
+    document_tokens = unflatten<AXIS=2, FACTOR=C>(x=query_tokens.y);
+    per_document = swap_axis<AXIS0=1, AXIS1=2>(x=document_tokens.y);
+    best = amax<AXIS=3, KEEPDIM=0>(x=per_document.y);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=best.y, y=scores);
+}

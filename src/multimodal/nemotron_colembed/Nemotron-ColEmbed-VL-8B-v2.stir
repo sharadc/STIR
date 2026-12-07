@@ -1,0 +1,33 @@
+from colembed_v2 import colembed_v2_document, colembed_v2_scores, colembed_v2_text;
+from multimodal.qwen3_vl.qwen3_vl_retrieval_pixels import retrieval_vision;
+
+module nemotron_colembed_vl_8b_v2<B, Q>(in ids[B, Q], in attention_mask[B, Q], out embeddings[B, Q, 4096]) {
+    retrieval = colembed_v2_text<V=151936, D=4096, H=32, KV=8, HD=128, F=12288, L=36>(
+        ids=ids, attention_mask=attention_mask, embeddings=embeddings);
+}
+
+module nemotron_colembed_vl_8b_v2_document_pipeline<B, Q, N>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embeddings[B, Q, 4096]) {
+    visual = retrieval_vision<PATCH=16, VD=1152, VFFN=4304, VH=16, VL=27, TABLE=2304, D=4096,
+        TAPS=[{layer: 8}, {layer: 16}, {layer: 24}]>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights);
+    retrieval = colembed_v2_document<M=exact_div(N, 4), V=151936, D=4096, H=32, KV=8, HD=128, F=12288, L=36>(
+        ids=ids, attention_mask=attention_mask, positions=positions, features=visual.projected.features,
+        deep=visual.projected.deep, embeddings=embeddings);
+}
+
+module nemotron_colembed_vl_8b_v2_document<B, Q, N>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embeddings[B, Q, 4096]) {
+    pipeline = nemotron_colembed_vl_8b_v2_document_pipeline(segments=segments, boundaries=boundaries, pixels=pixels,
+        vision_positions=vision_positions, interp_indices=interp_indices, interp_weights=interp_weights,
+        ids=ids, attention_mask=attention_mask, positions=positions, embeddings=embeddings);
+}
+
+module nemotron_colembed_vl_8b_v2_scores<B, C, Q, S>(in queries[B, Q, 4096], in documents[C, S, 4096], out scores[B, C]) {
+    maxsim = colembed_v2_scores(queries=queries, documents=documents, scores=scores);
+}

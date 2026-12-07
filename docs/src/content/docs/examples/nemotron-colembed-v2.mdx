@@ -1,0 +1,32 @@
+---
+title: Nemotron ColEmbed v2
+description: Generate query and page embeddings and score their late interactions.
+---
+
+Nemotron ColEmbed v2 returns one BF16 vector per token. Text attention is
+bidirectional. The readout masks padding and normalizes hidden rows directly
+from the last text block's residual output.
+
+| Release | Entry prefix | Embedding width |
+| --- | --- | ---: |
+| 4B v2 | `nemotron_colembed_vl_4b_v2` | 2,560 |
+| 8B v2 | `nemotron_colembed_vl_8b_v2` | 4,096 |
+
+Use the entry prefix for a text query. Supply token IDs and the binary
+attention mask produced by the publisher's processor. The result has shape
+`[batch, tokens, width]`. Padding positions contain zero vectors.
+
+For page images with optional text, use the `_document` entry. Supply the
+same token inputs, three text rotary position planes, and the packed
+Qwen3-VL image inputs. The vision tower projects the image patches and
+passes its three DeepStack features to the first three text blocks. Prepare
+image resizing, tokenization, segment boundaries, patch positions, and
+position interpolation coordinates in the host processor.
+
+The `_scores` entry accepts batches of query and document vectors. Pad the
+token axes with zero vectors as in the publisher's scorer. For each query
+token, the scorer finds the maximum dot product over document tokens. It
+sums those maxima to produce the score matrix. A zero-padded document
+position can win over negative dot products.
+
+[4B v2 publisher guide](https://huggingface.co/nvidia/nemotron-colembed-vl-4b-v2/blob/0ed152d91f8ad4c5d48296b51c220f686641a398/README.md) · [8B v2 publisher guide](https://huggingface.co/nvidia/nemotron-colembed-vl-8b-v2/blob/34b640612f311ed05a6c7c62c6564847ed555f5f/README.md)
