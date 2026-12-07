@@ -1,0 +1,16 @@
+---
+title: TeleOCR
+description: Prepared Qwen2.5-VL vision and text tensor interfaces for TeleOCR.
+---
+
+TeleOCR uses a custom Qwen2.5-VL text attention block. It applies query and key head normalization before contiguous three-axis rotary positions. The release uses 28 full-attention text layers, 16 query heads, eight key/value heads, and 151,936 vocabulary logits. The publisher's Transformers 4.57.1 loader ties the vocabulary projection to the input embedding. [TeleOCR release](https://huggingface.co/XingChen-AGI/TeleOCR/tree/a32e21d4f766317a6f42f341be57d374362bf843), [publisher model](https://huggingface.co/XingChen-AGI/TeleOCR/blob/a32e21d4f766317a6f42f341be57d374362bf843/modeling_naviocr.py).
+
+## Prepared text
+
+`teleocr_text` accepts integer IDs `[B, Q]`, temporal, height, and width positions `[3, B, Q]`, and an additive attention bias `[B, 1, Q, past + Q]`. Supply the consumed token count as `past` and pass the decoder's previous state into each continuation. Every layer stores rotated keys and projected values with geometry `[B, 8, past, 128]`. The entry emits BF16 logits for all query positions.
+
+## Prepared vision
+
+`teleocr_vision_prepared` accepts BF16 patches `[N, 1176]` and their two-axis grid coordinates. It also takes the merged-group window permutation, its inverse, and cumulative patch spans for local windows and complete frames. The tower runs 28 local-window blocks and four full-frame blocks. After merging, it restores the original spatial group order and returns `[N / 4, 1024]` embeddings.
+
+The source-size audit accounts for 390 vision tensors and 310 logical text tensors. The checkpoint stores an additional vocabulary projection with its own physical descriptor, and the loader ties that projection at runtime. The two entries expose individual tensor stages. The publisher's application handles document rendering, multimodal prompt assembly, generation, and document output processing. [Publisher document pipeline](https://github.com/caipeng328/NaviDC-OCR).

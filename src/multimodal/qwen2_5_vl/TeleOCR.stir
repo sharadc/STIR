@@ -1,0 +1,30 @@
+// XingChen-AGI/TeleOCR prepared tensor entries.
+from teleocr_text import teleocr_text_decoder;
+from teleocr_vision import teleocr_vision;
+
+static FULL = [
+    {frame: 0}, {frame: 0}, {frame: 0}, {frame: 0},
+    {frame: 0}, {frame: 0}, {frame: 0}, {frame: 1},
+    {frame: 0}, {frame: 0}, {frame: 0}, {frame: 0},
+    {frame: 0}, {frame: 0}, {frame: 0}, {frame: 1},
+    {frame: 0}, {frame: 0}, {frame: 0}, {frame: 0},
+    {frame: 0}, {frame: 0}, {frame: 0}, {frame: 1},
+    {frame: 0}, {frame: 0}, {frame: 0}, {frame: 0},
+    {frame: 0}, {frame: 0}, {frame: 0}, {frame: 1}
+];
+
+module teleocr_vision_prepared<N>(in extent window_count[], in extent window_boundaries[window_count + 1],
+    in extent frame_count[], in extent frame_boundaries[frame_count + 1], in pixels[N, 1176],
+    in positions[N, 2], in window_order[exact_div(N, 4)], in inverse_order[exact_div(N, 4)],
+    out merged[exact_div(N, 4), 1024]) {
+    model = teleocr_vision<C=3, TP=2, PATCH=14, D=1280, FFN=3420, H=16, L=32, MERGE=2, OUT=1024, FULL=FULL>(
+        window_count=window_count, window_boundaries=window_boundaries,
+        frame_count=frame_count, frame_boundaries=frame_boundaries, pixels=pixels,
+        positions=positions, window_order=window_order, inverse_order=inverse_order, merged=merged);
+}
+
+module teleocr_text<B, Q>(in extent past[], in ids[B, Q], in positions[3, B, Q],
+    in bias[B, 1, Q, past + Q], out logits[B, Q, 151936]) {
+    model = teleocr_text_decoder<D=1024, FFN=3072, H=16, KV=8, HD=128, T=16, RY=24, RX=24,
+        L=28, VOCAB=151936, MAX_T=128000>(past=past, ids=ids, positions=positions, bias=bias, logits=logits);
+}

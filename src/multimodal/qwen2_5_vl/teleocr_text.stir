@@ -1,0 +1,65 @@
+from llm.granite.ops import norm;
+from multimodal.qwen3_vl.qwen3_vl_text import qwen_block, rope_tensors;
+from torch.nn_ops import embedding, linear;
+from torch.binary_ops import mul;
+from torch.unary_ops import cos, sin;
+from torch.shape_ops import cat, expand, select, slice, swap_axis, unsqueeze;
+from torch.linalg_ops import matmul;
+
+module rotary_section<B, Q, HD, static AXIS, static START, static STOP>(
+    in x[3, B, Q, HD], out y[B, Q, STOP - START]) {
+    section = slice<AXIS=3, START=START, STOP=STOP, STEP=1>(x=x);
+    plane = select<AXIS=0, INDEX=AXIS>(x=section.y, y=y);
+}
+
+module rotary_sections<B, Q, HD, T, H, W>(in x[3, B, Q, HD], out y[B, Q, HD]) {
+    t0 = rotary_section<AXIS=0, START=0, STOP=T>(x=x);
+    h0 = rotary_section<AXIS=1, START=T, STOP=T + H>(x=x);
+    w0 = rotary_section<AXIS=2, START=T + H, STOP=T + H + W>(x=x);
+    t1 = rotary_section<AXIS=0, START=T + H + W, STOP=2 * T + H + W>(x=x);
+    h1 = rotary_section<AXIS=1, START=2 * T + H + W, STOP=2 * T + 2 * H + W>(x=x);
+    w1 = rotary_section<AXIS=2, START=2 * T + 2 * H + W, STOP=2 * (T + H + W)>(x=x);
+    left_th = cat<AXIS=2>(a=t0.y, b=h0.y);
+    left = cat<AXIS=2>(a=left_th.y, b=w0.y);
+    right_th = cat<AXIS=2>(a=t1.y, b=h1.y);
+    right = cat<AXIS=2>(a=right_th.y, b=w1.y);
+    complete = cat<AXIS=2>(a=left.y, b=right.y, y=y);
+}
+
+module contiguous_rope<B, Q, HD, T, H, W>(in positions[3, B, Q], out rope: rope_tensors<B, Q, HD>) {
+    const inv_freq[exact_div(HD, 2)];
+    inverse_planes = unsqueeze<AXIS=0>(x=inv_freq);
+    inverse_batches = unsqueeze<AXIS=0>(x=inverse_planes.y);
+    inverse_columns = unsqueeze<AXIS=3>(x=inverse_batches.y);
+    planes = expand<AXIS=0, SIZE=3>(x=inverse_columns.y);
+    frequencies = expand<AXIS=1, SIZE=B>(x=planes.y);
+    position_rows = unsqueeze<AXIS=2>(x=positions);
+    products = matmul(a=frequencies.y, b=position_rows.y);
+    phase = swap_axis<AXIS0=2, AXIS1=3>(x=products.y);
+    repeated = cat<AXIS=3>(a=phase.y, b=phase.y);
+    cosine = cos(x=repeated.y);
+    sine = sin(x=repeated.y);
+    scale_cosine = mul(a=cosine.y, b=1);
+    scale_sine = mul(a=sine.y, b=1);
+    compose_cosine = rotary_sections<T=T, H=H, W=W>(x=scale_cosine.y, y=rope.cosine);
+    compose_sine = rotary_sections<T=T, H=H, W=W>(x=scale_sine.y, y=rope.sine);
+}
+
+module teleocr_text_hidden<B, Q, D, FFN, H, KV, HD, T, RY, RX, L, MAX_T>(
+    in extent past[], in x[B, Q, D], in positions[3, B, Q], in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    rope = contiguous_rope<HD=HD, T=T, H=RY, W=RX>(positions=positions);
+    FOR layers[i in 0:L] {
+        block = qwen_block<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=MAX_T>(past=past,
+            x=((i == 0) ? x : layers[i - 1].hidden), rope=rope.rope, bias=bias, y=hidden);
+    }
+    output = norm(x=layers[L - 1].hidden, y=y);
+}
+
+module teleocr_text_decoder<B, Q, D, FFN, H, KV, HD, T, RY, RX, L, VOCAB, MAX_T>(
+    in extent past[], in ids[B, Q], in positions[3, B, Q], in bias[B, 1, Q, past + Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=ids, weight=token_weight);
+    decoder = teleocr_text_hidden<FFN=FFN, H=H, KV=KV, HD=HD, T=T, RY=RY, RX=RX, L=L, MAX_T=MAX_T>(
+        past=past, x=embedded.y, positions=positions, bias=bias);
+    head = linear(x=decoder.y, weight=token_weight, y=logits);
+}

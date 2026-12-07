@@ -1,0 +1,88 @@
+from multimodal.qwen.packed_vision import qwen_vision_attention, rope_tensors;
+from vision.common.transformer_ops import biased_fc;
+from torch.conv3d_biasless import conv3d;
+from torch.nn_ops import rms_norm;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import cos, gelu, silu, sin;
+from torch.shape_ops import cat, flatten, unflatten, unsqueeze;
+from torch.selection_ops import index_select;
+
+module patch_projection<N, C, TP, PATCH, D>(in pixels[N, C * TP * PATCH * PATCH], out y[N, D]) {
+    const weight[D, C, TP, PATCH, PATCH];
+    channels = unflatten<AXIS=1, FACTOR=C>(x=pixels);
+    frames = unflatten<AXIS=2, FACTOR=TP>(x=channels.y);
+    rows = unflatten<AXIS=3, FACTOR=PATCH>(x=frames.y);
+    projected = conv3d(x=rows.y, weight=weight);
+    spatial = flatten<AXIS=3>(x=projected.y);
+    temporal = flatten<AXIS=2>(x=spatial.y);
+    features = flatten<AXIS=1>(x=temporal.y, y=y);
+}
+
+module vision_rms_norm<N, D>(in x[N, D], out y[N, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module vision_block<N, D, FFN, H>(in extent segments[], in extent boundaries[segments + 1],
+    in x[N, D], in rope: rope_tensors<N, exact_div(D, H)>, out y[N, D]) {
+    attention_norm = vision_rms_norm(x=x);
+    attention = qwen_vision_attention<H=H>(segments=segments, boundaries=boundaries, x=attention_norm.y, rope=rope);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = vision_rms_norm(x=residual.y);
+    gate = biased_fc<OUTPUT=FFN>(x=ffn_norm.y);
+    up = biased_fc<OUTPUT=FFN>(x=ffn_norm.y);
+    activation = silu(x=gate.y);
+    product = mul(a=activation.y, b=up.y);
+    down = biased_fc<OUTPUT=D>(x=product.y);
+    output = add(a=residual.y, b=down.y, y=y);
+}
+
+module image_merger<N, D, MERGE, OUT>(in x[N, D], out y[exact_div(N, MERGE * MERGE), OUT]) {
+    norm = vision_rms_norm(x=x);
+    groups = unflatten<AXIS=0, FACTOR=exact_div(N, MERGE * MERGE)>(x=norm.y);
+    stacked = flatten<AXIS=1>(x=groups.y);
+    up = biased_fc<OUTPUT=D * MERGE * MERGE>(x=stacked.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=OUT>(x=activated.y, y=y);
+}
+
+module teleocr_vision_rope<N, HD>(in positions[N, 2], out rope: rope_tensors<N, HD>) {
+    const inv_freq[exact_div(HD, 4)];
+    columns = unsqueeze<AXIS=2>(x=positions);
+    phase = mul(a=columns.y, b=inv_freq);
+    flattened = flatten<AXIS=1>(x=phase.y);
+    angles = cat<AXIS=1>(a=flattened.y, b=flattened.y);
+    cosine = cos(x=angles.y, y=rope.cosine);
+    sine = sin(x=angles.y, y=rope.sine);
+}
+
+module window_ordered<N, D, MERGE>(in x[N, D], in order[exact_div(N, MERGE * MERGE)], out y[N, D]) {
+    groups = unflatten<AXIS=0, FACTOR=exact_div(N, MERGE * MERGE)>(x=x);
+    windowed = index_select<AXIS=0>(x=groups.y, indices=order);
+    rows = flatten<AXIS=0>(x=windowed.y, y=y);
+}
+
+module teleocr_vision<N, C, TP, PATCH, D, FFN, H, L, MERGE, OUT, static FULL>(
+    in extent window_count[], in extent window_boundaries[window_count + 1],
+    in extent frame_count[], in extent frame_boundaries[frame_count + 1],
+    in pixels[N, C * TP * PATCH * PATCH], in positions[N, 2],
+    in window_order[exact_div(N, MERGE * MERGE)], in inverse_order[exact_div(N, MERGE * MERGE)],
+    out merged[exact_div(N, MERGE * MERGE), OUT]) {
+    patches = patch_projection<C=C, TP=TP, PATCH=PATCH, D=D>(pixels=pixels);
+    content = window_ordered<MERGE=MERGE>(x=patches.y, order=window_order);
+    coordinates = window_ordered<MERGE=MERGE>(x=positions, order=window_order);
+    rope = teleocr_vision_rope<HD=exact_div(D, H)>(positions=coordinates.y);
+    FOR layers[i in 0:L] {
+        IF (FULL[i].frame == 1) {
+            full = vision_block<FFN=FFN, H=H>(segments=frame_count, boundaries=frame_boundaries,
+                x=((i == 0) ? content.y : layers[i - 1].hidden), rope=rope.rope, y=hidden);
+        }
+        else {
+            local = vision_block<FFN=FFN, H=H>(segments=window_count, boundaries=window_boundaries,
+                x=((i == 0) ? content.y : layers[i - 1].hidden), rope=rope.rope, y=hidden);
+        }
+    }
+    combined = image_merger<MERGE=MERGE, OUT=OUT>(x=layers[L - 1].hidden);
+    restored = index_select<AXIS=0>(x=combined.y, indices=inverse_order, y=merged);
+}
