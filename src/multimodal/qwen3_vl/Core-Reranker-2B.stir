@@ -1,0 +1,12 @@
+from core_retrieval import core_reranker_text, core_reranker_image;
+
+module core_reranker_2b<B, Q>(in ids[B, Q], in attention_mask[B, Q], out score[B, 1]) {
+    retrieval = core_reranker_text<V=151936, D=2048, H=16, KV=8, HD=128, F=6144, L=28>(
+        ids=ids, attention_mask=attention_mask, score=score);
+}
+
+module core_reranker_2b_image<B, Q, M>(in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q],
+    in features[M, 2048], in deep[3, M, 2048], out score[B, 1]) {
+    retrieval = core_reranker_image<V=151936, D=2048, H=16, KV=8, HD=128, F=6144, L=28>(
+        ids=ids, attention_mask=attention_mask, positions=positions, features=features, deep=deep, score=score);
+}

@@ -1,0 +1,68 @@
+from qwen3_vl_retrieval import qwen3_vl_retrieval_text, qwen3_vl_retrieval_media, qwen3_vl_last_valid;
+from torch.binary_ops import add, eq, mul, sub;
+from torch.creation_ops import arange;
+from torch.nn_ops import linear;
+from torch.reduction_ops import sum;
+from torch.selection_ops import index_select, where;
+from torch.shape_ops import cat, flatten, slice, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+// The publisher appends an attended end-of-document token and right-pads.
+// Its evaluation pipeline takes the last attended hidden row before normalization.
+module core_embedding_last_row<B, Q, D>(in hidden[B, Q, D], in attention_mask[B, Q], out embedding[B, D]) {
+    lengths = sum<AXIS=1, KEEPDIM=0>(x=attention_mask);
+    last = sub(a=lengths.y, b=1);
+    empty = eq(a=lengths.y, b=0);
+    column = where(condition=empty.y, a=Q - 1, b=last.y);
+    batches = arange<N=B>();
+    starts = mul(a=batches.y, b=Q);
+    indices = add(a=starts.y, b=column.y);
+    rows = flatten<AXIS=0>(x=hidden);
+    selected = index_select<AXIS=0>(x=rows.y, indices=indices.y, y=embedding);
+}
+
+// Select the lowercase yes (9693) and no (2152) vocabulary rows at binding time.
+module core_reranker_rows<D>(in yes[D], in no[D], out weight[2, D]) {
+    positive = unsqueeze<AXIS=0>(x=yes);
+    negative = unsqueeze<AXIS=0>(x=no);
+    rows = cat<AXIS=0>(a=positive.y, b=negative.y, y=weight);
+}
+
+// Swift projects both BF16 logits before subtracting them. The sigmoid uses FP32.
+module core_reranker_readout<B, Q, D>(in hidden[B, Q, D], in attention_mask[B, Q], out score[B, 1]) {
+    const weight[2, D];
+    logits = linear(x=hidden, weight=weight);
+    positive = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=logits.y);
+    negative = slice<AXIS=2, START=1, STOP=2, STEP=1>(x=logits.y);
+    difference = sub(a=positive.y, b=negative.y);
+    last = qwen3_vl_last_valid(hidden=difference.y, attention_mask=attention_mask);
+    probabilities = sigmoid(x=last.y, y=score);
+}
+
+module core_embedding_text<B, Q, V, D, H, KV, HD, F, L>(in ids[B, Q], in attention_mask[B, Q],
+    out embedding[B, D]) {
+    model = qwen3_vl_retrieval_text<V=V, D=D, H=H, KV=KV, HD=HD, F=F, L=L>(
+        ids=ids, attention_mask=attention_mask);
+    readout = core_embedding_last_row(hidden=model.hidden, attention_mask=attention_mask, embedding=embedding);
+}
+
+module core_embedding_image<B, Q, V, D, H, KV, HD, F, L, M>(in ids[B, Q], in attention_mask[B, Q],
+    in positions[3, B, Q], in features[M, D], in deep[3, M, D], out embedding[B, D]) {
+    model = qwen3_vl_retrieval_media<V=V, D=D, H=H, KV=KV, HD=HD, F=F, L=L>(
+        ids=ids, attention_mask=attention_mask, positions=positions, features=features, deep=deep);
+    readout = core_embedding_last_row(hidden=model.hidden, attention_mask=attention_mask, embedding=embedding);
+}
+
+module core_reranker_text<B, Q, V, D, H, KV, HD, F, L>(in ids[B, Q], in attention_mask[B, Q],
+    out score[B, 1]) {
+    model = qwen3_vl_retrieval_text<V=V, D=D, H=H, KV=KV, HD=HD, F=F, L=L>(
+        ids=ids, attention_mask=attention_mask);
+    readout = core_reranker_readout(hidden=model.hidden, attention_mask=attention_mask, score=score);
+}
+
+module core_reranker_image<B, Q, V, D, H, KV, HD, F, L, M>(in ids[B, Q], in attention_mask[B, Q],
+    in positions[3, B, Q], in features[M, D], in deep[3, M, D], out score[B, 1]) {
+    model = qwen3_vl_retrieval_media<V=V, D=D, H=H, KV=KV, HD=HD, F=F, L=L>(
+        ids=ids, attention_mask=attention_mask, positions=positions, features=features, deep=deep);
+    readout = core_reranker_readout(hidden=model.hidden, attention_mask=attention_mask, score=score);
+}

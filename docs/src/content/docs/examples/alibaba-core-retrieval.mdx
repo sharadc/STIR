@@ -1,0 +1,24 @@
+---
+title: Alibaba CORE retrieval
+description: Use CORE embeddings and Swift reranking scores with text and prepared images.
+---
+
+| Release | Text entry | Prepared-image entry | Output |
+| --- | --- | --- | --- |
+| CORE-Embed-2B | `core_embed_2b` | `core_embed_2b_image` | `[B, 2048]` BF16 embedding |
+| CORE-Reranker-2B | `core_reranker_2b` | `core_reranker_2b_image` | `[B, 1]` FP32 relevance score |
+| CORE-Reranker-8B | `core_reranker_8b` | `core_reranker_8b_image` | `[B, 1]` FP32 relevance score |
+
+Supply token IDs and an attention mask, both shaped `[B, Q]`. Set the mask to `1` for attended tokens and `0` for padding. All entries process a complete prompt in one call.
+
+## Embed queries and candidates
+
+Use the CORE processor to append the end-of-document token and right-pad your batch. Mark that terminal token as attended, even when its ID is also used for padding. The entry returns the raw hidden row at the last attended token. For cosine retrieval, L2-normalize the query and candidate vectors before comparing them. The BF16 binding casts the publisher's FP32 checkpoint weights at load time. [CORE embedding evaluator](https://github.com/Alibaba-NLP/core-emb/blob/400cf919838ceeecf4c94e3ac178a4270abcc4c5/embedding.py#L113-L129)
+
+## Score query–candidate pairs
+
+Supply one formatted query–candidate pair per prompt. The readout applies the BF16 vocabulary rows for `yes` (`9693`) and `no` (`2152`) as two separate projections. It subtracts the logits at the last attended token, then converts the difference to FP32 and applies sigmoid. CORE-Reranker-2B binds the rows from its tied embedding table. CORE-Reranker-8B binds them from its separate vocabulary head. [Swift projection](https://github.com/modelscope/ms-swift/blob/5e853413bce67a41f329e7bf4c5b3fd443e4af20/swift/utils/torch_utils.py#L285-L292) and [Swift relevance score](https://github.com/modelscope/ms-swift/blob/5e853413bce67a41f329e7bf4c5b3fd443e4af20/swift/infer_engine/transformers_engine.py#L354-L363)
+
+## Supply prepared images
+
+Pass three-axis token positions as `positions[3, B, Q]`. Supply the vision tower's projected rows as `features[M, D]` and its three corresponding DeepStack outputs as `deep[3, M, D]`. Here `M` is the number of image placeholders across the batch, and `D` is 2,048 for the 2B releases or 4,096 for the 8B release. Order both inputs by their image placeholders across the prompts.
