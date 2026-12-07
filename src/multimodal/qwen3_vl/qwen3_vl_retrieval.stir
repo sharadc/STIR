@@ -1,0 +1,162 @@
+from qwen3_vl import token_embeddings;
+from qwen3_vl_text import qwen3_vl_text, scaled_scores, rope_tensors;
+from llm.llama.ops import apply_rope;
+from llm.qwen3.ops import head_rms_norm;
+from llm.qwen3_5.ops import fc;
+from torch.audio_primitives import flip;
+from torch.binary_ops import add, bitwise_and, bitwise_or, div, eq, le, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import argmax, cumsum, norm;
+from torch.selection_ops import index_select, where;
+from torch.shape_ops import expand, flatten, repeat_interleave, select, slice, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import clamp_min, sigmoid;
+
+module retrieval_mask<B, Q>(in attention_mask[B, Q], out bias[B, 1, Q, Q]) {
+    const zero[];
+    const minimum[];
+    positions = arange<N=Q>();
+    column = unsqueeze<AXIS=0>(x=positions.y);
+    row = unsqueeze<AXIS=1>(x=positions.y);
+    causal = le(a=column.y, b=row.y);
+    valid = eq(a=attention_mask, b=1);
+    key = unsqueeze<AXIS=1>(x=valid.y);
+    allowed = bitwise_and(a=key.y, b=causal.y);
+    values = where(condition=allowed.y, a=zero, b=minimum);
+    head = unsqueeze<AXIS=1>(x=values.y, y=bias);
+}
+
+// The existing text stack supplies MRoPE, layer norms, MLPs, and DeepStack.
+// Retrieval substitutes attention over the current prompt only.
+module retrieval_attention<B, Q, D, H, KV, HD, MAX_T>(in extent past[],
+    in x[B, Q, D], in rope: rope_tensors<B, Q, HD>, in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    query = fc<OUTPUT_DIM=H * HD>(x=x);
+    key = fc<OUTPUT_DIM=KV * HD>(x=x);
+    value = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    query_norm = head_rms_norm(x=query_heads.y);
+    key_norm = head_rms_norm(x=key_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotated_q = apply_rope(x=q.y, rope=rope);
+    rotated_k = apply_rope(x=k.y, rope=rope);
+    grouped_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=rotated_k.y);
+    grouped_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y);
+    scores = scaled_scores(total=Q, q=rotated_q.y, k=grouped_keys.y);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=grouped_values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module retrieval_text_stack<B, Q, D, H, KV, HD, F, L, DEEP, VIS>(in x[B, Q, D],
+    in attention_mask[B, Q], in positions[3, B, Q], in media_mask[B, Q], in deep[DEEP, VIS, D], out hidden[B, Q, D]) {
+    mask = retrieval_mask(attention_mask=attention_mask);
+    encoder = qwen3_vl_text<FFN=F, H=H, KV=KV, HD=HD, L=L, H_SECTION=20, W_SECTION=20, MAX_T=262144>(
+        past=0, x=x, positions=positions, bias=mask.bias, visual_mask=media_mask, deep=deep, y=hidden);
+    FOR (i in 0:L) {
+        replace encoder.layers[i].block.attention with retrieval_attention<H=H, KV=KV, HD=HD, MAX_T=262144>;
+    }
+}
+
+module retrieval_text_positions<B, Q>(in attention_mask[B, Q], out positions[3, B, Q]) {
+    counted = cumsum<AXIS=1>(x=attention_mask);
+    logical = sub(a=counted.y, b=1);
+    valid = eq(a=attention_mask, b=1);
+    batch = where(condition=valid.y, a=logical.y, b=1);
+    axis = unsqueeze<AXIS=0>(x=batch.y);
+    all_axes = expand<AXIS=0, SIZE=3>(x=axis.y, y=positions);
+}
+
+module qwen3_vl_retrieval_text<B, Q, V, D, H, KV, HD, F, L>(in ids[B, Q], in attention_mask[B, Q],
+    out hidden[B, Q, D]) {
+    words = token_embeddings<VOCAB=V, D=D>(ids=ids);
+    positions = retrieval_text_positions(attention_mask=attention_mask);
+    no_media = eq(a=ids, b=-1);
+    empty_batch = slice<AXIS=0, START=0, STOP=0, STEP=1>(x=words.y);
+    empty_deep = slice<AXIS=1, START=0, STOP=0, STEP=1>(x=empty_batch.y);
+    core = retrieval_text_stack<H=H, KV=KV, HD=HD, F=F, L=L>(x=words.y,
+        attention_mask=attention_mask, positions=positions.positions, media_mask=no_media.y,
+        deep=empty_deep.y, hidden=hidden);
+}
+
+module qwen3_vl_retrieval_media<B, Q, V, D, H, KV, HD, F, L, M>(in ids[B, Q], in attention_mask[B, Q],
+    in positions[3, B, Q], in features[M, D], in deep[3, M, D], out hidden[B, Q, D]) {
+    words = token_embeddings<VOCAB=V, D=D>(ids=ids);
+    image = eq(a=ids, b=151655);
+    video = eq(a=ids, b=151656);
+    media = bitwise_or(a=image.y, b=video.y);
+    columns = unsqueeze<AXIS=2>(x=media.y);
+    merged = masked_scatter(x=words.y, mask=columns.y, source=features);
+    core = retrieval_text_stack<H=H, KV=KV, HD=HD, F=F, L=L>(x=merged.y,
+        attention_mask=attention_mask, positions=positions, media_mask=media.y, deep=deep, hidden=hidden);
+}
+
+module qwen3_vl_last_valid<B, Q, D>(in hidden[B, Q, D], in attention_mask[B, Q], out y[B, D]) {
+    reversed = flip<AXIS=1>(x=attention_mask);
+    end_distance = argmax<AXIS=1, KEEPDIM=0>(x=reversed.y);
+    column = sub(a=Q - 1, b=end_distance.y);
+    batch = arange<N=B>();
+    starts = mul(a=batch.y, b=Q);
+    row_indices = add(a=starts.y, b=column.y);
+    rows = flatten<AXIS=0>(x=hidden);
+    selected = index_select<AXIS=0>(x=rows.y, indices=row_indices.y, y=y);
+}
+
+module qwen3_vl_embedding_readout<B, Q, D>(in hidden[B, Q, D], in attention_mask[B, Q], out embedding[B, D]) {
+    const epsilon[];
+    last = qwen3_vl_last_valid(hidden=hidden, attention_mask=attention_mask);
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=last.y);
+    bounded = clamp_min(x=magnitude.y, minimum=epsilon);
+    columns = expand<AXIS=1, SIZE=D>(x=bounded.y);
+    normalized = div(a=last.y, b=columns.y, y=embedding);
+}
+
+// Select the checkpoint vocabulary rows for `yes` (9693) and `no` (2152) at binding time.
+module qwen3_vl_binary_weight<D>(in yes[D], in no[D], out weight[1, D]) {
+    difference = sub(a=yes, b=no);
+    row = unsqueeze<AXIS=0>(x=difference.y, y=weight);
+}
+
+// The publisher uses left-padded prompts, with the answer slot in the final column.
+module qwen3_vl_reranker_readout<B, Q, D>(in hidden[B, Q, D], out score[B]) {
+    const score_weight[1, D];
+    last = select<AXIS=1, INDEX=Q - 1>(x=hidden);
+    logits = linear(x=last.y, weight=score_weight);
+    probabilities = sigmoid(x=logits.y);
+    scores = squeeze<AXIS=1>(x=probabilities.y, y=score);
+}
+
+module retrieval_embedding_text<B, Q, V, D, H, KV, HD, F, L>(in ids[B, Q], in attention_mask[B, Q],
+    out embedding[B, D]) {
+    model = qwen3_vl_retrieval_text<V=V, D=D, H=H, KV=KV, HD=HD, F=F, L=L>(
+        ids=ids, attention_mask=attention_mask);
+    readout = qwen3_vl_embedding_readout(hidden=model.hidden, attention_mask=attention_mask, embedding=embedding);
+}
+
+module retrieval_embedding_media<B, Q, V, D, H, KV, HD, F, L, M>(in ids[B, Q], in attention_mask[B, Q],
+    in positions[3, B, Q], in features[M, D], in deep[3, M, D], out embedding[B, D]) {
+    model = qwen3_vl_retrieval_media<V=V, D=D, H=H, KV=KV, HD=HD, F=F, L=L>(
+        ids=ids, attention_mask=attention_mask, positions=positions, features=features, deep=deep);
+    readout = qwen3_vl_embedding_readout(hidden=model.hidden, attention_mask=attention_mask, embedding=embedding);
+}
+
+module retrieval_reranker_text<B, Q, V, D, H, KV, HD, F, L>(in ids[B, Q], in attention_mask[B, Q], out score[B]) {
+    model = qwen3_vl_retrieval_text<V=V, D=D, H=H, KV=KV, HD=HD, F=F, L=L>(
+        ids=ids, attention_mask=attention_mask);
+    readout = qwen3_vl_reranker_readout(hidden=model.hidden, score=score);
+}
+
+module retrieval_reranker_media<B, Q, V, D, H, KV, HD, F, L, M>(in ids[B, Q], in attention_mask[B, Q],
+    in positions[3, B, Q], in features[M, D], in deep[3, M, D], out score[B]) {
+    model = qwen3_vl_retrieval_media<V=V, D=D, H=H, KV=KV, HD=HD, F=F, L=L>(
+        ids=ids, attention_mask=attention_mask, positions=positions, features=features, deep=deep);
+    readout = qwen3_vl_reranker_readout(hidden=model.hidden, score=score);
+}

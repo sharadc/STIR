@@ -1,0 +1,30 @@
+---
+title: Qwen3-VL retrieval
+description: Use the Qwen3-VL embedding and reranking entries with text and prepared visual inputs.
+---
+
+| Release | Text entry | Prepared-media entry |
+| --- | --- | --- |
+| Qwen3-VL-Embedding-2B | `qwen3_vl_embedding_2b` | `qwen3_vl_embedding_2b_media` |
+| Qwen3-VL-Embedding-8B | `qwen3_vl_embedding_8b` | `qwen3_vl_embedding_8b_media` |
+| Qwen3-VL-Reranker-2B | `qwen3_vl_reranker_2b` | `qwen3_vl_reranker_2b_media` |
+| Qwen3-VL-Reranker-8B | `qwen3_vl_reranker_8b` | `qwen3_vl_reranker_8b_media` |
+
+Supply token IDs and the attention mask as `[B, Q]` tensors. The embedding
+entries use the last valid token in each prompt and return a normalized
+vector of width 2,048 or 4,096. Use the same entry for queries and documents
+that need comparable vectors.
+
+The rerankers take one query and candidate per prompt. Left-pad the batch
+so that the readout token is in the final column. The binding subtracts
+the `no` vocabulary weight row from the `yes` row in BF16. The entry projects
+the final token with that weight and applies sigmoid, returning one score
+per prompt from Qwen's standalone reranker.
+
+## Prepare image and video inputs
+
+Pass the processor's three-axis token positions as `positions[3, B, Q]`.
+Supply the projected image or video rows as `features[M, D]` with the three
+DeepStack outputs in `deep[3, M, D]`. Pack all four tensors in the order of
+their corresponding image and video placeholders across the prompts. The
+verified prepared-media entries start from these outputs of the vision tower.

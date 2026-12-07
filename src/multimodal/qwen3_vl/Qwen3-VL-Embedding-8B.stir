@@ -1,0 +1,12 @@
+from qwen3_vl_retrieval import retrieval_embedding_text, retrieval_embedding_media;
+
+module qwen3_vl_embedding_8b<B, Q>(in ids[B, Q], in attention_mask[B, Q], out embedding[B, 4096]) {
+    retrieval = retrieval_embedding_text<V=151936, D=4096, H=32, KV=8, HD=128, F=12288, L=36>(
+        ids=ids, attention_mask=attention_mask, embedding=embedding);
+}
+
+module qwen3_vl_embedding_8b_media<B, Q, M>(in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q],
+    in features[M, 4096], in deep[3, M, 4096], out embedding[B, 4096]) {
+    retrieval = retrieval_embedding_media<V=151936, D=4096, H=32, KV=8, HD=128, F=12288, L=36>(
+        ids=ids, attention_mask=attention_mask, positions=positions, features=features, deep=deep, embedding=embedding);
+}
