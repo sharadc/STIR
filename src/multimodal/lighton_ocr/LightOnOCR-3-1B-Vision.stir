@@ -1,0 +1,10 @@
+from multimodal.lighton_ocr.lightonocr3_vision import lightonocr3_image_encoder;
+
+module lightonocr3_1b_vision<I, PH, PW, N, M>(
+    in pixels[I, 3, PH * 14, PW * 14], in packed_indices[N],
+    in patch_positions[N, 2], in image_ids[N], in merge_indices[M, 4],
+    out features[M, 1024]) {
+    encoder = lightonocr3_image_encoder<C=3, PATCH=14, VD=1024, VH=16, VHD=64, VF=4096, VL=24, MERGE=2, D=1024>(
+        pixels=pixels, packed_indices=packed_indices, patch_positions=patch_positions,
+        image_ids=image_ids, merge_indices=merge_indices, features=features);
+}
