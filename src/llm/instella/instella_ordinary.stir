@@ -1,0 +1,120 @@
+from llm.deepseek.ops import r1_rotary, r1_router, rope_tensors;
+from llm.deepseek.v4_ops import norm;
+from llm.kolibri.kolibri1_1_experts import kolibri_ordered_experts;
+from llm.ling.ling_31_mla import ling_31_mla_state, ling_31_rope;
+from llm.minimax.m3_ops import causal_bias;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, rms_norm, softmax;
+from torch.shape_ops import cat, expand, flatten, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+// The 5.15+ publisher path updates compressed latent and rotated-key histories.
+module instella_mla<B, Q, D, H, LR, NOPE, R, V, CAPACITY>(
+    in extent past[], in x[B, Q, D], in tables: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const query_weight[H * (NOPE + R), D];
+    const compressed_weight[LR + R, D];
+    const latent_norm_weight[LR];
+    const latent_norm_epsilon[];
+    const expand_weight[H * (NOPE + V), LR];
+    const gate_weight[H * V, D];
+    const output_weight[D, H * V];
+    const attention_scale[];
+    state cache: ling_31_mla_state<B, past, CAPACITY, LR, R>;
+
+    query_projection = linear(x=x, weight=query_weight);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_projection.y);
+    query_rows = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    query_parts = split<AXIS=3, FIRST=NOPE>(x=query_rows.y);
+
+    compressed = linear(x=x, weight=compressed_weight);
+    compressed_parts = split<AXIS=2, FIRST=LR>(x=compressed.y);
+    latent_norm = rms_norm(x=compressed_parts.first, weight=latent_norm_weight, epsilon=latent_norm_epsilon);
+    latent_rows = unsqueeze<AXIS=1>(x=latent_norm.y);
+    rotary_rows = unsqueeze<AXIS=1>(x=compressed_parts.second);
+    query_rotary = r1_rotary(x=query_parts.second, rope=tables);
+    key_rotary = r1_rotary(x=rotary_rows.y, rope=tables);
+    latent_history = cat<AXIS=2>(a=cache.latent, b=latent_rows.y, y=next(cache.latent));
+    rotary_history = cat<AXIS=2>(a=cache.rotary, b=key_rotary.y, y=next(cache.rotary));
+
+    query_state = cat<AXIS=3>(a=query_parts.first, b=query_rotary.y);
+    kv_projection = linear(x=latent_history.y, weight=expand_weight);
+    kv_tokens = squeeze<AXIS=1>(x=kv_projection.y);
+    kv_heads = unflatten<AXIS=2, FACTOR=H>(x=kv_tokens.y);
+    kv_rows = swap_axis<AXIS0=1, AXIS1=2>(x=kv_heads.y);
+    kv = split<AXIS=3, FIRST=NOPE>(x=kv_rows.y);
+    positional_keys = expand<AXIS=1, SIZE=H>(x=rotary_history.y);
+    keys = cat<AXIS=3>(a=kv.first, b=positional_keys.y);
+    key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scores = matmul(a=query_state.y, b=key_columns.y);
+    scaled = mul(a=scores.y, b=attention_scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=kv.second);
+    context_rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    context_tokens = contiguous(x=context_rows.y);
+    merged = flatten<AXIS=2>(x=context_tokens.y);
+
+    gate_projection = linear(x=x, weight=gate_weight);
+    gate = sigmoid(x=gate_projection.y);
+    gated = mul(a=merged.y, b=gate.y);
+    projected = linear(x=gated.y, weight=output_weight, y=y);
+}
+
+module instella_block<B, Q, D, H, LR, NOPE, R, V, CAPACITY, DENSE, WIDTH, SHARED,
+                      EXPERTS, TOP, SPARSE>(
+    in extent past[], in full[B, Q, D], in without_routed[B, Q, D],
+    in tables: rope_tensors<B, Q, R>, in bias[B, 1, Q, past + Q],
+    out y[B, Q, D], out attention_input_next[B, Q, D]) {
+    attention_input = norm(x=without_routed);
+    attention = instella_mla<H=H, LR=LR, NOPE=NOPE, R=R, V=V, CAPACITY=CAPACITY>(
+        past=past, x=attention_input.y, tables=tables, bias=bias);
+    residual = add(a=full, b=attention.y);
+    // FarSkip feeds the pre-attention full residual into the FFN.
+    ffn_input = norm(x=full);
+    IF (SPARSE == 1) {
+        words = flatten<AXIS=0>(x=ffn_input.y);
+        router = r1_router<EXPERTS=EXPERTS, TOP_K=TOP, GROUPS=1, TOP_GROUPS=1>(x=words.y);
+        routed = kolibri_ordered_experts<WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=TOP>(
+            x=words.y, routing=router.routing);
+        routed_tokens = unflatten<AXIS=0, FACTOR=B>(x=routed.y);
+        shared = ffn<FFN_DIM=WIDTH * SHARED>(x=ffn_input.y);
+        combined = add(a=routed_tokens.y, b=shared.y);
+        after_moe = add(a=residual.y, b=combined.y, y=y);
+        after_shared = add(a=residual.y, b=shared.y, y=attention_input_next);
+    }
+    else {
+        dense = ffn<FFN_DIM=DENSE>(x=ffn_input.y);
+        after_dense = add(a=residual.y, b=dense.y, y=y);
+        attention_input_next = after_dense.y;
+    }
+}
+
+module instella_ordinary<B, Q, D, H, LR, NOPE, R, V, CAPACITY, DENSE, WIDTH,
+                         SHARED, EXPERTS, TOP, LAYERS, VOCAB>(
+    in extent past[], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    const output_weight[VOCAB, D];
+    words = embedding(indices=token_ids, weight=token_weight);
+    extent total = add(a=past, b=Q);
+    token_offsets = arange<N=Q>();
+    absolute = add(a=token_offsets.y, b=past);
+    position_row = unsqueeze<AXIS=0>(x=absolute.y);
+    positions = expand<AXIS=0, SIZE=B>(x=position_row.y);
+    rotary = ling_31_rope<R=R>(positions=positions.y);
+    bias = causal_bias<B=B, Q=Q>(past=past, total=total.y);
+    FOR layers[i in 0:LAYERS] {
+        block = instella_block<H=H, LR=LR, NOPE=NOPE, R=R, V=V, CAPACITY=CAPACITY,
+                               DENSE=DENSE, WIDTH=WIDTH, SHARED=SHARED, EXPERTS=EXPERTS,
+                               TOP=TOP, SPARSE=(i == 0 ? 0 : 1)>(
+            past=past, full=(i == 0 ? words.y : layers[i - 1].block.y),
+            without_routed=(i == 0 ? words.y : layers[i - 1].block.attention_input_next),
+            tables=rotary.tables, bias=bias.y);
+    }
+    normalized = norm(x=layers[LAYERS - 1].block.y);
+    output = linear(x=normalized.y, weight=output_weight, y=logits);
+}
