@@ -1,0 +1,74 @@
+from qwen35_sparse_media import qwen35_sparse_continue, qwen35_sparse_image_prefill;
+from torch.binary_ops import add, div, eq, lt, maximum;
+from torch.creation_ops import arange;
+from torch.log_softmax_ops import log_softmax;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import argmax;
+from torch.selection_ops import gather, index_lookup, where;
+from torch.shape_ops import select, unsqueeze;
+from torch.unary_ops import log;
+
+// Kinds are 0 for noul, 1 for score, and 2 for choice. Inactive probability slots are zero.
+module autotrust_s1_readout<B, Q, VOCAB, CHOICES>(in logits[B, Q, VOCAB],
+    in kind[B], in choice_count[B], out probabilities[B, CHOICES],
+    out choice_index[B], out active_count[B]) {
+    const verbalizer_ids[CHOICES + 8];
+    const slot_bias[CHOICES + 8];
+    const temperatures[3];
+    const slot_starts[3];
+    const fixed_counts[3];
+    const zero[];
+    const logprob_floor[];
+    last = select<AXIS=1, INDEX=Q - 1>(x=logits);
+    kind_column = unsqueeze<AXIS=1>(x=kind);
+    starts = index_lookup(x=slot_starts, indices=kind_column.y);
+    trained_counts = index_lookup(x=fixed_counts, indices=kind_column.y);
+    fixed = select<AXIS=1, INDEX=0>(x=trained_counts.y);
+    is_choice = eq(a=kind, b=2);
+    counts = where(condition=is_choice.y, a=choice_count, b=fixed.y, y=active_count);
+    count_column = unsqueeze<AXIS=1>(x=active_count);
+    positions = arange<N=CHOICES>();
+    active = lt(a=positions.y, b=count_column.y);
+    indices = add(a=positions.y, b=starts.y);
+    ids = index_lookup(x=verbalizer_ids, indices=indices.y);
+    selected = gather<AXIS=1>(x=last.y, indices=ids.y);
+    blocked = log(x=zero);
+    permitted = where(condition=active.y, a=selected.y, b=blocked.y);
+    logprobs = log_softmax<AXIS=1>(x=permitted.y);
+    clipped = maximum(a=logprobs.y, b=logprob_floor);
+    bias = index_lookup(x=slot_bias, indices=indices.y);
+    corrected = add(a=clipped.y, b=bias.y);
+    temperature = index_lookup(x=temperatures, indices=kind_column.y);
+    calibrated = div(a=corrected.y, b=temperature.y);
+    masked = where(condition=active.y, a=calibrated.y, b=blocked.y);
+    result = softmax<AXIS=1>(x=masked.y, y=probabilities);
+    best = argmax<AXIS=1, KEEPDIM=0>(x=probabilities, y=choice_index);
+}
+
+module autotrust_sparse_text<B, Q, CHOICES, static TEXT, static PLAN>(in ids[B, Q],
+    in kind[B], in choice_count[B], out probabilities[B, CHOICES],
+    out choice_index[B], out active_count[B]) {
+    const extent empty_past[B];
+    delta = unsqueeze<AXIS=1>(x=empty_past);
+    backbone = qwen35_sparse_continue<TEXT=TEXT, PLAN=PLAN, CACHED=0>(
+        past=empty_past, ids=ids, rope_delta=delta.y);
+    decision = autotrust_s1_readout<CHOICES=CHOICES>(logits=backbone.logits, kind=kind,
+        choice_count=choice_count, probabilities=probabilities, choice_index=choice_index,
+        active_count=active_count);
+}
+
+module autotrust_sparse_image<B, Q, N, CHOICES, static TEXT, static VISION, static PLAN>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VISION.VC * VISION.VTP * VISION.PATCH * VISION.PATCH], in vision_positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4], in ids[B, Q], in positions[3, B, Q],
+    in kind[B], in choice_count[B], out probabilities[B, CHOICES],
+    out choice_index[B], out active_count[B]) {
+    const extent empty_past[B];
+    backbone = qwen35_sparse_image_prefill<TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        past=empty_past, segments=segments, boundaries=boundaries, pixels=pixels,
+        vision_positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, ids=ids, positions=positions);
+    decision = autotrust_s1_readout<CHOICES=CHOICES>(logits=backbone.logits, kind=kind,
+        choice_count=choice_count, probabilities=probabilities, choice_index=choice_index,
+        active_count=active_count);
+}
