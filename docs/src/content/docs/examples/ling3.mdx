@@ -35,3 +35,20 @@ all 9,283 learned tensor names, including the separate low-rank query resources
 in each latent attention layer. [Transformers Ling 3 documentation](https://huggingface.co/docs/transformers/v5.25.0/en/model_doc/bailing_hybrid)
 
 <Code code={source} lang="stir" title="Ling-3.0-Tiny.stir" />
+
+## Base 30T checkpoints
+
+Both 30T checkpoints use an 8,192-position context and a RoPE base of 10,000.
+They have separate entries and BF16 reviews for their respective scopes.
+
+| Checkpoint | STIR entry | Reviewed scope |
+| --- | --- | --- |
+| Ling-3.0-tiny-base-30T | `ling3_tiny` in `Ling-3.0-tiny-base-30T.stir` | Ordinary causal text with KDA, gated MLA, routed experts and cache handoff |
+| Ling-3.0-flash-base-30T | `ling_flash_base_30t_gated_mla` | First direct-query gated MLA layer with compressed cache handoff |
+
+Use the same token and `CACHED` interface for Tiny Base 30T as in the example
+above. For Flash Base 30T, supply the prepared layer input `x[B,Q,2560]`,
+positions `[B,Q]`, attention bias `[B,1,Q,past + Q]`, and an empty cache or the
+cache returned by the previous call. Start with `past=0` for an empty cache.
+[Tiny Base 30T release](https://huggingface.co/inclusionAI/Ling-3.0-tiny-base-30T/tree/5ffd60dad2cd5df60fb916ab431682c563290797)
+· [Flash Base 30T release](https://huggingface.co/inclusionAI/Ling-3.0-flash-base-30T/tree/4c7a67683c9e7ea9fad199b58e7b54cd835b63c2)
