@@ -1,0 +1,10 @@
+---
+title: GigaChat4 BF16 GDN stages
+description: Prepared Gated DeltaNet inputs and sigmoid-gated output for GigaChat4 37B A4B.
+---
+
+`gigachat4_37b_gdn_prepare` takes the residual `[B, Q, 2560]` and the grouped QKVZ projection `[B, Q, 12288]`. It applies the learned beta and time-step projection, updates a BF16 convolution history of shape `[B, 8192, 4]`, and produces query, key, value, and gate tensors for 32 heads of width 128. The decay tensor uses FP32.
+
+`gigachat4_37b_gdn_gate` takes the per-head recurrent output and gate input. It computes the RMS normalization and sigmoid multiplication in FP32, casts to BF16, applies the checkpoint's scale of 2, and returns `[B, Q, 4096]`.
+
+The published GigaChat4-37B-A4B checkpoint stores the five learned tensors used by these stages in BF16 across all 24 GDN layers. The checkpoint's QKVZ and output projections use FP8 E4M3 with FP32 scales. Their inputs and outputs bound the BF16 stages.

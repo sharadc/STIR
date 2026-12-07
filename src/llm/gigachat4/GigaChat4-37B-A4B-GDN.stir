@@ -1,0 +1,14 @@
+from llm.gigachat4.gdn_bf16 import gigachat4_gdn_prepare, gigachat4_gdn_gate;
+
+module gigachat4_37b_gdn_prepare<B, Q, CACHED>(
+    in x[B, Q, 2560], in qkvz[B, Q, 12288],
+    out query[B, Q, 32, 128], out key[B, Q, 32, 128], out value[B, Q, 32, 128],
+    out gate[B, Q, 32, 128], out beta[B, Q, 32], out decay[B, Q, 32]) {
+    prepare = gigachat4_gdn_prepare<KH=16, VH=32, KD=128, VD=128, KERNEL=4, CACHED=CACHED>(
+        x=x, qkvz=qkvz, query=query, key=key, value=value, gate=gate, beta=beta, decay=decay);
+}
+
+module gigachat4_37b_gdn_gate<B, Q>(
+    in x[B, Q, 32, 128], in gate[B, Q, 32, 128], out y[B, Q, 4096]) {
+    output = gigachat4_gdn_gate(x=x, gate=gate, y=y);
+}
