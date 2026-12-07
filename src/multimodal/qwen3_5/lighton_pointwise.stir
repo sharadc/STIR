@@ -1,0 +1,47 @@
+from multimodal.qwen3_5.qwen35_media import qwen35_insert_media;
+from multimodal.qwen3_5.qwen35_prompt_hidden import qwen35_prompt_hidden, qwen35_text_positions;
+from torch.binary_ops import sub;
+from torch.nn_ops import embedding, linear;
+from torch.selection_ops import index_select;
+from torch.shape_ops import select;
+
+module lighton_pointwise_score<B, Q, D, VOCAB>(in hidden[B, Q, D], in token_weight[VOCAB, D],
+    out score[B]) {
+    const label_ids[2];
+    logits = linear(x=hidden, weight=token_weight);
+    final_token = select<AXIS=1, INDEX=Q - 1>(x=logits.y);
+    labels = index_select<AXIS=1>(x=final_token.y, indices=label_ids);
+    yes = select<AXIS=1, INDEX=0>(x=labels.y);
+    no = select<AXIS=1, INDEX=1>(x=labels.y);
+    difference = sub(a=yes.y, b=no.y, y=score);
+}
+
+module lighton_pointwise_text<B, Q, static TEXT, static PLAN>(in ids[B, Q], out score[B]) {
+    const token_weight[TEXT.VOCAB, TEXT.D];
+    const extent empty_past[B];
+    words = embedding(indices=ids, weight=token_weight);
+    positions = qwen35_text_positions<B=B, Q=Q>();
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, x=words.y, positions=positions.positions);
+    ranked = lighton_pointwise_score(
+        hidden=decoder.hidden, token_weight=token_weight, score=score);
+}
+
+module lighton_pointwise_image<B, Q, N, static TEXT, static VISION, static PLAN>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], out score[B]) {
+    const token_weight[TEXT.VOCAB, TEXT.D];
+    const extent empty_past[B];
+    words = embedding(indices=ids, weight=token_weight);
+    image = qwen35_insert_media<VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH,
+        VDIM=VISION.D, VFFN=VISION.FFN, VHEADS=VISION.H, VLAYERS=VISION.L,
+        TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, x=words.y);
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, x=image.y, positions=positions);
+    ranked = lighton_pointwise_score(
+        hidden=decoder.hidden, token_weight=token_weight, score=score);
+}

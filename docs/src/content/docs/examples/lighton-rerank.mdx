@@ -1,0 +1,35 @@
+---
+title: LightOn Rerank
+description: Score text and page images or generate a ranking from four candidates.
+---
+
+## Pointwise scoring
+
+Render the publisher's query and candidate prompt and supply the unpadded
+token IDs as `ids[B, Q]`. Each entry returns `score[B]`, the final token's
+`Yes` logit minus its `No` logit. Sort candidates by descending score.
+
+| Release | Text entry | Page-image entry |
+| --- | --- | --- |
+| LightOn-rerank-PW-0.8B | `lighton_pw_08b_text` | `lighton_pw_08b_image` |
+| LightOn-rerank-PW-2B | `lighton_pw_2b_text` | `lighton_pw_2b_image` |
+| LightOn-rerank-PW-4B | `lighton_pw_4b_text` | `lighton_pw_4b_image` |
+
+For a page image, supply the packed patches, span boundaries, multimodal
+token positions, and patch interpolation data. Use one image placeholder
+for each merged spatial patch. [Qwen3.5 media input guide](../qwen3-5-multimodal/#prepare-media)
+
+## Listwise generation
+
+Render a prompt with four candidate passages or images and decode a
+permutation from the causal logits. Use `qwen35_08b_image_prefill`,
+`qwen35_2b_image_prefill`, or `qwen35_4b_image_prefill` for page images.
+Pack all four pages in prompt order and delimit each page with its own
+attention span.
+
+Use the matching `qwen35_08b_continue`, `qwen35_2b_continue`, or
+`qwen35_4b_continue` entry for text prefill and cached generation. Text
+prefill starts with `CACHED=0`, `past[B]=0`, and `rope_delta[B, 1]=0`.
+Carry the attention and DeltaNet state forward as the model generates.
+The host applies the decoded permutation and moves the ranking window
+across larger candidate pools. [LightOn listwise prompt](https://huggingface.co/lightonai/LightOn-rerank-LW-0.8B/blob/b6b897c646a9ea980692fb3278ffa04867919b8c/README.md)
