@@ -1,7 +1,7 @@
 from decoder import hy4_flash_text_decoder;
 
-module hy4_flash_released_text<B, Q, LAST, FP8_READ>(in extent past[], in token_ids[B, Q],
-    out logits[B, (LAST ? 1 : Q), 120832]) {
+module hy4_flash_released_text<B, Q, LAST_ONLY, FP8_READ>(in extent past[], in token_ids[B, Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), 120832]) {
     static PLAN = [
         {sliding: 0, sparse: 0, engram_rows: 0},
         {sliding: 0, sparse: 1, engram_rows: 164994380},
@@ -51,14 +51,14 @@ module hy4_flash_released_text<B, Q, LAST, FP8_READ>(in extent past[], in token_
         INDEX_HEADS=16, INDEX_DIM=128, INDEX_WIDTH=4, INDEX_TOP=2048, WINDOW=512, MAX_T=1048576,
         DENSE_DIM=13824, EXPERT_LATENT=1536, EXPERT_DIM=1536, EXPERTS=512, EXPERT_TOP=16, SHARED=1, NGRAM=3,
         HASH_HEADS=8, TABLE_DIM=96, LOOKUP_SIZE=120818, FP8_READ=FP8_READ,
-        PAD=120002, IMAGE=120120, VIDEO=120124, LAST=LAST,
+        PAD=120002, IMAGE=120120, VIDEO=120124, LAST=LAST_ONLY,
         PLAN=PLAN>(past=past, token_ids=token_ids, logits=logits);
 }
 
-module hy4_flash_text<B, Q, LAST>(in extent past[], in token_ids[B, Q], out logits[B, (LAST ? 1 : Q), 120832]) {
-    text = hy4_flash_released_text<FP8_READ=0, LAST=LAST>(past=past, token_ids=token_ids, logits=logits);
+module hy4_flash_text<B, Q, LAST_ONLY>(in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), 120832]) {
+    text = hy4_flash_released_text<FP8_READ=0, LAST_ONLY=LAST_ONLY>(past=past, token_ids=token_ids, logits=logits);
 }
 
-module hy4_flash_base_text<B, Q, LAST>(in extent past[], in token_ids[B, Q], out logits[B, (LAST ? 1 : Q), 120832]) {
-    text = hy4_flash_released_text<FP8_READ=1, LAST=LAST>(past=past, token_ids=token_ids, logits=logits);
+module hy4_flash_base_text<B, Q, LAST_ONLY>(in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), 120832]) {
+    text = hy4_flash_released_text<FP8_READ=1, LAST_ONLY=LAST_ONLY>(past=past, token_ids=token_ids, logits=logits);
 }

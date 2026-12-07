@@ -6,7 +6,7 @@ description: Run the tuned Hy4 text path with compressed BF16 caches and FP32 vo
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/hunyuan/base/Hy4-base-text.stir?raw';
 
-`tencent/Hy4` uses the shared `hy4_base_text<B, Q, LAST>` entry for ordinary
+`tencent/Hy4` uses the shared `hy4_base_text<B, Q, LAST_ONLY>` entry for ordinary
 text generation. Bind the tuned checkpoint, and prepare the prompt with
 its tokenizer and chat template. Supply unpadded token IDs for `B`
 sequences of `Q` new tokens and the retained prefix length `past`.
@@ -16,7 +16,7 @@ compressed BF16 KV states. Twenty-one layers own the token selection and
 its indexer cache. The other 57 consume the latest selection. Feed the
 returned state into the next call and advance `past` by `Q`.
 
-Use `LAST=0` for logits over all current rows or `LAST=1` for the last row
+Use `LAST_ONLY=0` for logits over all current rows or `LAST_ONLY=1` for the last row
 of each sequence. The vocabulary projection returns FP32 logits with
 120,832 entries per row. The checkpoint stores the head in BF16, and
 inference projects with FP32 weights.
