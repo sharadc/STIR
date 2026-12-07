@@ -1,0 +1,21 @@
+---
+title: Trident text embeddings
+description: Encode text with Trident-Qwen3VL-2B and FP32 normalization.
+---
+
+## Prepare a text batch
+
+Call `trident_qwen3vl_2b` with `ids[B, Q]` and an integer
+`attention_mask[B, Q]`. Apply the checkpoint processor and right-pad each row.
+Use `1` for attended tokens and `0` for padding, with at least one attended
+token per row. [Pinned model card](https://huggingface.co/openbmb/Trident-Qwen3VL-2B/blob/a5aedf8733f2107ab75b42214c78496d85759077/README.md)
+
+## Compare embeddings
+
+The text backbone runs in BF16. The entry selects the last attended hidden
+row, casts it to FP32, and L2-normalizes it. Its output `embedding[B, 2048]`
+contains one vector per prompt. Dot products between the normalized vectors
+give cosine similarity. For a shorter Matryoshka embedding, take the initial
+dimensions and normalize the selected slice.
+[Publisher pooling](https://github.com/OpenBMB/Trident/blob/7fbf4b2033e1b3a43a99185fc125d765a549c52d/src/mmemb/models/qwen3_vl_embedding.py#L506-L523) and
+[publisher normalization](https://github.com/OpenBMB/Trident/blob/7fbf4b2033e1b3a43a99185fc125d765a549c52d/src/mmemb/models/base.py#L66-L72)

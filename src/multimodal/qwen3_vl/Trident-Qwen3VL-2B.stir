@@ -1,0 +1,33 @@
+from qwen3_vl_retrieval import qwen3_vl_retrieval_text;
+from torch.binary_ops import add, div, mul;
+from torch.creation_ops import arange;
+from torch.reduction_ops import argmax, cumsum, norm;
+from torch.selection_ops import index_select;
+from torch.shape_ops import expand, flatten;
+from torch.unary_ops import clamp_min;
+
+// Select the publisher's final attended row and normalize the cast FP32 vector.
+module trident_text_readout<B, Q, D>(in hidden[B, Q, D], in attention_mask[B, Q], out embedding[B, D]) {
+    const epsilon[];
+    counted = cumsum<AXIS=1>(x=attention_mask);
+    last = argmax<AXIS=1, KEEPDIM=0>(x=counted.y);
+    batch = arange<N=B>();
+    starts = mul(a=batch.y, b=Q);
+    indices = add(a=starts.y, b=last.y);
+    rows = flatten<AXIS=0>(x=hidden);
+    selected = index_select<AXIS=0>(x=rows.y, indices=indices.y);
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=selected.y);
+    bounded = clamp_min(x=magnitude.y, minimum=epsilon);
+    columns = expand<AXIS=1, SIZE=D>(x=bounded.y);
+    normalized = div(a=selected.y, b=columns.y, y=embedding);
+}
+
+module trident_text<B, Q, V, D, H, KV, HD, F, L>(in ids[B, Q], in attention_mask[B, Q], out embedding[B, D]) {
+    model = qwen3_vl_retrieval_text<V=V, D=D, H=H, KV=KV, HD=HD, F=F, L=L>(ids=ids, attention_mask=attention_mask);
+    readout = trident_text_readout(hidden=model.hidden, attention_mask=attention_mask, embedding=embedding);
+}
+
+module trident_qwen3vl_2b<B, Q>(in ids[B, Q], in attention_mask[B, Q], out embedding[B, 2048]) {
+    retrieval = trident_text<V=151936, D=2048, H=16, KV=8, HD=128, F=6144, L=28>(
+        ids=ids, attention_mask=attention_mask, embedding=embedding);
+}
