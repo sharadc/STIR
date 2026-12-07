@@ -1,0 +1,61 @@
+from shieldstral_readout import shieldstral_readout;
+from llm.deepseek.ops import yarn_rope_frequencies;
+from llm.llama.ops import rms_norm, rope_tables;
+from llm.mistral.mistral_full_decoder import position_scaled_scores, unnormalized_heads;
+from llm.qwen3.qwen3_decoder import qwen3_block;
+from multimodal.nemotron_rerank.pixtral import rerank_pixtral, rerank_projector;
+from torch.binary_ops import eq;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import flatten, select, unflatten, unsqueeze;
+
+module shieldstral_predictor<B, Q, D, H, KV, HD, FFN, L, V, MAX_T>(
+    in inputs[B * Q, D], in embedding_weight[V, D], in threshold[],
+    out score[B], out flagged[B], out valid[B]) {
+    const extent empty_past[B];
+    frequencies = yarn_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=empty_past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:L] {
+        block = qwen3_block<FFN_DIM=FFN, QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD, MAX_T=MAX_T>(
+            past=empty_past, rope=tables.rope, x=(i == 0) ? inputs : layers[i - 1].block.y);
+        replace block.attention.q_norm with unnormalized_heads;
+        replace block.attention.k_norm with unnormalized_heads;
+        replace block.attention.scores with position_scaled_scores;
+    }
+    normalized = rms_norm(x=layers[L - 1].block.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=normalized.y);
+    last = select<AXIS=1, INDEX=Q - 1>(x=rows.y);
+    head = linear(x=last.y, weight=embedding_weight);
+    decision = shieldstral_readout(logits=head.y, threshold=threshold,
+        score=score, flagged=flagged, valid=valid);
+}
+
+module shieldstral_text<B, Q, D, H, KV, HD, FFN, L, V, MAX_T>(
+    in ids[B, Q], in threshold[], out score[B], out flagged[B], out valid[B]) {
+    const embedding_weight[V, D];
+    flat = flatten<AXIS=0>(x=ids);
+    words = embedding(indices=flat.y, weight=embedding_weight);
+    model = shieldstral_predictor<B=B, Q=Q, H=H, KV=KV, HD=HD, FFN=FFN, L=L,
+        MAX_T=MAX_T>(inputs=words.y, embedding_weight=embedding_weight, threshold=threshold,
+        score=score, flagged=flagged, valid=valid);
+}
+
+module shieldstral_image<B, Q, I, PH, PW, N, D, H, KV, HD, FFN, L, V, MAX_T,
+    C, P, VD, VH, VHD, VF, VL, MERGE, IMAGE_TOKEN>(in ids[B, Q], in pixels[I, C, PH * P, PW * P],
+    in packed_indices[N], in positions[N, 2], in image_ids[N],
+    in merge_indices[exact_div(N, MERGE * MERGE), MERGE * MERGE],
+    in threshold[], out score[B], out flagged[B], out valid[B]) {
+    const embedding_weight[V, D];
+    vision = rerank_pixtral<P=P, D=VD, H=VH, HD=VHD, F=VF, L=VL>(
+        pixels=pixels, packed_indices=packed_indices, positions=positions, image_ids=image_ids);
+    projector = rerank_projector<MERGE=MERGE, OUT=D>(
+        x=vision.features, merge_indices=merge_indices);
+    words = embedding(indices=ids, weight=embedding_weight);
+    placeholders = eq(a=ids, b=IMAGE_TOKEN);
+    image_mask = unsqueeze<AXIS=2>(x=placeholders.y);
+    inserted = masked_scatter(x=words.y, mask=image_mask.y, source=projector.features);
+    flat = flatten<AXIS=0>(x=inserted.y);
+    model = shieldstral_predictor<B=B, Q=Q, H=H, KV=KV, HD=HD, FFN=FFN, L=L,
+        MAX_T=MAX_T>(inputs=flat.y, embedding_weight=embedding_weight, threshold=threshold,
+        score=score, flagged=flagged, valid=valid);
+}

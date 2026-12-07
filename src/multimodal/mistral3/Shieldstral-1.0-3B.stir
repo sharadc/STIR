@@ -1,0 +1,17 @@
+from shieldstral_model import shieldstral_text, shieldstral_image;
+
+module shieldstral_1_0_3b_text<B, Q>(in ids[B, Q], in threshold[],
+    out score[B], out flagged[B], out valid[B]) {
+    classifier = shieldstral_text<D=3072, H=32, KV=8, HD=128, FFN=9216, L=26, V=131072,
+        MAX_T=262144>(ids=ids, threshold=threshold, score=score, flagged=flagged, valid=valid);
+}
+
+module shieldstral_1_0_3b_image<B, Q, I, PH, PW, N>(
+    in ids[B, Q], in pixels[I, 3, PH * 14, PW * 14], in packed_indices[N],
+    in positions[N, 2], in image_ids[N], in merge_indices[exact_div(N, 4), 4],
+    in threshold[], out score[B], out flagged[B], out valid[B]) {
+    classifier = shieldstral_image<D=3072, H=32, KV=8, HD=128, FFN=9216, L=26, V=131072,
+        MAX_T=262144, C=3, P=14, VD=1024, VH=16, VHD=64, VF=4096, VL=24, MERGE=2, IMAGE_TOKEN=10>(
+        ids=ids, pixels=pixels, packed_indices=packed_indices, positions=positions, image_ids=image_ids,
+        merge_indices=merge_indices, threshold=threshold, score=score, flagged=flagged, valid=valid);
+}
