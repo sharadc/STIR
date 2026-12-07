@@ -14,7 +14,7 @@ The continuous token embeddings have 16 dimensions.
 
 Use `nemotron_labs_sigma_prefill` with token IDs, an empty cache and a prefix
 length of zero to encode the prompt. Then pass the resulting key and value
-snapshots and absolute prefix length to `nemotron_labs_sigma_nfe4`.
+snapshots and absolute prefix length to `nemotron_labs_sigma_nfe4_sample`.
 
 For each block, provide an initial Gaussian noise tensor and four additional
 noise tensors for the transitions. The sampler uses a log-SNR grid over
@@ -23,16 +23,21 @@ each step’s raw conditional embedding estimate for the next step. Four
 fresh-noise updates precede the fifth denoiser call, which returns final
 logits and greedy token IDs.
 
-Set `COMMIT=1` if another block follows. The entry causally re-encodes the
-selected IDs and advances the clean prefix by 32. Set `COMMIT=0` for the
-last block to keep the existing cache. Supply equal-length, unpadded batch
-rows with at most 4,096 positions including the current prompt or block.
+Check the stop condition and remaining token budget after each sampled block.
+If another block will run, pass the 32 sampled IDs, the cache and the current
+`past` to `nemotron_labs_sigma_prefill`. Use its updated snapshots and add 32
+to `past` for the next sample. Return the sampled IDs up to the requested
+token budget. Supply equal-length, unpadded batch rows and count every full
+sampled block toward the 4,096-position limit.
 
-For a seven-token prompt, start sampling with `past=7`. Commit the first
-block, then pass its cache and `past=39` into the final block. The BF16
-review compares this flow with the publisher's sampler using synthetic
-weights. It checks both batch sizes one and two. The noise and schedule use
+For a seven-token prompt and a 64-token budget, sample the first block with
+`past=7`. If generation continues, encode that block at `past=7` and sample
+the second with the updated cache and `past=39`. The BF16 review uses
+synthetic weights with batch sizes one and two. The noise and schedule use
 FP64, and the final logits use FP32.
+
+The fused `nemotron_labs_sigma_nfe4<B, COMMIT>` entry supports a caller that
+selects the cache update before sampling.
 
 <Code code={model} lang="stir" title="Nemotron-Labs-Sigma-distill-3B-nfe4.stir" />
 
