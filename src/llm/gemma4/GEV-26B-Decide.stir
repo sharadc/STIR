@@ -1,0 +1,52 @@
+from gev_decision import gev_decision_readout, gev_image_embeddings, gev_prompt_decoder;
+from gev_decision import gev_text_masks, gev_token_embeddings, gev_vision_masks;
+from gev_decision_routing import gev_decide_thinking_route, gev_decide_thinking_distribution;
+from gev_decision_routing import gev_decide_tournament_distribution;
+from strands_decider_vision import strands_image_projection;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+
+// The PEFT merge runs once per targeted weight when binding System 1.
+// The precision binding accumulates the rank-32 delta in FP32 and stores the fused weight in BF16.
+module gev_26b_merge_adapter<OUT, IN>(in base[OUT, IN], in adapter_a[32, IN],
+    in adapter_b[OUT, 32], out merged[OUT, IN]) {
+    product = matmul(a=adapter_b, b=adapter_a);
+    delta = mul(a=product.y, b=2);
+    merge = add(a=base, b=delta.y, y=merged);
+}
+
+module gev_26b_scores<B, Q>(in hidden[B, Q, 2816], in global_bias[B, 1, Q, Q],
+    in local_bias[B, 1, Q, Q], in task_kind[B], in choice_counts[B], in calibration[B],
+    out probabilities[B, 16]) {
+    decoder = gev_prompt_decoder<D=2816, H=16, LOCAL_KV=8, GLOBAL_KV=2, LOCAL_HD=256, GLOBAL_HD=512,
+        GLOBAL_ROTATED=128, FFN=2112, EXPERT_FFN=704, EXPERTS=128, TOP_K=8, LAYERS=30>(
+        hidden=hidden, global_bias=global_bias, local_bias=local_bias);
+    head = gev_decision_readout(hidden=decoder.last_hidden, task_kind=task_kind,
+        choice_counts=choice_counts, calibration=calibration, probabilities=probabilities);
+}
+
+module gev_26b_decide<B, Q>(in token_ids[B, Q], in task_kind[B], in choice_counts[B],
+    in calibration[B], out probabilities[B, 16]) {
+    tokens = gev_token_embeddings<D=2816, VOCAB=262144>(token_ids=token_ids);
+    masks = gev_text_masks<B=B, Q=Q, WINDOW=1024>();
+    scores = gev_26b_scores(hidden=tokens.hidden, global_bias=masks.global_bias, local_bias=masks.local_bias,
+        task_kind=task_kind, choice_counts=choice_counts, calibration=calibration, probabilities=probabilities);
+}
+
+module gev_26b_decide_image_embeddings<B, Q, N>(in token_ids[B, Q], in image_rows[N, 2816],
+    in task_kind[B], in choice_counts[B], in calibration[B], out probabilities[B, 16]) {
+    tokens = gev_image_embeddings<VOCAB=262144>(token_ids=token_ids, image_rows=image_rows);
+    masks = gev_vision_masks<WINDOW=1024>(image_mask=tokens.image_mask);
+    scores = gev_26b_scores(hidden=tokens.hidden, global_bias=masks.global_bias, local_bias=masks.local_bias,
+        task_kind=task_kind, choice_counts=choice_counts, calibration=calibration, probabilities=probabilities);
+}
+
+module gev_26b_decide_image<B, Q, I, P, N>(in token_ids[B, Q], in pixel_values[I, P, 768],
+    in image_positions[I, P, 2], in soft_token_indices[N], in task_kind[B], in choice_counts[B],
+    in calibration[B], out probabilities[B, 16]) {
+    vision = strands_image_projection<D=2816, VD=1152, VH=16, HD=72, VFFN=4304, VLAYERS=27,
+        POSITIONS=10240, POOL=3>(pixel_values=pixel_values, image_positions=image_positions,
+        soft_token_indices=soft_token_indices);
+    scores = gev_26b_decide_image_embeddings(token_ids=token_ids, image_rows=vision.projected,
+        task_kind=task_kind, choice_counts=choice_counts, calibration=calibration, probabilities=probabilities);
+}

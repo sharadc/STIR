@@ -1,0 +1,71 @@
+from torch.binary_ops import add, bitwise_and, bitwise_or, div, eq, lt, mul, sub;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding;
+from torch.reduction_ops import amax, any, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import select, unsqueeze;
+from torch.unary_ops import bitwise_not;
+
+// Kinds are noul=0, score=1, choice=2. Thinking modes are off=0, auto=1, on=2, only=3.
+module gev_decide_thinking_route<B, N>(in task_kind[B], in thinking_mode[B], in threshold[B],
+    in system1[B, N], out run_system2[B]) {
+    score = eq(a=task_kind, b=1);
+    permits_thinking = bitwise_not(x=score.y);
+    adaptive = eq(a=thinking_mode, b=1);
+    always = eq(a=thinking_mode, b=2);
+    only = eq(a=thinking_mode, b=3);
+    maximum = amax<AXIS=1, KEEPDIM=0>(x=system1);
+    uncertain = lt(a=maximum.y, b=threshold);
+    conditional = bitwise_and(a=adaptive.y, b=uncertain.y);
+    forced = bitwise_or(a=always.y, b=only.y);
+    enabled = bitwise_or(a=conditional.y, b=forced.y);
+    route = bitwise_and(a=permits_thinking.y, b=enabled.y, y=run_system2);
+}
+
+module gev_decide_thinking_distribution<B, N>(in thinking_mode[B], in run_system2[B],
+    in mix[B], in system1[B, N], in system2[B, N], out probabilities[B, N]) {
+    first_weight = sub(a=1, b=mix);
+    first_scale = unsqueeze<AXIS=1>(x=first_weight.y);
+    second_scale = unsqueeze<AXIS=1>(x=mix);
+    first = mul(a=system1, b=first_scale.y);
+    second = mul(a=system2, b=second_scale.y);
+    folded = add(a=first.y, b=second.y);
+    only = eq(a=thinking_mode, b=3);
+    only_rows = unsqueeze<AXIS=1>(x=only.y);
+    reasoned = where(condition=only_rows.y, a=system2, b=folded.y);
+    enabled = unsqueeze<AXIS=1>(x=run_system2);
+    result = where(condition=enabled.y, a=reasoned.y, b=system1, y=probabilities);
+}
+
+// The request runner forms balanced groups and selects the 16 finalists.
+module gev_decide_tournament_distribution<N>(in group_ids[N], in group_probabilities[N],
+    in finalist_ids[16], in finalist_probabilities[16], out probabilities[N]) {
+    static GROUPS = floor_div(N + 15, 16);
+    groups = arange<N=GROUPS>();
+    group_table = unsqueeze<AXIS=1>(x=group_ids);
+    finalist_groups = embedding(indices=finalist_ids, weight=group_table.y);
+    group_members = eq(a=finalist_groups.y, b=groups.y);
+    local_table = unsqueeze<AXIS=1>(x=group_probabilities);
+    local_finalists = embedding(indices=finalist_ids, weight=local_table.y);
+    final_columns = unsqueeze<AXIS=1>(x=finalist_probabilities);
+    finalist_mass = mul(a=group_members.y, b=final_columns.y);
+    local_mass = mul(a=group_members.y, b=local_finalists.y);
+    shares = sum<AXIS=0, KEEPDIM=0>(x=finalist_mass.y);
+    captured = sum<AXIS=0, KEEPDIM=0>(x=local_mass.y);
+    captured_mass = mul(a=shares.y, b=captured.y);
+    among = sum<AXIS=0, KEEPDIM=0>(x=captured_mass.y);
+    group_shares = unsqueeze<AXIS=1>(x=shares.y);
+    by_option = embedding(indices=group_ids, weight=group_shares.y);
+    local_shares = select<AXIS=1, INDEX=0>(x=by_option.y);
+    original = mul(a=group_probabilities, b=local_shares.y);
+    options = arange<N=N>();
+    finalists = unsqueeze<AXIS=1>(x=finalist_ids);
+    membership = eq(a=finalists.y, b=options.y);
+    selected = any<AXIS=0, KEEPDIM=0>(x=membership.y);
+    new_mass = mul(a=membership.y, b=final_columns.y);
+    final_by_option = sum<AXIS=0, KEEPDIM=0>(x=new_mass.y);
+    resolved = mul(a=final_by_option.y, b=among.y);
+    combined = where(condition=selected.y, a=resolved.y, b=original.y);
+    total = sum<AXIS=0, KEEPDIM=0>(x=combined.y);
+    normalized = div(a=combined.y, b=total.y, y=probabilities);
+}

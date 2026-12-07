@@ -1,0 +1,29 @@
+---
+title: GEV 26B Decide
+description: Score text decisions with a LoRA-adapted Gemma 4 decoder and the calibrated GEV head.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/gemma4/GEV-26B-Decide.stir?raw';
+
+`gev_26b_decide` implements GEV System 1 text scoring. Pass a batch of unpadded, rendered prompts as `token_ids[B, Q]`. Start each row with the publisher’s beginning-of-sequence token. The head reads the normalized final token and returns a calibrated probability distribution.
+
+| `task_kind` | Task | Probability order |
+| --- | --- | --- |
+| `0` | Yes or no | False, true |
+| `1` | Ordered score | Levels 0 through 5 |
+| `2` | Choice | 2 through 16 options in prompt order |
+
+Use `choice_counts[B]` for choice rows and `calibration[B]` to select the default (`0`) or gold (`1`) temperature table. The result is `probabilities[B, 16]`. Inactive slots contain zeros. [Pinned decision configuration](https://huggingface.co/autotrust/GEV-26B-Decide/blob/eea849038e792cd09aa731d59d586f0eaf2c18f6/judge_config.json)
+
+## Adapter and precision
+
+During binding, use `gev_26b_merge_adapter` for each selected rank-32 projection. The update is `base + (B @ A) * 2` in FP32, with one conversion back to BF16 for storage. System 1 uses the merged BF16 decoder and the learned FP32 head, followed by an FP32 tanh cap, temperature, and softmax.
+
+The BF16 review covers all three text task kinds with synthetic weights, including the independent PEFT merge and both calibration tables. The projected-image and prepared-patch entries have separate verification boundaries.
+
+## Reasoning and larger choice sets
+
+System 2 uses the separate `gemma4_26b_a4b` generation entry. The publisher’s automatic mode uses a confidence threshold of `0.8` and mixes the System 1 and System 2 distributions with equal weights by default. Choice sets above 16 may use the publisher’s balanced-group tournament followed by a final. The System 1 text review covers a single decision with up to 16 choices. [Gemma 4 text generation](/STIR/examples/gemma4-text/#select-a-text-decoder) · [Pinned serving source](https://huggingface.co/autotrust/GEV-26B-Decide/blob/eea849038e792cd09aa731d59d586f0eaf2c18f6/serve_decide.py)
+
+<Code code={source} lang="stir" title="GEV-26B-Decide.stir" />

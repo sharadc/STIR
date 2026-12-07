@@ -1,0 +1,185 @@
+from ops import bare_norm, fc, norm, proportional_frequencies, scaled_embedding, token_rope;
+from variant_ops import variant_tail;
+from strands_decider_text import strands_grouped_scores, strands_rotary_table;
+from llm.llama.ops import default_rope_frequencies, rope_tensors;
+from torch.binary_ops import add, bitwise_and, bitwise_or, div, eq, ge, gt, le, lt, maximum, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.reduction_ops import cumsum;
+from torch.selection_ops import gather, index_select, where;
+from torch.shape_ops import expand, flatten, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, log, tanh;
+
+module gev_token_embeddings<B, Q, D, VOCAB>(in token_ids[B, Q], out hidden[B, Q, D]) {
+    flattened = flatten<AXIS=0>(x=token_ids);
+    embedded = scaled_embedding<ROWS=VOCAB, D=D, SCALE_DIM=D>(indices=flattened.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y, y=hidden);
+}
+
+module gev_image_embeddings<B, Q, D, VOCAB, N>(in token_ids[B, Q], in image_rows[N, D],
+    out image_mask[B, Q], out hidden[B, Q, D]) {
+    const image_token[];
+    const pad_token[];
+    markers = eq(a=token_ids, b=image_token, y=image_mask);
+    text_tokens = where(condition=image_mask, a=pad_token, b=token_ids);
+    embedded = gev_token_embeddings<D=D, VOCAB=VOCAB>(token_ids=text_tokens.y);
+    row_mask = unsqueeze<AXIS=2>(x=image_mask);
+    splice = masked_scatter(x=embedded.hidden, mask=row_mask.y, source=image_rows, y=hidden);
+}
+
+module gev_causal_positions<Q, WINDOW>(out causal[Q, Q], out recent[Q, Q]) {
+    positions = arange<N=Q>();
+    queries = unsqueeze<AXIS=1>(x=positions.y);
+    keys = unsqueeze<AXIS=0>(x=positions.y);
+    ordered = le(a=keys.y, b=queries.y, y=causal);
+    oldest = sub(a=queries.y, b=WINDOW);
+    window = gt(a=keys.y, b=oldest.y, y=recent);
+}
+
+module gev_attention_bias<B, Q>(in visible[B, Q, Q], out bias[B, 1, Q, Q]) {
+    const zero[];
+    blocked = log(x=zero);
+    value = where(condition=visible, a=zero, b=blocked.y);
+    bias_heads = unsqueeze<AXIS=1>(x=value.y, y=bias);
+}
+
+module gev_broadcast_visibility<B, Q>(in visible[Q, Q], out y[B, Q, Q]) {
+    row = unsqueeze<AXIS=0>(x=visible);
+    batch = expand<AXIS=0, SIZE=B>(x=row.y, y=y);
+}
+
+module gev_text_masks<B, Q, WINDOW>(out global_bias[B, 1, Q, Q], out local_bias[B, 1, Q, Q]) {
+    order = gev_causal_positions<Q=Q, WINDOW=WINDOW>();
+    recent_causal = bitwise_and(a=order.causal, b=order.recent);
+    global_rows = gev_broadcast_visibility<B=B>(visible=order.causal);
+    local_rows = gev_broadcast_visibility<B=B>(visible=recent_causal.y);
+    global = gev_attention_bias(visible=global_rows.y, bias=global_bias);
+    local = gev_attention_bias(visible=local_rows.y, bias=local_bias);
+}
+
+module gev_vision_visibility<B, Q>(in image_mask[B, Q], out visible[B, Q, Q]) {
+    indices = arange<N=Q>();
+    previous_index = sub(a=indices.y, b=1);
+    safe_index = maximum(a=previous_index.y, b=0);
+    previous_image = index_select<AXIS=1>(x=image_mask, indices=safe_index.y);
+    not_first = gt(a=indices.y, b=0);
+    follows_image = bitwise_and(a=previous_image.y, b=not_first.y);
+    new_start = bitwise_not(x=follows_image.y);
+    starts = bitwise_and(a=image_mask, b=new_start.y);
+    groups = cumsum<AXIS=1>(x=starts.y);
+    query_group = unsqueeze<AXIS=2>(x=groups.y);
+    key_group = unsqueeze<AXIS=1>(x=groups.y);
+    match_group = eq(a=query_group.y, b=key_group.y);
+    query_image = unsqueeze<AXIS=2>(x=image_mask);
+    key_image = unsqueeze<AXIS=1>(x=image_mask);
+    both_images = bitwise_and(a=query_image.y, b=key_image.y);
+    same_image = bitwise_and(a=match_group.y, b=both_images.y, y=visible);
+}
+
+// Gemma 4 enables same-image bidirectionality only in the local layers.
+module gev_vision_masks<B, Q, WINDOW>(in image_mask[B, Q], out global_bias[B, 1, Q, Q],
+    out local_bias[B, 1, Q, Q]) {
+    order = gev_causal_positions<Q=Q, WINDOW=WINDOW>();
+    media = gev_vision_visibility(image_mask=image_mask);
+    overlay = bitwise_or(a=order.causal, b=media.visible);
+    local_rows = bitwise_and(a=overlay.y, b=order.recent);
+    global_rows = gev_broadcast_visibility<B=B>(visible=order.causal);
+    global = gev_attention_bias(visible=global_rows.y, bias=global_bias);
+    local = gev_attention_bias(visible=local_rows.y, bias=local_bias);
+}
+
+module gev_self_attention<B, Q, D, H, KV, HD, TIED_KV>(in x[B, Q, D],
+    in rotary: rope_tensors<B, Q, HD>, in bias[B, 1, Q, Q], out y[B, Q, D]) {
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    IF (TIED_KV) {
+        value_heads = k_heads.y;
+    }
+    else {
+        v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+        v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y, y=value_heads);
+    }
+    q_norm = norm(x=q_heads.y);
+    k_norm = norm(x=k_heads.y);
+    v_norm = bare_norm(x=value_heads);
+    q_rope = token_rope(x=q_norm.y, rope=rotary);
+    k_rope = token_rope(x=k_norm.y, rope=rotary);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=q_rope.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=k_rope.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=v_norm.y);
+    grouped = strands_grouped_scores(q=queries.y, k=keys.y, v=values.y);
+    masked = add(a=grouped.scores, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=grouped.values);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module gev_moe_block<B, Q, D, H, KV, HD, FFN, EXPERT_FFN, EXPERTS, TOP_K, TIED_KV>(
+    in x[B, Q, D], in rotary: rope_tensors<B, Q, HD>, in bias[B, 1, Q, Q], out y[B, Q, D]) {
+    attention_norm = norm(x=x);
+    attention = gev_self_attention<H=H, KV=KV, TIED_KV=TIED_KV>(x=attention_norm.y, rotary=rotary, bias=bias);
+    post_attention_norm = norm(x=attention.y);
+    residual = add(a=x, b=post_attention_norm.y);
+    tail = variant_tail<FFN_DIM=FFN, MOE_DIM=EXPERT_FFN, EXPERTS=EXPERTS, TOP_K=TOP_K, MOE=1>(
+        x=residual.y, y=y);
+}
+
+module gev_prompt_decoder<B, Q, D, H, LOCAL_KV, GLOBAL_KV, LOCAL_HD, GLOBAL_HD, GLOBAL_ROTATED,
+    FFN, EXPERT_FFN, EXPERTS, TOP_K, LAYERS>(in hidden[B, Q, D], in global_bias[B, 1, Q, Q],
+    in local_bias[B, 1, Q, Q], out last_hidden[B, D]) {
+    indices = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=indices.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    local_frequencies = default_rope_frequencies<D=LOCAL_HD>();
+    global_frequencies = proportional_frequencies<D=GLOBAL_HD, ROTATED=GLOBAL_ROTATED>();
+    local_rotary = strands_rotary_table<HD=LOCAL_HD>(positions=positions.y, frequencies=local_frequencies.inv_freq);
+    global_rotary = strands_rotary_table<HD=GLOBAL_HD>(positions=positions.y, frequencies=global_frequencies.inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        static GLOBAL = (i % 6 == 5);
+        block = gev_moe_block<H=H, KV=(GLOBAL ? GLOBAL_KV : LOCAL_KV), FFN=FFN, EXPERT_FFN=EXPERT_FFN,
+            EXPERTS=EXPERTS, TOP_K=TOP_K, TIED_KV=GLOBAL>(
+            x=((i == 0) ? hidden : layers[i - 1].block.y),
+            rotary=(GLOBAL ? global_rotary.rope : local_rotary.rope),
+            bias=(GLOBAL ? global_bias : local_bias));
+    }
+    last = select<AXIS=1, INDEX=Q - 1>(x=layers[LAYERS - 1].block.y);
+    final_norm = norm(x=last.y, y=last_hidden);
+}
+
+module gev_decision_readout<B, D>(in hidden[B, D], in task_kind[B], in choice_counts[B],
+    in calibration[B], out probabilities[B, 16]) {
+    const weight[24, D];
+    const bias[24];
+    const slot_layout[3, 2];
+    const temperatures[6, 1];
+    const cap[];
+    const zero[];
+    projection = linear(x=hidden, weight=weight, bias=bias);
+    scaled = div(a=projection.y, b=cap);
+    saturated = tanh(x=scaled.y);
+    capped = mul(a=saturated.y, b=cap);
+    ranges = embedding(indices=task_kind, weight=slot_layout);
+    starts = select<AXIS=1, INDEX=0>(x=ranges.y);
+    fixed_counts = select<AXIS=1, INDEX=1>(x=ranges.y);
+    choice = eq(a=task_kind, b=2);
+    counts = where(condition=choice.y, a=choice_counts, b=fixed_counts.y);
+    which_table = mul(a=calibration, b=3);
+    temp_indices = add(a=which_table.y, b=task_kind);
+    temperature = embedding(indices=temp_indices.y, weight=temperatures);
+    code = arange<N=16>();
+    starts_by_row = unsqueeze<AXIS=1>(x=starts.y);
+    selected_ids = add(a=starts_by_row.y, b=code.y);
+    slots = gather<AXIS=1>(x=capped.y, indices=selected_ids.y);
+    calibrated = div(a=slots.y, b=temperature.y);
+    counts_by_row = unsqueeze<AXIS=1>(x=counts.y);
+    active = lt(a=code.y, b=counts_by_row.y);
+    blocked = log(x=zero);
+    masked = where(condition=active.y, a=calibrated.y, b=blocked.y);
+    scores = softmax<AXIS=1>(x=masked.y, y=probabilities);
+}
