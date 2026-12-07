@@ -1,14 +1,18 @@
 ---
 title: Qwen3-VL retrieval
-description: Use the Qwen3-VL embedding and reranking entries with text and prepared visual inputs.
+description: Use Qwen3-VL embeddings and reranking with text, packed image or video patches, and projected media features.
 ---
 
-| Release | Text entry | Prepared-media entry |
-| --- | --- | --- |
-| Qwen3-VL-Embedding-2B | `qwen3_vl_embedding_2b` | `qwen3_vl_embedding_2b_media` |
-| Qwen3-VL-Embedding-8B | `qwen3_vl_embedding_8b` | `qwen3_vl_embedding_8b_media` |
-| Qwen3-VL-Reranker-2B | `qwen3_vl_reranker_2b` | `qwen3_vl_reranker_2b_media` |
-| Qwen3-VL-Reranker-8B | `qwen3_vl_reranker_8b` | `qwen3_vl_reranker_8b_media` |
+| Release | Entry prefix |
+| --- | --- |
+| Qwen3-VL-Embedding-2B | `qwen3_vl_embedding_2b` |
+| Qwen3-VL-Embedding-8B | `qwen3_vl_embedding_8b` |
+| Qwen3-VL-Reranker-2B | `qwen3_vl_reranker_2b` |
+| Qwen3-VL-Reranker-8B | `qwen3_vl_reranker_8b` |
+
+Use the entry prefix as written for text. Add `_pixels` for an image-only
+or video-only stream, `_mixed_pixels` for a batch with both modalities,
+or `_media` when the vision features are already available.
 
 Supply token IDs and the attention mask as `[B, Q]` tensors. The embedding
 entries use the last valid token in each prompt and return a normalized
@@ -21,10 +25,26 @@ the `no` vocabulary weight row from the `yes` row in BF16. The entry projects
 the final token with that weight and applies sigmoid, returning one score
 per prompt from Qwen's standalone reranker.
 
-## Prepare image and video inputs
+## Supply packed pixels
+
+Pass the processor's normalized patches as `pixels[N, 1536]` and the
+corresponding grid coordinates as `vision_positions[N, 2]`. Supply the
+vision attention spans through `segments` and `boundaries`. Pass the four
+learned-position lookup indices and weights per patch as `interp_indices[N, 4]`
+and `interp_weights[N, 4]`. Pass `positions[3, B, Q]` for the text sequence's
+multimodal rotary coordinates.
+
+The mixed entry accepts one packed stream for images and another for video.
+The image ports are `image_pixels`, `image_segments`, `image_boundaries`,
+`image_positions`, `image_indices`, and `image_weights`. The video ports use
+the same names with the `video_` prefix. Pack each stream in the order of its
+placeholders across the batch. The entry applies the shared vision tower,
+aligns the projected rows with the placeholders, and transfers all three
+DeepStack taps to the text model.
+
+## Supply projected media features
 
 Pass the processor's three-axis token positions as `positions[3, B, Q]`.
 Supply the projected image or video rows as `features[M, D]` with the three
 DeepStack outputs in `deep[3, M, D]`. Pack all four tensors in the order of
-their corresponding image and video placeholders across the prompts. The
-verified prepared-media entries start from these outputs of the vision tower.
+their corresponding image and video placeholders across the prompts.

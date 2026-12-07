@@ -1,0 +1,60 @@
+from multimodal.qwen.packed_vision import interpolation_tensors;
+from qwen3_vl_mixed import join_deepstack;
+from qwen3_vl_vision import qwen3_vl_vision, vision_tensors;
+from torch.binary_ops import add, bitwise_or, eq, mul;
+from torch.nn_ops import embedding;
+from torch.shape_ops import select, squeeze, unsqueeze;
+
+// The original Qwen3-VL vision implementation rounds each of these four
+// weighted position rows and each left-to-right addition in BF16.
+module retrieval_legacy_positions<N, TABLE, D>(in interpolation: interpolation_tensors<N>, out y[N, D]) {
+    const weight[TABLE, D];
+    lookup = embedding(indices=interpolation.indices, weight=weight);
+    coefficients = unsqueeze<AXIS=2>(x=interpolation.weights);
+    weighted = mul(a=lookup.y, b=coefficients.y);
+    first = select<AXIS=1, INDEX=0>(x=weighted.y);
+    second = select<AXIS=1, INDEX=1>(x=weighted.y);
+    third = select<AXIS=1, INDEX=2>(x=weighted.y);
+    fourth = select<AXIS=1, INDEX=3>(x=weighted.y);
+    sum_two = add(a=first.y, b=second.y);
+    sum_three = add(a=sum_two.y, b=third.y);
+    sum_four = add(a=sum_three.y, b=fourth.y, y=y);
+}
+
+module retrieval_vision<N, PATCH, VD, VFFN, VH, VL, TABLE, D, static TAPS>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 6 * PATCH * PATCH], in vision_positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4],
+    out projected: vision_tensors<exact_div(N, 4), D, 3>) {
+    tower = qwen3_vl_vision<C=3, TP=2, PATCH=PATCH, D=VD, FFN=VFFN, H=VH, L=VL, TABLE=TABLE,
+        MERGE=2, OUTPUT=D, TAPS=TAPS>(segments=segments, boundaries=boundaries, pixels=pixels,
+        positions=vision_positions, interp_indices=interp_indices, interp_weights=interp_weights, vision=projected);
+    replace tower.positions_lookup with retrieval_legacy_positions<TABLE=TABLE, D=VD>;
+}
+
+module retrieval_mixed_vision<B, Q, NI, NV, PATCH, VD, VFFN, VH, VL, TABLE, D, static TAPS>(
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, 6 * PATCH * PATCH], in image_positions[NI, 2],
+    in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 6 * PATCH * PATCH], in video_positions[NV, 2],
+    in video_indices[NV, 4], in video_weights[NV, 4], in ids[B, Q],
+    out projected: vision_tensors<exact_div(NI + NV, 4), D, 3>) {
+    image = retrieval_vision<PATCH=PATCH, VD=VD, VFFN=VFFN, VH=VH, VL=VL, TABLE=TABLE, D=D, TAPS=TAPS>(
+        segments=image_segments, boundaries=image_boundaries, pixels=image_pixels, vision_positions=image_positions,
+        interp_indices=image_indices, interp_weights=image_weights);
+    video = retrieval_vision<PATCH=PATCH, VD=VD, VFFN=VFFN, VH=VH, VL=VL, TABLE=TABLE, D=D, TAPS=TAPS>(
+        segments=video_segments, boundaries=video_boundaries, pixels=video_pixels, vision_positions=video_positions,
+        interp_indices=video_indices, interp_weights=video_weights);
+    image_mask = eq(a=ids, b=151655);
+    video_mask = eq(a=ids, b=151656);
+    media_mask = bitwise_or(a=image_mask.y, b=video_mask.y);
+    image_features = unsqueeze<AXIS=0>(x=image.projected.features);
+    video_features = unsqueeze<AXIS=0>(x=video.projected.features);
+    packed_features = join_deepstack<VIS=exact_div(NI + NV, 4)>(image_mask=image_mask.y,
+        video_mask=video_mask.y, visual_mask=media_mask.y, image=image_features.y, video=video_features.y);
+    features = squeeze<AXIS=0>(x=packed_features.deep, y=projected.features);
+    deep = join_deepstack<VIS=exact_div(NI + NV, 4)>(image_mask=image_mask.y,
+        video_mask=video_mask.y, visual_mask=media_mask.y,
+        image=image.projected.deep, video=video.projected.deep, deep=projected.deep);
+}

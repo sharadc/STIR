@@ -1,0 +1,55 @@
+from "Qwen3-VL-Embedding-8B.stir" import qwen3_vl_embedding_8b, qwen3_vl_embedding_8b_media;
+from qwen3_vl_retrieval_pixels import retrieval_vision, retrieval_mixed_vision;
+
+module qwen3_vl_embedding_8b_pixels_pipeline<B, Q, N>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embedding[B, 4096]) {
+    visual = retrieval_vision<PATCH=16, VD=1152, VFFN=4304, VH=16, VL=27, TABLE=2304, D=4096, TAPS=[{layer: 8}, {layer: 16}, {layer: 24}]>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights
+    );
+    readout = qwen3_vl_embedding_8b_media<M=exact_div(N, 4)>(ids=ids, attention_mask=attention_mask,
+        positions=positions, features=visual.projected.features, deep=visual.projected.deep, embedding=embedding);
+}
+
+module qwen3_vl_embedding_8b_pixels<B, Q, N>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embedding[B, 4096]) {
+    pipeline = qwen3_vl_embedding_8b_pixels_pipeline(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights,
+        ids=ids, attention_mask=attention_mask, positions=positions, embedding=embedding);
+}
+
+module qwen3_vl_embedding_8b_mixed_pixels_pipeline<B, Q, NI, NV>(
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, 1536], in image_positions[NI, 2], in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2], in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embedding[B, 4096]) {
+    visual = retrieval_mixed_vision<PATCH=16, VD=1152, VFFN=4304, VH=16, VL=27, TABLE=2304, D=4096, TAPS=[{layer: 8}, {layer: 16}, {layer: 24}]>(
+        image_segments=image_segments, image_boundaries=image_boundaries, image_pixels=image_pixels,
+        image_positions=image_positions, image_indices=image_indices, image_weights=image_weights,
+        video_segments=video_segments, video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights,
+        ids=ids
+    );
+    readout = qwen3_vl_embedding_8b_media<M=exact_div(NI + NV, 4)>(ids=ids, attention_mask=attention_mask,
+        positions=positions, features=visual.projected.features, deep=visual.projected.deep, embedding=embedding);
+}
+
+module qwen3_vl_embedding_8b_mixed_pixels<B, Q, NI, NV>(
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, 1536], in image_positions[NI, 2], in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2], in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embedding[B, 4096]) {
+    pipeline = qwen3_vl_embedding_8b_mixed_pixels_pipeline(
+        image_segments=image_segments, image_boundaries=image_boundaries, image_pixels=image_pixels,
+        image_positions=image_positions, image_indices=image_indices, image_weights=image_weights,
+        video_segments=video_segments, video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights,
+        ids=ids, attention_mask=attention_mask, positions=positions, embedding=embedding);
+}
