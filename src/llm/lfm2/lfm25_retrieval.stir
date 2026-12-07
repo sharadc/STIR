@@ -1,0 +1,96 @@
+from lfm25_encoder import lfm25_encoder_attention, lfm25_encoder_padding, lfm25_encoder_rope;
+from llm.lfm2.ops import fc, ffn, norm;
+from llm.llama.ops import rope_tensors;
+from torch.binary_ops import add, bitwise_and, bitwise_or, div, mul;
+from torch.creation_ops import arange;
+from torch.nn_ops import conv1d, embedding, linear;
+from torch.reduction_ops import norm as vector_norm;
+from torch.shape_ops import expand, select, split, swap_axis, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import bitwise_not, clamp_min;
+
+// Eager retrieval retains every hidden row before the centered short convolution.
+module lfm25_retrieval_conv<B, Q, D, KERNEL>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D, 1, KERNEL];
+    input_projection = fc<OUTPUT_DIM=3 * D>(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=input_projection.y);
+    first = split<AXIS=1, FIRST=D>(x=channels.y);
+    rest = split<AXIS=1, FIRST=D>(x=first.second);
+    gated_input = mul(a=first.first, b=rest.second);
+    filtered = conv1d<STRIDE=1, PADDING=exact_div(KERNEL - 1, 2), DILATION=1, GROUPS=D>(
+        x=gated_input.y, weight=weight);
+    gated_output = mul(a=rest.first, b=filtered.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=gated_output.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=tokens.y, y=y);
+}
+
+module lfm25_retrieval_layer<B, Q, D, H, KV, HD, F, KERNEL, ATTENTION>(
+    in x[B, Q, D], in bias[B, 1, Q, Q], in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    operator_norm = norm(x=x);
+    IF (ATTENTION > 0) {
+        attention = lfm25_encoder_attention<H=H, KV=KV>(x=operator_norm.y, bias=bias, rope=rope, y=operator);
+    }
+    else {
+        conv = lfm25_retrieval_conv<KERNEL=KERNEL>(x=operator_norm.y, y=operator);
+    }
+    attended = add(a=operator, b=x);
+    ffn_norm = norm(x=attended.y);
+    feed_forward = ffn<FFN_DIM=F>(x=ffn_norm.y);
+    residual = add(a=attended.y, b=feed_forward.y, y=y);
+}
+
+module lfm25_retrieval_encoder<B, Q, D, H, KV, HD, F, KERNEL, VOCAB, static PLAN>(
+    in ids[B, Q], in attention_mask[B, Q], out hidden[B, Q, D]) {
+    const weight[VOCAB, D];
+    tokens = embedding(indices=ids, weight=weight);
+    sequence = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=sequence.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    tables = lfm25_encoder_rope<HD=HD>(positions=positions.y);
+    mask = lfm25_encoder_padding(valid=attention_mask);
+    FOR layers[i in 0:len(PLAN)] {
+        static layer = PLAN[i];
+        block = lfm25_retrieval_layer<H=H, KV=KV, F=F, KERNEL=KERNEL, ATTENTION=layer.attention>(
+            x=(i == 0 ? tokens.y : layers[i - 1].block.y), bias=mask.bias, rope=tables.rope);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y, y=hidden);
+}
+
+module lfm25_embedding<B, Q, D, H, KV, HD, F, KERNEL, VOCAB, static PLAN>(
+    in ids[B, Q], in attention_mask[B, Q], out embedding[B, D]) {
+    encoder = lfm25_retrieval_encoder<D=D, H=H, KV=KV, HD=HD, F=F, KERNEL=KERNEL, VOCAB=VOCAB, PLAN=PLAN>(
+        ids=ids, attention_mask=attention_mask);
+    cls = select<AXIS=1, INDEX=0>(x=encoder.hidden, y=embedding);
+}
+
+module lfm25_colbert_tokens<B, Q, D, H, KV, HD, F, KERNEL, VOCAB, P, static PLAN>(
+    in ids[B, Q], in attention_mask[B, Q], out token_embeddings[B, Q, P]) {
+    const weight[P, D];
+    const epsilon[];
+    encoder = lfm25_retrieval_encoder<D=D, H=H, KV=KV, HD=HD, F=F, KERNEL=KERNEL, VOCAB=VOCAB, PLAN=PLAN>(
+        ids=ids, attention_mask=attention_mask);
+    projected = linear(x=encoder.hidden, weight=weight);
+    magnitude = vector_norm<AXIS=2, KEEPDIM=1>(x=projected.y);
+    denominator = clamp_min(x=magnitude.y, minimum=epsilon);
+    columns = expand<AXIS=2, SIZE=P>(x=denominator.y);
+    normalized = div(a=projected.y, b=columns.y, y=token_embeddings);
+}
+
+module lfm25_colbert_query<B, Q, D, H, KV, HD, F, KERNEL, VOCAB, P, static PLAN>(
+    in ids[B, Q], in attention_mask[B, Q], in expansion[B, Q],
+    out token_embeddings[B, Q, P], out scoring_mask[B, Q]) {
+    encode = lfm25_colbert_tokens<D=D, H=H, KV=KV, HD=HD, F=F, KERNEL=KERNEL, VOCAB=VOCAB, P=P, PLAN=PLAN>(
+        ids=ids, attention_mask=attention_mask, token_embeddings=token_embeddings);
+    attended = to_mask(x=attention_mask);
+    keep = bitwise_or(a=attended.y, b=expansion, y=scoring_mask);
+}
+
+module lfm25_colbert_document<B, Q, D, H, KV, HD, F, KERNEL, VOCAB, P, static PLAN>(
+    in ids[B, Q], in attention_mask[B, Q], in skipped_tokens[B, Q],
+    out token_embeddings[B, Q, P], out scoring_mask[B, Q]) {
+    encode = lfm25_colbert_tokens<D=D, H=H, KV=KV, HD=HD, F=F, KERNEL=KERNEL, VOCAB=VOCAB, P=P, PLAN=PLAN>(
+        ids=ids, attention_mask=attention_mask, token_embeddings=token_embeddings);
+    attended = to_mask(x=attention_mask);
+    permitted = bitwise_not(x=skipped_tokens);
+    keep = bitwise_and(a=attended.y, b=permitted.y, y=scoring_mask);
+}

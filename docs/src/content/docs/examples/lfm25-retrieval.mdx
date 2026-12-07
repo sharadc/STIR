@@ -1,0 +1,29 @@
+---
+title: LFM2.5 retrieval
+description: Run the Liquid AI dense encoder and ColBERT query and document encoders.
+---
+
+## Dense embeddings
+
+Use `lfm25_embedding_350m` with right-padded token IDs and an integer
+attention mask shaped `[B, Q]`. The entry returns the first-token hidden
+state as a `[B, 1024]` embedding. Apply L2 normalization when your index
+uses cosine similarity. [Publisher pooling configuration](https://huggingface.co/LiquidAI/LFM2.5-Embedding-350M/blob/f35ae2c91d687658dbf1f2b449382f0b019b9808/1_Pooling/config.json)
+
+## ColBERT token embeddings
+
+Use `lfm25_colbert_350m_query` for queries and
+`lfm25_colbert_350m_document` for documents. Both entries return
+unit-normalized token vectors `[B, Q, 128]` and a Boolean scoring mask
+`[B, Q]`. The 128-feature projection uses the release's learned weights.
+
+For queries, supply the positions added by the checkpoint's query
+expansion as `expansion_mask`. These positions participate in scoring
+even when the attention mask hides them as keys. For documents, resolve
+the checkpoint's punctuation skip list using its tokenizer and supply
+`skip_mask` for the corresponding positions.
+[Publisher preprocessing configuration](https://huggingface.co/LiquidAI/LFM2.5-ColBERT-350M/blob/9772bdf797255d8693b83e84aa98e9b2d36dd0be/config_sentence_transformers.json)
+
+Use the scoring masks when computing MaxSim. For each retained query
+vector, take its highest dot product with a retained document vector.
+Sum those maxima for the query-document score.
