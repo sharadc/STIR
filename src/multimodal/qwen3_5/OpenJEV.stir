@@ -1,0 +1,89 @@
+from openjev_decision import openjev_text_decision, openjev_image_decision;
+
+static TEXT = {VOCAB: 248320, D: 5120, FFN: 17408, H: 24, KV: 4, HD: 256, ROPE_DIM: 64, KH: 16,
+    VH: 48, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, MAX_T: 262144, MROPE_H: 11, MROPE_W: 10};
+static VISION = {C: 3, TP: 2, PATCH: 16, D: 1152, FFN: 4304, H: 16, L: 27, TABLE: 2304, MERGE: 2};
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+
+// For yes/no decisions, set option_count to two and order the choices yes, no.
+module openjev_text<B, Q>(in ids[B, Q], in option_count[B], out probabilities[B, 52],
+    out best[B], out binary_yes[B]) {
+    model = openjev_text_decision<TEXT=TEXT, PLAN=PLAN>(
+        ids=ids, option_count=option_count, probabilities=probabilities, best=best,
+        binary_yes=binary_yes);
+}
+
+module openjev_image<B, Q, N>(in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], in option_count[B], out probabilities[B, 52],
+    out best[B], out binary_yes[B]) {
+    model = openjev_image_decision<TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, positions=positions,
+        option_count=option_count, probabilities=probabilities, best=best, binary_yes=binary_yes);
+}
