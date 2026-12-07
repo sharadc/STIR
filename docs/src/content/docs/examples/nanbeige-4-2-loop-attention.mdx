@@ -1,12 +1,35 @@
 ---
-title: Nanbeige 4.2 loop attention
-description: Prepared grouped-query attention with a distinct KV cache slot per loop.
+title: Nanbeige 4.2 3B
+description: Run both decoder passes with shared weights and separate KV caches.
 ---
 
-The 3B release repeats the physical decoder twice and stores each loop’s keys
-and values separately. This entry shares the layer’s learned attention projections across
-loops and returns the appended key/value sequence for the selected loop.
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/nanbeige/Nanbeige-4.2-3B.stir?raw';
 
-BF16 verification checks the first-loop prefill and both chunk and token continuations
-in the second loop. It calls the pinned publisher’s attention forward and checks the
-physical cache slot selected by that code.
+Call `nanbeige_4_2_3b<B, Q>` once per prompt or continuation chunk. Each
+call runs the same 22 physical decoder layers twice. Both passes share the
+layer weights. A shared RMSNorm ends each pass, and the normalized output
+of the second pass feeds the vocabulary projection.
+
+<Code code={model} lang="stir" title="Nanbeige-4.2-3B.stir" />
+
+## Cache handoff
+
+Provide unpadded token IDs of shape `[B, Q]` and the scalar `past`, which
+counts tokens already cached in every batch row. The entry returns FP32
+logits with shape `[B, Q, 166144]`.
+
+There are 44 key/value pairs, one per pass and layer. Each key or value
+snapshot has shape `[B, 8, past, 128]`. Start with empty snapshots and
+`past=0`. Carry all updated snapshots forward and increment `past` by `Q`
+after each call. Keep `past + Q` within 262,144 positions.
+
+For a five-token prompt, call with `Q=5` and `past=0`. To append three
+tokens, pass the resulting snapshots with `Q=3` and `past=5`. The next
+single-token call uses `Q=1` and `past=8`.
+
+## Standalone attention component
+
+The `nanbeige_4_2_3b_loop_attention` component runs one layer’s grouped-query
+attention for a selected pass. Its BF16 checks cover first-pass prefill,
+second-pass continuation, and the publisher’s cache slot selection.
