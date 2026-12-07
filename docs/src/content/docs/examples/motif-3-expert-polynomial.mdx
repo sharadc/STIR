@@ -3,11 +3,15 @@ title: Motif 3 per-expert polynomial activation
 description: Learned per-expert cubic, quadratic and linear activation.
 ---
 
-Motif 3 uses an independent coefficient row and bias for each of its 384 routed
-experts. The entry takes the selected expert and prepared gate and multiplier rows.
-It evaluates separately normalized cubic, quadratic and linear terms across 1,280
-channels, combines them with the learned coefficients, and applies the released clamp
-and scale.
+Call `motif_3_expert_polynomial<N>` with the scalar `expert_id` and the prepared
+`gate[N, 1280]` and `multiplier[N, 1280]` tensors for that expert. Supply `expert_id`
+as an int64 from 0 through 383. All `N` rows in a call share the selected expert's
+learned coefficients and bias. The result has shape `[N, 1280]`.
 
-Verification compares two expert selections with the publisher’s native BF16 interface
-and FP32 polynomial arithmetic. One profile drives the inputs past the native clamp.
+For two rows routed to expert 13, call with `N=2` and `expert_id=13`. A group
+of two rows routed to expert 383 can use the same entry with `expert_id=383`.
+The activation combines separately normalized cubic, quadratic and linear
+terms and applies the released clamp and scale.
+
+Verification switches expert IDs within a single elaborated entry and compares
+the BF16 results with the publisher’s PyTorch implementation using synthetic weights.
