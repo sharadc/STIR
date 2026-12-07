@@ -1,0 +1,33 @@
+from llm.qwen3_5.ops import fc;
+from torch.nn_ops import rms_norm;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import exp, neg, sigmoid, silu, softplus;
+from torch.shape_ops import flatten, swap_axis, unflatten;
+
+module captioner_gdn_inputs<B, Q, D, KH, VH, KD, VD>(in x[B, Q, D],
+    out qkv[B, 2 * KH * KD + VH * VD, Q], out z[B, Q, VH, VD], out g[B, Q, VH], out beta[B, Q, VH]) {
+    const A_log[VH];
+    const dt_bias[VH];
+    packed = fc<OUTPUT_DIM=2 * KH * KD + VH * VD>(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=packed.y, y=qkv);
+    gate = fc<OUTPUT_DIM=VH * VD>(x=x);
+    heads = unflatten<AXIS=2, FACTOR=VH>(x=gate.y, y=z);
+    b = fc<OUTPUT_DIM=VH>(x=x);
+    a = fc<OUTPUT_DIM=VH>(x=x);
+    beta_value = sigmoid(x=b.y, y=beta);
+    A = exp(x=A_log);
+    negative = neg(x=A.y);
+    shifted = add(a=a.y, b=dt_bias);
+    stepped = softplus(x=shifted.y);
+    decay = mul(a=negative.y, b=stepped.y, y=g);
+}
+
+module rewarder_gdn_readout<B, Q, D, VH, VD>(in core[B, Q, VH, VD], in z[B, Q, VH, VD], out y[B, Q, D]) {
+    const weight[VD];
+    const epsilon[];
+    normalized = rms_norm(x=core, weight=weight, epsilon=epsilon);
+    activated = silu(x=z);
+    gated = mul(a=normalized.y, b=activated.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
