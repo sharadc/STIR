@@ -1,0 +1,22 @@
+from audio.whisper.whisper import whisper_encoder;
+from vision.common.transformer_ops import biased_fc;
+from torch.patch_primitives import unfold2d;
+from torch.shape_ops import swap_axis, unsqueeze, unflatten, flatten, permute;
+from wemm_qformer import wemm_qformer;
+
+module wemm_audio<B, MEL, SOURCE, D, FFN, H, L, WINDOW, STRIDE, QD, QH, QFFN, QL, QUERIES, OUT>(
+    in features[B, MEL, 2 * SOURCE], out y[B, (floor_div(SOURCE - WINDOW, STRIDE) + 1) * QUERIES,
+        OUT]) {
+    encoder = whisper_encoder<D=D, FFN=FFN, H=H, L=L>(features=features);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=encoder.y);
+    spectrogram = unsqueeze<AXIS=2>(x=channels.y);
+    overlapping = unfold2d<KH=1, KW=WINDOW, SH=1, SW=STRIDE, PH=0, PW=0, DH=1, DW=1>(
+        x=spectrogram.y);
+    grouped = unflatten<AXIS=1, FACTOR=D>(x=overlapping.y);
+    sequence = permute<ORDER=(0, 3, 2, 1)>(x=grouped.y);
+    windows = flatten<AXIS=0>(x=sequence.y);
+    queries = wemm_qformer<Q=QUERIES, D=QD, H=QH, FFN=QFFN, LAYERS=QL>(source=windows.y);
+    projected = biased_fc<OUTPUT=OUT>(x=queries.y);
+    segments = unflatten<AXIS=0, FACTOR=B>(x=projected.y);
+    tokens = flatten<AXIS=1>(x=segments.y, y=y);
+}

@@ -1,0 +1,60 @@
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from torch.binary_ops import add, div;
+from torch.shape_ops import unflatten, flatten, swap_axis, unsqueeze, expand;
+from torch.nn_ops import softmax;
+from torch.scalar_creation import scalar_fill;
+from torch.linalg_ops import matmul;
+
+module wemm_query_tokens<B, Q, D>(out y[B, Q, D]) {
+    const weight[1, Q, D];
+    features = expand<AXIS=0, SIZE=B>(x=weight, y=y);
+}
+
+module wemm_query_attention<B, Q, T, D, SOURCE_DIM, H>(
+    in query[B, Q, D], in source[B, T, SOURCE_DIM], out y[B, Q, D]) {
+    const scale_denominator[];
+    const mask_bias[];
+    q_proj = biased_fc<OUTPUT=D>(x=query);
+    k_proj = biased_fc<OUTPUT=D>(x=source);
+    v_proj = biased_fc<OUTPUT=D>(x=source);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_proj.y);
+    k_heads = unflatten<AXIS=2, FACTOR=H>(x=k_proj.y);
+    v_heads = unflatten<AXIS=2, FACTOR=H>(x=v_proj.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    scores = matmul(a=q.y, b=transposed.y);
+    scaled = div(a=scores.y, b=scale_denominator);
+    // Every query and encoder token in the fixed speech window is visible.
+    mask_value = scalar_fill(value=mask_bias);
+    b_axis = unsqueeze<AXIS=0>(x=mask_value.y);
+    h_axis = unsqueeze<AXIS=1>(x=b_axis.y);
+    q_axis = unsqueeze<AXIS=2>(x=h_axis.y);
+    t_axis = unsqueeze<AXIS=3>(x=q_axis.y);
+    batch_mask = expand<AXIS=0, SIZE=B>(x=t_axis.y);
+    visible = expand<AXIS=3, SIZE=T>(x=batch_mask.y);
+    masked = add(a=scaled.y, b=visible.y);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y);
+    residual = add(a=output.y, b=query);
+    norm = vision_norm(x=residual.y, y=y);
+}
+
+module wemm_qformer<B, Q, T, D, SOURCE_DIM, H, FFN, LAYERS>(
+    in source[B, T, SOURCE_DIM], out y[B, Q, D]) {
+    queries = wemm_query_tokens<B=B, Q=Q, D=D>();
+    query_norm = vision_norm(x=queries.y);
+    FOR layers[i in 0:LAYERS] {
+        input = i == 0 ? query_norm.y : layers[i - 1].result.y;
+        self_attention = wemm_query_attention<H=H>(query=input, source=input);
+        cross_attention = wemm_query_attention<H=H>(query=self_attention.y, source=source);
+        mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=cross_attention.y);
+        residual = add(a=mlp.y, b=cross_attention.y);
+        result = vision_norm(x=residual.y);
+    }
+    y = layers[LAYERS - 1].result.y;
+}
