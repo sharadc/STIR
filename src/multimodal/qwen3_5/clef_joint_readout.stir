@@ -1,0 +1,198 @@
+from clef_attention import clef_evidence_router, clef_field_layer;
+from llm.qwen3_5.ops import fc;
+from multimodal.qwen.packed_vision import packed_norm;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, div, mul, sub;
+from torch.clipping import clamp_max;
+from torch.creation_ops import full_like;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import mean, norm, sum;
+from torch.shape_ops import cat, expand, select, select_scatter, slice, slice_scatter, squeeze, unsqueeze;
+from torch.unary_ops import abs, clamp_min, exp, gelu, sigmoid;
+
+module clef_mean_spans<T, N, D>(in x[T, D], in extent starts[N],
+    in extent stops[N], out y[N, D]) {
+    FOR spans[i in 0:N] {
+        extent first = select<AXIS=0, INDEX=i>(x=starts);
+        extent last = select<AXIS=0, INDEX=i>(x=stops);
+        span = slice<AXIS=0, START=first.y, STOP=last.y, STEP=1>(x=x);
+        pooled = mean<AXIS=0, KEEPDIM=1>(x=span.y);
+        IF (i == 0) {
+            rows = pooled.y;
+        }
+        else {
+            joined = cat<AXIS=0>(a=spans[i - 1].rows, b=pooled.y, y=rows);
+        }
+    }
+    y = spans[N - 1].rows;
+}
+
+module clef_option_lexical<T, O, D, VOCAB>(in ids[T], in extent starts[O],
+    in extent stops[O], out y[O, D]) {
+    const output_weight[VOCAB, D];
+    FOR spans[i in 0:O] {
+        extent first = select<AXIS=0, INDEX=i>(x=starts);
+        extent last = select<AXIS=0, INDEX=i>(x=stops);
+        span = slice<AXIS=0, START=first.y, STOP=last.y, STEP=1>(x=ids);
+        tokens = embedding(indices=span.y, weight=output_weight);
+        pooled = mean<AXIS=0, KEEPDIM=1>(x=tokens.y);
+        IF (i == 0) {
+            rows = pooled.y;
+        }
+        else {
+            joined = cat<AXIS=0>(a=spans[i - 1].rows, b=pooled.y, y=rows);
+        }
+    }
+    y = spans[O - 1].rows;
+}
+
+module clef_repeat_field_rows<F, O, D>(in extent bounds[F + 1], in fields[F, D],
+    in prototype[O, D], out y[O, D]) {
+    zeros = full_like(x=prototype, value=0);
+    for groups[i in 0:F; carry repeated=zeros.y] {
+        extent next_i = add(a=i, b=1);
+        extent first = select<AXIS=0, INDEX=i>(x=bounds);
+        extent last = select<AXIS=0, INDEX=next_i.y>(x=bounds);
+        extent count = sub(a=last.y, b=first.y);
+        row = select<AXIS=0, INDEX=i>(x=fields);
+        batched = unsqueeze<AXIS=0>(x=row.y);
+        group = expand<AXIS=0, SIZE=count.y>(x=batched.y);
+        copied = slice_scatter<AXIS=0, START=first.y, STOP=last.y, STEP=1>(
+            x=repeated, src=group.y, y=next(repeated));
+    }
+    y = repeated;
+}
+
+module clef_option_summary<F, O, W>(in extent bounds[F + 1], in fields[F, W],
+    in options[O, W], out y[F, W]) {
+    const divisor[];
+    zeros = full_like(x=fields, value=0);
+    for groups[i in 0:F; carry summaries=zeros.y] {
+        extent next_i = add(a=i, b=1);
+        extent first = select<AXIS=0, INDEX=i>(x=bounds);
+        extent last = select<AXIS=0, INDEX=next_i.y>(x=bounds);
+        field = select<AXIS=0, INDEX=i>(x=fields);
+        group = slice<AXIS=0, START=first.y, STOP=last.y, STEP=1>(x=options);
+        logits = matmul(a=group.y, b=field.y);
+        scaled = div(a=logits.y, b=divisor);
+        weights = softmax(x=scaled.y);
+        columns = unsqueeze<AXIS=1>(x=weights.y);
+        weighted = mul(a=columns.y, b=group.y);
+        pooled = sum<AXIS=0, KEEPDIM=0>(x=weighted.y);
+        updated = select_scatter<AXIS=0, INDEX=i>(x=summaries, src=pooled.y, y=next(summaries));
+    }
+    y = summaries;
+}
+
+module clef_l2<N, D>(in x[N, D], in epsilon[], out y[N, D]) {
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=x);
+    safe = clamp_min(x=magnitude.y, minimum=epsilon);
+    denominator = expand<AXIS=1, SIZE=D>(x=safe.y);
+    normalized = div(a=x, b=denominator.y, y=y);
+}
+
+module clef_prior<F, O, D>(in extent bounds[F + 1], in questions[F, D], in global_vector[1, D],
+    in lexical[O, D], in scale[], in epsilon[], out y[O]) {
+    anchors = add(a=questions, b=global_vector);
+    anchor_norm = clef_l2(x=anchors.y, epsilon=epsilon);
+    lexical_norm = clef_l2(x=lexical, epsilon=epsilon);
+    prototype = select<AXIS=1, INDEX=0>(x=lexical);
+    zeros = full_like(x=prototype.y, value=0);
+    for groups[i in 0:F; carry logits=zeros.y] {
+        extent next_i = add(a=i, b=1);
+        extent first = select<AXIS=0, INDEX=i>(x=bounds);
+        extent last = select<AXIS=0, INDEX=next_i.y>(x=bounds);
+        field = select<AXIS=0, INDEX=i>(x=anchor_norm.y);
+        options = slice<AXIS=0, START=first.y, STOP=last.y, STEP=1>(x=lexical_norm.y);
+        similarity = matmul(a=options.y, b=field.y);
+        prior = mul(a=scale, b=similarity.y);
+        updated = slice_scatter<AXIS=0, START=first.y, STOP=last.y, STEP=1>(
+            x=logits, src=prior.y, y=next(logits));
+    }
+    y = logits;
+}
+
+module clef_joint_score<F, O, W>(in extent bounds[F + 1], in fields[F, W], in routed[O, W],
+    in scale[], in epsilon[], out y[O]) {
+    option_norm = packed_norm(x=routed);
+    rows = clef_repeat_field_rows(bounds=bounds, fields=fields, prototype=option_norm.y);
+    field_direction = clef_l2(x=rows.y, epsilon=epsilon);
+    option_direction = clef_l2(x=option_norm.y, epsilon=epsilon);
+    aligned = mul(a=field_direction.y, b=option_direction.y);
+    cosine = sum<AXIS=1, KEEPDIM=0>(x=aligned.y);
+    scaled = mul(a=scale, b=cosine.y);
+
+    product = mul(a=rows.y, b=option_norm.y);
+    difference = sub(a=rows.y, b=option_norm.y);
+    magnitude = abs(x=difference.y);
+    base = cat<AXIS=1>(a=rows.y, b=option_norm.y);
+    mixed = cat<AXIS=1>(a=base.y, b=product.y);
+    features = cat<AXIS=1>(a=mixed.y, b=magnitude.y);
+    residual_up = biased_fc<OUTPUT=W>(x=features.y);
+    activated = gelu<APPROXIMATE=0>(x=residual_up.y);
+    scalar = biased_fc<OUTPUT=1>(x=activated.y);
+    residual = squeeze<AXIS=1>(x=scalar.y);
+    output = add(a=scaled.y, b=residual.y, y=y);
+}
+
+// Each half-open span indexes a prepared unpadded token sequence.
+// The option boundaries group the flat input and output rows by field.
+module clef_joint_readout<T, F, O, D, VOCAB, W, H, FFN, ROUTERS, LAYERS>(
+    in hidden[T, D], in ids[T], in field_types[F],
+    in extent question_starts[F], in extent question_stops[F],
+    in extent option_starts[O], in extent option_stops[O], in extent bounds[F + 1],
+    out logits[O]) {
+    const type_weight[3, W];
+    const prior_logit_scale[];
+    const joint_logit_scale[];
+    const residual_gate[];
+    const logit_cap[];
+    const prior_epsilon[];
+    const cosine_epsilon[];
+
+    hidden_norm = packed_norm(x=hidden);
+    memory = fc<OUTPUT_DIM=W>(x=hidden_norm.y);
+    global_vector = slice<AXIS=0, START=T - 1, STOP=T, STEP=1>(x=hidden_norm.y);
+    questions = clef_mean_spans(x=hidden_norm.y, starts=question_starts, stops=question_stops);
+    contexts = clef_mean_spans(x=hidden_norm.y, starts=option_starts, stops=option_stops);
+    lexical = clef_option_lexical<D=D, VOCAB=VOCAB>(ids=ids, starts=option_starts, stops=option_stops);
+    option_context = fc<OUTPUT_DIM=W>(x=contexts.y);
+    option_lexical = fc<OUTPUT_DIM=W>(x=lexical.y);
+    option_question = fc<OUTPUT_DIM=W>(x=questions.y);
+    option_fields = clef_repeat_field_rows(
+        bounds=bounds, fields=option_question.y, prototype=option_context.y);
+    content = add(a=option_context.y, b=option_lexical.y);
+    option_queries = add(a=content.y, b=option_fields.y);
+    FOR routers[i in 0:ROUTERS] {
+        layer = clef_evidence_router<H=H, FFN=FFN>(
+            x=(i == 0 ? option_queries.y : routers[i - 1].layer.y), memory=memory.y);
+    }
+    routed = routers[ROUTERS - 1].layer.y;
+
+    base_fields = fc<OUTPUT_DIM=W>(x=questions.y);
+    summaries = clef_option_summary(bounds=bounds, fields=base_fields.y, options=routed);
+    option_summary_norm = packed_norm(x=summaries.y);
+    global_projection = fc<OUTPUT_DIM=W>(x=global_vector.y);
+    types = embedding(indices=field_types, weight=type_weight);
+    with_summary = add(a=base_fields.y, b=option_summary_norm.y);
+    with_global = add(a=with_summary.y, b=global_projection.y);
+    fields = add(a=with_global.y, b=types.y);
+    FOR layers[i in 0:LAYERS] {
+        layer = clef_field_layer<H=H, FFN=FFN>(
+            fields=(i == 0 ? fields.y : layers[i - 1].layer.y), memory=memory.y);
+    }
+    field_norm = packed_norm(x=layers[LAYERS - 1].layer.y);
+
+    prior_cap = clamp_max(x=prior_logit_scale, maximum=logit_cap);
+    joint_cap = clamp_max(x=joint_logit_scale, maximum=logit_cap);
+    prior_factor = exp(x=prior_cap.y);
+    joint_factor = exp(x=joint_cap.y);
+    residual_factor = sigmoid(x=residual_gate);
+    prior = clef_prior(bounds=bounds, questions=questions.y, global_vector=global_vector.y,
+        lexical=lexical.y, scale=prior_factor.y, epsilon=prior_epsilon);
+    joint = clef_joint_score(bounds=bounds, fields=field_norm.y, routed=routed,
+        scale=joint_factor.y, epsilon=cosine_epsilon);
+    weighted = mul(a=residual_factor.y, b=joint.y);
+    score = add(a=prior.y, b=weighted.y, y=logits);
+}

@@ -1,0 +1,12 @@
+from clef_joint_readout import clef_joint_readout;
+
+module clef_flash_readout<T, F, O>(in hidden[T, 4096], in ids[T], in field_types[F],
+    in extent question_starts[F], in extent question_stops[F],
+    in extent option_starts[O], in extent option_stops[O], in extent bounds[F + 1],
+    out logits[O]) {
+    readout = clef_joint_readout<
+        VOCAB=248320, W=1024, H=16, FFN=4096, ROUTERS=2, LAYERS=4>(
+        hidden=hidden, ids=ids, field_types=field_types,
+        question_starts=question_starts, question_stops=question_stops,
+        option_starts=option_starts, option_stops=option_stops, bounds=bounds, logits=logits);
+}

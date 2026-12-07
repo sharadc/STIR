@@ -1,0 +1,32 @@
+---
+title: Clef joint decision readout
+description: Score typed fields and their options from a prepared Clef record.
+---
+
+Use `clef_readout` for Clef and `clef_flash_readout` for Clef-Flash. Both
+entries evaluate the joint schema head on a single, unpadded record.
+Supply `hidden[T, D]` from the checkpoint's final Qwen3.5 hidden states,
+and the matching `ids[T]` from the publisher's record encoder. Clef uses
+`D = 5120` and Clef-Flash uses `D = 4096`.
+[Pinned Clef usage guide](https://huggingface.co/Cloudflare/clef/blob/171287b2571042abec9e7b99752aee58216b0ed0/README.md)
+
+## Prepare the field and option spans
+
+For `F` fields, supply `field_types[F]` in record order. The type IDs
+are `0` for yes/no, `1` for choice, and `2` for score. Supply the half-open
+instruction spans as `question_starts[F]` and `question_stops[F]`. Use
+`option_starts[O]` and `option_stops[O]` for the allowed option spans,
+ordered first by field and then by the publisher's option order.
+
+`bounds[F + 1]` splits the flat options into fields. It starts at zero
+and ends at `O`. For fields with 2, 3, and 2 options, pass
+`[0, 2, 5, 7]`. Each valid span contains at least one token.
+
+## Read the scores
+
+The head combines the normalized hidden spans with lexical vectors from
+the checkpoint's output embedding table. Its evidence routers and field
+decoder score all fields jointly. The `logits[O]` output follows the
+input option order. Slice it with `bounds`, apply a float32 softmax to
+each field, and map each result to its original option ID.
+[Pinned Clef-Flash usage guide](https://huggingface.co/Cloudflare/clef-flash/blob/22b75507981345858dd152fbd9a6f8c0c4068b0a/README.md)
