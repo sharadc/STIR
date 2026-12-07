@@ -1,0 +1,26 @@
+from pplx_embed_v2_late import pplx_late_document_mask, pplx_late_embed;
+from torch.tensor_primitives import to_mask;
+
+module pplx_late_06b_text<B, Q>(in ids[B, Q], in attention_mask[B, Q], out token_embeddings[B, Q, 128]) {
+    static TEXT = {VOCAB: 248320, D: 1024, FFN: 3584, H: 8, KV: 2, HD: 256, ROPE_DIM: 64,
+        KH: 16, VH: 16, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, MROPE_H: 11, MROPE_W: 10};
+    static PLAN = [
+        {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1},
+        {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1}
+    ];
+    encode = pplx_late_embed<P=128, TEXT=TEXT, PLAN=PLAN>(
+        ids=ids, attention_mask=attention_mask, token_embeddings=token_embeddings);
+}
+
+module pplx_late_06b_query<B, Q>(in ids[B, Q], in attention_mask[B, Q],
+    out token_embeddings[B, Q, 128], out scoring_mask[B, Q]) {
+    model = pplx_late_06b_text(ids=ids, attention_mask=attention_mask, token_embeddings=token_embeddings);
+    scoring = to_mask(x=attention_mask, y=scoring_mask);
+}
+
+module pplx_late_06b_document<B, Q>(in ids[B, Q], in attention_mask[B, Q], in skipped_tokens[B, Q],
+    out token_embeddings[B, Q, 128], out scoring_mask[B, Q]) {
+    model = pplx_late_06b_text(ids=ids, attention_mask=attention_mask, token_embeddings=token_embeddings);
+    scoring = pplx_late_document_mask(attention_mask=attention_mask, skipped_tokens=skipped_tokens,
+        scoring_mask=scoring_mask);
+}

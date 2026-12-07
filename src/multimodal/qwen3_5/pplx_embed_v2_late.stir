@@ -1,0 +1,166 @@
+from llm.qwen3_5.ops import chunk_delta, delta_conv_prefill, fc, ffn, gated_norm, partial_rope,
+    rope_tensors_3, unit_norm;
+from qwen35_multimodal import multimodal_rope, qwen35_embeddings;
+from qwen35_prompt_hidden import qwen35_text_positions;
+from torch.binary_ops import add, bitwise_and, div, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import norm;
+from torch.selection_ops import where;
+from torch.shape_ops import chunk, expand, flatten, repeat_interleave, split, swap_axis, unflatten,
+    unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import bitwise_not, clamp_min, exp, neg, sigmoid, softplus;
+
+module pplx_late_key_bias<B, Q>(in valid[B, Q], out y[B, 1, Q, Q]) {
+    const zero[];
+    const minimum[];
+    heads = unsqueeze<AXIS=1>(x=valid);
+    columns = unsqueeze<AXIS=2>(x=heads.y);
+    rows = expand<AXIS=2, SIZE=Q>(x=columns.y);
+    mask = where(condition=rows.y, a=zero, b=minimum, y=y);
+}
+
+module pplx_late_attention<B, Q, D, H, KV, HD, ROPE_DIM>(in x[B, Q, D], in bias[B, 1, Q, Q],
+    in rope: rope_tensors_3<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    const scale[];
+    q_projection = fc<OUTPUT_DIM=2 * H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_gate_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    query_gate = chunk<AXIS=3>(x=query_gate_heads.y);
+    gate = flatten<AXIS=2>(x=query_gate.right);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = unit_norm(x=query_gate.left);
+    k_norm = unit_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    rotated_q = partial_rope(x=q.y, rope=rope);
+    rotated_k = partial_rope(x=k.y, rope=rope);
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=rotated_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y);
+    transposed_keys = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    products = matmul(a=rotated_q.y, b=transposed_keys.y);
+    scaled = mul(a=products.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_sigmoid = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=gate_sigmoid.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module pplx_late_delta_conv<B, Q, C, KERNEL>(in x[B, Q, C], out y[B, Q, C]) {
+    const weight[C, 1, KERNEL];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    filter = delta_conv_prefill<Q=Q>(x=channels.y, weight=weight);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=filter.y, y=y);
+}
+
+// The retrieval invocation runs the causal DeltaNet scan from zero memory.
+module pplx_late_delta<B, Q, D, KH, VH, KD, VD, KERNEL, CHUNK>(
+    in x[B, Q, D], in cold_memory[B, VH, KD, VD], out y[B, Q, D]) {
+    const A_log[VH];
+    const dt_bias[VH];
+    qkv_projection = fc<OUTPUT_DIM=2 * KH * KD + VH * VD>(x=x);
+    convolution = pplx_late_delta_conv<KERNEL=KERNEL>(x=qkv_projection.y);
+    first = split<AXIS=2, FIRST=KH * KD>(x=convolution.y);
+    rest = split<AXIS=2, FIRST=KH * KD>(x=first.second);
+    q_heads = unflatten<AXIS=2, FACTOR=KH>(x=first.first);
+    k_heads = unflatten<AXIS=2, FACTOR=KH>(x=rest.first);
+    v_heads = unflatten<AXIS=2, FACTOR=VH>(x=rest.second);
+    IF (VH > KH) {
+        repeated_q = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=q_heads.y, y=queries);
+        repeated_k = repeat_interleave<AXIS=2, REPEATS=exact_div(VH, KH)>(x=k_heads.y, y=keys);
+    }
+    else {
+        queries = q_heads.y;
+        keys = k_heads.y;
+    }
+    z_projection = fc<OUTPUT_DIM=VH * VD>(x=x);
+    b_projection = fc<OUTPUT_DIM=VH>(x=x);
+    a_projection = fc<OUTPUT_DIM=VH>(x=x);
+    beta = sigmoid(x=b_projection.y);
+    A_exp = exp(x=A_log);
+    negative_A = neg(x=A_exp.y);
+    shifted_a = add(a=a_projection.y, b=dt_bias);
+    smooth_a = softplus(x=shifted_a.y);
+    g = mul(a=negative_A.y, b=smooth_a.y);
+    core = chunk_delta<CACHED=0, CHUNK=CHUNK>(
+        query=queries, key=keys, value=v_heads.y, g=g.y, beta=beta.y, previous=cold_memory);
+    core_rows = flatten<AXIS=0>(x=core.y);
+    core_flat = flatten<AXIS=0>(x=core_rows.y);
+    z_heads = unflatten<AXIS=2, FACTOR=VH>(x=z_projection.y);
+    z_rows = flatten<AXIS=0>(x=z_heads.y);
+    z_flat = flatten<AXIS=0>(x=z_rows.y);
+    norm = gated_norm(x=core_flat.y, gate=z_flat.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=norm.y);
+    tokens = unflatten<AXIS=1, FACTOR=Q>(x=batches.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module pplx_late_layer<B, Q, ATTENTION, static TEXT>(in x[B, Q, TEXT.D], in valid[B, Q],
+    in bias[B, 1, Q, Q], in rope: rope_tensors_3<B, Q, TEXT.ROPE_DIM>,
+    in cold_memory[B, TEXT.VH, TEXT.KD, TEXT.VD], out y[B, Q, TEXT.D]) {
+    operator_norm = unit_norm(x=x);
+    IF (ATTENTION) {
+        mixer = pplx_late_attention<H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD>(
+            x=operator_norm.y, bias=bias, rope=rope, y=mixed);
+    }
+    else {
+        IF (Q > 1) {
+            live = unsqueeze<AXIS=2>(x=valid);
+            cleaned = mul(a=operator_norm.y, b=live.y, y=active);
+        }
+        else {
+            active = operator_norm.y;
+        }
+        linear_attention = pplx_late_delta<KH=TEXT.KH, KERNEL=TEXT.KERNEL, CHUNK=TEXT.CHUNK>(
+            x=active, cold_memory=cold_memory, y=mixed);
+    }
+    residual = add(a=x, b=mixed);
+    ffn_norm = unit_norm(x=residual.y);
+    ffn = ffn<FFN_DIM=TEXT.FFN>(x=ffn_norm.y);
+    final = add(a=residual.y, b=ffn.y, y=y);
+}
+
+module pplx_late_decoder<B, Q, static TEXT, static PLAN>(
+    in x[B, Q, TEXT.D], in attention_mask[B, Q], out hidden[B, Q, TEXT.D]) {
+    const cold_memory[B, TEXT.VH, TEXT.KD, TEXT.VD];
+    valid = to_mask(x=attention_mask);
+    bias = pplx_late_key_bias(valid=valid.y);
+    positions = qwen35_text_positions<B=B, Q=Q>();
+    tables = multimodal_rope<ROPE_DIM=TEXT.ROPE_DIM, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W>(
+        positions=positions.positions);
+    FOR layers[i in 0:len(PLAN)] {
+        block = pplx_late_layer<ATTENTION=PLAN[i].attention, TEXT=TEXT>(
+            x=(i == 0 ? x : layers[i - 1].block.y), valid=valid.y, bias=bias.y, rope=tables.rope,
+            cold_memory=cold_memory);
+    }
+    final_norm = unit_norm(x=layers[len(PLAN) - 1].block.y, y=hidden);
+}
+
+module pplx_late_embed<B, Q, P, static TEXT, static PLAN>(in ids[B, Q], in attention_mask[B, Q],
+    out token_embeddings[B, Q, P]) {
+    const projection[P, TEXT.D];
+    const epsilon[];
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    decoder = pplx_late_decoder<TEXT=TEXT, PLAN=PLAN>(x=embedded.y, attention_mask=attention_mask);
+    projected = linear(x=decoder.hidden, weight=projection);
+    magnitude = norm<AXIS=2, KEEPDIM=1>(x=projected.y);
+    denominator = clamp_min(x=magnitude.y, minimum=epsilon);
+    columns = expand<AXIS=2, SIZE=P>(x=denominator.y);
+    normalized = div(a=projected.y, b=columns.y, y=token_embeddings);
+}
+
+module pplx_late_document_mask<B, Q>(in attention_mask[B, Q], in skipped_tokens[B, Q],
+    out scoring_mask[B, Q]) {
+    valid = to_mask(x=attention_mask);
+    keep = bitwise_not(x=skipped_tokens);
+    scored = bitwise_and(a=valid.y, b=keep.y, y=scoring_mask);
+}

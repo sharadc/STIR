@@ -1,0 +1,44 @@
+---
+title: PPLX Embed v2 Late
+description: Encode prepared text queries and documents as vectors for late-interaction retrieval.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model06 from '../../../../../src/multimodal/qwen3_5/Pplx-Embed-V2-Late-0.6B.stir?raw';
+import model9 from '../../../../../src/multimodal/qwen3_5/Pplx-Embed-V2-Late-9B.stir?raw';
+
+## Text entries
+
+| Release | Query entry | Document entry |
+| --- | --- | --- |
+| PPLX Embed v2 Late 0.6B | `pplx_late_06b_query` | `pplx_late_06b_document` |
+| PPLX Embed v2 Late 9B | `pplx_late_9b_query` | `pplx_late_9b_document` |
+
+Use the publisher’s tokenizer and add the appropriate query or document
+marker. The release uses up to 1,024 tokens per query and 4,096 per document.
+Supply the prepared token IDs and attention mask. For documents, also supply
+a Boolean skip mask for token IDs in the publisher’s punctuation skiplist.
+[Publisher usage](https://huggingface.co/perplexity-ai/pplx-embed-v2-late-0.6b/blob/7bba8e7cf2075dec747fa8557f41eb90e70361ed/README.md)
+
+Each entry returns a normalized 128-dimensional vector per token and a
+Boolean scoring mask. Query scoring keeps all attended tokens. Document
+scoring keeps attended tokens outside the skiplist. Pass the selected
+vectors to a MaxSim scorer.
+
+## Encoder schedules
+
+The 0.6B model alternates six gated DeltaNet layers with six full-attention
+layers. The 9B model uses eight groups containing three gated DeltaNet layers
+and one full-attention layer. Full-attention queries can see every valid key.
+The gated DeltaNet layers process each sequence in order and start with empty
+state for each request.
+
+The checkpoint stores the text and projection weights in FP32. The STIR
+bindings use BF16 tensors with FP32 recurrence math. These entries cover
+prepared text. Image-only encoding uses a separate publisher path.
+
+## STIR sources
+
+<Code code={model06} lang="stir" title="Pplx-Embed-V2-Late-0.6B.stir" />
+
+<Code code={model9} lang="stir" title="Pplx-Embed-V2-Late-9B.stir" />
