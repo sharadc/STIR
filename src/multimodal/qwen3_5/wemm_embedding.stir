@@ -1,0 +1,84 @@
+from qwen35_media import qwen35_insert_media;
+from qwen35_multimodal import qwen35_embeddings;
+from qwen35_prompt_hidden import qwen35_prompt_hidden, qwen35_text_positions;
+from torch.binary_ops import add, div, mul, sub;
+from torch.creation_ops import arange;
+from torch.reduction_ops import norm, sum;
+from torch.selection_ops import index_select;
+from torch.shape_ops import expand, flatten;
+from torch.unary_ops import clamp_min;
+
+module wemm_embedding_readout<B, Q, D>(in hidden[B, Q, D], in attention_mask[B, Q],
+    out embedding[B, D]) {
+    const zero[];
+    const epsilon[];
+    valid_count = sum<AXIS=1, KEEPDIM=0>(x=attention_mask);
+    last_position = sub(a=valid_count.y, b=1);
+    bounded_position = clamp_min(x=last_position.y, minimum=zero);
+    batch = arange<N=B>();
+    offsets = mul(a=batch.y, b=Q);
+    indices = add(a=offsets.y, b=bounded_position.y);
+    flattened = flatten<AXIS=0>(x=hidden);
+    selected = index_select<AXIS=0>(x=flattened.y, indices=indices.y);
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=selected.y);
+    denominator = clamp_min(x=magnitude.y, minimum=epsilon);
+    columns = expand<AXIS=1, SIZE=D>(x=denominator.y);
+    normalized = div(a=selected.y, b=columns.y, y=embedding);
+}
+
+module wemm_embedding_text<B, Q, static TEXT, static PLAN>(in ids[B, Q], in attention_mask[B, Q],
+    out embedding[B, TEXT.D]) {
+    const extent empty_past[B];
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    positions = qwen35_text_positions<B=B, Q=Q>();
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(past=empty_past,
+        x=embedded.y, positions=positions.positions);
+    readout = wemm_embedding_readout(
+        hidden=decoder.hidden, attention_mask=attention_mask, embedding=embedding);
+}
+
+module wemm_embedding_visual<B, Q, N, static TEXT, static VISION, static PLAN>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embedding[B, TEXT.D]) {
+    const extent empty_past[B];
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    media = qwen35_insert_media<VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH,
+        VDIM=VISION.D, VFFN=VISION.FFN, VHEADS=VISION.H, VLAYERS=VISION.L,
+        TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, x=embedded.y);
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, x=media.y, positions=positions);
+    readout = wemm_embedding_readout(
+        hidden=decoder.hidden, attention_mask=attention_mask, embedding=embedding);
+}
+
+module wemm_embedding_mixed<B, Q, NI, NV, static TEXT, static VISION, static PLAN>(
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in image_positions[NI, 2], in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in video_positions[NV, 2], in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embedding[B, TEXT.D]) {
+    const extent empty_past[B];
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    image = qwen35_insert_media<VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH,
+        VDIM=VISION.D, VFFN=VISION.FFN, VHEADS=VISION.H, VLAYERS=VISION.L,
+        TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=image_segments, boundaries=image_boundaries, pixels=image_pixels,
+        vision_positions=image_positions, interp_indices=image_indices,
+        interp_weights=image_weights, ids=ids, x=embedded.y);
+    video = qwen35_insert_media<VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH,
+        VDIM=VISION.D, VFFN=VISION.FFN, VHEADS=VISION.H, VLAYERS=VISION.L,
+        TABLE=VISION.TABLE, MERGE=VISION.MERGE>(
+        segments=video_segments, boundaries=video_boundaries, pixels=video_pixels,
+        vision_positions=video_positions, interp_indices=video_indices,
+        interp_weights=video_weights, ids=ids, x=image.y);
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, x=video.y, positions=positions);
+    readout = wemm_embedding_readout(
+        hidden=decoder.hidden, attention_mask=attention_mask, embedding=embedding);
+}

@@ -1,0 +1,77 @@
+from wemm_embedding import wemm_embedding_text, wemm_embedding_visual, wemm_embedding_mixed;
+
+static TEXT = {VOCAB: 248078, D: 4096, FFN: 12288, H: 16, KV: 4, HD: 256, ROPE_DIM: 64, KH: 16, VH: 32, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, MAX_T: 262144, MROPE_H: 11, MROPE_W: 10};
+static VISION = {C: 3, TP: 2, PATCH: 16, D: 1152, FFN: 4304, H: 16, L: 27, TABLE: 2304, MERGE: 2};
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+
+module wemm_embedding_9b_text<B, Q>(in ids[B, Q], in attention_mask[B, Q], out embedding[B, 4096]) {
+    model = wemm_embedding_text<TEXT=TEXT, PLAN=PLAN>(
+        ids=ids, attention_mask=attention_mask, embedding=embedding);
+}
+
+module wemm_embedding_9b_image<B, Q, N>(in extent segments[],
+    in extent boundaries[segments + 1], in pixels[N, 1536], in vision_positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embedding[B, 4096]) {
+    model = wemm_embedding_visual<TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids,
+        attention_mask=attention_mask, positions=positions, embedding=embedding);
+}
+
+module wemm_embedding_9b_video<B, Q, N>(in extent segments[],
+    in extent boundaries[segments + 1], in pixels[N, 1536], in vision_positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embedding[B, 4096]) {
+    model = wemm_embedding_visual<TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids,
+        attention_mask=attention_mask, positions=positions, embedding=embedding);
+}
+
+module wemm_embedding_9b_mixed<B, Q, NI, NV>(
+    in extent image_segments[], in extent image_boundaries[image_segments + 1],
+    in image_pixels[NI, 1536], in image_positions[NI, 2], in image_indices[NI, 4], in image_weights[NI, 4],
+    in extent video_segments[], in extent video_boundaries[video_segments + 1],
+    in video_pixels[NV, 1536], in video_positions[NV, 2], in video_indices[NV, 4], in video_weights[NV, 4],
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q], out embedding[B, 4096]) {
+    model = wemm_embedding_mixed<TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        image_segments=image_segments, image_boundaries=image_boundaries, image_pixels=image_pixels,
+        image_positions=image_positions, image_indices=image_indices, image_weights=image_weights,
+        video_segments=video_segments, video_boundaries=video_boundaries, video_pixels=video_pixels,
+        video_positions=video_positions, video_indices=video_indices, video_weights=video_weights,
+        ids=ids, attention_mask=attention_mask, positions=positions, embedding=embedding);
+}

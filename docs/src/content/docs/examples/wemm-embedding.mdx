@@ -1,0 +1,32 @@
+---
+title: WeMM Embedding
+description: Encode text, images, and video into normalized retrieval embeddings.
+---
+
+## Choose an entry
+
+| Release | Text | Image | Video | Mixed | Embedding width |
+| --- | --- | --- | --- | --- | ---: |
+| WeMM-Embedding-2B | `wemm_embedding_2b_text` | `wemm_embedding_2b_image` | `wemm_embedding_2b_video` | `wemm_embedding_2b_mixed` | 2048 |
+| WeMM-Embedding-4B | `wemm_embedding_4b_text` | `wemm_embedding_4b_image` | `wemm_embedding_4b_video` | `wemm_embedding_4b_mixed` | 2560 |
+| WeMM-Embedding-9B | `wemm_embedding_9b_text` | `wemm_embedding_9b_image` | `wemm_embedding_9b_video` | `wemm_embedding_9b_mixed` | 4096 |
+
+## Prepare prompts
+
+Apply the checkpoint's chat template and supply `ids[B, Q]` and
+`attention_mask[B, Q]`. Use an integer mask with one contiguous run of valid
+tokens starting at the first token of each row. Each prompt needs at least one
+valid token. The entry takes the last valid hidden row and L2-normalizes it.
+
+For image and video prompts, supply packed patches, patch positions, interpolation
+indices and weights, attention span boundaries, and three-axis token positions.
+The mixed entry accepts separate packed image and video arrays. Match the order
+of the packed media to its placeholders in the token batch.
+[Qwen3.5 media preparation](../qwen3-5-multimodal/#prepare-media)
+
+## Use the embedding
+
+The result has shape `[B, D]`, where `D` is the width in the table. Compare
+full-width results with a dot product for cosine retrieval. For Matryoshka
+retrieval, select the desired initial dimensions and normalize that slice before
+comparing it. [WeMM model card](https://huggingface.co/tencent/WeMM-Embedding-2B/blob/bbd6cd4bf52cfc6716f752a2df80b2706720bd95/README.md)
