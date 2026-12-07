@@ -1,0 +1,26 @@
+from torch.nn_ops import linear, rms_norm;
+from torch.shape_ops import cat;
+
+// Commit-prefill context for the DFlash2 draft. Rows belong to the same target
+// positions. Intermediate features use zero-based Loop execution-layer indices.
+module sensenova_loop_9b_dflash2_context<N>(
+    in layer_3[N, 4096], in layer_27[N, 4096], in layer_51[N, 4096], in layer_54[N, 4096],
+    in final_postnorm[N, 4096], out context[N, 4096]) {
+    fusion = sensenova_dflash2_context<D=4096>(
+        layer_3=layer_3, layer_27=layer_27, layer_51=layer_51, layer_54=layer_54,
+        final_postnorm=final_postnorm, context=context);
+}
+
+module sensenova_dflash2_context<N, D>(
+    in layer_3[N, D], in layer_27[N, D], in layer_51[N, D], in layer_54[N, D],
+    in final_postnorm[N, D], out context[N, D]) {
+    const projection_weight[D, 5 * D];
+    const norm_weight[D];
+    const epsilon[];
+    early = cat<AXIS=1>(a=layer_3, b=layer_27);
+    late = cat<AXIS=1>(a=layer_51, b=layer_54);
+    intermediates = cat<AXIS=1>(a=early.y, b=late.y);
+    features = cat<AXIS=1>(a=intermediates.y, b=final_postnorm);
+    projected = linear(x=features.y, weight=projection_weight);
+    normalized = rms_norm(x=projected.y, weight=norm_weight, epsilon=epsilon, y=context);
+}
