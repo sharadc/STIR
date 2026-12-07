@@ -5,6 +5,7 @@ description: Run text, image, and video prompts and continue with Qwen3.5's hybr
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/multimodal/qwen3_5/Qwen3.5-0.8B.stir?raw';
+import internDecision from '../../../../../src/multimodal/qwen3_5/Intern-Decision-2B.stir?raw';
 import zoro from '../../../../../src/llm/qwen3_5/Zoro.stir?raw';
 
 ## Choose an entry
@@ -65,6 +66,28 @@ checkpoint. Its exact configuration declares FP32. The BF16 review
 initializes synthetic weights in BF16 and checks text, image, video,
 and mixed-media prompts and their produced caches.
 [ZwZ2 model card](https://huggingface.co/inclusionAI/ZwZ2-27B-Qwen3.8)
+
+## Intern-Decision
+
+Intern-Decision scores all fields in a single causal prompt. Use the release's
+prompt compiler to insert one marker per field and pass the index of the token
+immediately before each marker in `readout_positions`. Set `counts` to the
+number of candidates in each field, from 1 to 62. Read the first `counts[i]`
+entries of the corresponding probability row. The checkpoint supplies the
+symbol token IDs and calibration temperature.
+
+| Release | Text input | Image input |
+| --- | --- | --- |
+| Intern-Decision-0.8B | `intern_decision_08b_text` | `intern_decision_08b_image` |
+| Intern-Decision-2B | `intern_decision_2b_text` | `intern_decision_2b_image` |
+| Intern-Decision-4B | `intern_decision_4b_text` | `intern_decision_4b_image` |
+
+Both entries accept one prompt at a time. For image prompts, pass the packed
+patches, span boundaries, position planes, and interpolation data described
+above. Each call starts with an empty cache and returns one probability row per
+field.
+
+<Code code={internDecision} lang="stir" title="Intern-Decision-2B.stir" />
 
 ## Zoro autoregressive text
 

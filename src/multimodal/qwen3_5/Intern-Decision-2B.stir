@@ -1,0 +1,49 @@
+from intern_decision import intern_decision_text, intern_decision_image;
+
+static TEXT = {VOCAB: 248320, D: 2048, FFN: 6144, H: 8, KV: 2, HD: 256, ROPE_DIM: 64, KH: 16,
+    VH: 16, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, MAX_T: 262144, MROPE_H: 11, MROPE_W: 10};
+static VISION = {C: 3, TP: 2, PATCH: 16, D: 1024, FFN: 4096, H: 16, L: 24, TABLE: 2304, MERGE: 2};
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+
+module intern_decision_2b_text<Q, FIELDS>(in ids[1, Q], in readout_positions[FIELDS],
+    in counts[FIELDS],
+    out probabilities[FIELDS, 62]) {
+    model = intern_decision_text<TEXT=TEXT, PLAN=PLAN>(
+        ids=ids, readout_positions=readout_positions, counts=counts, probabilities=probabilities);
+}
+
+module intern_decision_2b_image<Q, N, FIELDS>(in extent segments[],
+    in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[1, Q], in positions[3, 1, Q], in readout_positions[FIELDS], in counts[FIELDS],
+    out probabilities[FIELDS, 62]) {
+    model = intern_decision_image<TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, positions=positions,
+        readout_positions=readout_positions, counts=counts, probabilities=probabilities);
+}

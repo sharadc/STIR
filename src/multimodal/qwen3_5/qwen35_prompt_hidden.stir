@@ -1,0 +1,30 @@
+from llm.qwen3_5.ops import unit_norm;
+from llm.qwen3_5.qwen3_5_decoder import qwen3_5_block;
+from qwen35_multimodal import multimodal_rope;
+from torch.creation_ops import arange;
+from torch.shape_ops import expand, unsqueeze;
+
+module qwen35_text_positions<B, Q>(out positions[3, B, Q]) {
+    indices = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=indices.y);
+    batches = expand<AXIS=0, SIZE=B>(x=row.y);
+    plane = unsqueeze<AXIS=0>(x=batches.y);
+    lattice = expand<AXIS=0, SIZE=3>(x=plane.y, y=positions);
+}
+
+// Keep the language-model head outside the decoder so callers can project only
+// the token positions consumed by their readout.
+module qwen35_prompt_hidden<B, Q, static TEXT, static PLAN>(in extent past[B],
+    in x[B, Q, TEXT.D], in positions[3, B, Q], out hidden[B, Q, TEXT.D]) {
+    tables = multimodal_rope<ROPE_DIM=TEXT.ROPE_DIM, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W>(
+        positions=positions);
+    FOR layers[i in 0:len(PLAN)] {
+        block = qwen3_5_block<
+            FFN_DIM=TEXT.FFN, QUERY_HEADS=TEXT.H, KV_HEADS=TEXT.KV, HEAD_DIM=TEXT.HD,
+            ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD,
+            KERNEL=TEXT.KERNEL, CHUNK=TEXT.CHUNK, MAX_T=TEXT.MAX_T, DECODE=0, CACHED=0,
+            ATTENTION=PLAN[i].attention>(
+            past=past, rope=tables.rope, x=(i == 0 ? x : layers[i - 1].block.y));
+    }
+    final_norm = unit_norm(x=layers[len(PLAN) - 1].block.y, y=hidden);
+}
