@@ -1,0 +1,108 @@
+from llm.gemma4.ops import attention_mask;
+from llm.llama.ops import apply_rope, default_rope_frequencies, embedding, llama3_rope_frequencies, qk_scores, rope_tables;
+from llm.qwen3_5.ops import fc, partial_rope;
+from llm.step.step35_ops import step35_ffn, step35_norm;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import cat, flatten, repeat_interleave, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+bundle step35_rope_tensors<B, Q, ROTARY> {
+    cosine[B, Q, ROTARY];
+    sine[B, Q, ROTARY];
+}
+
+bundle step35_cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module step35_rotate<B, H, Q, HD, ROTARY>(in x[B, H, Q, HD],
+    in rope: step35_rope_tensors<B, Q, ROTARY>, out y[B, H, Q, HD])
+{
+    IF (ROTARY == HD) {
+        rotate = apply_rope(x=x, rope=rope, y=y);
+    }
+    else {
+        rotate = partial_rope(x=x, rope=rope, y=y);
+    }
+}
+
+module step35_attention<B, Q, D, H, KV, HD, ROTARY, WINDOW, SLIDING, MAX_T>(
+    in extent past[B], in extent total[B], in x[B, Q, D],
+    in rope: step35_rope_tensors<B, Q, ROTARY>, out y[B, Q, D])
+{
+    state cache: step35_cache_tensors<B, KV, jagged(past), MAX_T, HD>;
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = step35_norm(x=q_heads.y);
+    k_norm = step35_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = step35_rotate(x=q.y, rope=rope);
+    k_rotary = step35_rotate(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    scores = qk_scores(total=total, q=q_rotary.y, k=keys.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=SLIDING>(
+        past=past, total=total, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    gate_projection = fc<OUTPUT_DIM=H>(x=x);
+    gate_column = unsqueeze<AXIS=3>(x=gate_projection.y);
+    gate = sigmoid(x=gate_column.y);
+    gated = mul(a=tokens.y, b=gate.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module step35_block<B, Q, D, H, KV, HD, ROTARY, WINDOW, SLIDING, MAX_T,
+    DENSE, SPARSE, SHARED, EXPERTS, TOP_K, ROUTED, ROUTED_LIMIT, SHARED_LIMIT>(
+    in extent past[B], in extent total[B], in x[B, Q, D],
+    in rope: step35_rope_tensors<B, Q, ROTARY>, out y[B, Q, D])
+{
+    attention_norm = step35_norm(x=x);
+    attention = step35_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, SLIDING=SLIDING, MAX_T=MAX_T>(
+        past=past, total=total, x=attention_norm.y, rope=rope);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = step35_norm(x=attention_residual.y);
+    ffn = step35_ffn<DENSE=DENSE, SPARSE=SPARSE, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K,
+        ROUTED=ROUTED, ROUTED_LIMIT=ROUTED_LIMIT, SHARED_LIMIT=SHARED_LIMIT>(x=ffn_norm.y);
+    residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module step35_decoder<B, Q, D, VOCAB, DENSE, SPARSE, SHARED, EXPERTS, TOP_K, KV, HD,
+    FULL_ROTARY, LOCAL_ROTARY, FULL_SCALED, MAX_T, WINDOW, static PLAN>(
+    in extent past[B], in ids[B, Q], out logits[B, Q, VOCAB])
+{
+    token_rows = flatten<AXIS=0>(x=ids);
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_rows.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    full_frequencies = default_rope_frequencies<D=FULL_ROTARY>();
+    IF (FULL_SCALED == 1) {
+        replace full_frequencies with llama3_rope_frequencies<D=FULL_ROTARY>;
+    }
+    local_frequencies = default_rope_frequencies<D=LOCAL_ROTARY>();
+    full_tables = rope_tables<Q=Q, D=FULL_ROTARY>(past=past, inv_freq=full_frequencies.inv_freq);
+    local_tables = rope_tables<Q=Q, D=LOCAL_ROTARY>(past=past, inv_freq=local_frequencies.inv_freq);
+    extent total = add(a=past, b=Q);
+    FOR layers[i in 0:len(PLAN)] {
+        static CFG = PLAN[i];
+        block = step35_block<H=CFG.heads, KV=KV, HD=HD, WINDOW=WINDOW, SLIDING=CFG.sliding,
+            MAX_T=MAX_T, DENSE=DENSE, SPARSE=SPARSE, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K,
+            ROUTED=CFG.routed, ROUTED_LIMIT=CFG.routed_limit, SHARED_LIMIT=CFG.shared_limit>(
+            past=past, total=total.y, x=((i == 0) ? rows.y : layers[i - 1].block.y),
+            rope=((CFG.sliding == 0) ? full_tables.rope : local_tables.rope));
+    }
+    normalized = step35_norm(x=layers[len(PLAN) - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=normalized.y, y=logits);
+}

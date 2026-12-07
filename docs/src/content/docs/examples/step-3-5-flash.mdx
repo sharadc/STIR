@@ -1,0 +1,26 @@
+---
+title: Step 3.5 Flash
+description: Ordinary BF16 text generation for Step 3.5 Flash and its base releases.
+---
+
+The ordinary decoder accepts unpadded token IDs shaped `[B, Q]` and the number of tokens already processed by each sequence in `past[B]`. It returns logits shaped `[B, Q, vocabulary]` and a key and value snapshot for each of its 45 layers.
+
+| Release | STIR entry | Vocabulary | Context |
+| --- | --- | ---: | ---: |
+| Step 3.5 Flash | `step_3_5_flash` | 128,896 | 262,144 |
+| Step 3.5 Flash Base | `step_3_5_flash_base` | 128,815 | 32,768 |
+| Step 3.5 Flash Base Midtrain | `step_3_5_flash_base_midtrain` | 128,896 | 131,072 |
+
+The first three layers use dense feed-forward networks. The remaining 42 layers combine eight selected experts from a bank of 288 with a shared expert. The routed SwiGLU at layers 43 and 44 clamps the activated gate at 7 and the up projection to the interval from −7 to 7. Layer 44 also clamps the shared expert at 16. Layer numbers start at zero.
+
+## Cache handoff
+
+Initialize each key and value snapshot with zero tokens for prefill. Pass the returned snapshots into the next call with `past` incremented by the preceding query length. In the publisher's eager interface these snapshots come from the caller's updated `DynamicCache`. A batch uses one aligned position sequence. Sliding attention applies a 512-token visibility mask and carries the full history. The 12 global layers use partial rotary embedding. The instruction release applies Llama 3 frequency scaling to those layers.
+
+## Verification scope
+
+The CPU reference uses the publisher's Step 3.5 eager implementation. Both base releases use that shared implementation with their own pinned geometry and checkpoint descriptor evidence. The ordinary forward uses BF16 activations and KV snapshots, with FP32 router and expert computations. Each weighted expert contribution is cast to BF16 before it is added in expert-index order.
+
+The source-size audit checks 753 ordinary learned tensors and 90 BF16 cache states per release. The numerical BF16 fixture exercises six layers that cover full and sliding attention, dense and routed feed-forward networks, and each enabled clamp. It compares prefill, a one-token decode beyond the reduced sliding window, and a cached chunk. The cache from each implementation's own prefix is passed into its continuation.
+
+The instruction checkpoint includes three separate predictors. Each base checkpoint includes one. Predictor execution and fused serving kernels have separate verification scopes. [StepFun release documentation](https://github.com/stepfun-ai/Step-3.5-Flash/tree/21d85a5f6c291f3f138da0bc09979af43345251a)

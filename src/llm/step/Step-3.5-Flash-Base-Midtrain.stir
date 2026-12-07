@@ -1,0 +1,9 @@
+// Unpadded causal token inference and full-length eager KV snapshots.
+
+from llm.step.step35_fixed import step35_fixed_release;
+
+module step_3_5_flash_base_midtrain<B, Q>(in extent past[B], in ids[B, Q], out logits[B, Q, 128896])
+{
+    release = step35_fixed_release<VOCAB=128896, FULL_SCALED=0,
+        MAX_T=131072>(past=past, ids=ids, logits=logits);
+}

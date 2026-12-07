@@ -1,0 +1,121 @@
+from llm.deepseek.ops import expert_fc;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, div, mul, pow;
+from torch.clipping import clamp_max;
+from torch.creation_ops import full_like;
+from torch.linalg_ops import matmul;
+from torch.order_ops import sort;
+from torch.reduction_ops import mean, sum;
+from torch.selection_ops import gather, topk;
+from torch.shape_ops import flatten, repeat_interleave, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import clamp, neg, rsqrt, sigmoid, silu;
+
+module step35_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    const one[];
+    const two[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y);
+    offset = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=offset.y, y=y);
+}
+
+module step35_norm<B, Q, H, D>(in x[B, Q, H, D], out y[B, Q, H, D]) {
+    const weight[D];
+    const epsilon[];
+    const one[];
+    const two[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y);
+    offset = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=offset.y, y=y);
+}
+
+module step35_swiglu<N, F, LIMIT>(in gate[N, F], in up[N, F], out y[N, F]) {
+    activated = silu(x=gate);
+    IF (LIMIT > 0) {
+        const upper[];
+        bounded_gate = clamp_max(x=activated.y, maximum=upper);
+        lower = neg(x=upper);
+        bounded_up = clamp(x=up, minimum=lower.y, maximum=upper);
+        product = mul(a=bounded_gate.y, b=bounded_up.y, y=y);
+    }
+    else {
+        product = mul(a=activated.y, b=up, y=y);
+    }
+}
+
+module step35_dense<N, D, F, LIMIT>(in x[N, D], out y[N, D]) {
+    up = fc<OUTPUT_DIM=F>(x=x);
+    gate = fc<OUTPUT_DIM=F>(x=x);
+    product = step35_swiglu<LIMIT=LIMIT>(gate=gate.y, up=up.y);
+    down = fc<OUTPUT_DIM=D>(x=product.y, y=y);
+}
+
+module step35_router<N, D, EXPERTS, TOP_K>(
+    in x[N, D], out expert_ids[N, TOP_K], out expert_weights[N, TOP_K])
+{
+    const weight[EXPERTS, D];
+    const bias[EXPERTS];
+    const epsilon[];
+    const route_scale[];
+    transposed = swap_axis<AXIS0=0, AXIS1=1>(x=weight);
+    logits = matmul(a=x, b=transposed.y);
+    affinities = sigmoid(x=logits.y);
+    corrected = add(a=affinities.y, b=bias);
+    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(x=corrected.y);
+    scores = gather<AXIS=1>(x=affinities.y, indices=selected.indices);
+    summed = sum<AXIS=1, KEEPDIM=1>(x=scores.y);
+    denominator = add(a=summed.y, b=epsilon);
+    normalized = div(a=scores.y, b=denominator.y);
+    scaled = mul(a=normalized.y, b=route_scale);
+    ordered = sort<AXIS=1, DESCENDING=0>(x=selected.indices, values=expert_ids);
+    weights = gather<AXIS=1>(x=scaled.y, indices=ordered.indices, y=expert_weights);
+}
+
+module step35_experts<N, D, F, EXPERTS, TOP_K, LIMIT>(
+    in x[N, D], in ids[N, TOP_K], in weights[N, TOP_K], out y[N, D])
+{
+    const zero[];
+    repeated = repeat_interleave<AXIS=0, REPEATS=TOP_K>(x=x);
+    ids_flat = flatten<AXIS=0>(x=ids);
+    up = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=F>(x=repeated.y, indices=ids_flat.y);
+    gate = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=F>(x=repeated.y, indices=ids_flat.y);
+    product = step35_swiglu<LIMIT=LIMIT>(gate=gate.y, up=up.y);
+    down = expert_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(x=product.y, indices=ids_flat.y);
+    weights_flat = flatten<AXIS=0>(x=weights);
+    column = unsqueeze<AXIS=1>(x=weights_flat.y);
+    weighted = mul(a=down.y, b=column.y);
+    choices = unflatten<AXIS=0, FACTOR=N>(x=weighted.y);
+    blank = full_like(x=x, value=zero);
+    for contributions[k in 0:TOP_K; carry total=blank.y] {
+        row = select<AXIS=1, INDEX=k>(x=choices.y);
+        accumulated = add(a=total, b=row.y);
+        next(total) = accumulated.y;
+    }
+    y = total;
+}
+
+module step35_ffn<B, Q, D, DENSE, SPARSE, SHARED, EXPERTS, TOP_K, ROUTED, ROUTED_LIMIT, SHARED_LIMIT>(
+    in x[B, Q, D], out y[B, Q, D])
+{
+    flat = flatten<AXIS=0>(x=x);
+    IF (ROUTED == 1) {
+        shared = step35_dense<F=SHARED, LIMIT=SHARED_LIMIT>(x=flat.y);
+        router = step35_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=flat.y);
+        experts = step35_experts<F=SPARSE, EXPERTS=EXPERTS, LIMIT=ROUTED_LIMIT>(
+            x=flat.y, ids=router.expert_ids, weights=router.expert_weights);
+        combined = add(a=experts.y, b=shared.y, y=result);
+    }
+    else {
+        dense = step35_dense<F=DENSE, LIMIT=SHARED_LIMIT>(x=flat.y, y=result);
+    }
+    rows = unflatten<AXIS=0, FACTOR=B>(x=result, y=y);
+}

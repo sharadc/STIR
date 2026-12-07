@@ -1,0 +1,57 @@
+// Ordinary 45-layer schedule shared by the Step-3.5 Flash releases.
+
+from llm.step.step35_decoder import step35_decoder;
+
+module step35_fixed_release<B, Q, VOCAB, FULL_SCALED, MAX_T>(
+    in extent past[B], in ids[B, Q], out logits[B, Q, VOCAB])
+{
+    static PLAN = [
+        {heads: 64, sliding: 0, routed: 0, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 0, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 0, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 0, shared_limit: 0},
+        {heads: 96, sliding: 1, routed: 1, routed_limit: 7, shared_limit: 0},
+        {heads: 64, sliding: 0, routed: 1, routed_limit: 7, shared_limit: 16}
+    ];
+    decoder = step35_decoder<D=4096, DENSE=11264, SPARSE=1280, SHARED=1280, EXPERTS=288, TOP_K=8, KV=8, HD=128, FULL_ROTARY=64, LOCAL_ROTARY=128, WINDOW=512, VOCAB=VOCAB, FULL_SCALED=FULL_SCALED, MAX_T=MAX_T, PLAN=PLAN>(
+        past=past, ids=ids, logits=logits);
+}
