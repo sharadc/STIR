@@ -110,6 +110,17 @@ single screenshot. Set `option_count` to the number of lettered choices in
 each prompt. The entry returns the option probabilities, the highest-scoring
 option index, and a separately calibrated probability for the yes/no readout.
 
+## SingGuard NSFA
+
+Pass token IDs as `ids[B, Q]` and the position of each prompt's last valid
+token as `last_positions[B]`. Use `singguard_nsfa_query` to get five binary
+probability rows per prompt, or `singguard_nsfa_response` to get two. The
+published classifiers apply their FP32 readouts to the BF16 text backbone.
+
+Use `singguard_nsfa_generate` to produce causal text logits. Start prefill
+with `CACHED=0` and zero `past`, then pass the attention and DeltaNet states
+back into the `CACHED=1` call. Advance `past` by the number of tokens consumed.
+
 ## Zoro autoregressive text
 
 Use `qwen3_5_zoro` to prefill a text prompt and continue autoregressively.

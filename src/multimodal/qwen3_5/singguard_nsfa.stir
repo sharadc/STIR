@@ -1,0 +1,55 @@
+from qwen35_multimodal import qwen35_continue, qwen35_embeddings;
+from qwen35_prompt_hidden import qwen35_prompt_hidden, qwen35_text_positions;
+from torch.creation_ops import arange;
+from torch.nn_ops import layer_norm, linear, softmax;
+from torch.shape_ops import cat, unsqueeze;
+from torch.unary_ops import relu;
+from torch.vision_primitives import index2d;
+
+module singguard_head<B, D, WIDTH>(in embedding[B, D], out probabilities[B, 2]) {
+    const first_weight[WIDTH, D];
+    const first_bias[WIDTH];
+    const norm_weight[WIDTH];
+    const norm_bias[WIDTH];
+    const epsilon[];
+    const class_weight[2, WIDTH];
+    const class_bias[2];
+    projected = linear(x=embedding, weight=first_weight, bias=first_bias);
+    normalized = layer_norm(x=projected.y, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+    activated = relu(x=normalized.y);
+    logits = linear(x=activated.y, weight=class_weight, bias=class_bias);
+    distribution = softmax<AXIS=1>(x=logits.y, y=probabilities);
+}
+
+module singguard_classify<B, Q, HEADS, WIDTH, static TEXT, static PLAN>(in ids[B, Q],
+    in last_positions[B], out probabilities[HEADS, B, 2]) {
+    const extent empty_past[B];
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    positions = qwen35_text_positions<B=B, Q=Q>();
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, x=embedded.y, positions=positions.positions);
+    rows = arange<N=B>();
+    pooled = index2d(x=decoder.hidden, rows=rows.y, columns=last_positions);
+    FOR heads[i in 0:HEADS] {
+        head = singguard_head<WIDTH=WIDTH>(embedding=pooled.y);
+        row = unsqueeze<AXIS=0>(x=head.probabilities);
+        IF (i == 0) {
+            stack = row.y;
+        }
+        else {
+            merged = cat<AXIS=0>(a=heads[i - 1].stack, b=row.y, y=stack);
+        }
+    }
+    probabilities = heads[HEADS - 1].stack;
+}
+
+module singguard_generate<B, Q, CACHED, static TEXT, static PLAN>(in extent past[B],
+    in ids[B, Q], out logits[B, Q, TEXT.VOCAB]) {
+    const rope_delta[B, 1];
+    backbone = qwen35_continue<
+        VOCAB=TEXT.VOCAB, D=TEXT.D, FFN=TEXT.FFN, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD,
+        ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL,
+        CHUNK=TEXT.CHUNK, MAX_T=TEXT.MAX_T, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W,
+        CACHED=CACHED, PLAN=PLAN>(
+        past=past, ids=ids, rope_delta=rope_delta, logits=logits);
+}
