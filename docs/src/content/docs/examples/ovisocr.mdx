@@ -1,0 +1,12 @@
+---
+title: OvisOCR 2 and 3
+description: Prepared document page tensors and cached text generation for OvisOCR.
+---
+
+OvisOCR 2 and 3 use the image entry in [Qwen3.5-0.8B.stir](https://github.com/sharadc/STIR/blob/main/src/multimodal/qwen3_5/Qwen3.5-0.8B.stir). The same graph consumes one prepared page for either release. OvisOCR 3 also places two ordered page images in a single prompt for cross-page table recognition. [OvisOCR 2 release](https://huggingface.co/ATH-MaaS/OvisOCR2/tree/cbdede82e048659b83310476ff807da825f8fe78), [OvisOCR 3 release](https://huggingface.co/ATH-MaaS/OvisOCR3/tree/5b252386ba615bd464a5a26597560eaba87dae5c).
+
+Call `qwen35_08b_image_prefill` with BF16 page patches and their vision positions, interpolation indices and weights. Pack the patches in prompt order and use `boundaries` to delimit each page grid. Supply token IDs in `ids[B, Q]`, including one image placeholder per merged spatial patch, with multimodal positions in `positions[3, B, Q]`. Prefill starts with zero `past`, emits logits and `rope_delta[B, 1]`, and populates the decoder state.
+
+Pass the returned `rope_delta` and all decoder state from the previous call to `qwen35_08b_continue`. Set `past` to the consumed token count for each row. The continuation accepts new text IDs and updates the full-attention key/value history, convolution history, and FP32 recurrent state.
+
+The BF16 checks use each release’s pinned checkpoint descriptors and independently compare the prepared prompts and one-token and multi-token continuation against the native Qwen3.5 implementation. The OvisOCR 3 cross-page fixture uses two differently sized page grids in one request. The publisher’s document runner handles rendering, prompts, scheduling and applying the returned Markdown/table merges. [OvisOCR 3 cross-page runner](https://huggingface.co/ATH-MaaS/OvisOCR3/blob/5b252386ba615bd464a5a26597560eaba87dae5c/document_crosspage.py).
