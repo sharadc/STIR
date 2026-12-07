@@ -1,0 +1,16 @@
+---
+title: Flora Captioner and Rewarder
+description: Prepared Gated DeltaNet tensor stages from the two NVIDIA Flora releases.
+---
+
+## Captioner input projections
+
+`flora_captioner_gdn_inputs` accepts unpadded BF16 hidden rows `x[B, Q, 5120]` for one Gated DeltaNet layer. It emits `qkv[B, 10240, Q]` in convolution layout, `z[B, Q, 48, 128]` for the output gate, and two `[B, Q, 48]` controls. `g` is the FP32 decay and `beta` is the BF16 update gate. The publisher's Transformers 5.8.1 loader preserves `A_log` and `dt_bias` in FP32 and loads the projections in BF16. [Flora-Captioner release](https://huggingface.co/nvidia/Flora-Captioner/tree/f736ca36925ae55d2f7915993ed1bc9f87288bb3), [publisher loader](https://huggingface.co/nvidia/Flora-Captioner/blob/f736ca36925ae55d2f7915993ed1bc9f87288bb3/batch_utils/models.py).
+
+The checkpoint audit covers these six resources in each of the 48 Gated DeltaNet layers. Pass `qkv` to the layer's convolution, and use `g` and `beta` in the recurrent state update. The Captioner application prepares video inputs and decodes the generated caption.
+
+## Rewarder output projection
+
+`flora_rewarder_gdn_readout` takes the prepared BF16 recurrence result and gate, each shaped `[B, Q, 48, 128]`, and returns `[B, Q, 5120]` hidden rows. It uses vLLM 0.24.0's native gated RMS normalization in FP32, casts back to BF16, and applies the logical unsharded projection. The loader converts the stored FP32 normalization weight to BF16 before computation. [Flora-Rewarder release](https://huggingface.co/nvidia/Flora-Rewarder/tree/7de68d22c4a9decec5ddb7f86ddcaee8f82d3367), [vLLM native normalization](https://github.com/vllm-project/vllm/blob/ee0da84ab9e04ac7610e28580af62c365e898389/vllm/model_executor/layers/layernorm.py).
+
+The checkpoint audit covers the normalization and output projection in every Gated DeltaNet layer. The publisher's vLLM engine manages prefill, caching, and distributed execution. The host application computes episode, dense, and rubric rewards by generating text and parsing the responses. [Publisher reward engine](https://huggingface.co/nvidia/Flora-Rewarder/blob/7de68d22c4a9decec5ddb7f86ddcaee8f82d3367/batch_utils/engine.py)

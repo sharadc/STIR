@@ -1,0 +1,8 @@
+// nvidia/Flora-Captioner. Prepared Gated DeltaNet projections with native FP32 decay parameters.
+from flora_gdn import captioner_gdn_inputs;
+
+module flora_captioner_gdn_inputs<B, Q>(in x[B, Q, 5120], out qkv[B, 10240, Q], out z[B, Q, 48, 128],
+    out g[B, Q, 48], out beta[B, Q, 48]) {
+    model = captioner_gdn_inputs<D=5120, KH=16, VH=48, KD=128, VD=128>(
+        x=x, qkv=qkv, z=z, g=g, beta=beta);
+}
