@@ -1,0 +1,18 @@
+---
+title: PrimeIntellect DeepSeek V4.1 grouped output
+description: Project prepared attention heads through the grouped BF16 output matrices.
+---
+
+`deepseek_v41_flash_bf16_grouped_output` accepts post-inverse-RoPE
+attention heads with shape `[B, Q, 64, 512]` and returns `[B, Q, 5120]`.
+The first learned projection maps eight groups of 4,096 input features
+into 1,024 features per group. The second projection mixes the concatenated
+groups into the residual width.
+
+The pinned PrimeIntellect inference source sends the BF16 heads directly
+into the grouped projection. The CPU review uses synthetic BF16 tensors for
+both learned matrices at one tensor-parallel rank. Checkpoint identity
+checks cover both matrices in each of the 40 text attention layers.
+
+The entry begins after attention and rotary transformation. It covers the
+two output projections as a standalone component.

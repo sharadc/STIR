@@ -1,0 +1,25 @@
+from torch.shape_ops import flatten, unflatten, swap_axis;
+from torch.linalg_ops import bmm;
+from torch.nn_ops import linear;
+
+module prime_v41_grouped_output<B, Q, H, HD, D, GROUPS, RANK>(
+    in x[B, Q, H, HD], out y[B, Q, D]) {
+    static WIDTH = exact_div(H * HD, GROUPS);
+    const first_weight[GROUPS * RANK, WIDTH];
+    const second_weight[D, GROUPS * RANK];
+    heads = flatten<AXIS=2>(x=x);
+    grouped = unflatten<AXIS=2, FACTOR=GROUPS>(x=heads.y);
+    tokens = flatten<AXIS=0>(x=grouped.y);
+    group_first = swap_axis<AXIS0=0, AXIS1=1>(x=tokens.y);
+    weights = unflatten<AXIS=0, FACTOR=GROUPS>(x=first_weight);
+    matrices = swap_axis<AXIS0=1, AXIS1=2>(x=weights.y);
+    compressed = bmm(a=group_first.y, b=matrices.y);
+    joined = swap_axis<AXIS0=0, AXIS1=1>(x=compressed.y);
+    flattened = flatten<AXIS=1>(x=joined.y);
+    by_sequence = unflatten<AXIS=0, FACTOR=B>(x=flattened.y);
+    projected = linear(x=by_sequence.y, weight=second_weight, y=y);
+}
+
+module deepseek_v41_flash_bf16_grouped_output<B, Q>(in x[B, Q, 64, 512], out y[B, Q, 5120]) {
+    projection = prime_v41_grouped_output<D=5120, GROUPS=8, RANK=1024>(x=x, y=y);
+}
