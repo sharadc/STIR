@@ -1,0 +1,111 @@
+from ops import fc, ffn, norm, token_rope;
+from llm.llama.ops import rope_tensors;
+from torch.binary_ops import add, bitwise_and, ge, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import cos, sin;
+
+module assistant_position_table<B, HD>(in position_ids[B, 1], out rope: rope_tensors<B, 1, HD>) {
+    const inv_freq[exact_div(HD, 2)];
+    const attention_factor[];
+    columns = unsqueeze<AXIS=2>(x=position_ids);
+    angles = mul(a=columns.y, b=inv_freq);
+    frequencies = cat<AXIS=2>(a=angles.y, b=angles.y);
+    cosines = cos(x=frequencies.y);
+    sines = sin(x=frequencies.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor, y=rope.cosine);
+    scaled_sine = mul(a=sines.y, b=attention_factor, y=rope.sine);
+}
+
+module assistant_key_bias<B, N>(in valid[B, N], out y[B, 1, 1, N]) {
+    const zero[];
+    const minimum[];
+    heads = unsqueeze<AXIS=1>(x=valid);
+    rows = unsqueeze<AXIS=2>(x=heads.y);
+    bias = where(condition=rows.y, a=zero, b=minimum, y=y);
+}
+
+// The sliding bank covers the suffix of the shared full-cache mask. The native
+// reversed single-query window includes the key exactly WINDOW positions away.
+module assistant_cache_bias<B, L, G, WINDOW>(in attention_mask[B, G],
+    out local_bias[B, 1, 1, L], out global_bias[B, 1, 1, G]) {
+    full = to_mask(x=attention_mask);
+    global_mask = assistant_key_bias(valid=full.y, y=global_bias);
+    local_padding = slice<AXIS=1, START=G-L, STOP=G, STEP=1>(x=full.y);
+    local_indices = arange<N=L>();
+    in_window = ge(a=local_indices.y, b=L-WINDOW-1);
+    local_visible = bitwise_and(a=local_padding.y, b=in_window.y);
+    local_mask = assistant_key_bias(valid=local_visible.y, y=local_bias);
+}
+
+module assistant_dense_scores<B, H, N, HD>(in q[B, H, 1, HD], in k[B, H, N, HD],
+    out y[B, H, 1, N]) {
+    const scale[];
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=q, b=transposed.y);
+    scaled = mul(a=product.y, b=scale, y=y);
+}
+
+module assistant_dense_attention<B, D, H, KV, N, HD>(in x[B, 1, D], in keys[B, KV, N, HD],
+    in values[B, KV, N, HD], in bias[B, 1, 1, N], in rope: rope_tensors<B, 1, HD>,
+    out y[B, 1, D]) {
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    q_norm = norm(x=q_heads.y);
+    q_rotary = token_rope(x=q_norm.y, rope=rope);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_rotary.y);
+    repeated_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=keys);
+    repeated_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=values);
+    scores = assistant_dense_scores(q=q.y, k=repeated_keys.y);
+    visible = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=visible.y);
+    context = matmul(a=probabilities.y, b=repeated_values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module assistant_dense_block<B, D, FFN_DIM, H, KV, N, HD>(in x[B, 1, D], in keys[B, KV, N, HD],
+    in values[B, KV, N, HD], in bias[B, 1, 1, N], in rope: rope_tensors<B, 1, HD>, out y[B, 1, D]) {
+    const layer_scalar[1];
+    attention_norm = norm(x=x);
+    attention = assistant_dense_attention<H=H>(x=attention_norm.y, keys=keys, values=values, bias=bias, rope=rope);
+    post_attention_norm = norm(x=attention.y);
+    residual = add(a=x, b=post_attention_norm.y);
+    ffn_norm = norm(x=residual.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=ffn_norm.y);
+    post_ffn_norm = norm(x=ffn.y);
+    result = add(a=residual.y, b=post_ffn_norm.y);
+    scaled = mul(a=result.y, b=layer_scalar, y=y);
+}
+
+module gemma4_dense_assistant<B, L, G, D, BACKBONE_D, FFN_DIM, H, LOCAL_KV, GLOBAL_KV, LOCAL_HD,
+    GLOBAL_HD, WINDOW, VOCAB, static PLAN>(in inputs_embeds[B, 1, 2 * BACKBONE_D],
+    in position_ids[B, 1], in attention_mask[B, G], in local_keys[B, LOCAL_KV, L, LOCAL_HD],
+    in local_values[B, LOCAL_KV, L, LOCAL_HD], in global_keys[B, GLOBAL_KV, G, GLOBAL_HD],
+    in global_values[B, GLOBAL_KV, G, GLOBAL_HD], out logits[B, 1, VOCAB],
+    out hidden[B, 1, BACKBONE_D]) {
+    local_tables = assistant_position_table<HD=LOCAL_HD>(position_ids=position_ids);
+    global_tables = assistant_position_table<HD=GLOBAL_HD>(position_ids=position_ids);
+    bias = assistant_cache_bias<L=L, WINDOW=WINDOW>(attention_mask=attention_mask);
+    pre_projection = fc<OUTPUT_DIM=D>(x=inputs_embeds);
+    FOR layers[i in 0:len(PLAN)] {
+        IF (PLAN[i].global_attention) {
+            block = assistant_dense_block<FFN_DIM=FFN_DIM, H=H>(
+                x=(i == 0 ? pre_projection.y : layers[i - 1].block.y), keys=global_keys, values=global_values,
+                bias=bias.global_bias, rope=global_tables.rope);
+        }
+        else {
+            block = assistant_dense_block<FFN_DIM=FFN_DIM, H=H>(
+                x=(i == 0 ? pre_projection.y : layers[i - 1].block.y), keys=local_keys, values=local_values,
+                bias=bias.local_bias, rope=local_tables.rope);
+        }
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y);
+    post_projection = fc<OUTPUT_DIM=BACKBONE_D>(x=final_norm.y, y=hidden);
+    lm_head = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}

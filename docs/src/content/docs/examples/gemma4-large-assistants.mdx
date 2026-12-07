@@ -1,0 +1,38 @@
+---
+title: Gemma 4 assistants
+description: Draft one token with frozen local and global key and value banks from the target model.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import model26 from '../../../../../src/llm/gemma4/Gemma-4-26B-A4B-it-assistant.stir?raw';
+import model31 from '../../../../../src/llm/gemma4/Gemma-4-31B-it-assistant.stir?raw';
+
+## Select the target layout
+
+| STIR entry | Input width | Output hidden width | Local KV heads × width | Global KV heads × width | Target layers, zero-based |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `gemma4_26b_a4b_assistant` | 5,632 | 2,816 | 8 × 256 | 2 × 512 | Local 28, global 29 |
+| `gemma4_31b_assistant` | 10,752 | 5,376 | 16 × 256 | 4 × 512 | Local 58, global 59 |
+
+Concatenate the target model’s last-token embedding and current hidden state
+to form `inputs_embeds`. Supply the position, key-validity mask, and separate
+local and global key and value tensors. The local bank aligns to a suffix of
+the global mask and includes the key at the sliding-window boundary.
+
+Three assistant layers read the local bank. The fourth reads the global bank.
+Each call returns dense logits for 262,144 tokens and a hidden state with
+the target model’s width. The vocabulary projection ties to the assistant’s
+token embedding weights.
+
+## Draft multiple tokens
+
+Hold the position and target KV banks fixed across the draft round. After
+the first proposal, concatenate the next token’s target embedding with the
+assistant’s preceding hidden state. The caller selects tokens and runs target
+acceptance. [Gemma 4 Assistant documentation](https://huggingface.co/docs/transformers/v5.21.1/model_doc/gemma4_assistant)
+
+## STIR sources
+
+<Code code={model26} lang="stir" title="Gemma-4-26B-A4B-it-assistant.stir" />
+
+<Code code={model31} lang="stir" title="Gemma-4-31B-it-assistant.stir" />

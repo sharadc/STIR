@@ -1,0 +1,13 @@
+from gemma4_dense_assistant import gemma4_dense_assistant;
+
+module gemma4_31b_assistant<B, L, G>(in inputs_embeds[B, 1, 10752], in position_ids[B, 1],
+    in attention_mask[B, G], in local_keys[B, 16, L, 256], in local_values[B, 16, L, 256],
+    in global_keys[B, 4, G, 512], in global_values[B, 4, G, 512], out logits[B, 1, 262144],
+    out hidden[B, 1, 5376]) {
+    static PLAN = [{global_attention: 0}, {global_attention: 0}, {global_attention: 0}, {global_attention: 1}];
+    draft = gemma4_dense_assistant<D=1024, BACKBONE_D=5376, FFN_DIM=8192, H=32, LOCAL_KV=16, GLOBAL_KV=4,
+        LOCAL_HD=256, GLOBAL_HD=512, WINDOW=1024, VOCAB=262144, PLAN=PLAN>(
+        inputs_embeds=inputs_embeds, position_ids=position_ids, attention_mask=attention_mask,
+        local_keys=local_keys, local_values=local_values, global_keys=global_keys, global_values=global_values,
+        logits=logits, hidden=hidden);
+}
