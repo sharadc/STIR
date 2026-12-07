@@ -1,0 +1,60 @@
+from joey_decision import joey_shared_prefix, joey_question_suffix, joey_image_prompt;
+
+static TEXT = {D: 2048, FFN: 6144, H: 8, KV: 2, HD: 256, ROPE_DIM: 64,
+    KH: 16, VH: 16, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, VOCAB: 248320,
+    MAX_T: 262144, MROPE_H: 11, MROPE_W: 10};
+static VISION = {C: 3, TP: 2, PATCH: 16, D: 1024, FFN: 4096, H: 16, L: 24,
+    TABLE: 2304, MERGE: 2};
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+
+// Prefill the single state prefix. Repeat its KV, convolution, and recurrent
+// snapshots along the batch axis to score multiple independent questions.
+module joey_1_prefix<Q>(in ids[1, Q], out hidden[1, Q, 2048]) {
+    model = joey_shared_prefix<TEXT=TEXT, PLAN=PLAN>(ids=ids, hidden=hidden);
+}
+
+// A batch of right-padded question suffixes sharing the same prefix length.
+module joey_1_questions<B, Q>(in extent past[B], in extent lengths[B], in ids[B, Q],
+    in slot_counts[B], out probabilities[B, 256], out slot_mass[B]) {
+    model = joey_question_suffix<SLOTS=256, TEXT=TEXT, PLAN=PLAN>(
+        past=past, lengths=lengths, ids=ids, slot_counts=slot_counts, probabilities=probabilities,
+        slot_mass=slot_mass);
+}
+
+// Complete image prompts have a state-prefix boundary after media expansion.
+module joey_1_image<B, Q, N>(in extent lengths[B], in extent prefix_lengths[B],
+    in extent segments[], in extent boundaries[segments + 1], in pixels[N, 1536],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], in slot_counts[B], out probabilities[B, 256],
+    out slot_mass[B]) {
+    model = joey_image_prompt<SLOTS=256, TEXT=TEXT, VISION=VISION, PLAN=PLAN>(
+        lengths=lengths, prefix_lengths=prefix_lengths, segments=segments, boundaries=boundaries,
+        pixels=pixels, vision_positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, ids=ids, positions=positions, slot_counts=slot_counts,
+        probabilities=probabilities, slot_mass=slot_mass);
+}

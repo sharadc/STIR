@@ -1,0 +1,222 @@
+from llm.llama.ops import qk_scores;
+from llm.qwen3_5.ops import cache_tensors, fc, ffn, gated_delta, partial_rope, rope_tensors_3,
+    unit_norm;
+from multimodal.qwen.packed_vision import qwen_packed_vision;
+from qwen35_multimodal import multimodal_rope, qwen35_embeddings;
+from torch.binary_ops import add, bitwise_and, bitwise_or, eq, ge, lt, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import logsumexp;
+from torch.selection_ops import index_select, where;
+from torch.shape_ops import cat, chunk, expand, flatten, repeat_interleave, swap_axis, unflatten,
+    unsqueeze;
+from torch.unary_ops import exp, log, sigmoid;
+from torch.vision_primitives import index2d;
+
+// Complete image prompts forbid prefix queries from reading suffix keys.
+// In either stage of the shared text route, every valid key is visible.
+module joey_block_mask<B, Q, H, PREFIX_BOUNDARY>(in extent past[B], in extent total[B],
+    in extent lengths[B], in extent prefix_lengths[B], in scores[B, H, Q, jagged(total)],
+    out y[B, H, Q, jagged(total)]) {
+    const zero[];
+    const minimum[];
+    key_positions = arange(lengths=total);
+    valid_ends = add(a=past, b=lengths);
+    ends = unsqueeze<AXIS=1>(x=valid_ends.y);
+    valid = lt(a=key_positions.y, b=ends.y);
+    valid_keys = unsqueeze<AXIS=1>(x=valid.y);
+    IF (PREFIX_BOUNDARY) {
+        offsets = arange<N=Q>();
+        boundary = unsqueeze<AXIS=1>(x=prefix_lengths);
+        query_suffix = ge(a=offsets.y, b=boundary.y);
+        query_rows = unsqueeze<AXIS=2>(x=query_suffix.y);
+        key_prefix = lt(a=key_positions.y, b=boundary.y);
+        key_columns = unsqueeze<AXIS=1>(x=key_prefix.y);
+        allowed = bitwise_or(a=query_rows.y, b=key_columns.y);
+        visible = bitwise_and(a=allowed.y, b=valid_keys.y, y=visible_keys);
+    }
+    else {
+        visible_keys = valid_keys.y;
+    }
+    bias = where(condition=visible_keys, a=zero, b=minimum);
+    head_bias = unsqueeze<AXIS=1>(x=bias.y);
+    masked = add(a=scores, b=head_bias.y, y=y);
+}
+
+module joey_attention<B, Q, D, H, KV, HD, ROPE_DIM, MAX_T, MASKED, PREFIX_BOUNDARY>(
+    in extent past[B], in extent lengths[B], in extent prefix_lengths[B], in x[B, Q, D],
+    in rope: rope_tensors_3<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, KV, jagged(past), MAX_T, HD>;
+    q_projection = fc<OUTPUT_DIM=2 * H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_gate_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    query_gate = chunk<AXIS=3>(x=query_gate_heads.y);
+    gate = flatten<AXIS=2>(x=query_gate.right);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = unit_norm(x=query_gate.left);
+    k_norm = unit_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_full = partial_rope(x=q.y, rope=rope);
+    k_full = partial_rope(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_full.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.values));
+    scores = qk_scores(total=total.y, q=q_full.y, k=keys.y);
+    IF (MASKED) {
+        masked = joey_block_mask<PREFIX_BOUNDARY=PREFIX_BOUNDARY>(
+            past=past, total=total.y, lengths=lengths, prefix_lengths=prefix_lengths,
+            scores=scores.scores, y=attention_scores);
+    }
+    else {
+        attention_scores = scores.scores;
+    }
+    probabilities = softmax<AXIS=3>(x=attention_scores);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_sigmoid = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=gate_sigmoid.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module joey_block<B, Q, CACHED, ATTENTION, MASKED, PREFIX_BOUNDARY, static TEXT>(
+    in extent past[B], in extent lengths[B], in extent prefix_lengths[B],
+    in x[B, Q, TEXT.D], in valid[B, Q], in rope: rope_tensors_3<B, Q, TEXT.ROPE_DIM>,
+    out y[B, Q, TEXT.D]) {
+    operator_norm = unit_norm(x=x);
+    IF (ATTENTION) {
+        mixer = joey_attention<
+            H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD, MAX_T=TEXT.MAX_T, MASKED=MASKED,
+            PREFIX_BOUNDARY=PREFIX_BOUNDARY>(
+            past=past, lengths=lengths, prefix_lengths=prefix_lengths, x=operator_norm.y, rope=rope,
+            y=mixed);
+    }
+    else {
+        IF (Q > 1 ? MASKED : 0) {
+            live = unsqueeze<AXIS=2>(x=valid);
+            clean = mul(a=operator_norm.y, b=live.y, y=active_hidden);
+        }
+        else {
+            active_hidden = operator_norm.y;
+        }
+        linear_attention = gated_delta<
+            KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL, CHUNK=TEXT.CHUNK,
+            DECODE=(Q == 1 ? CACHED : 0), CACHED=CACHED>(
+            x=active_hidden, y=mixed);
+    }
+    residual = add(a=x, b=mixed);
+    ffn_norm = unit_norm(x=residual.y);
+    ffn = ffn<FFN_DIM=TEXT.FFN>(x=ffn_norm.y);
+    final = add(a=residual.y, b=ffn.y, y=y);
+}
+
+module joey_decoder<B, Q, CACHED, MASKED, PREFIX_BOUNDARY, static TEXT, static PLAN>(
+    in extent past[B], in extent lengths[B], in extent prefix_lengths[B],
+    in x[B, Q, TEXT.D], in positions[3, B, Q], out hidden[B, Q, TEXT.D]) {
+    token_positions = arange<N=Q>();
+    ends = unsqueeze<AXIS=1>(x=lengths);
+    valid = lt(a=token_positions.y, b=ends.y);
+    tables = multimodal_rope<ROPE_DIM=TEXT.ROPE_DIM, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W>(
+        positions=positions);
+    FOR layers[i in 0:len(PLAN)] {
+        block = joey_block<
+            CACHED=CACHED, ATTENTION=PLAN[i].attention, MASKED=MASKED,
+            PREFIX_BOUNDARY=PREFIX_BOUNDARY, TEXT=TEXT>(
+            past=past, lengths=lengths, prefix_lengths=prefix_lengths,
+            x=(i == 0 ? x : layers[i - 1].block.y), valid=valid.y, rope=tables.rope);
+    }
+    final_norm = unit_norm(x=layers[len(PLAN) - 1].block.y, y=hidden);
+}
+
+module joey_text_positions<B, Q>(in extent past[B], in extent lengths[B], out positions[3, B, Q]) {
+    const zero_position[];
+    token_positions = arange<N=Q>();
+    origins = unsqueeze<AXIS=1>(x=past);
+    absolute = add(a=token_positions.y, b=origins.y);
+    ends = unsqueeze<AXIS=1>(x=lengths);
+    valid = lt(a=token_positions.y, b=ends.y);
+    padded = where(condition=valid.y, a=absolute.y, b=zero_position);
+    plane = unsqueeze<AXIS=0>(x=padded.y);
+    lattice = expand<AXIS=0, SIZE=3>(x=plane.y, y=positions);
+}
+
+module joey_slot_readout<B, Q, D, VOCAB, SLOTS>(in extent lengths[B], in slot_counts[B],
+    in x[B, Q, D], out probabilities[B, SLOTS], out slot_mass[B]) {
+    const slot_ids[SLOTS];
+    const zero[];
+    rows = arange<N=B>();
+    last = sub(a=lengths, b=1);
+    hidden = index2d(x=x, rows=rows.y, columns=last.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=hidden.y);
+    selected = index_select<AXIS=1>(x=output_projection.y, indices=slot_ids);
+    counts = unsqueeze<AXIS=1>(x=slot_counts);
+    offsets = arange<N=SLOTS>();
+    active = lt(a=offsets.y, b=counts.y);
+    blocked = log(x=zero);
+    masked = where(condition=active.y, a=selected.y, b=blocked.y);
+    distribution = softmax<AXIS=1>(x=masked.y, y=probabilities);
+    selected_total = logsumexp<AXIS=1, KEEPDIM=0>(x=masked.y);
+    vocabulary_total = logsumexp<AXIS=1, KEEPDIM=0>(x=output_projection.y);
+    log_mass = sub(a=selected_total.y, b=vocabulary_total.y);
+    mass = exp(x=log_mass.y, y=slot_mass);
+}
+
+module joey_shared_prefix<Q, static TEXT, static PLAN>(in ids[1, Q], out hidden[1, Q, TEXT.D]) {
+    const extent empty_past[1];
+    extent prefix_lengths = add(a=empty_past, b=Q);
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    indices = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=indices.y);
+    plane = unsqueeze<AXIS=0>(x=row.y);
+    positions = expand<AXIS=0, SIZE=3>(x=plane.y);
+    decoder = joey_decoder<CACHED=0, MASKED=0, PREFIX_BOUNDARY=0, TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, lengths=prefix_lengths.y, prefix_lengths=prefix_lengths.y, x=embedded.y,
+        positions=positions.y, hidden=hidden);
+}
+
+module joey_question_suffix<B, Q, SLOTS, static TEXT, static PLAN>(in extent past[B],
+    in extent lengths[B], in ids[B, Q], in slot_counts[B], out probabilities[B, SLOTS],
+    out slot_mass[B]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    positions = joey_text_positions<Q=Q>(past=past, lengths=lengths);
+    decoder = joey_decoder<CACHED=1, MASKED=1, PREFIX_BOUNDARY=0, TEXT=TEXT, PLAN=PLAN>(
+        past=past, lengths=lengths, prefix_lengths=past, x=embedded.y,
+        positions=positions.positions);
+    scores = joey_slot_readout<SLOTS=SLOTS, VOCAB=TEXT.VOCAB>(
+        lengths=lengths, slot_counts=slot_counts, x=decoder.hidden, probabilities=probabilities,
+        slot_mass=slot_mass);
+}
+
+module joey_image_prompt<B, Q, N, SLOTS, static TEXT, static VISION, static PLAN>(
+    in extent lengths[B], in extent prefix_lengths[B], in extent segments[],
+    in extent boundaries[segments + 1], in pixels[N,
+        VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], in slot_counts[B], out probabilities[B, SLOTS],
+    out slot_mass[B]) {
+    const extent empty_past[B];
+    const image_token_id[];
+    vision = qwen_packed_vision<
+        C=VISION.C, TP=VISION.TP, PATCH=VISION.PATCH, D=VISION.D, FFN=VISION.FFN, H=VISION.H,
+        L=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE, OUTPUT=TEXT.D>(
+        segments=segments, boundaries=boundaries, pixels=pixels, positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights);
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    image = eq(a=ids, b=image_token_id);
+    mask = unsqueeze<AXIS=2>(x=image.y);
+    merged = masked_scatter(x=embedded.y, mask=mask.y, source=vision.merged);
+    decoder = joey_decoder<CACHED=0, MASKED=1, PREFIX_BOUNDARY=1, TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, lengths=lengths, prefix_lengths=prefix_lengths, x=merged.y,
+        positions=positions);
+    scores = joey_slot_readout<SLOTS=SLOTS, VOCAB=TEXT.VOCAB>(
+        lengths=lengths, slot_counts=slot_counts, x=decoder.hidden, probabilities=probabilities,
+        slot_mass=slot_mass);
+}
