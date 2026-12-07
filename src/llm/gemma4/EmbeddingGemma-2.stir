@@ -1,0 +1,120 @@
+from ops import block_tail, fc, norm, scaled_embedding;
+from gev_decision import gev_self_attention;
+from strands_decider_text import strands_rotary_table;
+from llm.llama.ops import default_rope_frequencies, rope_tensors;
+from torch.binary_ops import add, bitwise_and, div, le, mul, sub;
+from torch.creation_ops import arange;
+from torch.reduction_ops import norm as vector_norm, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import expand, flatten, select, slice, unflatten, unsqueeze;
+from torch.unary_ops import abs, clamp_min;
+
+module embedding_gemma2_bias<B, Q>(in allowed[B, Q, Q], out bias[B, 1, Q, Q]) {
+    const zero[];
+    const minimum[];
+    bias_values = where(condition=allowed, a=zero, b=minimum);
+    heads = unsqueeze<AXIS=1>(x=bias_values.y, y=bias);
+}
+
+module embedding_gemma2_masks<B, Q, WINDOW>(in valid[B, Q], out full[B, 1, Q, Q],
+    out local[B, 1, Q, Q]) {
+    positions = arange<N=Q>();
+    query_positions = unsqueeze<AXIS=1>(x=positions.y);
+    key_positions = unsqueeze<AXIS=0>(x=positions.y);
+    offset = sub(a=query_positions.y, b=key_positions.y);
+    distance = abs(x=offset.y);
+    in_window = le(a=distance.y, b=WINDOW);
+    valid_keys = unsqueeze<AXIS=1>(x=valid);
+    full_rows = expand<AXIS=1, SIZE=Q>(x=valid_keys.y);
+    local_rows = bitwise_and(a=full_rows.y, b=in_window.y);
+    full_mask = embedding_gemma2_bias(allowed=full_rows.y, bias=full);
+    local_mask = embedding_gemma2_bias(allowed=local_rows.y, bias=local);
+}
+
+// Projection-only layer inputs derived from the encoder's original token embeddings.
+module embedding_gemma2_ple<B, Q, D, LAYERS, PLE>(in x[B, Q, D], out y[B, Q, LAYERS, PLE]) {
+    const projection_scale[];
+    projection = fc<OUTPUT_DIM=LAYERS * PLE>(x=x);
+    scaled = mul(a=projection.y, b=projection_scale);
+    layers = unflatten<AXIS=2, FACTOR=LAYERS>(x=scaled.y);
+    projection_norm = norm(x=layers.y, y=y);
+}
+
+module embedding_gemma2_layer<B, Q, D, H, KV, HD, F, PLE>(in x[B, Q, D], in ple[B, Q, PLE],
+    in bias[B, 1, Q, Q], in rotary: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    input_norm = norm(x=x);
+    attention = gev_self_attention<H=H, KV=KV, TIED_KV=0>(x=input_norm.y, bias=bias, rotary=rotary);
+    attention_norm = norm(x=attention.y);
+    attended = add(a=x, b=attention_norm.y);
+    tail = block_tail<FFN_DIM=F>(x=attended.y, ple=ple, y=y);
+}
+
+module embedding_gemma2_encode<B, Q, D, H, LOCAL_KV, GLOBAL_KV, LOCAL_HD, GLOBAL_HD, F, PLE,
+    LAYERS, WIDTH, WINDOW>(in x[B, Q, D], in valid[B, Q], out token_embeddings[B, Q, WIDTH]) {
+    position_ids = arange<N=Q>();
+    position_row = unsqueeze<AXIS=0>(x=position_ids.y);
+    positions = expand<AXIS=0, SIZE=B>(x=position_row.y);
+    local_frequencies = default_rope_frequencies<D=LOCAL_HD>();
+    full_frequencies = default_rope_frequencies<D=GLOBAL_HD>();
+    local_rope = strands_rotary_table<HD=LOCAL_HD>(positions=positions.y, frequencies=local_frequencies.inv_freq);
+    full_rope = strands_rotary_table<HD=GLOBAL_HD>(positions=positions.y, frequencies=full_frequencies.inv_freq);
+    masks = embedding_gemma2_masks<WINDOW=WINDOW>(valid=valid);
+    ple = embedding_gemma2_ple<LAYERS=LAYERS, PLE=PLE>(x=x);
+    FOR layers[i in 0:LAYERS] {
+        static FULL = (i % 6 == 5);
+        layer_input = select<AXIS=2, INDEX=i>(x=ple.y);
+        layer = embedding_gemma2_layer<H=H, KV=(FULL ? GLOBAL_KV : LOCAL_KV), F=F>(
+            x=(i == 0 ? x : layers[i - 1].layer.y), ple=layer_input.y,
+            bias=(FULL ? masks.full : masks.local), rotary=(FULL ? full_rope.rope : local_rope.rope));
+    }
+    final_norm = norm(x=layers[LAYERS - 1].layer.y);
+    output_projection = fc<OUTPUT_DIM=WIDTH>(x=final_norm.y, y=token_embeddings);
+}
+
+module embedding_gemma2_unit_norm<B, WIDTH>(in x[B, WIDTH], out normalized[B, WIDTH]) {
+    const epsilon[];
+    magnitude = vector_norm<AXIS=1, KEEPDIM=1>(x=x);
+    safe = clamp_min(x=magnitude.y, minimum=epsilon);
+    columns = expand<AXIS=1, SIZE=WIDTH>(x=safe.y);
+    unit = div(a=x, b=columns.y, y=normalized);
+}
+
+module embedding_gemma2_mean<B, Q, WIDTH>(in token_embeddings[B, Q, WIDTH], in valid[B, Q],
+    out embedding[B, WIDTH]) {
+    const minimum_count[];
+    key_mask = unsqueeze<AXIS=2>(x=valid);
+    mask = expand<AXIS=2, SIZE=WIDTH>(x=key_mask.y);
+    weighted = mul(a=token_embeddings, b=mask.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=weighted.y);
+    counts = sum<AXIS=1, KEEPDIM=0>(x=mask.y);
+    safe = clamp_min(x=counts.y, minimum=minimum_count);
+    means = div(a=total.y, b=safe.y);
+    unit = embedding_gemma2_unit_norm(x=means.y, normalized=embedding);
+}
+
+// Input tokens are already rendered for the desired retrieval task, including prompt tokens.
+module embedding_gemma_2<B, Q>(in token_ids[B, Q], in valid[B, Q], out embedding[B, 768]) {
+    flattened = flatten<AXIS=0>(x=token_ids);
+    lookup = scaled_embedding<ROWS=262144, D=512, SCALE_DIM=512>(indices=flattened.y);
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=lookup.y);
+    encoded = embedding_gemma2_encode<H=4, LOCAL_KV=2, GLOBAL_KV=1, LOCAL_HD=256, GLOBAL_HD=512,
+        F=2048, PLE=512, LAYERS=24, WIDTH=768, WINDOW=512>(x=tokens.y, valid=valid);
+    pooled = embedding_gemma2_mean(token_embeddings=encoded.token_embeddings, valid=valid, embedding=embedding);
+}
+
+module embedding_gemma2_prefix<B, WIDTH, PREFIX>(in x[B, WIDTH], out embedding[B, PREFIX]) {
+    head = slice<AXIS=1, START=0, STOP=PREFIX, STEP=1>(x=x);
+    unit = embedding_gemma2_unit_norm(x=head.y, normalized=embedding);
+}
+
+module embedding_gemma_2_128<B>(in x[B, 768], out embedding[B, 128]) {
+    truncated = embedding_gemma2_prefix<PREFIX=128>(x=x, embedding=embedding);
+}
+
+module embedding_gemma_2_256<B>(in x[B, 768], out embedding[B, 256]) {
+    truncated = embedding_gemma2_prefix<PREFIX=256>(x=x, embedding=embedding);
+}
+
+module embedding_gemma_2_512<B>(in x[B, 768], out embedding[B, 512]) {
+    truncated = embedding_gemma2_prefix<PREFIX=512>(x=x, embedding=embedding);
+}

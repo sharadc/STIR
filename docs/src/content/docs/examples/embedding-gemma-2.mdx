@@ -1,0 +1,17 @@
+---
+title: EmbeddingGemma 2 text
+description: Produce normalized text embeddings with the EmbeddingGemma 2 bidirectional encoder.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import source from '../../../../../src/llm/gemma4/EmbeddingGemma-2.stir?raw';
+
+Use `embedding_gemma_2` with rendered `token_ids[B, Q]` and a Boolean `valid[B, Q]` mask. Include the prompt tokens for the retrieval task in the valid part of the sequence. The entry encodes each row, mean-pools its valid token vectors, and returns a normalized `embedding[B, 768]`. [Pinned model and prompt guide](https://huggingface.co/google/embeddinggemma-2/blob/914f7f89142e33e77833254d9c9b90c3cef7303b/README.md)
+
+Each layer uses bidirectional attention. Five sliding-window layers precede each full-attention layer. The original token embeddings also feed the projection that supplies a separate gated input to every layer. The BF16 reference covers the encoder, mean pooling, and normalization for padded and unpadded text. Image, audio, and video have separate inference boundaries.
+
+## Shorten the embedding
+
+Pass the 768-dimensional result to `embedding_gemma_2_128`, `embedding_gemma_2_256`, or `embedding_gemma_2_512` to keep the leading dimensions and normalize the shorter vector. Use the same output width for queries and documents.
+
+<Code code={source} lang="stir" title="EmbeddingGemma-2.stir" />
