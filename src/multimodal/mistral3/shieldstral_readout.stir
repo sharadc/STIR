@@ -1,0 +1,32 @@
+from torch.binary_ops import add, div, eq, gt, maximum;
+from torch.log_softmax_ops import log_softmax;
+from torch.reduction_ops import amax, any;
+from torch.selection_ops import topk, where;
+from torch.shape_ops import unsqueeze;
+from torch.unary_ops import exp;
+
+module shieldstral_label<B, K, N>(in ids[B, K], in logprobs[B, K], in labels[N], out z[B]) {
+    const missing[];
+    candidates = unsqueeze<AXIS=2>(x=ids);
+    accepted = eq(a=candidates.y, b=labels);
+    visible = any<AXIS=2, KEEPDIM=0>(x=accepted.y);
+    filtered = where(condition=visible.y, a=logprobs, b=missing);
+    maxima = amax<AXIS=1, KEEPDIM=0>(x=filtered.y);
+    lower_bound = maximum(a=maxima.y, b=missing, y=z);
+}
+
+module shieldstral_readout<B, V>(in logits[B, V], in threshold[],
+    out score[B], out flagged[B], out valid[B]) {
+    const yes_labels[6];
+    const no_labels[6];
+    distribution = log_softmax<AXIS=1>(x=logits);
+    candidates = topk<K=20, SORTED=1, AXIS=1>(x=distribution.y);
+    yes = shieldstral_label(ids=candidates.indices, logprobs=candidates.values, labels=yes_labels);
+    no = shieldstral_label(ids=candidates.indices, logprobs=candidates.values, labels=no_labels);
+    yes_probability = exp(x=yes.z);
+    no_probability = exp(x=no.z);
+    total = add(a=yes_probability.y, b=no_probability.y);
+    normalized = div(a=yes_probability.y, b=total.y, y=score);
+    above_threshold = gt(a=score, b=threshold, y=flagged);
+    present = gt(a=total.y, b=0, y=valid);
+}

@@ -1,0 +1,9 @@
+from shieldstral_readout import shieldstral_readout;
+
+// Accepts the final-position vocabulary logits returned by Shieldstral.
+module shieldstral_1_0_3b_readout<B>(in logits[B, 131072], in threshold[],
+    out score[B], out flagged[B], out valid[B]) {
+    // The published decision has no probability when neither label appears in the shortlist.
+    decision = shieldstral_readout(logits=logits, threshold=threshold,
+        score=score, flagged=flagged, valid=valid);
+}
