@@ -1,0 +1,17 @@
+---
+title: Qwen3 ASR
+description: Prepared log-mel inputs, acoustic token replacement, and BF16 transcription logits.
+---
+
+The native Qwen3-ASR 0.6B and 1.7B entries run the acoustic encoder, projector, and causal text decoder. Each token ID `151676` marks a row to replace with a projected acoustic embedding. The entries return the projected rows and per-token logits over 151,936 tokens. The input embedding and output projection share one checkpoint tensor.
+
+## Prepare an audio prompt
+
+- Run the release's audio processor on 16 kHz audio to produce 128-bin log-mel features. Keep its right padding and arrange the feature tensor into sample-major, time-major chunks shaped `[C, 128, 100]`.
+- Each full 100-frame chunk produces 13 encoder rows. A partial chunk contributes `ceil(valid_frames / 8)` rows, and an empty chunk contributes zero. Pass `valid_rows[N]` in increasing order as indices into the flattened post-CNN rows.
+- Pass `boundaries[windows + 1]` in packed rows, starting at zero and ending at `N`. Each acoustic window stays within one sample and holds up to eight times the largest valid post-CNN chunk in the batch. The encoder uses bidirectional attention within each window.
+- Supply unpadded `ids[B, Q]` with exactly one audio marker for every projected row, in the same per-sample order. The output is `logits[B, Q, 151936]` and `audio_embeddings[N, D]`. The projection width `D` is 1,024 for 0.6B and 2,048 for 1.7B.
+
+Pass `past[B]` with the number of completed text-decoder positions per batch row. Use zero and empty caches on the first call. For ordinary text prefill or continuation, call the sibling entry ending in `_text`. Carry each returned key and value tensor into the next call and advance `past` by the preceding query length. The 28 decoder layers each hold BF16 key and value arrays with shape `[B, T, 8, 128]`. The acoustic tower runs during prompt encoding and has no cache.
+
+The application supplies waveform handling, log-mel preparation, prompt formatting, token sampling, and transcription parsing. Consult the publisher's processor and checkpoint documentation for examples. [Qwen3 ASR native release](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/blob/7f1569a48a89f3e3f4dc3a5c9d28bddd903bc76c/README.md)

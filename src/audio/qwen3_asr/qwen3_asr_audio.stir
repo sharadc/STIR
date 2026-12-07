@@ -1,0 +1,132 @@
+// Qwen3-ASR's 2D strided front end and packed bidirectional audio encoder.
+from torch.binary_ops import add, mul, sub;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.cnn_primitives import conv2d;
+from torch.nn_ops import layer_norm, linear, softmax;
+from torch.selection_ops import index_select;
+from torch.shape_ops import flatten, permute, select, slice, slice_scatter, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import biased_fc;
+
+module audio_norm<N, D>(in x[N, D], out y[N, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    normalized = layer_norm(x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module audio_downsample<C, CI, CO, MEL, FRAMES>(in x[C, CI, MEL, FRAMES], out y) {
+    const weight[CO, CI, 3, 3];
+    const bias[CO];
+    convolution = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=1>(
+        x=x, weight=weight, bias=bias);
+    activated = gelu<APPROXIMATE=0>(x=convolution.y, y=y);
+}
+
+module audio_frontend<C, MEL, FRAMES, CHANNELS, A, POSITIONS, N>(
+    in chunks[C, MEL, FRAMES], in valid_rows[N], out y[N, A]) {
+    const positions[POSITIONS, A];
+    channel = unsqueeze<AXIS=1>(x=chunks);
+    first = audio_downsample<CO=CHANNELS>(x=channel.y);
+    second = audio_downsample<CO=CHANNELS>(x=first.y);
+    third = audio_downsample<CO=CHANNELS>(x=second.y);
+    time_first = permute<ORDER=(0, 3, 1, 2)>(x=third.y);
+    contiguous_frames = contiguous(x=time_first.y);
+    convolutional_features = flatten<AXIS=2>(x=contiguous_frames.y);
+    projection = fc3<OUT=A>(x=convolutional_features.y);
+    position_prefix = slice<AXIS=0, START=0, STOP=floor_div(FRAMES + 7, 8), STEP=1>(x=positions);
+    positioned = add(a=projection.y, b=position_prefix.y);
+    flat = flatten<AXIS=0>(x=positioned.y);
+    valid = index_select<AXIS=0>(x=flat.y, indices=valid_rows, y=y);
+}
+
+module fc3<B, T, D, OUT>(in x[B, T, D], out y[B, T, OUT]) {
+    const weight[OUT, D];
+    projected = linear(x=x, weight=weight, y=y);
+}
+
+module audio_window<H, HD>(
+    in extent length[], in q[1, H, length, HD], in k[1, H, length, HD],
+    in v[1, H, length, HD], in scale[], out y[1, length, H, HD]) {
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    scores = matmul(a=q, b=transposed.y);
+    scaled = mul(a=scores.y, b=scale);
+    probabilities = softmax<AXIS=3>(x=scaled.y);
+    weighted = matmul(a=probabilities.y, b=v);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=weighted.y);
+    ordered = contiguous(x=rows.y, y=y);
+}
+
+module audio_attention<N, A, H, SEGMENTED>(
+    in extent windows[], in extent boundaries[windows + 1],
+    in x[N, A], out y[N, A]) {
+    const scale[];
+    q = biased_fc<OUTPUT=A>(x=x);
+    k = biased_fc<OUTPUT=A>(x=x);
+    v = biased_fc<OUTPUT=A>(x=x);
+    q_heads = unflatten<AXIS=1, FACTOR=H>(x=q.y);
+    k_heads = unflatten<AXIS=1, FACTOR=H>(x=k.y);
+    v_heads = unflatten<AXIS=1, FACTOR=H>(x=v.y);
+    q_transpose = swap_axis<AXIS0=0, AXIS1=1>(x=q_heads.y);
+    k_transpose = swap_axis<AXIS0=0, AXIS1=1>(x=k_heads.y);
+    v_transpose = swap_axis<AXIS0=0, AXIS1=1>(x=v_heads.y);
+    q_batch = unsqueeze<AXIS=0>(x=q_transpose.y);
+    k_batch = unsqueeze<AXIS=0>(x=k_transpose.y);
+    v_batch = unsqueeze<AXIS=0>(x=v_transpose.y);
+
+    IF (SEGMENTED == 1) {
+        layout = unsqueeze<AXIS=0>(x=q_heads.y);
+        initial = full_like(x=layout.y, value=0);
+        for spans[i in 0:windows; carry packed=initial.y] {
+            extent next_i = add(a=i, b=1);
+            extent start = select<AXIS=0, INDEX=i>(x=boundaries);
+            extent stop = select<AXIS=0, INDEX=next_i.y>(x=boundaries);
+            extent length = sub(a=stop.y, b=start.y);
+            query = slice<AXIS=2, START=start.y, STOP=stop.y, STEP=1>(x=q_batch.y);
+            key = slice<AXIS=2, START=start.y, STOP=stop.y, STEP=1>(x=k_batch.y);
+            value = slice<AXIS=2, START=start.y, STOP=stop.y, STEP=1>(x=v_batch.y);
+            attention = audio_window(length=length.y, q=query.y, k=key.y, v=value.y, scale=scale);
+            update = slice_scatter<AXIS=1, START=start.y, STOP=stop.y, STEP=1>(
+                x=packed, src=attention.y, y=next(packed));
+        }
+        attended = packed;
+    }
+    else {
+        global_attention = audio_window(length=N, q=q_batch.y, k=k_batch.y, v=v_batch.y, scale=scale);
+        attended = global_attention.y;
+    }
+
+    rows = squeeze<AXIS=0>(x=attended);
+    merged = flatten<AXIS=1>(x=rows.y);
+    output = biased_fc<OUTPUT=A>(x=merged.y, y=y);
+}
+
+module audio_block<N, A, H, FFN, SEGMENTED>(
+    in extent windows[], in extent boundaries[windows + 1], in x[N, A], out y[N, A]) {
+    attention_norm = audio_norm(x=x);
+    attention = audio_attention<H=H, SEGMENTED=SEGMENTED>(
+        windows=windows, boundaries=boundaries, x=attention_norm.y);
+    attention_residual = add(a=x, b=attention.y);
+    feed_forward_norm = audio_norm(x=attention_residual.y);
+    up = biased_fc<OUTPUT=FFN>(x=feed_forward_norm.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=A>(x=activated.y);
+    feed_forward_residual = add(a=attention_residual.y, b=down.y, y=y);
+}
+
+module qwen3_asr_audio<C, MEL, FRAMES, CHANNELS, A, H, FFN, LAYERS, POSITIONS, N, D, SEGMENTED>(
+    in extent windows[], in extent boundaries[windows + 1],
+    in chunks[C, MEL, FRAMES], in valid_rows[N], out audio_embeddings[N, D]) {
+    frontend = audio_frontend<CHANNELS=CHANNELS, A=A, POSITIONS=POSITIONS>(
+        chunks=chunks, valid_rows=valid_rows);
+    FOR layers[i in 0:LAYERS] {
+        block = audio_block<H=H, FFN=FFN, SEGMENTED=SEGMENTED>(windows=windows, boundaries=boundaries,
+            x=(i == 0) ? frontend.y : layers[i - 1].block.y);
+    }
+    final_norm = audio_norm(x=layers[LAYERS - 1].block.y);
+    projection_in = biased_fc<OUTPUT=A>(x=final_norm.y);
+    activation = gelu<APPROXIMATE=0>(x=projection_in.y);
+    projection_out = biased_fc<OUTPUT=D>(x=activation.y, y=audio_embeddings);
+}

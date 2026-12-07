@@ -1,0 +1,20 @@
+from qwen3_asr_model import qwen3_asr_prefill, qwen3_asr_text;
+
+// Prepared 100-frame log-mel chunks, packed post-CNN rows, and window boundaries.
+module qwen3_asr_0_6b_hf<B, Q, C, N>(
+    in extent past[B], in extent windows[], in extent boundaries[windows + 1],
+    in ids[B, Q], in chunks[C, 128, 100], in valid_rows[N],
+    out logits[B, Q, 151936], out audio_embeddings[N, 1024]) {
+    model = qwen3_asr_prefill<CHANNELS=480, A=896, AH=14, AFFN=3584, AUDIO_LAYERS=18,
+        POSITIONS=13, SEGMENTED=1, MARKER=151676,
+        VOCAB=151936, D=1024, FFN=3072, H=16, KV=8, HD=128, LAYERS=28, MAX_T=65536, LABELS=151936, TIED=1>(
+        past=past, windows=windows, boundaries=boundaries, ids=ids, chunks=chunks, valid_rows=valid_rows,
+        logits=logits, audio_embeddings=audio_embeddings);
+}
+
+// Text-only prefill or continuation using the decoder's own keys and values.
+module qwen3_asr_0_6b_hf_text<B, Q>(
+    in extent past[B], in ids[B, Q], out logits[B, Q, 151936]) {
+    model = qwen3_asr_text<VOCAB=151936, D=1024, FFN=3072, H=16, KV=8, HD=128, LAYERS=28, MAX_T=65536, LABELS=151936, TIED=1>(
+        past=past, ids=ids, logits=logits);
+}
