@@ -1,0 +1,43 @@
+from llm.qwen3_5.ops import fc;
+from llm.olmo.olmicro.olmicro_delta_core import recurrent_delta;
+from torch.binary_ops import add, div, mul;
+from torch.reduction_ops import sum;
+from torch.shape_ops import repeat_interleave;
+from torch.unary_ops import exp, neg, sigmoid, softplus, sqrt;
+
+module hqwen3_gdn_recurrent_l2<B, H, Q, D>(in x[B, H, Q, D], out y[B, H, Q, D]) {
+    const epsilon[];
+    squared = mul(a=x, b=x);
+    norm_squared = sum<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=norm_squared.y, b=epsilon);
+    length = sqrt(x=shifted.y);
+    normalized = div(a=x, b=length.y, y=y);
+}
+
+module hqwen3_gdn_recurrent<B, D, H, KV, HD>(
+    in hidden[B, 1, D], in query[B, 1, H, HD], in key[B, 1, KV, HD], in value[B, 1, KV, HD],
+    in previous[B, H, HD, HD], out readout[B, 1, H, HD], out updated[B, H, HD, HD]) {
+    const A_log[H];
+    const dt_bias[H];
+    beta_projection = fc<OUTPUT_DIM=H>(x=hidden);
+    beta = sigmoid(x=beta_projection.y);
+    decay_projection = fc<OUTPUT_DIM=H>(x=hidden);
+    biased = add(a=decay_projection.y, b=dt_bias);
+    step = softplus(x=biased.y);
+    exponent = exp(x=A_log);
+    negative = neg(x=exponent.y);
+    decay = mul(a=negative.y, b=step.y);
+    keys = repeat_interleave<AXIS=2, REPEATS=exact_div(H, KV)>(x=key);
+    values = repeat_interleave<AXIS=2, REPEATS=exact_div(H, KV)>(x=value);
+    core = recurrent_delta<B=B, Q=1, H=H, KD=HD, VD=HD>(
+        query=query, key=keys.y, value=values.y, g=decay.y, beta=beta.y, previous=previous, y=readout, new_state=updated);
+    replace core.q_norm with hqwen3_gdn_recurrent_l2;
+    replace core.k_norm with hqwen3_gdn_recurrent_l2;
+}
+
+module hqwen3_8b_gdn_recurrent<B>(
+    in hidden[B, 1, 4096], in query[B, 1, 32, 128], in key[B, 1, 8, 128], in value[B, 1, 8, 128],
+    in previous[B, 32, 128, 128], out readout[B, 1, 32, 128], out updated[B, 32, 128, 128]) {
+    recurrent = hqwen3_gdn_recurrent<D=4096, H=32, KV=8, HD=128>(
+        hidden=hidden, query=query, key=key, value=value, previous=previous, readout=readout, updated=updated);
+}

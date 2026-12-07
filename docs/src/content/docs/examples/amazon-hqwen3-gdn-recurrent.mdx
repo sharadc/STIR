@@ -1,0 +1,21 @@
+---
+title: Amazon Hybrid-Qwen3 GDN recurrence
+description: Apply one gated DeltaNet update to prepared queries, keys, and values.
+---
+
+`hqwen3_8b_gdn_recurrent` implements the single-token recurrence used by the
+GDN layers of Amazon’s GDN-primed-HQwen3-8B-Instruct. Supply the layer’s
+normalized residual `[B, 1, 4096]` and its projected, convolved Q, K, and V.
+The query has 32 heads, and keys and values have eight heads. Each head
+has width 128.
+
+The recurrence repeats each K/V head for four query heads and applies the
+independent gates for each query head. The prior state and updated state
+both have shape `[B, 32, 128, 128]` in FP32, with key width before value width.
+Use an all-zero state for the first call and pass the returned state into
+the next call. The readout is BF16 with shape `[B, 1, 32, 128]`.
+
+The CPU review uses synthetic weights for the two gate projections and
+the two learned decay vectors. It checks a cold update and successive
+updates against the pinned FLA Torch recurrence. The entry ends before
+the GDN output gate and projection.
