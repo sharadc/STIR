@@ -1,0 +1,21 @@
+from pplx_decider_early import early_decider_text, early_decider_image;
+
+static TEXT = {VOCAB: 248320, D: 5120, FFN: 17408, H: 24, KV: 4, HD: 256, ROPE_DIM: 64,
+    KH: 16, VH: 48, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, LAYERS: 64, GROUP: 4, MROPE_H: 11, MROPE_W: 10};
+static VISION = {C: 3, TP: 2, PATCH: 16, D: 1152, FFN: 4304, H: 16, L: 27, TABLE: 2304, MERGE: 2};
+
+module pplx_decider_v11_27b_text<B, Q, MASK_GDN>(in ids[B, Q], in extent padding[B], in extent option_counts[B],
+    out logits[B, 255], out probabilities[B, 255]) {
+    model = early_decider_text<TEXT=TEXT, CAUSAL=0, MASK_GDN=MASK_GDN>(ids=ids, padding=padding,
+        option_counts=option_counts, logits=logits, probabilities=probabilities);
+}
+
+module pplx_decider_v11_27b_image<B, Q, N, MASK_GDN>(in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], in extent padding[B], in extent option_counts[B],
+    out logits[B, 255], out probabilities[B, 255]) {
+    model = early_decider_image<TEXT=TEXT, VISION=VISION, CAUSAL=0, MASK_GDN=MASK_GDN>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, positions=positions,
+        padding=padding, option_counts=option_counts, logits=logits, probabilities=probabilities);
+}

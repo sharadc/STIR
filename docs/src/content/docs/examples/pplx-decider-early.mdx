@@ -1,0 +1,49 @@
+---
+title: PPLX Decider v1 and v1.1
+description: Prepare text or screenshots and score the available options with the released 27B decision models.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import v1 from '../../../../../src/llm/perplexity/pplx_decider_v1_27b.stir?raw';
+import v11 from '../../../../../src/llm/perplexity/pplx_decider_v11_27b.stir?raw';
+
+## Choose an entry
+
+| Release | Text | Screenshot |
+| --- | --- | --- |
+| PPLX Decider v1 27B | `pplx_decider_v1_27b_text` | `pplx_decider_v1_27b_image` |
+| PPLX Decider v1.1 27B | `pplx_decider_v11_27b_text` | `pplx_decider_v11_27b_image` |
+
+Version 1 uses causal full attention. Version 1.1 lets each full-attention
+query see every valid token in its sequence. Both versions retain causal
+gated DeltaNet layers and score the last token of each sequence.
+
+## Prepare a request
+
+Apply the publisher’s chat template to each complete request. Batch the token
+IDs with left padding and supply each row’s padding length. Use `MASK_GDN=1`
+for a batch with left padding and `MASK_GDN=0` for an unpadded batch. Supply
+each row’s option count in `option_counts`.
+
+For screenshots, pass the packed pixel patches, span boundaries, vision
+positions, and position-table interpolation indices and weights. Supply the
+three multimodal rotary position planes for the prompt. The number and order
+of image placeholders must match the merged visual patches. The screenshot
+entry includes the vision tower and inserts its output into the text sequence.
+
+## Read an answer
+
+Each row returns 255 FP32 logits and probabilities. The model head computes
+the valid logits in BF16 before casting to FP32. Slots beyond the option count
+have a logit of `-1e9` and zero probability. Only the first `option_counts`
+values correspond to the request’s options, in their original order.
+
+The v1 calibration temperature is `2.207568021892729`. The v1.1 temperature is
+`1.0087417621345625`. The binding selects the temperature for the release.
+Each request runs without a persistent cache.
+
+## 27B entries
+
+<Code code={v1} lang="stir" title="pplx_decider_v1_27b.stir" />
+
+<Code code={v11} lang="stir" title="pplx_decider_v11_27b.stir" />

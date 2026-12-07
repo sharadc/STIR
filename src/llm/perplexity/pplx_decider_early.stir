@@ -1,0 +1,107 @@
+from llm.perplexity.pplx_decider_flash_v1_2_text import pplx_flash_v12_layer, pplx_flash_v12_masks;
+from llm.qwen3_5.ops import unit_norm;
+from multimodal.qwen3_5.qwen35_media import qwen35_insert_media;
+from multimodal.qwen3_5.qwen35_multimodal import multimodal_rope, qwen35_embeddings;
+from multimodal.qwen3_5.qwen35_prompt_hidden import qwen35_text_positions;
+from torch.binary_ops import add, bitwise_and, div, ge, le, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, safe_softmax, softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import repeat_interleave, select, swap_axis, unsqueeze;
+from torch.vae_primitives import sdpa;
+
+module early_causal_scores<B, Q, H, KV, HD>(in key_mask[B, 1, 1, Q],
+    in q[B, H, Q, HD], in k[B, KV, Q, HD], in v[B, KV, Q, HD], out y[B, H, Q, HD]) {
+    const sqrt_scale[];
+    const zero[];
+    const blocked[];
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=k);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v);
+    scaled_query = mul(a=q, b=sqrt_scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scaled_key = mul(a=columns.y, b=sqrt_scale);
+    scores = matmul(a=scaled_query.y, b=scaled_key.y);
+    index = arange<N=Q>();
+    query_positions = unsqueeze<AXIS=1>(x=index.y);
+    causal = le(a=index.y, b=query_positions.y);
+    visible = bitwise_and(a=key_mask, b=causal.y);
+    bias = where(condition=visible.y, a=zero, b=blocked);
+    biased = add(a=scores.y, b=bias.y);
+    probability = safe_softmax<AXIS=3>(x=biased.y);
+    context = matmul(a=probability.y, b=values.y, y=y);
+}
+
+// v1 uses a causal mask. v1.1 keeps GDN causal and exposes all valid keys to
+// the full-attention layers. Both releases process a complete request at once.
+module early_decider_decoder<B, Q, static TEXT, CAUSAL, MASK_GDN>(
+    in extent padding[B], in x[B, Q, TEXT.D], in positions[3, B, Q], out hidden[B, Q, TEXT.D]) {
+    tables = multimodal_rope<ROPE_DIM=TEXT.ROPE_DIM, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W>(
+        positions=positions);
+    masks = pplx_flash_v12_masks<Q=Q>(padding=padding);
+    FOR layers[i in 0:TEXT.LAYERS] {
+        block = pplx_flash_v12_layer<FFN=TEXT.FFN, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD,
+            ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL,
+            CHUNK=TEXT.CHUNK, FULL=((i + 1) % TEXT.GROUP == 0 ? 1 : 0), MASK_GDN=MASK_GDN>(
+            key_mask=masks.key_mask, recurrent_mask=masks.recurrent_mask,
+            x=(i == 0 ? x : layers[i - 1].block.y), rope=tables.rope);
+        IF (CAUSAL) {
+            IF ((i + 1) % TEXT.GROUP == 0) {
+                replace block.mixer.scores with early_causal_scores;
+            }
+        }
+    }
+    final_norm = unit_norm(x=layers[TEXT.LAYERS - 1].block.y, y=hidden);
+}
+
+module early_decider_readout<B, Q, D>(in hidden[B, Q, D], in extent option_counts[B],
+    out logits[B, 255], out probabilities[B, 255]) {
+    const weight[255, D];
+    const temperature[];
+    const masked_logit[];
+    last = select<AXIS=1, INDEX=Q - 1>(x=hidden);
+    head = linear(x=last.y, weight=weight);
+    option = arange<N=255>();
+    counts = unsqueeze<AXIS=1>(x=option_counts);
+    rejected = ge(a=option.y, b=counts.y);
+    masked = where(condition=rejected.y, a=masked_logit, b=head.y, y=logits);
+    scaled = div(a=logits, b=temperature);
+    calibrated = softmax<AXIS=1>(x=scaled.y, y=probabilities);
+}
+
+module early_decider_text<B, Q, static TEXT, CAUSAL, MASK_GDN>(
+    in ids[B, Q], in extent padding[B], in extent option_counts[B],
+    out logits[B, 255], out probabilities[B, 255]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    positions = qwen35_text_positions<B=B, Q=Q>();
+    decoder = early_decider_decoder<TEXT=TEXT, CAUSAL=CAUSAL, MASK_GDN=MASK_GDN>(
+        padding=padding, x=embedded.y, positions=positions.positions);
+    scores = early_decider_readout(hidden=decoder.hidden, option_counts=option_counts,
+        logits=logits, probabilities=probabilities);
+}
+
+module early_vision_segment<H, HD>(in extent length[], in q[1, H, length, HD],
+    in k[1, H, length, HD], in v[1, H, length, HD], out y[1, length, H, HD]) {
+    attended = sdpa<CAUSAL=0>(query=q, key=k, value=v);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y, y=y);
+}
+
+module early_decider_image<B, Q, N, static TEXT, static VISION, CAUSAL, MASK_GDN>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], in extent padding[B], in extent option_counts[B],
+    out logits[B, 255], out probabilities[B, 255]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    media = qwen35_insert_media<VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D, VFFN=VISION.FFN,
+        VHEADS=VISION.H, VLAYERS=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(segments=segments,
+        boundaries=boundaries, pixels=pixels, vision_positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, ids=ids, x=embedded.y);
+    FOR layers[i in 0:VISION.L] {
+        replace media.vision.blocks[i].block.attention.packed.spans[*].attention with early_vision_segment;
+    }
+    decoder = early_decider_decoder<TEXT=TEXT, CAUSAL=CAUSAL, MASK_GDN=MASK_GDN>(
+        padding=padding, x=media.y, positions=positions);
+    scores = early_decider_readout(hidden=decoder.hidden, option_counts=option_counts,
+        logits=logits, probabilities=probabilities);
+}
