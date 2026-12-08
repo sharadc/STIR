@@ -1,0 +1,7 @@
+from gpt2_decoder import gpt2_decoder;
+
+module ai_forever_mgpt<B, Q>(in extent past[B], in token_ids[B, Q], out logits[B, Q, 100000]) {
+    decoder = gpt2_decoder<
+        D=2048, FF=8192, H=16, HD=128, LAYERS=24, VOCAB=100000, MAX_T=2048, TIED=1>(
+        past=past, token_ids=token_ids, logits=logits);
+}

@@ -1,0 +1,8 @@
+---
+title: GPT-2 text decoders
+description: Causal decoding with learned absolute positions and a per-layer KV cache.
+---
+
+GPT-2 entries accept token IDs in `[B, Q]` order and a `past` length for each sequence. They return logits in `[B, Q, VOCAB]` order and advance the key and value states for each layer.
+
+Each input row combines a token embedding and a learned position embedding. The decoder uses pre-layer normalization, packed query, key, and value projections, and the GPT-2 GELU formula. Carry each layer's updated states forward when decoding the next token or chunk.

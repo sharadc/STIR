@@ -1,0 +1,104 @@
+from llm.llama.ops import causal_mask, qk_scores;
+from torch.binary_ops import add, mul, pow;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, layer_norm, linear, softmax;
+from torch.shape_ops import cat, flatten, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import tanh;
+
+bundle gpt2_cache<B, H, T, MAX_T, HD> {
+    keys[B, H, (T:MAX_T), HD];
+    values[B, H, (T:MAX_T), HD];
+}
+
+module gpt2_normalize<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    normalized = layer_norm(x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module gpt2_projection<B, Q, D, OUT>(in x[B, Q, D], out y[B, Q, OUT]) {
+    const weight[D, OUT];
+    const bias[OUT];
+    rows = swap_axis<AXIS0=0, AXIS1=1>(x=weight);
+    tokens = flatten<AXIS=0>(x=x);
+    projected = linear(x=tokens.y, weight=rows.y, bias=bias);
+    shaped = unflatten<AXIS=0, FACTOR=B>(x=projected.y, y=y);
+}
+
+module gpt2_gelu<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const one[];
+    const half[];
+    const exponent[];
+    const cubic_coefficient[];
+    const argument_scale[];
+    cube = pow(a=x, b=exponent);
+    cubic = mul(a=cube.y, b=cubic_coefficient);
+    shifted = add(a=x, b=cubic.y);
+    argument = mul(a=shifted.y, b=argument_scale);
+    squashed = tanh(x=argument.y);
+    gate = add(a=squashed.y, b=one);
+    signal = mul(a=x, b=half);
+    activated = mul(a=signal.y, b=gate.y, y=y);
+}
+
+module gpt2_attention<B, Q, D, H, HD, MAX_T>(in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    state cache: gpt2_cache<B, H, jagged(past), MAX_T, HD>;
+    extent total = add(a=past, b=Q);
+    qkv = gpt2_projection<OUT=3 * H * HD>(x=x);
+    q = slice<AXIS=2, START=0, STOP=H * HD, STEP=1>(x=qkv.y);
+    k = slice<AXIS=2, START=H * HD, STOP=2 * H * HD, STEP=1>(x=qkv.y);
+    v = slice<AXIS=2, START=2 * H * HD, STOP=3 * H * HD, STEP=1>(x=qkv.y);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=k.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=v.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    append_keys = cat<AXIS=2>(a=cache.keys, b=key.y, y=next(cache.keys));
+    append_values = cat<AXIS=2>(a=cache.values, b=value.y, y=next(cache.values));
+    logits = qk_scores(total=total.y, q=query.y, k=next(cache.keys));
+    visible = causal_mask(past=past, total=total.y, scores=logits.scores);
+    weights = softmax<AXIS=3>(x=visible.y);
+    context = matmul(a=weights.y, b=next(cache.values));
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    joined = flatten<AXIS=2>(x=tokens.y);
+    output = gpt2_projection<OUT=D>(x=joined.y, y=y);
+}
+
+module gpt2_block<B, Q, D, FF, H, HD, MAX_T>(in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    attention_norm = gpt2_normalize(x=x);
+    attention = gpt2_attention<H=H, HD=HD, MAX_T=MAX_T>(past=past, x=attention_norm.y);
+    residual = add(a=x, b=attention.y);
+    ff_norm = gpt2_normalize(x=residual.y);
+    expanded = gpt2_projection<OUT=FF>(x=ff_norm.y);
+    activated = gpt2_gelu(x=expanded.y);
+    contracted = gpt2_projection<OUT=D>(x=activated.y);
+    output = add(a=residual.y, b=contracted.y, y=y);
+}
+
+module gpt2_decoder<B, Q, D, FF, H, HD, LAYERS, VOCAB, MAX_T, TIED>(
+    in extent past[B], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    const position_weight[MAX_T, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    offsets = arange<N=Q>();
+    starts = unsqueeze<AXIS=1>(x=past);
+    offset_row = unsqueeze<AXIS=0>(x=offsets.y);
+    positions = add(a=starts.y, b=offset_row.y);
+    positional = embedding(indices=positions.y, weight=position_weight);
+    input_hidden = add(a=embedded.y, b=positional.y);
+    FOR layers[i in 0:LAYERS] {
+        block = gpt2_block<FF=FF, H=H, HD=HD, MAX_T=MAX_T>(past=past,
+            x=i == 0 ? input_hidden.y : layers[i - 1].block.y);
+    }
+    norm = gpt2_normalize(x=layers[LAYERS - 1].block.y);
+    IF (TIED) {
+        output = linear(x=norm.y, weight=token_weight, y=logits);
+    }
+    else {
+        const output_weight[VOCAB, D];
+        output = linear(x=norm.y, weight=output_weight, y=logits);
+    }
+}
