@@ -1,0 +1,85 @@
+from llm.granite.embedding.modernbert_encoder import modernbert_encoder;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, bitwise_and, div, mul, ne;
+from torch.linalg_ops import matmul;
+from torch.reduction_ops import amax, norm, sum;
+from torch.shape_ops import expand, flatten, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp_min;
+
+module mlateon_unsupervised_tokens<B, Q>(in ids[B, Q], in valid[B, Q],
+    in positions[B, Q], out embeddings[B, Q, 128]) {
+    static PLAN = [
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0}
+    ];
+    const epsilon[];
+    encoder = modernbert_encoder<VOCAB=256002, D=768, H=12, F=1152, RADIUS=64, SILU=0, PLAN=PLAN>(
+        ids=ids, valid=valid, positions=positions);
+    expansion = fc<OUTPUT_DIM=1536>(x=encoder.tokens);
+    expansion_residual = fc<OUTPUT_DIM=1536>(x=encoder.tokens);
+    expanded = add(a=expansion.y, b=expansion_residual.y);
+    reduction = fc<OUTPUT_DIM=768>(x=expanded.y);
+    reduction_residual = fc<OUTPUT_DIM=768>(x=expanded.y);
+    reduced = add(a=reduction.y, b=reduction_residual.y);
+    projection = fc<OUTPUT_DIM=128>(x=reduced.y);
+    magnitude = norm<AXIS=2, KEEPDIM=1>(x=projection.y);
+    minimum = clamp_min(x=magnitude.y, minimum=epsilon);
+    denominator = expand<AXIS=2, SIZE=128>(x=minimum.y);
+    unit_vectors = div(a=projection.y, b=denominator.y, y=embeddings);
+}
+
+module mlateon_unsupervised_query<B, Q>(in ids[B, Q], in valid[B, Q], in positions[B, Q],
+    out embeddings[B, Q, 128], out scoring_mask[B, Q]) {
+    tokens = mlateon_unsupervised_tokens(
+        ids=ids, valid=valid, positions=positions, embeddings=embeddings);
+    keep = ne(a=valid, b=0, y=scoring_mask);
+}
+
+module mlateon_unsupervised_document<B, Q>(in ids[B, Q], in valid[B, Q], in positions[B, Q],
+    in skipped_tokens[B, Q], out embeddings[B, Q, 128], out scoring_mask[B, Q]) {
+    tokens = mlateon_unsupervised_tokens(
+        ids=ids, valid=valid, positions=positions, embeddings=embeddings);
+    attended = ne(a=valid, b=0);
+    permitted = bitwise_not(x=skipped_tokens);
+    keep = bitwise_and(a=attended.y, b=permitted.y, y=scoring_mask);
+}
+
+module mlateon_unsupervised_maxsim<B, C, Q, S>(in queries[B, Q, 128], in documents[C, S, 128],
+    in query_mask[B, Q], in document_mask[C, S], out scores[B, C]) {
+    query_rows = flatten<AXIS=0>(x=queries);
+    document_rows = flatten<AXIS=0>(x=documents);
+    document_columns = swap_axis<AXIS0=0, AXIS1=1>(x=document_rows.y);
+    dots = matmul(a=query_rows.y, b=document_columns.y);
+    query_tokens = unflatten<AXIS=0, FACTOR=B>(x=dots.y);
+    document_tokens = unflatten<AXIS=2, FACTOR=C>(x=query_tokens.y);
+    similarities = swap_axis<AXIS0=1, AXIS1=2>(x=document_tokens.y);
+    query_batches = unsqueeze<AXIS=1>(x=query_mask);
+    query_columns = unsqueeze<AXIS=3>(x=query_batches.y);
+    query_visible = mul(a=similarities.y, b=query_columns.y);
+    document_batches = unsqueeze<AXIS=0>(x=document_mask);
+    document_columns_mask = unsqueeze<AXIS=2>(x=document_batches.y);
+    visible = mul(a=query_visible.y, b=document_columns_mask.y);
+    // PyLate multiplies masked similarities by zero before taking each maximum.
+    best = amax<AXIS=3, KEEPDIM=0>(x=visible.y);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=best.y, y=scores);
+}
