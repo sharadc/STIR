@@ -1,0 +1,97 @@
+from llm.llama.ops import embedding, fc, rms_norm, rope_tables;
+from llm.llama.ops import qk_scores, causal_mask;
+from llm.llama.llama_decoder import llama_ffn;
+from llm.qwen3.ops import head_rms_norm;
+from llm.qwen3_5.ops import partial_rope;
+from llm.glm.ops import sparse_moe;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add;
+from torch.shape_ops import cat, flatten, repeat_interleave, swap_axis, unflatten;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+
+bundle rope_tensors<B, Q, ROTARY> {
+    cosine[B, Q, ROTARY];
+    sine[B, Q, ROTARY];
+}
+
+bundle cache_tensors<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+module glm4_moe_variant_attention<B, Q, D, H, KV, HD, ROTARY, MAX_T, QK_NORM>(in extent past[B],
+    in x[B * Q, D], in rope: rope_tensors<B, Q, ROTARY>, out y[B * Q, D]) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, KV, jagged(past), MAX_T, HD>;
+
+    tokens = unflatten<AXIS=0, FACTOR=B>(x=x);
+    q_projection = biased_fc<OUTPUT=H * HD>(x=tokens.y);
+    k_projection = biased_fc<OUTPUT=KV * HD>(x=tokens.y);
+    v_projection = biased_fc<OUTPUT=KV * HD>(x=tokens.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    IF (QK_NORM) {
+        q_norm = head_rms_norm(x=q_heads.y, y=query);
+        k_norm = head_rms_norm(x=k_heads.y, y=key);
+    }
+    else {
+        query = q_heads.y;
+        key = k_heads.y;
+    }
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = partial_rope(x=q.y, rope=rope);
+    k_rotary = partial_rope(x=k.y, rope=rope);
+    append_keys = cat<AXIS=2>(a=cache.keys, b=k_rotary.y, y=next(cache.keys));
+    append_values = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.keys));
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.values));
+    scores = qk_scores(total=total.y, q=q_rotary.y, k=keys.y);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    flat = flatten<AXIS=0>(x=merged.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=flat.y, y=y);
+}
+
+module glm4_moe_variant_block<B, Q, D, FFN, MOE_DIM, SHARED, EXPERTS, TOP_K, H, KV, HD, ROTARY,
+    MAX_T,
+    SPARSE, QK_NORM>(in extent past[B], in x[B * Q, D], in rope: rope_tensors<B, Q, ROTARY>,
+    out y[B * Q, D]) {
+    attention_norm = rms_norm(x=x);
+    attention = glm4_moe_variant_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T, QK_NORM=QK_NORM>(
+        past=past, x=attention_norm.y, rope=rope);
+    residual = add(a=x, b=attention.y);
+    ffn_norm = rms_norm(x=residual.y);
+    IF (SPARSE) {
+        ffn = sparse_moe<
+            MOE_DIM=MOE_DIM, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=1, TOP_GROUPS=1>(
+            x=ffn_norm.y);
+    }
+    else {
+        ffn = llama_ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    }
+    output = add(a=residual.y, b=ffn.y, y=y);
+}
+
+module glm4_moe_variant_decoder<B, Q, D, FFN, MOE_DIM, SHARED, EXPERTS, TOP_K, H, KV, HD, ROTARY,
+    LAYERS, DENSE_LAYERS, VOCAB, MAX_T, QK_NORM>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, VOCAB]) {
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    const inverse_frequency[exact_div(ROTARY, 2)];
+    tables = rope_tables<Q=Q, D=ROTARY>(past=past, inv_freq=inverse_frequency);
+
+    FOR layers[i in 0:LAYERS] {
+        block = glm4_moe_variant_block<
+            FFN=FFN, MOE_DIM=MOE_DIM, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K, H=H, KV=KV,
+            HD=HD, MAX_T=MAX_T, QK_NORM=QK_NORM, SPARSE=(i >= DENSE_LAYERS)>(
+            past=past, x=i == 0 ? embedded.y : layers[i - 1].block.y, rope=tables.rope);
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}

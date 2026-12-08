@@ -1,0 +1,9 @@
+from glm4_moe_variant_decoder import glm4_moe_variant_decoder;
+
+module primeintellect_glm4_moe_tiny<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q,
+    151552]) {
+    decoder = glm4_moe_variant_decoder<
+        D=1024, FFN=2048, MOE_DIM=256, SHARED=1, EXPERTS=8, TOP_K=4, H=16, KV=4, HD=64, LAYERS=24,
+        DENSE_LAYERS=1, VOCAB=151552, MAX_T=131072, ROTARY=32, QK_NORM=0>(
+        past=past, token_ids=token_ids, logits=logits);
+}

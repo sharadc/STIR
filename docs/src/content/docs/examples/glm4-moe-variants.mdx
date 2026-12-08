@@ -1,0 +1,19 @@
+---
+title: GLM-4 MoE text variants
+description: GLM-4 causal text decoders with dense and routed layers and head-first BF16 caches.
+---
+
+The GLM-4 MoE entries run a fixed sequence of causal decoder layers. Early
+layers use a dense feed-forward network. Later layers run a shared expert and
+select routed experts with a sigmoid router. The published config determines
+the number of each layer type, the expert count, and whether attention applies
+learned RMS normalization to query and key heads before partial rotary embedding.
+
+Pass `past[B]` with each sequence’s cached length and `token_ids[B * Q]` with
+the next `Q` token IDs for each row. Start a new sequence with empty caches and
+zero past lengths. Each invocation returns one vocabulary logit row per input
+token and appends keys and values to each layer’s head-first cache.
+
+The BF16 review checks prefill, multi-token continuation, and one-token decode.
+Each continuation consumes the key and value snapshots produced by the previous
+invocation.
