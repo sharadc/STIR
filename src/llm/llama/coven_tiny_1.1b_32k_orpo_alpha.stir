@@ -1,0 +1,8 @@
+from llama_decoder import llama_gqa_decoder;
+
+module raidhon_coven_tiny_1_1b_32k_orpo_alpha<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = llama_gqa_decoder<
+        D=2048, FFN_DIM=5632, QUERY_HEADS=32, KV_HEADS=4, LAYERS=22, VOCAB=32000, MAX_T=32768>(
+        past=past, token_ids=token_ids, logits=logits);
+}
