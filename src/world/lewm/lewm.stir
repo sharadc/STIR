@@ -1,0 +1,99 @@
+from torch.binary_ops import add, mul;
+from torch.nn_ops import conv1d, layer_norm, linear;
+from torch.series_primitives import batch_norm;
+from torch.shape_ops import flatten, slice, swap_axis, unflatten;
+from torch.unary_ops import gelu, silu;
+from torch.vae_primitives import sdpa;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+primitive module lewm_chunk3<B, T, D>(
+    in x[B, T, 3 * D], out first[B, T, D], out second[B, T, D], out third[B, T, D]);
+
+primitive module lewm_chunk6<B, T, D>(
+    in x[B, T, 6 * D], out shift_attention[B, T, D], out scale_attention[B, T, D],
+    out gate_attention[B, T, D], out shift_mlp[B, T, D], out scale_mlp[B, T, D], out gate_mlp[B, T, D]);
+
+module lewm_action_embedding<B, T, A, D>(in actions[B, T, A], out y[B, T, D]) {
+    const weight[10, A, 1];
+    const bias[10];
+    channels_first = swap_axis<AXIS0=1, AXIS1=2>(x=actions);
+    smooth = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+        x=channels_first.y, weight=weight, bias=bias);
+    time_first = swap_axis<AXIS0=1, AXIS1=2>(x=smooth.y);
+    up = biased_fc<OUTPUT=4 * D>(x=time_first.y);
+    activation = silu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y, y=y);
+}
+
+module lewm_modulate<B, T, D>(in x[B, T, D], in shift[B, T, D], in scale[B, T, D],
+    out y[B, T, D]) {
+    const epsilon[];
+    const one[];
+    normalized = layer_norm(x=x, epsilon=epsilon);
+    gain = add(a=scale, b=one);
+    scaled = mul(a=normalized.y, b=gain.y);
+    shifted = add(a=scaled.y, b=shift, y=y);
+}
+
+module lewm_attention<B, T, D, HEADS, HD>(in x[B, T, D], out y[B, T, D]) {
+    const qkv_weight[3 * HEADS * HD, D];
+    normalized = vision_norm(x=x);
+    packed = linear(x=normalized.y, weight=qkv_weight);
+    qkv = lewm_chunk3<D=HEADS * HD>(x=packed.y);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=qkv.first);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=qkv.second);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=qkv.third);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    attended = sdpa<CAUSAL=1>(query=query.y, key=key.y, value=value.y);
+    time_first = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=time_first.y);
+    project = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module lewm_block<B, T, D, HEADS, HD, FFN>(in x[B, T, D], in actions[B, T, D], out y[B, T, D]) {
+    conditioned = silu(x=actions);
+    modulation = biased_fc<OUTPUT=6 * D>(x=conditioned.y);
+    gates = lewm_chunk6<D=D>(x=modulation.y);
+    attention_input = lewm_modulate(x=x, shift=gates.shift_attention, scale=gates.scale_attention);
+    attention = lewm_attention<HEADS=HEADS, HD=HD>(x=attention_input.y);
+    weighted_attention = mul(a=gates.gate_attention, b=attention.y);
+    residual = add(a=x, b=weighted_attention.y);
+    mlp_input = lewm_modulate(x=residual.y, shift=gates.shift_mlp, scale=gates.scale_mlp);
+    normalized = vision_norm(x=mlp_input.y);
+    up = biased_fc<OUTPUT=FFN>(x=normalized.y);
+    activation = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y);
+    weighted_mlp = mul(a=gates.gate_mlp, b=down.y);
+    output = add(a=residual.y, b=weighted_mlp.y, y=y);
+}
+
+module lewm_prediction_projection<B, T, D, P>(in x[B, T, D], out y[B, T, D]) {
+    const weight[P];
+    const bias[P];
+    const mean[P];
+    const variance[P];
+    const epsilon[];
+    rows = flatten<AXIS=0>(x=x);
+    up = biased_fc<OUTPUT=P>(x=rows.y);
+    normalized = batch_norm(x=up.y, weight=weight, bias=bias, running_mean=mean,
+        running_var=variance, epsilon=epsilon);
+    activated = gelu<APPROXIMATE=0>(x=normalized.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    restore = unflatten<AXIS=0, FACTOR=B>(x=down.y, y=y);
+}
+
+module lewm_predictor<B, T, A, D, HISTORY, LAYERS, HEADS, HD, FFN, P>(
+    in embeddings[B, T, D], in actions[B, T, A], out predictions[B, T, D]) {
+    const positions[1, HISTORY, D];
+    action_embedding = lewm_action_embedding<D=D>(actions=actions);
+    position_prefix = slice<AXIS=1, START=0, STOP=T, STEP=1>(x=positions);
+    embedded = add(a=embeddings, b=position_prefix.y);
+    FOR layers[i in 0:LAYERS] {
+        block = lewm_block<HEADS=HEADS, HD=HD, FFN=FFN>(
+            x=i == 0 ? embedded.y : layers[i - 1].block.y, actions=action_embedding.y);
+    }
+    normalized = vision_norm(x=layers[LAYERS - 1].block.y);
+    project = lewm_prediction_projection<P=P>(x=normalized.y, y=predictions);
+}

@@ -1,0 +1,32 @@
+---
+title: LeWorldModel latent prediction
+description: Predict observation embeddings from a short history and the actions that leave each frame.
+---
+
+LeWorldModel predicts future observation embeddings from a history of image
+embeddings and actions. The STIR entry takes the projected image embeddings
+from the publisher's observation encoder and applies the action encoder,
+six-block causal predictor, and output projection.
+
+## Inputs and output
+
+| Entry point | Embeddings | Actions | Predictions |
+| --- | --- | --- | --- |
+| `lewm_cube_predictor<B, T>` | `[B, T, 192]` | `[B, T, 25]` | `[B, T, 192]` |
+| `lewm_pusht_predictor<B, T>` | `[B, T, 192]` | `[B, T, 10]` | `[B, T, 192]` |
+
+`B` is the batch size and `T` is the history length, from one to three frames.
+Pair each embedding with the action that leaves that frame. In a prediction
+call (`T=3`), output index 2 is the predicted embedding after applying the
+candidate action at index 2. Earlier positions attend only to their own frame
+and its predecessors.
+
+Reacher and TwoRooms use the PushT entry point with their own bound weights.
+Each released wrapper elaborates to 207 primitive operations. Source-size
+checks cover tensor shapes and bindings. Reduced checks compare single-frame
+and three-frame BF16 predictions with the publisher's PyTorch implementation
+using synthetic weights. Image encoding, history updates across calls, and
+action search run in the caller.
+
+[LeWorldModel project](https://le-wm.github.io/) ·
+[Publisher inference implementation](https://github.com/galilai-group/stable-worldmodel/blob/21446f1ede6d5284e981bd7b47f432b994e6d812/stable_worldmodel/wm/lewm/lewm.py)
