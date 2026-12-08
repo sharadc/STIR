@@ -1,0 +1,22 @@
+from "Harrier-oss-v1-27b.stir" import harrier_block;
+from llm.gemma3.gemma3_ops import gemma_norm, gemma_rope, text_embedding;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import retrieval_mask, qwen3_vl_embedding_readout;
+
+module harrier_gemma3_full_embedding<B, Q, VOCAB, D, FFN, H, KV, HD, LAYERS>(
+    in ids[B, Q], in attention_mask[B, Q], in positions[B, Q], out embedding[B, D]) {
+    words = text_embedding<VOCAB=VOCAB, D=D>(ids=ids);
+    mask = retrieval_mask(attention_mask=attention_mask);
+    global_rope = gemma_rope<HD=HD>(positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = harrier_block<FFN=FFN, H=H, KV=KV, HD=HD>(
+            x=i == 0 ? words.y : layers[i - 1].block.y, rope=global_rope.rope, bias=mask.bias);
+    }
+    final_norm = gemma_norm(x=layers[LAYERS - 1].block.y);
+    readout = qwen3_vl_embedding_readout(hidden=final_norm.y, attention_mask=attention_mask, embedding=embedding);
+}
+
+module harrier_oss_v1_270m<B, Q>(in ids[B, Q], in attention_mask[B, Q], in positions[B, Q],
+    out embedding[B, 640]) {
+    encoder = harrier_gemma3_full_embedding<VOCAB=262144, D=640, FFN=2048, H=4, KV=1, HD=256, LAYERS=18>(
+        ids=ids, attention_mask=attention_mask, positions=positions, embedding=embedding);
+}
