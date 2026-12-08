@@ -1,0 +1,10 @@
+---
+title: LightOn LateOn
+description: Encode English queries and documents for late-interaction retrieval.
+---
+
+Use `lateon_query` for queries and `lateon_document` for documents. Apply the `[Q] ` or `[D] ` prefix before tokenization. The published pipeline uses 32 tokens for a query and 300 for a document.
+
+Pass token IDs, validity, and position IDs in `[B, Q]` arrays. Set validity to `1` for tokens and `0` for padding. For documents, set `skipped_tokens` to `true` where punctuation or another token should be excluded from scoring. Both entries return 128-dimensional unit vectors and a scoring mask.
+
+`lateon_maxsim` takes the query and document vectors and their scoring masks and returns a `[B, C]` matrix. The scorer sets masked similarities to zero, takes a document maximum for each query token, and sums across the query tokens.
