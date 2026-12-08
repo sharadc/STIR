@@ -1,0 +1,14 @@
+from tdmpc2 import tdmpc2_encode, tdmpc2_predict;
+
+module tdmpc2_mt80_1m_encode<B>(in observation[B, 39], in task_embedding[B, 96], out latent[B, 128]) {
+    model = tdmpc2_encode<E=256, D=128, GROUP=8>(
+        observation=observation, task_embedding=task_embedding, latent=latent);
+}
+
+module tdmpc2_mt80_1m_predict<B>(
+    in latent[B, 128], in action[B, 6], in task_embedding[B, 96],
+    out next_latent[B, 128], out reward_logits[B, 101]) {
+    model = tdmpc2_predict<F=384, GROUP=8, BINS=101>(
+        latent=latent, action=action, task_embedding=task_embedding,
+        next_latent=next_latent, reward_logits=reward_logits);
+}

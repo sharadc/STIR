@@ -1,0 +1,45 @@
+from torch.nn_ops import layer_norm, linear, softmax;
+from torch.shape_ops import cat, flatten, unflatten;
+from vision.common.transformer_ops import biased_fc;
+
+primitive module mish<B, D>(in x[B, D], out y[B, D]);
+
+module tdmpc2_affine_norm<B, I, D>(in x[B, I], out y[B, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    projection = biased_fc<OUTPUT=D>(x=x);
+    normalized = layer_norm(x=projection.y, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module tdmpc2_hidden<B, I, D>(in x[B, I], out y[B, D]) {
+    normalized = tdmpc2_affine_norm<D=D>(x=x);
+    activation = mish(x=normalized.y, y=y);
+}
+
+module tdmpc2_latent<B, I, D, GROUP>(in x[B, I], out y[B, D]) {
+    normalized = tdmpc2_affine_norm<D=D>(x=x);
+    grouped = unflatten<AXIS=1, FACTOR=exact_div(D, GROUP)>(x=normalized.y);
+    probabilities = softmax<AXIS=2>(x=grouped.y);
+    latent = flatten<AXIS=1>(x=probabilities.y, y=y);
+}
+
+module tdmpc2_encode<B, O, K, E, D, GROUP>(
+    in observation[B, O], in task_embedding[B, K], out latent[B, D]) {
+    conditioned = cat<AXIS=1>(a=observation, b=task_embedding);
+    hidden = tdmpc2_hidden<D=E>(x=conditioned.y);
+    output = tdmpc2_latent<D=D, GROUP=GROUP>(x=hidden.y, y=latent);
+}
+
+module tdmpc2_predict<B, D, A, K, F, GROUP, BINS>(
+    in latent[B, D], in action[B, A], in task_embedding[B, K],
+    out next_latent[B, D], out reward_logits[B, BINS]) {
+    conditioned = cat<AXIS=1>(a=latent, b=task_embedding);
+    step = cat<AXIS=1>(a=conditioned.y, b=action);
+    dynamics_first = tdmpc2_hidden<D=F>(x=step.y);
+    dynamics_second = tdmpc2_hidden<D=F>(x=dynamics_first.y);
+    dynamics_output = tdmpc2_latent<D=D, GROUP=GROUP>(x=dynamics_second.y, y=next_latent);
+    reward_first = tdmpc2_hidden<D=F>(x=step.y);
+    reward_second = tdmpc2_hidden<D=F>(x=reward_first.y);
+    reward_output = biased_fc<OUTPUT=BINS>(x=reward_second.y, y=reward_logits);
+}

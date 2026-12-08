@@ -1,0 +1,30 @@
+---
+title: TD-MPC2 MT80 1M
+description: Encode continuous-control observations and roll out latent states and reward logits.
+---
+
+The TD-MPC2 MT80 1M checkpoint supports 80 tasks with a shared dynamics
+model. Its STIR entries cover state encoding, action-conditioned latent
+prediction, and reward logits.
+
+| Entry point | Inputs | Outputs |
+| --- | --- | --- |
+| `tdmpc2_mt80_1m_encode<B>` | Observation `[B, 39]`, task embedding `[B, 96]` | Latent state `[B, 128]` |
+| `tdmpc2_mt80_1m_predict<B>` | Latent state `[B, 128]`, action `[B, 6]`, task embedding `[B, 96]` | Next latent state `[B, 128]`, reward logits `[B, 101]` |
+
+Use the release's task order to look up the task embedding, with its
+published maximum norm of 1. Pad observations and actions to the MT80
+dimensions with zeros, as the publisher's multitask wrapper does.
+
+Call the encoder for the initial observation. Then call the predictor for
+each candidate action and feed its next latent state into the following call.
+The logits specify the reward distribution over 101 bins spaced evenly in
+symmetric-log space from −10 to 10. The publisher's decoder converts them
+to a scalar reward. The caller runs the policy and planning loop.
+
+The released encoder and predictor elaborate to nine and 20 primitive
+operations, respectively. Source-size checks confirm checkpoint shapes.
+Reduced BF16 checks compare both outputs with the native model through a
+three-step rollout using synthetic weights.
+
+[Publisher world-model implementation](https://github.com/nicklashansen/tdmpc2/blob/332f19e4aba4bffe2dc736f45ea7f7bdc585903a/tdmpc2/common/world_model.py)
