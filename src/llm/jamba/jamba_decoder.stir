@@ -1,0 +1,44 @@
+from jamba_mamba import jamba_mamba;
+from llm.hunyuan.ops import norm;
+from llm.nemotron.ops import attention;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import slice;
+
+module jamba_layer<B, Q, D, FFN, H, KV, HD, MAX_T, C, RANK, S, KERNEL, ATTENTION, CACHED>(
+    in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    input_norm = norm(x=x);
+    IF (ATTENTION) {
+        mixing = attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(past=past, x=input_norm.y, y=mixed);
+    }
+    else {
+        mixing = jamba_mamba<C=C, RANK=RANK, S=S, KERNEL=KERNEL, CACHED=CACHED>(
+            x=input_norm.y, y=mixed);
+    }
+    residual = add(a=x, b=mixed);
+    ffn_norm = norm(x=residual.y);
+    feed_forward = ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    output = add(a=residual.y, b=feed_forward.y, y=y);
+}
+
+module jamba_decoder<B, Q, D, FFN, H, KV, HD, LAYERS, VOCAB, MAX_T, C, RANK, S, KERNEL,
+    ATTENTION_PERIOD, ATTENTION_OFFSET, CACHED, LAST_ONLY>(
+    in extent past[B], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    tokens = embedding(indices=token_ids, weight=token_weight);
+    FOR layers[i in 0:LAYERS] {
+        block = jamba_layer<
+            FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=MAX_T, C=C, RANK=RANK, S=S, KERNEL=KERNEL,
+            ATTENTION=(i % ATTENTION_PERIOD == ATTENTION_OFFSET), CACHED=CACHED>(
+            past=past, x=(i == 0 ? tokens.y : layers[i - 1].block.y));
+    }
+    normalized = norm(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=normalized.y, y=projected_rows);
+    }
+    else {
+        projected_rows = normalized.y;
+    }
+    projection = linear(x=projected_rows, weight=token_weight, y=logits);
+}

@@ -1,0 +1,10 @@
+from jamba_decoder import jamba_decoder;
+
+module ai21_jamba_reasoning_3b<B, Q, CACHED, LAST_ONLY>(in extent past[B], in token_ids[B, Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), 65536]) {
+    decoder = jamba_decoder<
+        D=2560, FFN=8192, H=20, KV=1, HD=128, LAYERS=28, VOCAB=65536, MAX_T=262144, C=5120,
+        RANK=160, S=16, KERNEL=4, ATTENTION_PERIOD=14, ATTENTION_OFFSET=7, CACHED=CACHED,
+        LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+}

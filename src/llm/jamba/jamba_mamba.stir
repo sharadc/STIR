@@ -1,0 +1,127 @@
+from llm.hunyuan.ops import norm;
+from llm.nemotron.ops import mamba_convolution;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import cat, chunk, select, split, squeeze, swap_axis, unsqueeze;
+from torch.unary_ops import exp, neg, silu, softplus;
+
+module jamba_scan<B, Q, C, S>(
+    in x[B, C, Q], in dt[B, C, Q], in decay[C, S],
+    in write_vector[B, Q, S], in read_vector[B, Q, S], in skip[C], in gate[B, C, Q],
+    out y[B, C, Q], out final_state[B, C, S]) {
+    const zero[];
+    decay_batch = unsqueeze<AXIS=0>(x=decay);
+    decay_time = unsqueeze<AXIS=2>(x=decay_batch.y);
+    times = unsqueeze<AXIS=3>(x=dt);
+    exponent = mul(a=decay_time.y, b=times.y);
+    propagation = exp(x=exponent.y);
+    writes = unsqueeze<AXIS=1>(x=write_vector);
+    scaled_writes = mul(a=times.y, b=writes.y);
+    values = unsqueeze<AXIS=3>(x=x);
+    updates = mul(a=scaled_writes.y, b=values.y);
+    initial_shape = select<AXIS=2, INDEX=0>(x=updates.y);
+    initial = full_like(x=initial_shape.y, value=zero);
+
+    FOR time[t in 0:Q] {
+        retain = select<AXIS=2, INDEX=t>(x=propagation.y);
+        update = select<AXIS=2, INDEX=t>(x=updates.y);
+        previous = (t == 0) ? initial.y : time[t - 1].advance.y;
+        retained = mul(a=retain.y, b=previous);
+        advance = add(a=retained.y, b=update.y);
+        read_values = select<AXIS=1, INDEX=t>(x=read_vector);
+        read_column = unsqueeze<AXIS=2>(x=read_values.y);
+        current = matmul(a=advance.y, b=read_column.y);
+        IF (t == 0) {
+            scanned = current.y;
+        }
+        else {
+            appended = cat<AXIS=2>(a=time[t - 1].scanned, b=current.y, y=scanned);
+        }
+    }
+    final_state = time[Q - 1].advance.y;
+    skip_batch = unsqueeze<AXIS=0>(x=skip);
+    skip_time = unsqueeze<AXIS=2>(x=skip_batch.y);
+    direct = mul(a=x, b=skip_time.y);
+    signal = add(a=time[Q - 1].scanned, b=direct.y);
+    activated = silu(x=gate);
+    output = mul(a=signal.y, b=activated.y, y=y);
+}
+
+module jamba_decode_state<B, C, S>(
+    in x[B, C], in dt[B, C], in decay[C, S],
+    in write_vector[B, S], in read_vector[B, S], in skip[C], in gate[B, C],
+    in previous[B, C, S], out y[B, C, 1], out final_state[B, C, S]) {
+    time = unsqueeze<AXIS=2>(x=dt);
+    exponent = mul(a=time.y, b=decay);
+    propagation = exp(x=exponent.y);
+    writes = unsqueeze<AXIS=1>(x=write_vector);
+    scaled_writes = mul(a=time.y, b=writes.y);
+    values = unsqueeze<AXIS=2>(x=x);
+    updates = mul(a=scaled_writes.y, b=values.y);
+    retained = mul(a=previous, b=propagation.y);
+    advance = add(a=retained.y, b=updates.y, y=final_state);
+
+    read_column = unsqueeze<AXIS=2>(x=read_vector);
+    current = matmul(a=final_state, b=read_column.y);
+    readout = squeeze<AXIS=2>(x=current.y);
+    direct = mul(a=x, b=skip);
+    signal = add(a=readout.y, b=direct.y);
+    activated = silu(x=gate);
+    gated = mul(a=signal.y, b=activated.y);
+    output = unsqueeze<AXIS=2>(x=gated.y, y=y);
+}
+
+module jamba_mamba<B, Q, D, C, RANK, S, KERNEL, CACHED>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    const decay_log[C, S];
+    const skip[C];
+    const time_weight[C, RANK];
+    const time_bias[C];
+    state recurrent[B, C, S];
+
+    input_projection = fc<OUTPUT_DIM=2 * C>(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=input_projection.y);
+    inputs = chunk<AXIS=1>(x=channels.y);
+    conv_tokens = swap_axis<AXIS0=1, AXIS1=2>(x=inputs.left);
+    conv = mamba_convolution<KERNEL=KERNEL, CACHED=CACHED>(x=conv_tokens.y);
+    selective_projection = fc<OUTPUT_DIM=RANK + 2 * S>(x=conv.y);
+    time_parts = split<AXIS=2, FIRST=RANK>(x=selective_projection.y);
+    state_parts = split<AXIS=2, FIRST=S>(x=time_parts.second);
+    time_norm = norm(x=time_parts.first);
+    write_norm = norm(x=state_parts.first);
+    read_norm = norm(x=state_parts.second);
+    time_tokens = swap_axis<AXIS0=1, AXIS1=2>(x=time_norm.y);
+    steps = matmul(a=time_weight, b=time_tokens.y);
+    x_channels = swap_axis<AXIS0=1, AXIS1=2>(x=conv.y);
+    prepared_bias = contiguous(x=time_bias);
+    magnitude = exp(x=decay_log);
+    decay = neg(x=magnitude.y);
+
+    IF (Q == 1 ? CACHED : 0) {
+        token_step = select<AXIS=2, INDEX=0>(x=steps.y);
+        biased = add(a=token_step.y, b=prepared_bias.y);
+        dt = softplus(x=biased.y);
+        token_x = select<AXIS=2, INDEX=0>(x=x_channels.y);
+        token_gate = select<AXIS=2, INDEX=0>(x=inputs.right);
+        token_write = select<AXIS=1, INDEX=0>(x=write_norm.y);
+        token_read = select<AXIS=1, INDEX=0>(x=read_norm.y);
+        decode = jamba_decode_state(
+            x=token_x.y, dt=dt.y, decay=decay.y, write_vector=token_write.y,
+            read_vector=token_read.y, skip=skip, gate=token_gate.y, previous=recurrent, y=scanned,
+            final_state=next(recurrent));
+    }
+    else {
+        broadcast_bias = unsqueeze<AXIS=1>(x=prepared_bias.y);
+        biased = add(a=steps.y, b=broadcast_bias.y);
+        dt = softplus(x=biased.y);
+        scan = jamba_scan(
+            x=x_channels.y, dt=dt.y, decay=decay.y, write_vector=write_norm.y,
+            read_vector=read_norm.y, skip=skip, gate=inputs.right, y=scanned,
+            final_state=next(recurrent));
+    }
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=scanned);
+    projection = fc<OUTPUT_DIM=D>(x=tokens.y, y=y);
+}
