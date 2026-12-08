@@ -1,0 +1,9 @@
+from bloom_decoder import bloom_decoder;
+
+module bigscience_distill_bloom_1b3_10x<B, Q>(in extent past[], in token_ids[B, Q],
+    in attention_mask[B, past + Q],
+    out logits[B, Q, 250880]) {
+    decoder = bloom_decoder<
+        D=512, H=4, HD=128, HEAD_POWER=4, LAYERS=12, VOCAB=250880, MAX_T=4096, LAST_ONLY=0>(
+        past=past, token_ids=token_ids, attention_mask=attention_mask, logits=logits);
+}

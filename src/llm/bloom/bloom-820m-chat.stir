@@ -1,0 +1,9 @@
+from bloom_decoder import bloom_decoder;
+
+module wangzejun_bloom_820m_chat<B, Q>(in extent past[], in token_ids[B, Q], in attention_mask[B,
+    past + Q],
+    out logits[B, Q, 46145]) {
+    decoder = bloom_decoder<
+        D=1536, H=16, HD=96, HEAD_POWER=16, LAYERS=24, VOCAB=46145, MAX_T=2048, LAST_ONLY=0>(
+        past=past, token_ids=token_ids, attention_mask=attention_mask, logits=logits);
+}
