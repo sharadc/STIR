@@ -1,0 +1,22 @@
+from lfm25_encoder_features import lfm25_encoder_features;
+from torch.nn_ops import linear;
+
+module lfm25_token_classification<B, Q, D, H, KV, HD, F, KERNEL, VOCAB, LABELS, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, LABELS]) {
+    const weight[LABELS, D];
+    const bias[LABELS];
+    encoder = lfm25_encoder_features<H=H, KV=KV, HD=HD, F=F, KERNEL=KERNEL, VOCAB=VOCAB, PLAN=PLAN, D=D>(
+        ids=ids, valid=valid, positions=positions);
+    labels = linear(x=encoder.hidden, weight=weight, bias=bias, y=logits);
+}
+
+module lfm25_encoder_350m_pii_detector<B, Q>(in ids[B, Q], in valid[B, Q],
+    in positions[B, Q], out logits[B, Q, 161]) {
+    static PLAN = [
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 0}, {attention: 1},
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0},
+        {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0}
+    ];
+    model = lfm25_token_classification<D=1024, H=16, KV=8, HD=64, F=4608, KERNEL=3, VOCAB=65536,
+        LABELS=161, PLAN=PLAN>(ids=ids, valid=valid, positions=positions, logits=logits);
+}
