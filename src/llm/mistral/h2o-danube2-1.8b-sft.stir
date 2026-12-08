@@ -1,0 +1,9 @@
+from mistral_full_decoder import mistral_full_decoder;
+
+module mistral_full_h2oai_h2o_danube2_1_8b_sft<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = mistral_full_decoder<
+        D=2560, FFN_DIM=6912, QUERY_HEADS=32, KV_HEADS=8, HEAD_DIM=80, LAYERS=24, VOCAB=32000,
+        MAX_T=8192, YARN=0>(
+        past=past, token_ids=token_ids, logits=logits);
+}
