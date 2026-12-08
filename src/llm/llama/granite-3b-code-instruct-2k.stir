@@ -1,0 +1,9 @@
+from llama_variant_decoder import llama_variant_decoder;
+
+module ibm_granite_granite_3b_code_instruct_2k<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = llama_variant_decoder<
+        D=2560, FFN_DIM=10240, QUERY_HEADS=32, KV_HEADS=32, HEAD_DIM=80, LAYERS=32, VOCAB=49152,
+        MAX_T=2048, ROPE=0, ATTENTION_BIAS=1, MLP_BIAS=1>(
+        past=past, token_ids=token_ids, logits=logits);
+}
