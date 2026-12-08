@@ -1,0 +1,15 @@
+---
+title: GLM-4 MoE with multi-token prediction
+description: Causal decoding and the optional next-token predictor in GLM-4.5-Air and GLM-4.6.
+---
+
+The causal entry returns logits and the last decoder hidden state. The predictor accepts that hidden state and the next proposed token at each position. It returns another hidden state and a vocabulary projection. Each entry owns its own key and value cache.
+
+| Release | Causal entry | Predictor entry |
+| --- | --- | --- |
+| GLM-4.5-Air | `zai_org_glm_4_5_air` | `zai_org_glm_4_5_air_mtp` |
+| GLM-4.6 | `zai_org_glm_4_6` | `zai_org_glm_4_6_mtp` |
+
+Both entries take a per-row `past` extent and consume tokens in `[B * Q]` order. Carry the updated cache from each entry into the next invocation of that same entry. Pass the causal entry's `[B * Q, D]` hidden output to the predictor as `previous_hidden`.
+
+The predictor masks its token embedding at position zero. It normalizes the token embedding and the previous hidden state separately, concatenates them, and applies the prediction layer. GLM-4.5-Air binds dedicated predictor embedding and output weights. GLM-4.6 binds those ports to the causal model's vocabulary weights.

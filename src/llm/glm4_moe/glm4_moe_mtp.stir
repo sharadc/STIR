@@ -1,0 +1,46 @@
+from glm4_moe_variant_decoder import glm4_moe_variant_attention;
+from llm.glm.ops import sparse_moe;
+from llm.llama.ops import embedding, fc, rms_norm, rope_tables;
+from torch.binary_ops import add, eq;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, unsqueeze;
+
+module glm4_moe_mtp<B, Q, D, MOE_DIM, SHARED, EXPERTS, TOP_K, H, KV, HD, ROTARY, VOCAB, MAX_T,
+    QK_NORM>(
+    in extent past[B], in token_ids[B * Q], in previous_hidden[B * Q, D],
+    out hidden[B * Q, D], out logits[B * Q, VOCAB]) {
+    const zero[];
+    const inverse_frequency[exact_div(ROTARY, 2)];
+
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    offsets = arange<N=Q>();
+    prefix = unsqueeze<AXIS=1>(x=past);
+    offset_row = unsqueeze<AXIS=0>(x=offsets.y);
+    positions = add(a=prefix.y, b=offset_row.y);
+    row_positions = flatten<AXIS=0>(x=positions.y);
+    first = eq(a=row_positions.y, b=0);
+    first_column = unsqueeze<AXIS=1>(x=first.y);
+    masked = where(condition=first_column.y, a=zero, b=embedded.y);
+
+    embedding_norm = rms_norm(x=masked.y);
+    hidden_norm = rms_norm(x=previous_hidden);
+    joined = cat<AXIS=1>(a=embedding_norm.y, b=hidden_norm.y);
+    fused = fc<OUTPUT_DIM=D>(x=joined.y);
+    tables = rope_tables<Q=Q, D=ROTARY>(past=past, inv_freq=inverse_frequency);
+    attention_norm = rms_norm(x=fused.y);
+    attention = glm4_moe_variant_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T, QK_NORM=QK_NORM>(
+        past=past, x=attention_norm.y, rope=tables.rope);
+
+    // The predictor normalizes the FP32 sum and carries the rounded BF16 residual.
+    residual = add(a=attention.y, b=fused.y);
+    expert_input = rms_norm(x=residual.y);
+    saved_residual = contiguous(x=residual.y);
+    experts = sparse_moe<
+        MOE_DIM=MOE_DIM, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K, GROUPS=1, TOP_GROUPS=1>(
+        x=expert_input.y);
+    combined = add(a=saved_residual.y, b=experts.y, y=hidden);
+    output_norm = rms_norm(x=hidden);
+    output_projection = fc<OUTPUT_DIM=VOCAB>(x=output_norm.y, y=logits);
+}

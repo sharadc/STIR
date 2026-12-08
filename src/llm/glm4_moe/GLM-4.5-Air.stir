@@ -1,0 +1,20 @@
+from glm4_moe_context import glm4_moe_context;
+from glm4_moe_mtp import glm4_moe_mtp;
+
+module zai_org_glm_4_5_air<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, 151552], out hidden[B * Q, 4096]) {
+    decoder = glm4_moe_context<
+        D=4096, FFN=10944, MOE_DIM=1408, SHARED=1, EXPERTS=128, TOP_K=8, H=96, KV=8, HD=128,
+        LAYERS=46, DENSE_LAYERS=1, VOCAB=151552, MAX_T=131072, ROTARY=64, QK_NORM=0>(
+        past=past, token_ids=token_ids, logits=logits, hidden=hidden);
+}
+
+module zai_org_glm_4_5_air_mtp<B, Q>(in extent past[B], in token_ids[B * Q],
+    in previous_hidden[B * Q, 4096],
+    out hidden[B * Q, 4096], out logits[B * Q, 151552]) {
+    predictor = glm4_moe_mtp<
+        D=4096, MOE_DIM=1408, SHARED=1, EXPERTS=128, TOP_K=8, H=96, KV=8, HD=128, VOCAB=151552,
+        MAX_T=131072, ROTARY=64, QK_NORM=0>(
+        past=past, token_ids=token_ids, previous_hidden=previous_hidden, hidden=hidden,
+        logits=logits);
+}

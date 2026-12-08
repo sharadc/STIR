@@ -1,0 +1,11 @@
+from glm4_moe_variant_decoder import glm4_moe_variant_decoder;
+
+module glm4_moe_context<B, Q, D, FFN, MOE_DIM, SHARED, EXPERTS, TOP_K, H, KV, HD, ROTARY,
+    LAYERS, DENSE_LAYERS, VOCAB, MAX_T, QK_NORM>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, VOCAB], out hidden[B * Q, D]) {
+    decoder = glm4_moe_variant_decoder<
+        D=D, FFN=FFN, MOE_DIM=MOE_DIM, SHARED=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K, H=H,
+        KV=KV, HD=HD, ROTARY=ROTARY, LAYERS=LAYERS, DENSE_LAYERS=DENSE_LAYERS, VOCAB=VOCAB,
+        MAX_T=MAX_T, QK_NORM=QK_NORM>(past=past, token_ids=token_ids, logits=logits);
+    hidden = decoder.final_norm.y;
+}
