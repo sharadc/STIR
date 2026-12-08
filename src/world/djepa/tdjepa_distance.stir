@@ -1,0 +1,43 @@
+from torch.binary_ops import add, pow, sub;
+from torch.nn_ops import layer_norm, linear;
+from torch.reduction_ops import amax, sum;
+from torch.shape_ops import split;
+from torch.unary_ops import clamp_min, gelu, relu, sqrt;
+
+module tdjepa_distance_project<N, D, H, O>(
+    in x[N, D], in up_weight[H, D], in up_bias[H], in norm_weight[H], in norm_bias[H],
+    in epsilon[], in down_weight[O, H], in down_bias[O], out y[N, O]) {
+    up = linear(x=x, weight=up_weight, bias=up_bias);
+    norm = layer_norm(x=up.y, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+    active = gelu<APPROXIMATE=0>(x=norm.y);
+    down = linear(x=active.y, weight=down_weight, bias=down_bias, y=y);
+}
+
+module tdjepa_distance<N, D, H, SYM, ASYM>(
+    in state[N, D], in goal[N, D], out distance[N]) {
+    const up_weight[H, D];
+    const up_bias[H];
+    const norm_weight[H];
+    const norm_bias[H];
+    const epsilon[];
+    const down_weight[SYM + ASYM, H];
+    const down_bias[SYM + ASYM];
+    const square[];
+    const minimum[];
+
+    state_features = tdjepa_distance_project(x=state, up_weight=up_weight, up_bias=up_bias,
+        norm_weight=norm_weight, norm_bias=norm_bias, epsilon=epsilon, down_weight=down_weight, down_bias=down_bias);
+    goal_features = tdjepa_distance_project(x=goal, up_weight=up_weight, up_bias=up_bias,
+        norm_weight=norm_weight, norm_bias=norm_bias, epsilon=epsilon, down_weight=down_weight, down_bias=down_bias);
+    state_parts = split<AXIS=1, FIRST=SYM>(x=state_features.y);
+    goal_parts = split<AXIS=1, FIRST=SYM>(x=goal_features.y);
+    symmetric_difference = sub(a=state_parts.first, b=goal_parts.first);
+    squared = pow(a=symmetric_difference.y, b=square);
+    length = sum<AXIS=1, KEEPDIM=0>(x=squared.y);
+    floored = clamp_min(x=length.y, minimum=minimum);
+    symmetric = sqrt(x=floored.y);
+    asymmetric_difference = sub(a=state_parts.second, b=goal_parts.second);
+    positive = relu(x=asymmetric_difference.y);
+    asymmetric = amax<AXIS=1, KEEPDIM=0>(x=positive.y);
+    total = add(a=symmetric.y, b=asymmetric.y, y=distance);
+}

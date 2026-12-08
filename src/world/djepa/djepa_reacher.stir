@@ -1,0 +1,85 @@
+from djepa_relational import djepa_relational;
+from djepa_transport import djepa_transport;
+from torch.binary_ops import add, bitwise_and, bitwise_or, div, eq, gt, lt, mul, sub;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.reduction_ops import argmin, sum;
+from torch.rounding_ops import round;
+from torch.selection_ops import where;
+from torch.shape_ops import select, unsqueeze;
+from torch.vision_primitives import index2d;
+
+module djepa_integer_ranks<B, C>(in scores[B, C], in candidate_ids[B, C], out ranks[B, C]) {
+    current_score = unsqueeze<AXIS=2>(x=scores);
+    other_score = unsqueeze<AXIS=1>(x=scores);
+    current_id = unsqueeze<AXIS=2>(x=candidate_ids);
+    other_id = unsqueeze<AXIS=1>(x=candidate_ids);
+    better_score = lt(a=other_score.y, b=current_score.y);
+    equal_score = eq(a=other_score.y, b=current_score.y);
+    earlier_id = lt(a=other_id.y, b=current_id.y);
+    breaks_tie = bitwise_and(a=equal_score.y, b=earlier_id.y);
+    precedes = bitwise_or(a=better_score.y, b=breaks_tie.y);
+    count = sum<AXIS=2, KEEPDIM=0>(x=precedes.y, y=ranks);
+}
+
+module djepa_reacher_gate<B, C>(
+    in original[B, C], in refined[B, C], in candidate_ids[B, C],
+    out selected[B, C], out gate_active[B]) {
+    const scale[];
+    const threshold[];
+    original_order = djepa_integer_ranks(scores=original, candidate_ids=candidate_ids);
+    refined_order = djepa_integer_ranks(scores=refined, candidate_ids=candidate_ids);
+    original_choice = argmin<AXIS=1, KEEPDIM=0>(x=original_order.ranks);
+    refined_choice = argmin<AXIS=1, KEEPDIM=0>(x=refined_order.ranks);
+    rows = arange<N=B>();
+    original_best = index2d(x=original, rows=rows.y, columns=original_choice.y);
+    refined_best = index2d(x=refined, rows=rows.y, columns=refined_choice.y);
+    advantage = sub(a=original_best.y, b=refined_best.y);
+    scaled = mul(a=advantage.y, b=scale);
+    rounded = round(x=scaled.y);
+    canonical = div(a=rounded.y, b=scale);
+    gate = gt(a=canonical.y, b=threshold, y=gate_active);
+    columns = unsqueeze<AXIS=1>(x=gate_active);
+    score = where(condition=columns.y, a=refined, b=original, y=selected);
+}
+
+module djepa_reacher<B, C, T, D, HR, HT, RANK, HEADS, LAYERS>(
+    in lewm_future[B, C, T, D], in td_future[B, C, T, D], in lewm_goal[B, D], in td_goal[B, D],
+    in lewm_cost[B, C], in td_cost[B, C], in candidate_ids[B, C],
+    out future[B, C, T, D], out final_score[B, C], out base_score[B, C], out refined_score[B, C],
+    out gate_active[B], out target_ranks[B, C], out coefficient[B, C, T]) {
+    const rank_span[];
+    const lewm_weight[];
+    const td_weight[];
+
+    lewm_cost64 = contiguous(x=lewm_cost);
+    td_cost64 = contiguous(x=td_cost);
+    lewm_order = djepa_integer_ranks(scores=lewm_cost64.y, candidate_ids=candidate_ids);
+    td_order = djepa_integer_ranks(scores=td_cost64.y, candidate_ids=candidate_ids);
+    lewm_order64 = contiguous(x=lewm_order.ranks);
+    td_order64 = contiguous(x=td_order.ranks);
+    lewm_rank = div(a=lewm_order64.y, b=rank_span);
+    td_rank = div(a=td_order64.y, b=rank_span);
+    lewm_score = mul(a=lewm_weight, b=lewm_rank.y);
+    td_score = mul(a=td_weight, b=td_rank.y);
+    base = add(a=lewm_score.y, b=td_score.y, y=base_score);
+
+    lewm_features = contiguous(x=lewm_future);
+    td_features = contiguous(x=td_future);
+    lewm_goal32 = contiguous(x=lewm_goal);
+    td_goal32 = contiguous(x=td_goal);
+    lewm_terminal = select<AXIS=2, INDEX=T - 1>(x=lewm_features.y);
+    td_terminal = select<AXIS=2, INDEX=T - 1>(x=td_features.y);
+    refine = djepa_relational<H=HR, RANK=RANK, HEADS=HEADS, LAYERS=LAYERS>(
+        lewm_terminal=lewm_terminal.y, td_terminal=td_terminal.y, lewm_goal=lewm_goal32.y, td_goal=td_goal32.y,
+        lewm_rank=lewm_rank.y, td_rank=td_rank.y, base_score=base_score, refined_score=refined_score);
+    refined64 = contiguous(x=refined_score);
+    select_score = djepa_reacher_gate(original=base_score, refined=refined64.y, candidate_ids=candidate_ids,
+        selected=final_score, gate_active=gate_active);
+    chosen_order = djepa_integer_ranks(scores=final_score, candidate_ids=candidate_ids, ranks=target_ranks);
+    target_order32 = contiguous(x=target_ranks);
+    target_rank = div(a=target_order32.y, b=rank_span);
+    transport = djepa_transport<H=HT>(td_future=td_future, lewm_future=lewm_future,
+        lewm_rank=lewm_rank.y, td_rank=td_rank.y, target_rank=target_rank.y, gate_active=gate_active,
+        future=future, coefficient=coefficient);
+}

@@ -1,0 +1,55 @@
+from tdjepa_distance import tdjepa_distance;
+from torch.binary_ops import add, mul, pow, sub;
+from torch.layout_primitives import contiguous;
+from torch.reduction_ops import mean, sum;
+from torch.shape_ops import cat, expand, flatten, select, slice, unflatten, unsqueeze;
+
+module djepa_lewm_terminal_cost<B, C, K, T, D>(
+    in context[B, K, D], in future[B, C, T, D], in goal[B, D], out cost[B, C]) {
+    const square[];
+    context_rows = unsqueeze<AXIS=1>(x=context);
+    observations = expand<AXIS=1, SIZE=C>(x=context_rows.y);
+    history = cat<AXIS=2>(a=observations.y, b=future);
+    trajectory = contiguous(x=history.y);
+    terminal = slice<AXIS=2, START=K + T - 1, STOP=K + T, STEP=1>(x=trajectory.y);
+    goal32 = contiguous(x=goal);
+    goal_rows = unsqueeze<AXIS=1>(x=goal32.y);
+    goal_time = unsqueeze<AXIS=2>(x=goal_rows.y);
+    goal_candidates = expand<AXIS=1, SIZE=C>(x=goal_time.y);
+    goals = expand<AXIS=2, SIZE=K + T>(x=goal_candidates.y);
+    target = slice<AXIS=2, START=K + T - 1, STOP=K + T, STEP=1>(x=goals.y);
+    difference = sub(a=terminal.y, b=target.y);
+    squared = pow(a=difference.y, b=square);
+    errors = flatten<AXIS=2>(x=squared.y);
+    total = sum<AXIS=2, KEEPDIM=0>(x=errors.y, y=cost);
+}
+
+module djepa_td_reacher_cost<B, C, K, T, D, H, SYM, ASYM>(
+    in context[B, K, D], in future[B, C, T, D], in goal[B, D], out cost[B, C]) {
+    const terminal_weight[];
+    const mean_weight[];
+
+    rows = unsqueeze<AXIS=1>(x=context);
+    context_candidates = expand<AXIS=1, SIZE=C>(x=rows.y);
+    trajectory = cat<AXIS=2>(a=context_candidates.y, b=future);
+    trajectory32 = contiguous(x=trajectory.y);
+    timed_states = flatten<AXIS=1>(x=trajectory32.y);
+    flat_states = flatten<AXIS=0>(x=timed_states.y);
+
+    goal32 = contiguous(x=goal);
+    single_goal = unsqueeze<AXIS=1>(x=goal32.y);
+    goal_columns = unsqueeze<AXIS=2>(x=single_goal.y);
+    goal_candidates = expand<AXIS=1, SIZE=C>(x=goal_columns.y);
+    goal_times = expand<AXIS=2, SIZE=K + T>(x=goal_candidates.y);
+    timed_goals = flatten<AXIS=1>(x=goal_times.y);
+    flat_goals = flatten<AXIS=0>(x=timed_goals.y);
+
+    metric = tdjepa_distance<H=H, SYM=SYM, ASYM=ASYM>(state=flat_states.y, goal=flat_goals.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=metric.distance);
+    steps = unflatten<AXIS=1, FACTOR=C>(x=batches.y);
+    terminal = select<AXIS=2, INDEX=K + T - 1>(x=steps.y);
+    average = mean<AXIS=2, KEEPDIM=0>(x=steps.y);
+    weighted_terminal = mul(a=terminal_weight, b=terminal.y);
+    weighted_mean = mul(a=mean_weight, b=average.y);
+    total = add(a=weighted_terminal.y, b=weighted_mean.y, y=cost);
+}

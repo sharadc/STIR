@@ -1,0 +1,61 @@
+from torch.binary_ops import add, div, mul, sub;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import linear;
+from torch.reduction_ops import norm;
+from torch.shape_ops import expand, squeeze, unsqueeze;
+from torch.unary_ops import clamp_min, gelu, tanh;
+
+// Evenly spaced flow positions from zero to one, inclusive.
+primitive module djepa_time_positions<T>(out y[T]);
+
+primitive module djepa_stack_transport_features<B, C, T>(
+    in lewm_rank[B, C, T], in td_rank[B, C, T], in target_rank[B, C, T],
+    in gate[B, C, T], in time[B, C, T], out y[B, C, T, 5]);
+
+module djepa_expand_over_time<B, C, T>(in x[B, C], out y[B, C, T]) {
+    axis = unsqueeze<AXIS=2>(x=x);
+    sequence = expand<AXIS=2, SIZE=T>(x=axis.y, y=y);
+}
+
+module djepa_transport<B, C, T, D, H>(
+    in td_future[B, C, T, D], in lewm_future[B, C, T, D],
+    in lewm_rank[B, C], in td_rank[B, C], in target_rank[B, C], in gate_active[B],
+    out future[B, C, T, D], out coefficient[B, C, T]) {
+    const radius[];
+    const epsilon[];
+    const down_weight[H, 5];
+    const down_bias[H];
+    const up_weight[1, H];
+    const up_bias[1];
+
+    lewm_features = djepa_expand_over_time<T=T>(x=lewm_rank);
+    td_features = djepa_expand_over_time<T=T>(x=td_rank);
+    target_features = djepa_expand_over_time<T=T>(x=target_rank);
+    gate_columns = unsqueeze<AXIS=1>(x=gate_active);
+    gate_times = unsqueeze<AXIS=2>(x=gate_columns.y);
+    gate_candidates = expand<AXIS=1, SIZE=C>(x=gate_times.y);
+    gate_features = expand<AXIS=2, SIZE=T>(x=gate_candidates.y);
+    time_positions = djepa_time_positions<T=T>();
+    time_rows = unsqueeze<AXIS=0>(x=time_positions.y);
+    time_columns = unsqueeze<AXIS=0>(x=time_rows.y);
+    time_batch = expand<AXIS=0, SIZE=B>(x=time_columns.y);
+    time_features = expand<AXIS=1, SIZE=C>(x=time_batch.y);
+    features = djepa_stack_transport_features(lewm_rank=lewm_features.y, td_rank=td_features.y,
+        target_rank=target_features.y, gate=gate_features.y, time=time_features.y);
+    down = linear(x=features.y, weight=down_weight, bias=down_bias);
+    activated = gelu<APPROXIMATE=0>(x=down.y);
+    up = linear(x=activated.y, weight=up_weight, bias=up_bias);
+    raw = squeeze<AXIS=3>(x=up.y);
+    bounded = tanh(x=raw.y);
+    scaled = mul(a=radius, b=bounded.y, y=coefficient);
+
+    difference = sub(a=lewm_future, b=td_future);
+    length = norm<AXIS=3, KEEPDIM=1>(x=difference.y);
+    safe_length = clamp_min(x=length.y, minimum=epsilon);
+    denominator = expand<AXIS=3, SIZE=D>(x=safe_length.y);
+    direction = div(a=difference.y, b=denominator.y);
+    coeff_columns = unsqueeze<AXIS=3>(x=coefficient);
+    update = mul(a=coeff_columns.y, b=direction.y);
+    delta = contiguous(x=update.y);
+    output = add(a=td_future, b=delta.y, y=future);
+}

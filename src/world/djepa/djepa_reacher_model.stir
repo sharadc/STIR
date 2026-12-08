@@ -1,0 +1,22 @@
+from djepa_reacher import djepa_integer_ranks, djepa_reacher;
+from djepa_reacher_cost import djepa_lewm_terminal_cost, djepa_td_reacher_cost;
+from torch.layout_primitives import contiguous;
+
+module djepa_reacher_model<B, C, K, T, D, HR, HT, RANK, HEADS, LAYERS, QH, SYM, ASYM>(
+    in lewm_context[B, K, D], in lewm_future[B, C, T, D], in td_context[B, K, D], in td_future[B, C, T, D],
+    in lewm_goal[B, D], in td_goal[B, D], in candidate_ids[B, C],
+    out future[B, C, T, D], out criterion_cost[B, C], out final_score[B, C],
+    out base_score[B, C], out refined_score[B, C], out gate_active[B], out target_ranks[B, C],
+    out criterion_ranks[B, C], out coefficient[B, C, T]) {
+    lewm = djepa_lewm_terminal_cost(context=lewm_context, future=lewm_future, goal=lewm_goal);
+    original = djepa_td_reacher_cost<H=QH, SYM=SYM, ASYM=ASYM>(context=td_context, future=td_future, goal=td_goal);
+    refine = djepa_reacher<HR=HR, HT=HT, RANK=RANK, HEADS=HEADS, LAYERS=LAYERS>(
+        lewm_future=lewm_future, td_future=td_future, lewm_goal=lewm_goal, td_goal=td_goal,
+        lewm_cost=lewm.cost, td_cost=original.cost, candidate_ids=candidate_ids,
+        future=future, final_score=final_score, base_score=base_score, refined_score=refined_score,
+        gate_active=gate_active, target_ranks=target_ranks, coefficient=coefficient);
+    transported = djepa_td_reacher_cost<H=QH, SYM=SYM, ASYM=ASYM>(
+        context=td_context, future=future, goal=td_goal, cost=criterion_cost);
+    cost64 = contiguous(x=criterion_cost);
+    ranked = djepa_integer_ranks(scores=cost64.y, candidate_ids=candidate_ids, ranks=criterion_ranks);
+}

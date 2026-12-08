@@ -1,0 +1,44 @@
+---
+title: D-JEPA Reacher candidate refinement
+description: Rank action-conditioned latent futures and refine TD-JEPA predictions with the released Reacher adapters.
+---
+
+The D-JEPA Reacher model takes candidate futures from LeWorldModel and
+Temporal-Distance-JEPA. It ranks the same action candidates in both spaces,
+applies a learned score correction, and uses a bounded temporal residual to
+refine the TD-JEPA future.
+
+## Reacher inputs
+
+Pass projected latents to `djepa_reacher_refine<B>`. Both sets of futures use
+the same candidate actions in the same order. The released profile evaluates
+63 candidates with five future steps each.
+
+| Input | Shape | Meaning |
+| --- | --- | --- |
+| `lewm_future`, `td_future` | `[B, 63, 5, 192]` | Predicted future embeddings for each candidate |
+| `lewm_context`, `td_context` | `[B, 3, 192]` | Each predictor's history preceding the candidate futures |
+| `lewm_goal`, `td_goal` | `[B, 192]` | Goal embedding in each predictor's latent space |
+| `candidate_ids` | `[B, 63]` | A permutation of IDs 1 through 63 for each batch item |
+
+Use `final_score` and `target_ranks` to select the action candidate. Lower
+scores are preferred, with smaller IDs breaking ties. The output `future`
+contains the transported TD-JEPA predictions. The learned `criterion_cost`
+and `criterion_ranks` evaluate those futures with a 30% terminal and 70% mean
+temporal-distance cost over the context and future steps.
+
+## STIR entry points
+
+| Entry point | Released scope | Primitive operations |
+| --- | --- | ---: |
+| `djepa_reacher_refine` | Reacher scoring and refinement for the two predictors' prepared futures | 292 |
+| `djepa_relational_ranker` | The shared PushT and Reacher candidate ranker, using each release's parameters | 77 |
+| `djepa_reacher_transport` | The standalone Reacher future residual head | 31 |
+| `djepa_td_distance` | The learned directed distance head shipped with the TD-JEPA predictor | 22 |
+
+The caller encodes observations, prepares candidate actions, and runs the
+upstream predictors. The adapters accept BF16 latents, use FP32 arithmetic in
+the learned heads, and preserve the release's FP64 ranking and gate arithmetic.
+
+[Published checkpoint profiles](https://huggingface.co/Shuaijun/D-JEPA) ·
+[Reacher inference source](https://github.com/NEBULIS-Lab/D-JEPA/blob/39be59d06eb184a24fabf8bfa97c630e68ece842/src/djepa/models/reacher_world_model.py)

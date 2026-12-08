@@ -1,0 +1,44 @@
+from djepa_reacher_model import djepa_reacher_model;
+from djepa_relational import djepa_relational;
+from djepa_transport import djepa_transport;
+from tdjepa_distance import tdjepa_distance;
+from torch.shape_ops import flatten, unflatten;
+
+module djepa_reacher_refine<B>(
+    in lewm_context[B, 3, 192], in lewm_future[B, 63, 5, 192],
+    in td_context[B, 3, 192], in td_future[B, 63, 5, 192],
+    in lewm_goal[B, 192], in td_goal[B, 192], in candidate_ids[B, 63],
+    out future[B, 63, 5, 192], out criterion_cost[B, 63], out final_score[B, 63],
+    out base_score[B, 63], out refined_score[B, 63], out gate_active[B], out target_ranks[B, 63],
+    out criterion_ranks[B, 63], out coefficient[B, 63, 5]) {
+    model = djepa_reacher_model<HR=64, HT=32, RANK=8, HEADS=4, LAYERS=2, QH=512, SYM=128, ASYM=128>(
+        lewm_context=lewm_context, lewm_future=lewm_future, td_context=td_context, td_future=td_future,
+        lewm_goal=lewm_goal, td_goal=td_goal, candidate_ids=candidate_ids,
+        future=future, criterion_cost=criterion_cost, final_score=final_score, base_score=base_score,
+        refined_score=refined_score, gate_active=gate_active, target_ranks=target_ranks,
+        criterion_ranks=criterion_ranks, coefficient=coefficient);
+}
+
+module djepa_relational_ranker<B>(
+    in lewm_terminal[B, 63, 192], in lewm_goal[B, 192], in td_terminal[B, 63, 192], in td_goal[B, 192],
+    in lewm_rank[B, 63], in td_rank[B, 63], in base_score[B, 63],
+    out refined_score[B, 63], out correction[B, 63]) {
+    model = djepa_relational<H=64, RANK=8, HEADS=4, LAYERS=2>(
+        lewm_terminal=lewm_terminal, td_terminal=td_terminal, lewm_goal=lewm_goal, td_goal=td_goal,
+        lewm_rank=lewm_rank, td_rank=td_rank, base_score=base_score, refined_score=refined_score, correction=correction);
+}
+
+module djepa_reacher_transport<B, C, T, D>(
+    in td_future[B, C, T, D], in lewm_future[B, C, T, D],
+    in lewm_rank[B, C], in td_rank[B, C], in target_rank[B, C], in gate_active[B],
+    out future[B, C, T, D], out coefficient[B, C, T]) {
+    model = djepa_transport<H=32>(td_future=td_future, lewm_future=lewm_future, lewm_rank=lewm_rank,
+        td_rank=td_rank, target_rank=target_rank, gate_active=gate_active, future=future, coefficient=coefficient);
+}
+
+module djepa_td_distance<B, C>(in state[B, C, 192], in goal[B, C, 192], out distance[B, C]) {
+    states = flatten<AXIS=0>(x=state);
+    goals = flatten<AXIS=0>(x=goal);
+    model = tdjepa_distance<H=512, SYM=128, ASYM=128>(state=states.y, goal=goals.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=model.distance, y=distance);
+}
