@@ -1,0 +1,10 @@
+from opt_decoder import opt_decoder;
+
+module concedo_opt_19m_chatsalad<B, Q>(in extent past[], in token_ids[B, Q], in position_ids[B, Q],
+    in attention_bias[B, 1, Q, past + Q], out logits[B, Q, 50266]) {
+    decoder = opt_decoder<
+        D=252, E=252, FFN=1008, H=12, LAYERS=8, VOCAB=50266, MAX_T=2048, HD=21, BIAS=1, PRE_NORM=1,
+        FINAL_NORM=1, TIED=1>(
+        past=past, token_ids=token_ids, position_ids=position_ids, attention_bias=attention_bias,
+        logits=logits);
+}
