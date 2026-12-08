@@ -1,0 +1,57 @@
+from gemma2_decoder import gemma2_decoder;
+
+module shivam9980_nepali_llm<B, Q, LAST_ONLY>(
+    in extent past[], in ids[B, Q], in positions[B, Q],
+    in local_bias[B, 1, Q, minimum(past, 4096 - 1) + Q],
+    in global_bias[B, 1, Q, past + Q], out logits[B, (LAST_ONLY ? 1 : Q), 271903]
+) {
+    static PLAN = [
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0}
+    ];
+    model = gemma2_decoder<
+        D=3584, FFN=14336, H=16, KV=8, HD=256, VOCAB=271903, WINDOW=4096, MAX_T=8192, PLAN=PLAN,
+        LAST_ONLY=LAST_ONLY>(
+        past=past, ids=ids, positions=positions, local_bias=local_bias, global_bias=global_bias,
+        logits=logits);
+}
