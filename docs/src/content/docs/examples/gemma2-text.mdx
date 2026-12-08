@@ -1,0 +1,25 @@
+---
+title: Gemma 2 text generation
+description: Full Gemma 2 text decoders with alternating sliding-window and global KV caches.
+---
+
+Gemma 2 applies soft-capped attention, gated GELU feed-forward layers, and
+tied vocabulary weights. Each STIR entry fixes the published layer plan,
+context limit, and model dimensions.
+
+| Input | Meaning |
+| --- | --- |
+| `past` | Number of tokens already processed in the sequence. |
+| `ids[B, Q]` | Token IDs for the current invocation. |
+| `positions[B, Q]` | Rotary position IDs for the current token rows. |
+| `local_bias` | Additive causal mask over the retained sliding cache and current rows. |
+| `global_bias` | Additive causal mask over the entire prefix and current rows. |
+
+The local mask has `min(past, sliding_window - 1) + Q` key columns and the
+global mask has `past + Q`. The decoder emits logits for all query rows.
+Set `LAST_ONLY=1` to emit only the final row.
+
+The decoder retains up to `sliding_window - 1` key and value rows for each
+sliding layer. Global layers retain the full prefix. The BF16 checks compare
+prefill, a chunk spanning the sliding window, and subsequent one-token
+continuation against native Gemma 2.

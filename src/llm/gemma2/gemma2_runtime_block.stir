@@ -1,0 +1,21 @@
+from llm.gemma3.gemma3_ops import gemma_norm, gemma_mlp;
+from gemma2_runtime_attention import gemma2_runtime_attention;
+from torch.binary_ops import add;
+
+module gemma2_runtime_block<B, Q, D, H, KV, HD, FFN>(
+    in extent past[], in hidden[B, Q, D], in cosine[B, Q, HD], in sine[B, Q, HD], in bias[B, 1, Q,
+        past + Q],
+    in prior_keys[B, KV, past, HD], in prior_values[B, KV, past, HD],
+    out y[B, Q, D], out keys[B, KV, past + Q, HD], out values[B, KV, past + Q, HD]
+) {
+    normalized = gemma_norm(x=hidden);
+    attention = gemma2_runtime_attention<H=H, KV=KV, HD=HD>(
+        past=past, hidden=normalized.y, cosine=cosine, sine=sine, bias=bias, prior_keys=prior_keys,
+        prior_values=prior_values, keys=keys, values=values);
+    normalized_attention = gemma_norm(x=attention.y);
+    residual = add(a=hidden, b=normalized_attention.y);
+    normalized_residual = gemma_norm(x=residual.y);
+    mlp = gemma_mlp<FFN=FFN>(x=normalized_residual.y);
+    normalized_mlp = gemma_norm(x=mlp.y);
+    result = add(a=residual.y, b=normalized_mlp.y, y=y);
+}

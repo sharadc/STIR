@@ -1,0 +1,65 @@
+from gemma2_runtime_block import gemma2_runtime_block;
+from llm.gemma3.gemma3_ops import fc, gemma_norm, gemma_rope, text_embedding;
+from llm.gemma4.ops import softcap;
+from torch.binary_ops import add, minimum;
+from torch.shape_ops import slice;
+
+bundle gemma2_cache<B, KV, LENGTH, CAPACITY, HD> {
+    keys[B, KV, (LENGTH:CAPACITY), HD];
+    values[B, KV, (LENGTH:CAPACITY), HD];
+}
+
+module gemma2_cached_layer<B, Q, D, H, KV, HD, FFN, CAPACITY, SLIDING>(
+    in extent past[], in hidden[B, Q, D], in cosine[B, Q, HD], in sine[B, Q, HD],
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]
+) {
+    state cache: gemma2_cache<B, KV, past, CAPACITY, HD>;
+    block = gemma2_runtime_block<H=H, KV=KV, FFN=FFN>(
+        past=past, hidden=hidden, cosine=cosine, sine=sine, bias=bias, prior_keys=cache.keys,
+        prior_values=cache.values, y=y);
+
+    IF (SLIDING) {
+        extent total = add(a=past, b=Q);
+        extent retained = minimum(a=total.y, b=CAPACITY);
+        trim_keys = slice<AXIS=2, START=total.y - retained.y, STOP=total.y, STEP=1>(
+            x=block.keys, y=next(cache.keys));
+        trim_values = slice<AXIS=2, START=total.y - retained.y, STOP=total.y, STEP=1>(
+            x=block.values, y=next(cache.values));
+    }
+    else {
+        next(cache.keys) = block.keys;
+        next(cache.values) = block.values;
+    }
+}
+
+module gemma2_decoder<B, Q, D, FFN, H, KV, HD, VOCAB, WINDOW, MAX_T, LAST_ONLY,
+    static PLAN>(
+    in extent past[], in ids[B, Q], in positions[B, Q],
+    in local_bias[B, 1, Q, minimum(past, WINDOW - 1) + Q],
+    in global_bias[B, 1, Q, past + Q], out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]
+) {
+    extent retained = minimum(a=past, b=WINDOW - 1);
+    embedded = text_embedding<VOCAB=VOCAB, D=D>(ids=ids);
+    rotary = gemma_rope<HD=HD>(positions=positions);
+    FOR layers[i in 0:len(PLAN)] {
+        IF (PLAN[i].local) {
+            block = gemma2_cached_layer<H=H, KV=KV, HD=HD, FFN=FFN, CAPACITY=WINDOW - 1, SLIDING=1>(
+                past=retained.y, hidden=(i == 0 ? embedded.y : layers[i - 1].block.y),
+                cosine=rotary.rope.cosine, sine=rotary.rope.sine, bias=local_bias);
+        }
+        else {
+            block = gemma2_cached_layer<H=H, KV=KV, HD=HD, FFN=FFN, CAPACITY=MAX_T, SLIDING=0>(
+                past=past, hidden=(i == 0 ? embedded.y : layers[i - 1].block.y),
+                cosine=rotary.rope.cosine, sine=rotary.rope.sine, bias=global_bias);
+        }
+    }
+    final_norm = gemma_norm(x=layers[len(PLAN) - 1].block.y);
+    IF (LAST_ONLY) {
+        last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y, y=visible);
+    }
+    else {
+        visible = final_norm.y;
+    }
+    projection = fc<OUTPUT=VOCAB>(x=visible);
+    capped = softcap(x=projection.y, y=logits);
+}
