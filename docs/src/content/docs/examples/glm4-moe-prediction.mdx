@@ -13,3 +13,12 @@ The causal entry returns logits and the last decoder hidden state. The predictor
 Both entries take a per-row `past` extent and consume tokens in `[B * Q]` order. Carry the updated cache from each entry into the next invocation of that same entry. Pass the causal entry's `[B * Q, D]` hidden output to the predictor as `previous_hidden`.
 
 The predictor masks its token embedding at position zero. It normalizes the token embedding and the previous hidden state separately, concatenates them, and applies the prediction layer. GLM-4.5-Air binds dedicated predictor embedding and output weights. GLM-4.6 binds those ports to the causal model's vocabulary weights.
+
+## Predictors for GLM-4.5 and GLM-4.7
+
+Each context entry exposes the final normalized decoder state. Pass its `hidden` output to the predictor as `previous_hidden` and keep the predictor cache separate from the causal cache. Both releases use dedicated predictor embedding and output weights.
+
+| Release | Source | Context entry | Predictor entry |
+| --- | --- | --- | --- |
+| GLM-4.5 | `llm/glm4_moe/GLM-4.5-MTP.stir` | `glm_4_5_context` | `glm_4_5_mtp` |
+| GLM-4.7 | `llm/glm4_moe/GLM-4.7-MTP.stir` | `glm_4_7_context` | `glm_4_7_mtp` |
