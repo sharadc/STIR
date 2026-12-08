@@ -1,0 +1,69 @@
+from llm.gemma3.gemma3_ops import gemma_rope, scaled_scores;
+from llm.llama.llama_decoder import llama_ffn;
+from llm.llama.ops import apply_rope, embedding, fc, rms_norm, rope_tensors;
+from llm.qwen2.qwen2_decoder import qwen2_projection;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import retrieval_mask;
+from torch.binary_ops import add;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import flatten, repeat_interleave, select, swap_axis, unflatten;
+
+module qwen2_reward_attention<B, Q, D, H, KV, HD>(in x[B * Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, Q], out y[B * Q, D]) {
+    q_projection = qwen2_projection<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = qwen2_projection<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = qwen2_projection<OUTPUT_DIM=KV * HD>(x=x);
+    q_rows = unflatten<AXIS=0, FACTOR=B>(x=q_projection.y);
+    k_rows = unflatten<AXIS=0, FACTOR=B>(x=k_projection.y);
+    v_rows = unflatten<AXIS=0, FACTOR=B>(x=v_projection.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_rows.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_rows.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_rows.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    rotated_q = apply_rope(x=q.y, rope=rope);
+    rotated_k = apply_rope(x=k.y, rope=rope);
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=rotated_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y);
+    scores = scaled_scores(total=Q, q=rotated_q.y, k=keys.y);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged_heads = flatten<AXIS=2>(x=token_context.y);
+    merged_rows = flatten<AXIS=0>(x=merged_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged_rows.y, y=y);
+}
+
+module qwen2_reward_block<B, Q, D, FFN, H, KV, HD>(in x[B * Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, Q], out y[B * Q, D]) {
+    attention_norm = rms_norm(x=x);
+    attention = qwen2_reward_attention<H=H, KV=KV, HD=HD>(x=attention_norm.y, rope=rope, bias=bias);
+    attention_residual = add(a=x, b=attention.y);
+    ffn_norm = rms_norm(x=attention_residual.y);
+    ffn = llama_ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    ffn_residual = add(a=attention_residual.y, b=ffn.y, y=y);
+}
+
+module qwen2_scalar_reward<B, Q, VOCAB, D, FFN, H, KV, HD, LAYERS>(
+    in ids[B, Q], in attention_mask[B, Q], in positions[B, Q], out score[B, 1]) {
+    flattened_ids = flatten<AXIS=0>(x=ids);
+    words = embedding<ROWS=VOCAB, D=D>(indices=flattened_ids.y);
+    mask = retrieval_mask(attention_mask=attention_mask);
+    rotary = gemma_rope<HD=HD>(positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = qwen2_reward_block<FFN=FFN, H=H, KV=KV, HD=HD>(
+            x=i == 0 ? words.y : layers[i - 1].block.y, rope=rotary.rope, bias=mask.bias);
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    score_head = fc<OUTPUT_DIM=1>(x=final_norm.y);
+    token_scores = unflatten<AXIS=0, FACTOR=B>(x=score_head.y);
+    final_score = select<AXIS=1, INDEX=Q - 1>(x=token_scores.y, y=score);
+}
+
+module qwen2_5_cascaderl_rm_72b<Q>(in ids[1, Q], in attention_mask[1, Q],
+    in positions[1, Q], out score[1, 1]) {
+    model = qwen2_scalar_reward<VOCAB=151665, D=8192, FFN=29568, H=64, KV=8, HD=128, LAYERS=80>(
+        ids=ids, attention_mask=attention_mask, positions=positions, score=score);
+}
