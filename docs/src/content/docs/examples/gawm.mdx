@@ -1,0 +1,39 @@
+---
+title: GAWM-S visual forecasting and actions
+description: Forecast two future visual latents and decode an action chunk for LIBERO or RoboTwin2.
+---
+
+GAWM-S forecasts two future visual frames from current visual tokens and a
+task code. Its ACT head uses the current and forecast tokens, the task code,
+and the normalized robot state to produce an action chunk.
+
+## Inputs and outputs
+
+Both releases take `visual[B, 1, 128, 384]` and `task[B, 384]`. Supply the
+checkpoint's visual-adapter output in the configured camera order, with 64
+tokens per camera. Supply the task code produced by the checkpoint's task
+conditioning path. The forecast tensor has shape `[B, 2, 128, 384]`.
+
+| Entry point | Robot state | Normalized actions | Forecast horizons |
+| --- | --- | --- | --- |
+| `gawm_s_libero<B>` | `[B, 8]` | `[B, 8, 7]` | 0.2 and 0.4 seconds |
+| `gawm_s_robotwin2<B>` | `[B, 16]` | `[B, 32, 14]` | 16 and 32 recorded frames |
+
+The caller runs the frozen DINOv3 encoder and visual adapter, constructs the
+task code, and normalizes state and denormalizes actions using the release's
+statistics. The caller also chooses how many action steps to execute.
+
+## Forecast-only entry points
+
+`gawm_s_libero_forecast<B>` and `gawm_s_robotwin2_forecast<B>` take the same
+visual tokens and task code and return the two forecast frames. LIBERO's
+forecast elaborates to 75 primitive operations and RoboTwin2's to 133.
+The entries that also decode actions elaborate to 220 and 334 operations,
+respectively.
+
+Source-size checks cover the forecast and ACT tensor shapes. Reduced BF16
+checks exercise both forecast horizons, task conditioning, and the effect of
+robot state on the action chunk with synthetic weights.
+
+[GAWM project](https://oucliuyang.github.io/gawm-homepage/) ·
+[Publisher inference implementation](https://github.com/gaoxiang12/ga-wm/blob/662e6d5c81194248156d139089716f3addcbc7ca/starVLA/model/framework/WM4A/GAWM.py)

@@ -1,0 +1,93 @@
+from gawm import gawm_forecast;
+from gawm_attention import gawm_self_attention, gawm_cross_attention;
+from torch.binary_ops import add;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, layer_norm, linear;
+from torch.shape_ops import cat, expand, flatten, unflatten, unsqueeze;
+from torch.unary_ops import gelu, relu, tanh;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module gawm_act_state<B, S, D, HIDDEN>(in state[B, S], out y[B, 2, D]) {
+    const norm_weight[S];
+    const norm_bias[S];
+    const epsilon[];
+    const position[1, 2, D];
+    normalized = layer_norm(x=state, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+    up = biased_fc<OUTPUT=HIDDEN>(x=normalized.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=2 * D>(x=activated.y);
+    tokens = unflatten<AXIS=1, FACTOR=2>(x=down.y);
+    positioned = add(a=tokens.y, b=position);
+    output = vision_norm(x=positioned.y, y=y);
+}
+
+module gawm_act_memory<B, N, V, S, G, D, STATE_HIDDEN>(
+    in visual[B, 3, N, V], in state[B, S], in task[B, G], out y[B, 3 * N + 3, D]) {
+    const weight[D, V];
+    const bias[D];
+    const frame_embedding[3, D];
+    const token_embedding[N, D];
+    projected = linear(x=visual, weight=weight, bias=bias);
+    frames = arange<N=3>();
+    tokens = arange<N=N>();
+    frame_rows = embedding(indices=frames.y, weight=frame_embedding);
+    frame_batch = unsqueeze<AXIS=0>(x=frame_rows.y);
+    frame_positions = unsqueeze<AXIS=2>(x=frame_batch.y);
+    token_rows = embedding(indices=tokens.y, weight=token_embedding);
+    token_batch = unsqueeze<AXIS=0>(x=token_rows.y);
+    token_positions = unsqueeze<AXIS=1>(x=token_batch.y);
+    positioned_frames = add(a=projected.y, b=frame_positions.y);
+    positioned = add(a=positioned_frames.y, b=token_positions.y);
+    sequence = flatten<AXIS=1>(x=positioned.y);
+    normalized = vision_norm(x=sequence.y);
+    state_tokens = gawm_act_state<D=D, HIDDEN=STATE_HIDDEN>(state=state);
+    with_state = cat<AXIS=1>(a=normalized.y, b=state_tokens.y);
+    task_code = biased_fc<OUTPUT=D>(x=task);
+    task_token = unsqueeze<AXIS=1>(x=task_code.y);
+    conditioned = cat<AXIS=1>(a=with_state.y, b=task_token.y, y=y);
+}
+
+module gawm_act_layer<B, T, M, D, HEADS, FFN>(
+    in x[B, T, D], in memory[B, M, D], out y[B, T, D]) {
+    self_input = vision_norm(x=x);
+    self_attention = gawm_self_attention<HEADS=HEADS>(x=self_input.y);
+    self_residual = add(a=x, b=self_attention.y);
+    cross_input = vision_norm(x=self_residual.y);
+    cross_attention = gawm_cross_attention<HEADS=HEADS>(x=cross_input.y, memory=memory);
+    cross_residual = add(a=self_residual.y, b=cross_attention.y);
+    ff_input = vision_norm(x=cross_residual.y);
+    up = biased_fc<OUTPUT=FFN>(x=ff_input.y);
+    activation = relu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y);
+    output = add(a=cross_residual.y, b=down.y, y=y);
+}
+
+module gawm_act<B, N, V, S, G, D, STATE_HIDDEN, DEPTH, HEADS, FFN, MLP, HORIZON, A>(
+    in visual[B, 3, N, V], in state[B, S], in task[B, G], out actions[B, HORIZON, A]) {
+    const queries[HORIZON, D];
+    memory = gawm_act_memory<D=D, STATE_HIDDEN=STATE_HIDDEN>(visual=visual, state=state, task=task);
+    batched_queries = unsqueeze<AXIS=0>(x=queries);
+    initial = expand<AXIS=0, SIZE=B>(x=batched_queries.y);
+    FOR layers[i in 0:DEPTH] {
+        block = gawm_act_layer<HEADS=HEADS, FFN=FFN>(
+            x=i == 0 ? initial.y : layers[i - 1].block.y, memory=memory.y);
+    }
+    first = biased_fc<OUTPUT=MLP>(x=layers[DEPTH - 1].block.y);
+    first_activation = relu(x=first.y);
+    second = biased_fc<OUTPUT=MLP>(x=first_activation.y);
+    second_activation = relu(x=second.y);
+    projection = biased_fc<OUTPUT=A>(x=second_activation.y);
+    normalized = tanh(x=projection.y, y=actions);
+}
+
+module gawm_predict_and_act<
+    B, N, V, G, S, D, DEPTH, HEADS, FFN, AD, STATE_HIDDEN, ACTION_DEPTH, ACTION_HEADS, ACTION_FFN,
+    ACTION_MLP, HORIZON, A>(
+    in visual[B, 1, N, V], in task[B, G], in state[B, S],
+    out future[B, 2, N, V], out actions[B, HORIZON, A]) {
+    forecast = gawm_forecast<D=D, DEPTH=DEPTH, HEADS=HEADS, FFN=FFN>(visual=visual, task=task, future=future);
+    frames = cat<AXIS=1>(a=visual, b=forecast.future);
+    actor = gawm_act<D=AD, STATE_HIDDEN=STATE_HIDDEN, DEPTH=ACTION_DEPTH, HEADS=ACTION_HEADS,
+        FFN=ACTION_FFN, MLP=ACTION_MLP, HORIZON=HORIZON, A=A>(
+        visual=frames.y, state=state, task=task, actions=actions);
+}

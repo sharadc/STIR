@@ -1,0 +1,49 @@
+from gawm_attention import gawm_self_attention;
+from torch.binary_ops import add;
+from torch.nn_ops import layer_norm, linear;
+from torch.shape_ops import cat, expand, flatten, slice, unflatten, unsqueeze;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+
+module gawm_forecast_block<B, N, D, HEADS, FFN>(in x[B, N, D], out y[B, N, D]) {
+    attention_input = vision_norm(x=x);
+    attention = gawm_self_attention<HEADS=HEADS>(x=attention_input.y);
+    residual = add(a=x, b=attention.y);
+    mlp_input = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=mlp_input.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module gawm_forecast<B, N, V, G, D, DEPTH, HEADS, FFN>(
+    in visual[B, 1, N, V], in task[B, G], out future[B, 2, N, V]) {
+    const anchor_weight[D, V];
+    const anchor_bias[D];
+    const future_queries[1, 2, 1, D];
+    const frame_positions[1, 3, 1, D];
+    const token_positions[1, 1, N, D];
+    const output_weight[V, D];
+    const output_bias[V];
+    const epsilon[];
+
+    current = linear(x=visual, weight=anchor_weight, bias=anchor_bias);
+    batch_queries = expand<AXIS=0, SIZE=B>(x=future_queries);
+    future_tokens = expand<AXIS=2, SIZE=N>(x=batch_queries.y);
+    frames = cat<AXIS=1>(a=current.y, b=future_tokens.y);
+    positioned_frames = add(a=frames.y, b=frame_positions);
+    positioned_tokens = add(a=positioned_frames.y, b=token_positions);
+    goal = biased_fc<OUTPUT=D>(x=task);
+    goal_frame = unsqueeze<AXIS=1>(x=goal.y);
+    goal_token = unsqueeze<AXIS=2>(x=goal_frame.y);
+    conditioned = add(a=positioned_tokens.y, b=goal_token.y);
+    sequence = flatten<AXIS=1>(x=conditioned.y);
+
+    FOR layers[i in 0:DEPTH] {
+        block = gawm_forecast_block<HEADS=HEADS, FFN=FFN>(
+            x=i == 0 ? sequence.y : layers[i - 1].block.y);
+    }
+    normalized = vision_norm(x=layers[DEPTH - 1].block.y);
+    grid = unflatten<AXIS=1, FACTOR=3>(x=normalized.y);
+    forecast_tokens = slice<AXIS=1, START=1, STOP=3, STEP=1>(x=grid.y);
+    residual = linear(x=forecast_tokens.y, weight=output_weight, bias=output_bias);
+    forecast = add(a=visual, b=residual.y);
+    output = layer_norm(x=forecast.y, epsilon=epsilon, y=future);
+}

@@ -1,0 +1,14 @@
+from gawm import gawm_forecast;
+from gawm_act import gawm_predict_and_act;
+
+module gawm_s_libero_forecast<B>(in visual[B, 1, 128, 384], in task[B, 384], out future[B, 2, 128, 384]) {
+    model = gawm_forecast<D=384, DEPTH=2, HEADS=6, FFN=1536>(
+        visual=visual, task=task, future=future);
+}
+
+module gawm_s_libero<B>(in visual[B, 1, 128, 384], in task[B, 384], in state[B, 8],
+    out future[B, 2, 128, 384], out actions[B, 8, 7]) {
+    model = gawm_predict_and_act<D=384, DEPTH=2, HEADS=6, FFN=1536, AD=384, STATE_HIDDEN=256,
+        ACTION_DEPTH=2, ACTION_HEADS=6, ACTION_FFN=1536, ACTION_MLP=512, HORIZON=8, A=7>(
+        visual=visual, task=task, state=state, future=future, actions=actions);
+}

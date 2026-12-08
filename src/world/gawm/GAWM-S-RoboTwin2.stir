@@ -1,0 +1,14 @@
+from gawm import gawm_forecast;
+from gawm_act import gawm_predict_and_act;
+
+module gawm_s_robotwin2_forecast<B>(in visual[B, 1, 128, 384], in task[B, 384], out future[B, 2, 128, 384]) {
+    model = gawm_forecast<D=384, DEPTH=4, HEADS=6, FFN=1024>(
+        visual=visual, task=task, future=future);
+}
+
+module gawm_s_robotwin2<B>(in visual[B, 1, 128, 384], in task[B, 384], in state[B, 16],
+    out future[B, 2, 128, 384], out actions[B, 32, 14]) {
+    model = gawm_predict_and_act<D=384, DEPTH=4, HEADS=6, FFN=1024, AD=384, STATE_HIDDEN=256,
+        ACTION_DEPTH=3, ACTION_HEADS=8, ACTION_FFN=2048, ACTION_MLP=512, HORIZON=32, A=14>(
+        visual=visual, task=task, state=state, future=future, actions=actions);
+}
