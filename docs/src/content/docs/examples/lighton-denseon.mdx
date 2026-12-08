@@ -1,0 +1,10 @@
+---
+title: LightOn DenseOn
+description: Encode tokenized text as one dense vector per row.
+---
+
+`denseon` accepts English inputs and `mdenseon` accepts multilingual inputs. Each takes token IDs, a validity mask, and position IDs of shape `[B, Q]`, and returns one 768-wide embedding per row. Set `valid` to `1` for tokens and `0` for padding. Keep the CLS token in column zero and pad on the right.
+
+Both entry points return the encoder's CLS state. Callers can compute cosine similarity from the returned vectors. The publisher's Sentence Transformers settings use up to 512 tokens for DenseOn and up to 8,192 for mDenseOn and mDenseOn-unsupervised.
+
+The encoder alternates full bidirectional attention with local attention that includes tokens up to 64 positions away. The two multilingual releases share `mdenseon`, with separate checkpoints. Their published F32 tensors bind to the BF16 inference graph.

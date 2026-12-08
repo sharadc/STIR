@@ -1,0 +1,32 @@
+from llm.granite.embedding.modernbert_encoder import granite_r2_embedding;
+
+module denseon<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out embeddings[B, 768]) {
+    static LAYER_PLAN = [
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0}
+    ];
+    embed = granite_r2_embedding<
+        VOCAB=50368, D=768, H=12, F=1152, RADIUS=64, SILU=0, NORMALIZE=0, PLAN=LAYER_PLAN>(
+        ids=ids, valid=valid, positions=positions, embeddings=embeddings);
+}
