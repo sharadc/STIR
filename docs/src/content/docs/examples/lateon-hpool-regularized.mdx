@@ -1,0 +1,10 @@
+---
+title: LightOn LateOn hpool-regularized
+description: Encode English query and document tokens and compare their vectors with MaxSim.
+---
+
+Call `lateon_query` for queries and `lateon_document` for documents. Apply the publisher's `[Q] ` and `[D] ` prefixes before tokenization. The published pipeline uses lengths of 32 tokens for queries and 300 for documents.
+
+Both entries take token IDs, a validity mask, and position IDs of shape `[B, Q]`. Use `1` for a valid token and `0` for padding. The document entry takes a `skipped_tokens` mask for punctuation or other tokens to exclude from scoring. Each entry returns a 128-dimensional unit vector per token and a scoring mask.
+
+Pass the vectors and their masks to `lateon_maxsim` for a `[B, C]` score matrix over queries and documents. It sets masked similarities to zero before computing the document maxima and query sum. Applications that use hierarchical pooling apply it to document vectors before indexing.
