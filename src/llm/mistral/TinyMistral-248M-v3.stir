@@ -1,0 +1,23 @@
+from mistral_window_decoder import mistral_window_decoder;
+
+module mistral_window_m4_ai_tinymistral_248m_v3<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    static PLAN = [
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1}
+    ];
+    model = mistral_window_decoder<
+        D=1024, FFN_DIM=4096, QUERY_HEADS=32, KV_HEADS=8, HEAD_DIM=32, VOCAB=32005, MAX_T=32768,
+        WINDOW=32, PLAN=PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
