@@ -1,0 +1,30 @@
+---
+title: GENIE 210M v0 video prediction
+description: Predict masked video tokens for the original 1X World Model Challenge.
+---
+
+The `genie_210m_v0<B>` entry takes an int64 video-token tensor
+`[B, 16, 20, 20]` from the v0.0.1 tokenizer and returns logits
+`[B, 1001, 16, 20, 20]`. Tokens 0 through 999 represent video patches.
+Token 1000 marks a patch to predict.
+
+## Predict a frame
+
+For prediction after three context frames, fill frames 0 through 2 with source
+tokens and set frames 3 through 15 to the mask token. Read frame 3 from
+the output. The publisher's sampling loop uses classes 0 through 999 to fill
+the current frame and can call the same entry again to refine it.
+
+Each of the 12 blocks mixes patches within the same frame and attends
+causally over time at each patch position. A patch can see other patches in
+its own frame. Replacing future frames leaves earlier frame logits unchanged.
+The source-size entry elaborates to 462 primitive operations.
+
+## Verification
+
+The pinned checkpoint header confirms the dimensions of all 172 learned
+tensors. Reduced BF16 checks use synthetic weights, exercise masked patches
+and temporal causality, and include a case with all 12 blocks. The caller
+handles the video codec and MaskGIT sampling loop.
+
+[1X's v0 challenge implementation](https://github.com/1x-technologies/1xgpt/blob/05d1197486e4d683e9d58638963ed8a8d4d68ec5/genie/genie_world_model.py)

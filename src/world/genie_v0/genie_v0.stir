@@ -1,0 +1,67 @@
+from torch.binary_ops import add;
+from torch.nn_ops import embedding, layer_norm, linear;
+from torch.shape_ops import flatten, permute, swap_axis, unflatten;
+from torch.unary_ops import gelu;
+from torch.vae_primitives import sdpa;
+from vision.common.transformer_ops import biased_fc;
+
+// The projected Q, K, and V occupy successive groups on axis 2.
+primitive module unbind_qkv<B, N, HEADS, HD>(
+    in x[B, N, 3, HEADS, HD],
+    out q[B, N, HEADS, HD], out k[B, N, HEADS, HD], out v[B, N, HEADS, HD]);
+
+module genie_v0_attention<B, N, D, HEADS, CAUSAL>(in x[B, N, D], out y[B, N, D]) {
+    const qkv_weight[3 * D, D];
+    const norm_weight[exact_div(D, HEADS)];
+    const norm_bias[exact_div(D, HEADS)];
+    const epsilon[];
+    packed = linear(x=x, weight=qkv_weight);
+    grouped = unflatten<AXIS=2, FACTOR=3>(x=packed.y);
+    headed = unflatten<AXIS=3, FACTOR=HEADS>(x=grouped.y);
+    qkv = unbind_qkv(x=headed.y);
+    query_norm = layer_norm(x=qkv.q, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+    key_norm = layer_norm(x=qkv.k, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=query_norm.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=key_norm.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=qkv.v);
+    attended = sdpa<CAUSAL=CAUSAL>(query=query.y, key=key.y, value=value.y);
+    token_major = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=token_major.y);
+    projection = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module genie_v0_block<B, T, S, D, HEADS, FFN>(in x[B, T, S, D], out y[B, T, S, D]) {
+    spatial_rows = flatten<AXIS=0>(x=x);
+    spatial_attention = genie_v0_attention<HEADS=HEADS, CAUSAL=0>(x=spatial_rows.y);
+    spatial_residual = add(a=spatial_rows.y, b=spatial_attention.y);
+
+    frame_grid = unflatten<AXIS=0, FACTOR=B>(x=spatial_residual.y);
+    patch_major = swap_axis<AXIS0=1, AXIS1=2>(x=frame_grid.y);
+    temporal_rows = flatten<AXIS=0>(x=patch_major.y);
+    temporal_attention = genie_v0_attention<HEADS=HEADS, CAUSAL=1>(x=temporal_rows.y);
+    temporal_residual = add(a=temporal_rows.y, b=temporal_attention.y);
+    up = biased_fc<OUTPUT=FFN>(x=temporal_residual.y);
+    activation = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y);
+    features = add(a=temporal_residual.y, b=down.y);
+    patch_grid = unflatten<AXIS=0, FACTOR=B>(x=features.y);
+    frame_major = swap_axis<AXIS0=1, AXIS1=2>(x=patch_grid.y, y=y);
+}
+
+module genie_v0_logits<B, T, H, W, D, HEADS, FFN, LAYERS, VOCAB>(
+    in tokens[B, T, H, W], out logits[B, VOCAB, T, H, W]) {
+    const token_embedding[VOCAB, D];
+    const positions[1, T, H * W, D];
+    const vocabulary_weight[VOCAB, D];
+    const vocabulary_bias[VOCAB];
+    token_grid = flatten<AXIS=2>(x=tokens);
+    embedded = embedding(indices=token_grid.y, weight=token_embedding);
+    positioned = add(a=embedded.y, b=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = genie_v0_block<HEADS=HEADS, FFN=FFN>(
+            x=i == 0 ? positioned.y : layers[i - 1].block.y);
+    }
+    vocabulary = linear(x=layers[LAYERS - 1].block.y, weight=vocabulary_weight, bias=vocabulary_bias);
+    grid = unflatten<AXIS=2, FACTOR=H>(x=vocabulary.y);
+    channel_first = permute<ORDER=(0, 4, 1, 2, 3)>(x=grid.y, y=logits);
+}
