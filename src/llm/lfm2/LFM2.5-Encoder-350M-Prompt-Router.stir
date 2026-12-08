@@ -1,0 +1,83 @@
+from lfm25_encoder import lfm25_encoder_layer, lfm25_encoder_padding, lfm25_encoder_rope;
+from llm.lfm2.ops import norm;
+from torch.binary_ops import add, div, mul;
+from torch.clipping import clamp_max;
+from torch.creation_ops import arange;
+from torch.linalg_ops import bmm;
+from torch.nn_ops import embedding, linear;
+from torch.reduction_ops import norm as vector_norm;
+from torch.shape_ops import expand, squeeze, swap_axis, unsqueeze;
+from torch.unary_ops import clamp_min, exp;
+
+module lfm25_routing_encoder<B, Q, D, H, KV, HD, F, KERNEL, VOCAB, static PLAN>(
+    in ids[B, Q], in valid[B, Q], out hidden[B, Q, D]) {
+    const weight[VOCAB, D];
+    tokens = embedding(indices=ids, weight=weight);
+    sequence = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=sequence.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    tables = lfm25_encoder_rope<HD=HD>(positions=positions.y);
+    mask = lfm25_encoder_padding(valid=valid);
+    FOR layers[i in 0:len(PLAN)] {
+        static layer = PLAN[i];
+        block = lfm25_encoder_layer<B=B, Q=Q, D=D, H=H, KV=KV, HD=HD, F=F, KERNEL=KERNEL,
+            ATTENTION=layer.attention>(x=i == 0 ? tokens.y : layers[i - 1].block.y,
+            valid=valid, bias=mask.bias, rope=tables.rope);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y, y=hidden);
+}
+
+module lfm25_routing_normalize<B, P>(in x[B, P], in epsilon[], out y[B, P]) {
+    magnitude = vector_norm<AXIS=1, KEEPDIM=1>(x=x);
+    denominator = clamp_min(x=magnitude.y, minimum=epsilon);
+    columns = expand<AXIS=1, SIZE=P>(x=denominator.y);
+    normalized = div(a=x, b=columns.y, y=y);
+}
+
+module lfm25_routing_normalize<B, R, P>(in x[B, R, P], in epsilon[], out y[B, R, P]) {
+    magnitude = vector_norm<AXIS=2, KEEPDIM=1>(x=x);
+    denominator = clamp_min(x=magnitude.y, minimum=epsilon);
+    columns = expand<AXIS=2, SIZE=P>(x=denominator.y);
+    normalized = div(a=x, b=columns.y, y=y);
+}
+
+module lfm25_prompt_routing<B, Q, R, D, H, KV, HD, F, KERNEL, VOCAB, P, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in text_pool[B, 1, Q], in category_pool[B, R, Q], out logits[B, R]) {
+    const text_weight[P, D];
+    const text_bias[P];
+    const category_weight[P, D];
+    const category_bias[P];
+    const logit_scale[];
+    const score_bias[];
+    const epsilon[];
+    const maximum_scale[];
+
+    encoder = lfm25_routing_encoder<H=H, KV=KV, HD=HD, F=F, KERNEL=KERNEL, VOCAB=VOCAB, PLAN=PLAN, D=D>(
+        ids=ids, valid=valid);
+    pooled_text = bmm(a=text_pool, b=encoder.hidden);
+    text = squeeze<AXIS=1>(x=pooled_text.y);
+    categories = bmm(a=category_pool, b=encoder.hidden);
+    text_projection = linear(x=text.y, weight=text_weight, bias=text_bias);
+    category_projection = linear(x=categories.y, weight=category_weight, bias=category_bias);
+    query = lfm25_routing_normalize(x=text_projection.y, epsilon=epsilon);
+    keys = lfm25_routing_normalize(x=category_projection.y, epsilon=epsilon);
+    query_row = unsqueeze<AXIS=1>(x=query.y);
+    keys_columns = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    products = bmm(a=query_row.y, b=keys_columns.y);
+    similarity = squeeze<AXIS=1>(x=products.y);
+    positive_scale = exp(x=logit_scale);
+    scale = clamp_max(x=positive_scale.y, maximum=maximum_scale);
+    weighted = mul(a=similarity.y, b=scale.y);
+    result = add(a=weighted.y, b=score_bias, y=logits);
+}
+
+module lfm25_encoder_350m_prompt_router<B, Q, R>(in ids[B, Q], in valid[B, Q],
+    in text_pool[B, 1, Q], in category_pool[B, R, Q], out logits[B, R]) {
+    static PLAN = [
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 0}, {attention: 1},
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0},
+        {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0}
+    ];
+    model = lfm25_prompt_routing<D=1024, H=16, KV=8, HD=64, F=4608, KERNEL=3, VOCAB=65536, P=256, PLAN=PLAN>(
+        ids=ids, valid=valid, text_pool=text_pool, category_pool=category_pool, logits=logits);
+}
