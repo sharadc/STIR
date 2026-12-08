@@ -1,0 +1,8 @@
+from llama_variant_decoder import llama_variant_decoder;
+
+module weyaxi_qwen_72b_llama<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = llama_variant_decoder<
+        D=8192, FFN_DIM=24576, QUERY_HEADS=64, KV_HEADS=64, HEAD_DIM=128, LAYERS=80, VOCAB=152064,
+        MAX_T=32768, ROPE=0, ATTENTION_BIAS=1, MLP_BIAS=0>(
+        past=past, token_ids=token_ids, logits=logits);
+}
