@@ -1,0 +1,11 @@
+from opt_decoder import opt_decoder;
+
+module huggingfacem4_tiny_random_optforcausallm_mismatched_vocab_embed_lengths<B,
+    Q>(in extent past[], in token_ids[B, Q], in position_ids[B, Q],
+    in attention_bias[B, 1, Q, past + Q], out logits[B, Q, 50272]) {
+    decoder = opt_decoder<
+        D=16, E=16, FFN=4, H=4, LAYERS=5, VOCAB=50272, MAX_T=100, HD=4, BIAS=1, PRE_NORM=1,
+        FINAL_NORM=1, TIED=1>(
+        past=past, token_ids=token_ids, position_ids=position_ids, attention_bias=attention_bias,
+        logits=logits);
+}
