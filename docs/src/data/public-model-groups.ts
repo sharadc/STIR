@@ -39,17 +39,19 @@ type QuantizedRelease = { id: string; base: string; format: string; formats?: st
 type HuggingFaceMapping = Pick<PublicModel, 'id' | 'entry' | 'source' | 'family'> & {
   kind: 'direct' | 'alias' | 'quantized';
   provider: string;
+  repoType?: 'dataset';
   quantization?: Omit<QuantizedRelease, 'id'>;
 };
 
 const publisher = (id: string) => id.split('/')[0];
 const providerLabels = new Map(models.map(({ id, developer }) => [publisher(id), developerLabel(developer)]));
 const providerOf = (id: string) => providerLabels.get(publisher(id)) ?? publisher(id);
-const directAndAliased = models.flatMap(({ id, aliases, entry, source, family }) =>
+const directAndAliased = models.flatMap(({ id, aliases, entry, source, family, repoType }) =>
   [id, ...(aliases ?? [])].map((modelId): HuggingFaceMapping => ({
     id: modelId, entry, source, family,
     kind: modelId === id ? 'direct' : 'alias',
     provider: providerOf(modelId),
+    repoType: modelId === id && repoType === 'dataset' ? repoType : undefined,
   })),
 );
 const namedBases = new Map(directAndAliased.map((mapping) => [mapping.id, mapping]));

@@ -18,9 +18,9 @@ const encodePath = (path: string) => path.split('/').map(encodeURIComponent).joi
     </tr>
   </thead>
   <tbody>
-    {mappings.map(({ id, entry, source, quantization }) => (
+    {mappings.map(({ id, entry, source, repoType, quantization }) => (
       <tr id={id}>
-        <th scope="row"><a href={`https://huggingface.co/${encodePath(id)}`}><code>{id}</code></a></th>
+        <th scope="row"><a href={`https://huggingface.co/${repoType === 'dataset' ? 'datasets/' : ''}${encodePath(id)}`}><code>{id}</code></a></th>
         <td><code>{entry}</code></td>
         <td><a href={`https://github.com/sharadc/STIR/blob/main/src/${encodePath(source)}`}><code>src/{source}</code></a></td>
         <td>{quantization ? (

@@ -1,0 +1,17 @@
+from sg_jepa import sg_jepa_predict, sg_jepa_probe;
+
+module sg_jepa_square<B, T>(
+    in embeddings[B, T, 256], in actions[B, T, 3], out predictions[B, T, 256]) {
+    model = sg_jepa_predict<H=512, HISTORY=20, LAYERS=3, FFN=2048, P=2048>(
+        embeddings=embeddings, actions=actions, predictions=predictions);
+}
+
+module sg_jepa_robotics<B, T>(
+    in embeddings[B, T, 256], in actions[B, T, 6], out predictions[B, T, 256]) {
+    model = sg_jepa_predict<H=512, HISTORY=20, LAYERS=3, FFN=2048, P=2048>(
+        embeddings=embeddings, actions=actions, predictions=predictions);
+}
+
+module sg_jepa_square_probe<B>(in embeddings[B, 4, 256], out state[B, 7]) {
+    model = sg_jepa_probe<WIDE=512, NARROW=256, OUTPUT=7>(embeddings=embeddings, state=state);
+}

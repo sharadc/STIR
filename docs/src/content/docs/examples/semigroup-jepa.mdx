@@ -1,0 +1,45 @@
+---
+title: Semigroup-JEPA recurrent dynamics
+description: Predict future observation latents for Square, Franka Basket, and Arm Paddle, and decode Square state.
+---
+
+The Semigroup-JEPA SG-GRU predictor estimates the next observation embedding
+at each frame in a causal history. It embeds the action for that frame,
+runs three action-conditioned GRU blocks, and projects back to the
+256-dimensional observation space.
+
+## Released profiles
+
+| Release artifact | STIR entry | Input embeddings | Actions | Output |
+| --- | --- | --- | --- | --- |
+| `square-sg-jepa-gru` | `sg_jepa_square<B, T>` | `[B, T, 256]` | `[B, T, 3]` | Predictions `[B, T, 256]` |
+| `franka-sg-jepa-gru` and `paddle-sg-jepa-gru` | `sg_jepa_robotics<B, T>` | `[B, T, 256]` | `[B, T, 6]` | Predictions `[B, T, 256]` |
+| `square-sg-jepa-gru-probe` | `sg_jepa_square_probe<B>` | `[B, 4, 256]` | — | State `[B, 7]` |
+
+Franka Basket and Arm Paddle use the same STIR entry with their respective
+trained parameters. The Square probe reads four consecutive latent vectors
+from oldest to newest. It returns `x`, `z`, `vx`, `vz`, `sin(4θ)`, `cos(4θ)`,
+and `ω` in the units defined by the release's target statistics.
+
+## Rollout
+
+Use `T` from one to twenty frames. For each frame, pass the action that leaves
+that frame. Start with projected embeddings from the release's observation
+encoder. Prepare actions as specified for the selected checkpoint, including
+the Square action normalization in its checkpoint sidecar.
+
+Each call starts the three GRU layers at zero. To predict another step, append
+the last prediction to the latent history, retain the most recent `T` frames,
+and advance the action window by one. The caller updates the history and runs
+image encoding and planning.
+
+The publisher's rollout embeds the complete action plan before slicing it.
+Embedding each window separately can produce small BF16 rounding differences.
+
+Each predictor elaborates to 42 primitive operations. The Square probe
+elaborates to nine. Checks use full release tensor shapes and reduced BF16
+predictor fixtures, including a three-step rollout and the 20-frame robotics
+window. The Square probe uses its released input and output dimensions.
+
+[Published checkpoints and sidecars](https://huggingface.co/datasets/sg-jepa/sg-jepa) ·
+[Publisher inference source](https://github.com/sg-jepa/sg-jepa/blob/1b7794b3b3a85e9f9746636553e0d5c30d249212/sg_jepa/models/lewm.py)

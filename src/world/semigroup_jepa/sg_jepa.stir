@@ -1,0 +1,63 @@
+from torch.binary_ops import add, mul;
+from torch.nn_ops import layer_norm;
+from torch.recurrent_primitives import gru_sequence;
+from torch.shape_ops import cat, flatten, slice;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from world.lewm.lewm import lewm_action_embedding, lewm_prediction_projection;
+
+module sg_jepa_gru_block<B, T, H, FFN>(in x[B, T, H], in actions[B, T, H], out y[B, T, H]) {
+    const epsilon[];
+    const input_weight[3 * H, H];
+    const hidden_weight[3 * H, H];
+    const input_bias[3 * H];
+    const hidden_bias[3 * H];
+    const residual_scale[];
+
+    norm = layer_norm(x=x, epsilon=epsilon);
+    conditioned = cat<AXIS=2>(a=norm.y, b=actions);
+    up = biased_fc<OUTPUT=FFN>(x=conditioned.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=H>(x=activated.y);
+    recurrent = gru_sequence(x=down.y, input_weight=input_weight, hidden_weight=hidden_weight,
+        input_bias=input_bias, hidden_bias=hidden_bias);
+    scaled = mul(a=residual_scale, b=recurrent.y);
+    residual = add(a=x, b=scaled.y, y=y);
+}
+
+module sg_jepa_predict<B, T, D, A, H, HISTORY, LAYERS, FFN, P>(
+    in embeddings[B, T, D], in actions[B, T, A], out predictions[B, T, D]) {
+    const positions[1, HISTORY, D];
+
+    action_embedding = lewm_action_embedding<D=D>(actions=actions);
+    action_projection = biased_fc<OUTPUT=H>(x=action_embedding.y);
+    position_prefix = slice<AXIS=1, START=0, STOP=T, STEP=1>(x=positions);
+    embedded = add(a=embeddings, b=position_prefix.y);
+    input_projection = biased_fc<OUTPUT=H>(x=embedded.y);
+    FOR layers[i in 0:LAYERS] {
+        block = sg_jepa_gru_block<FFN=FFN>(
+            x=i == 0 ? input_projection.y : layers[i - 1].block.y, actions=action_projection.y);
+    }
+    norm = vision_norm(x=layers[LAYERS - 1].block.y);
+    output_projection = biased_fc<OUTPUT=D>(x=norm.y);
+    project = lewm_prediction_projection<P=P>(x=output_projection.y, y=predictions);
+}
+
+module sg_jepa_probe<B, T, D, WIDE, NARROW, OUTPUT>(
+    in embeddings[B, T, D], out state[B, OUTPUT]) {
+    const weight[T * D];
+    const bias[T * D];
+    const epsilon[];
+    const target_std[OUTPUT];
+    const target_mean[OUTPUT];
+
+    features = flatten<AXIS=1>(x=embeddings);
+    norm = layer_norm(x=features.y, weight=weight, bias=bias, epsilon=epsilon);
+    up = biased_fc<OUTPUT=WIDE>(x=norm.y);
+    wide = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=NARROW>(x=wide.y);
+    narrow = gelu<APPROXIMATE=0>(x=down.y);
+    decode = biased_fc<OUTPUT=OUTPUT>(x=narrow.y);
+    scale = mul(a=decode.y, b=target_std);
+    denormalize = add(a=scale.y, b=target_mean, y=state);
+}
