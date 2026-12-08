@@ -1,0 +1,98 @@
+from llm.gpt2.gpt2_decoder import gpt2_gelu;
+from llm.llama.ops import rope_tensors;
+from llm.phi.phi4_mini_decoder import phi4_mini_causal_bias, phi4_mini_partial_rope;
+from llm.starcoder2.starcoder2_decoder import starcoder2_norm as phi_norm;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.shape_ops import cat, flatten, repeat_interleave, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, sin;
+
+module phi_linear<B, Q, D, OUT>(in x[B, Q, D], out y[B, Q, OUT]) {
+    const weight[OUT, D];
+    const bias[OUT];
+    projection = linear(x=x, weight=weight, bias=bias, y=y);
+}
+
+module phi_rotary<Q, RD>(in extent past[], out rope: rope_tensors<1, Q, RD>) {
+    const inv_freq[exact_div(RD, 2)];
+    const attention_scale[];
+    indices = arange<N=Q>();
+    absolute = add(a=indices.y, b=past);
+    position_ids = unsqueeze<AXIS=0>(x=absolute.y);
+    columns = unsqueeze<AXIS=2>(x=position_ids.y);
+    angles = mul(a=columns.y, b=inv_freq);
+    doubled = cat<AXIS=2>(a=angles.y, b=angles.y);
+    cosine = cos(x=doubled.y);
+    sine = sin(x=doubled.y);
+    scaled_cosine = mul(a=cosine.y, b=attention_scale, y=rope.cosine);
+    scaled_sine = mul(a=sine.y, b=attention_scale, y=rope.sine);
+}
+
+module phi_attention<B, Q, D, H, KV, HD, RD, MAX_T>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<1, Q, RD>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const scale[];
+    state keys[B, KV, (past:MAX_T), HD];
+    state values[B, KV, (past:MAX_T), HD];
+    query = phi_linear<OUT=H * HD>(x=x);
+    key = phi_linear<OUT=KV * HD>(x=x);
+    value = phi_linear<OUT=KV * HD>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotated_query = phi4_mini_partial_rope(x=q.y, rope=rope);
+    rotated_key = phi4_mini_partial_rope(x=k.y, rope=rope);
+    append_keys = cat<AXIS=2>(a=keys, b=rotated_key.y, y=next(keys));
+    append_values = cat<AXIS=2>(a=values, b=v.y, y=next(values));
+    IF (H != KV) {
+        key_groups = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(keys), y=visible_keys);
+        value_groups = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(values), y=visible_values);
+    }
+    else {
+        visible_keys = next(keys);
+        visible_values = next(values);
+    }
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=visible_keys);
+    dots = matmul(a=rotated_query.y, b=columns.y);
+    scaled = mul(a=dots.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=visible_values);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    rows = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = phi_linear<OUT=D>(x=merged.y, y=y);
+}
+
+module phi_block<B, Q, D, FFN, H, KV, HD, RD, MAX_T>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<1, Q, RD>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    normalized = phi_norm(x=x);
+    attention = phi_attention<H=H, KV=KV, HD=HD, RD=RD, MAX_T=MAX_T>(
+        past=past, x=normalized.y, rope=rope, bias=bias);
+    expanded = phi_linear<OUT=FFN>(x=normalized.y);
+    activated = gpt2_gelu(x=expanded.y);
+    contracted = phi_linear<OUT=D>(x=activated.y);
+    combined = add(a=attention.y, b=contracted.y);
+    output = add(a=combined.y, b=x, y=y);
+}
+
+module phi_decoder<B, Q, D, FFN, H, KV, HD, RD, LAYERS, VOCAB, MAX_T>(
+    in extent past[], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    rotary = phi_rotary<Q=Q, RD=RD>(past=past);
+    mask = phi4_mini_causal_bias<B=B, Q=Q>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        block = phi_block<FFN=FFN, H=H, KV=KV, HD=HD, RD=RD, MAX_T=MAX_T>(past=past,
+            x=i == 0 ? embedded.y : layers[i - 1].block.y, rope=rotary.rope, bias=mask.bias);
+    }
+    norm = phi_norm(x=layers[LAYERS - 1].block.y);
+    output = phi_linear<OUT=VOCAB>(x=norm.y, y=logits);
+}
