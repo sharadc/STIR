@@ -1,0 +1,7 @@
+from llama_decoder import llama_gqa_decoder;
+
+module tiiuae_falcon3_7b_instruct<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = llama_gqa_decoder<
+        D=3072, FFN_DIM=23040, QUERY_HEADS=12, KV_HEADS=4, LAYERS=28, VOCAB=131072, MAX_T=32768>(
+        past=past, token_ids=token_ids, logits=logits);
+}
