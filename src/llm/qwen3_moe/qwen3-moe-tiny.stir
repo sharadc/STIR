@@ -1,0 +1,35 @@
+from qwen3_moe_scheduled import qwen3_moe_scheduled;
+
+module primeintellect_qwen3_moe_tiny<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, 151936]) {
+    static PLAN = [
+        {routed: 0},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1},
+        {routed: 1}
+    ];
+    decoder = qwen3_moe_scheduled<
+        D=1024, FFN_DIM=2048, QUERY_HEADS=16, KV_HEADS=4, HEAD_DIM=64, VOCAB=151936, MAX_T=32768,
+        MOE_DIM=256, EXPERTS=16, TOP_K=4, PLAN=PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}

@@ -1,0 +1,23 @@
+from llm.qwen3.qwen3_decoder import qwen3_decoder;
+from ops import moe;
+
+module qwen3_bound_frequencies<D>(out inv_freq[exact_div(D, 2)]) {
+    const weight[exact_div(D, 2)];
+    inv_freq = weight;
+}
+
+module qwen3_moe_scheduled<B, Q, D, FFN_DIM, QUERY_HEADS, KV_HEADS, HEAD_DIM,
+    VOCAB, MAX_T, MOE_DIM, EXPERTS, TOP_K, static PLAN>(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, VOCAB]) {
+    trunk = qwen3_decoder<
+        D=D, FFN_DIM=FFN_DIM, QUERY_HEADS=QUERY_HEADS, KV_HEADS=KV_HEADS, HEAD_DIM=HEAD_DIM,
+        LAYERS=len(PLAN), VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, token_ids=token_ids, logits=logits);
+    replace trunk.frequencies with qwen3_bound_frequencies<D=HEAD_DIM>;
+    FOR (i in 0:len(PLAN)) {
+        IF (PLAN[i].routed) {
+            replace trunk.layers[i].block.ffn with moe<
+                MOE_DIM=MOE_DIM, EXPERTS=EXPERTS, TOP_K=TOP_K>;
+        }
+    }
+}

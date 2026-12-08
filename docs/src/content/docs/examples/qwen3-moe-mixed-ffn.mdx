@@ -1,0 +1,17 @@
+---
+title: Qwen3 MoE with dense and routed layers
+description: Text generation with a published dense and routed feed-forward layer schedule.
+---
+
+The entry uses a Qwen3 attention and KV cache in every layer. Its fixed
+layer plan selects a dense gated feed-forward network or a routed mixture
+of experts. For Prime Intellect’s `qwen3-moe-tiny`, layer zero is dense and
+the remaining 23 layers are routed.
+
+Pass `past[B]` with the cached length of each row and `token_ids[B * Q]` with
+the next `Q` tokens per row. The entry emits a vocabulary logit row for
+each input token. It appends rotated keys and projected values to the
+cache in `[B, length, KV_HEADS, HEAD_DIM]` order.
+
+BF16 verification compares the native layer schedule and carries each
+implementation’s own cache from prefill through chunked and one-token decode.
