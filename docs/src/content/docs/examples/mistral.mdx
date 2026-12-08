@@ -1,6 +1,6 @@
 ---
 title: Mistral text decoders
-description: Full-attention text inference for Mistral 7B, Mistral Large, and Codestral.
+description: Full and sliding-window text attention for Mistral and its derivatives.
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -61,3 +61,14 @@ checkpoint loading require separate verification.
 32 query heads, eight KV heads, and a 32,768-token cache capacity. Its
 mirrored config passed a separate BF16 review for prefill, decode,
 cached chunks, and cache handoff.
+
+## Seed-X, TowerInstruct, and NeMo Minitron
+
+Seed-X Instruct and TowerInstruct Mistral 7B v0.2 use a 4,096-token
+attention window in every layer. Carry the absolute prefix length in
+`past[B]` and the most recent 4,095 key and value positions between calls.
+The BF16 handoff check crosses the reduced fixture's window boundary.
+
+NeMo Minitron 8B uses full causal attention, a width of 4,096, and a
+feed-forward width of 11,520. Its entry retains the full prefix up to
+the configured 8,192 tokens.
