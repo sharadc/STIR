@@ -1,0 +1,27 @@
+from llm.gemma3.gemma3_ops import gemma_rope;
+from llm.granite.ops import norm as qwen_norm;
+from multimodal.qwen3_vl.qwen3_vl import token_embeddings;
+from multimodal.qwen3_vl.qwen3_vl_text import qwen_block;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import retrieval_attention, retrieval_mask,
+    qwen3_vl_embedding_readout;
+
+module qwen3_text_embedding<B, Q, VOCAB, D, FFN, H, KV, HD, LAYERS>(
+    in ids[B, Q], in attention_mask[B, Q], in positions[B, Q], out embedding[B, D]) {
+    words = token_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    mask = retrieval_mask(attention_mask=attention_mask);
+    rope = gemma_rope<HD=HD>(positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = qwen_block<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=Q>(
+            past=0, x=i == 0 ? words.y : layers[i - 1].block.y, rope=rope.rope, bias=mask.bias);
+        replace block.attention with retrieval_attention<H=H, KV=KV, HD=HD, MAX_T=Q>;
+    }
+    final_norm = qwen_norm(x=layers[LAYERS - 1].block.y);
+    readout = qwen3_vl_embedding_readout(
+        hidden=final_norm.y, attention_mask=attention_mask, embedding=embedding);
+}
+
+module qwen3_embedding_4b<B, Q>(in ids[B, Q], in attention_mask[B, Q], in positions[B, Q],
+    out embedding[B, 2560]) {
+    encoder = qwen3_text_embedding<VOCAB=151665, D=2560, FFN=9728, H=32, KV=8, HD=128, LAYERS=36>(
+        ids=ids, attention_mask=attention_mask, positions=positions, embedding=embedding);
+}
