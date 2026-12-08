@@ -1,0 +1,9 @@
+from mixtral_decoder import mixtral_decoder;
+
+module mixtral_variant_cloudyu_mixtral_13bx2_moe_22b<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = mixtral_decoder<
+        D=5120, FFN_DIM=13824, QUERY_HEADS=40, KV_HEADS=40, LAYERS=40, VOCAB=32000, MAX_T=4096,
+        EXPERTS=2, TOP_K=2>(
+        past=past, token_ids=token_ids, logits=logits);
+}
