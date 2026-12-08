@@ -1,0 +1,10 @@
+---
+title: Qwen-Image 2.1 Prompt Rewriters
+description: Generate detailed text prompts for image creation and editing.
+---
+
+The T2I release rewrites a text request for the downstream image generator. Format the request with the publisher's system prompt and chat template. Call `qwen35_9b_continue` with `CACHED=0`, a zero `past` extent, and a zero `rope_delta` for the prompt. Use the returned state with `CACHED=1` to generate further tokens. [T2I publisher example](https://huggingface.co/Qwen/Qwen-Image-2.1-PE-T2I#usage-with-transformers)
+
+The I2I release accepts one or more reference images with the editing instruction. Prepare the image tensors and multimodal positions with the release processor, call `qwen35_9b_image_prefill`, and carry its state and `rope_delta` into `qwen35_9b_continue` as you generate tokens. [I2I publisher example](https://huggingface.co/Qwen/Qwen-Image-2.1-PE-I2I#usage-with-transformers)
+
+Decode the generated text and parse the answer separately from any thinking text. The rewritten prompt and requested aspect ratio are inputs to the downstream image pipeline.
