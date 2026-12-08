@@ -1,0 +1,9 @@
+from mixtral_decoder import mixtral_decoder;
+
+module mixtral_variant_helpingai_helpingai_15b<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = mixtral_decoder<
+        D=4096, FFN_DIM=11008, QUERY_HEADS=32, KV_HEADS=4, LAYERS=48, VOCAB=64000, MAX_T=4096,
+        EXPERTS=2, TOP_K=2>(
+        past=past, token_ids=token_ids, logits=logits);
+}

@@ -1,0 +1,9 @@
+from mixtral_decoder import mixtral_decoder;
+
+module mixtral_variant_dphn_dolphin_2_9_1_mixtral_1x22b<B, Q>(in extent past[B],
+    in token_ids[B * Q], out logits) {
+    model = mixtral_decoder<
+        D=6144, FFN_DIM=16384, QUERY_HEADS=48, KV_HEADS=8, LAYERS=56, VOCAB=32002, MAX_T=65536,
+        EXPERTS=1, TOP_K=1>(
+        past=past, token_ids=token_ids, logits=logits);
+}
