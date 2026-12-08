@@ -1,0 +1,9 @@
+from mistral_full_decoder import mistral_full_decoder;
+
+module mistral_full_nlpguy_mistral_nemo_minitron_upscale_v3<B, Q>(in extent past[B],
+    in token_ids[B * Q], out logits) {
+    model = mistral_full_decoder<
+        D=4096, FFN_DIM=11520, QUERY_HEADS=32, KV_HEADS=8, HEAD_DIM=128, LAYERS=62, VOCAB=131072,
+        MAX_T=8192, YARN=0>(
+        past=past, token_ids=token_ids, logits=logits);
+}
