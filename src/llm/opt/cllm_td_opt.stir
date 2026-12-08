@@ -1,0 +1,10 @@
+from opt_decoder import opt_decoder;
+
+module opengvlab_cllm_td_opt<B, Q>(in extent past[], in token_ids[B, Q], in position_ids[B, Q],
+    in attention_bias[B, 1, Q, past + Q], out logits[B, Q, 50265]) {
+    decoder = opt_decoder<
+        D=2560, E=2560, FFN=10240, H=32, LAYERS=32, VOCAB=50265, MAX_T=2048, HD=80, BIAS=1,
+        PRE_NORM=1, FINAL_NORM=1, TIED=1>(
+        past=past, token_ids=token_ids, position_ids=position_ids, attention_bias=attention_bias,
+        logits=logits);
+}
