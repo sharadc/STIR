@@ -1,0 +1,10 @@
+---
+title: LightOn mLateOn
+description: Encode queries and documents as token vectors and compute MaxSim scores.
+---
+
+Use `mlateon_query` for queries and `mlateon_document` for documents. Apply the publisher's `[Q] ` or `[D] ` prefix before tokenizing. Each entry takes token IDs, a validity mask, and position IDs of shape `[B, Q]`. Validity is `1` for a token and `0` for padding. The encoder returns one L2-normalized 128-dimensional vector per token and a scoring mask.
+
+For documents, set `skipped_tokens` to `true` where a token should stay in the input but be excluded from scoring. PyLate 1.3.4 uses its punctuation list by default with this release. Pass an all-false mask for an explicit empty skip list.
+
+Call `mlateon_maxsim` with query and document vectors and their scoring masks. It returns a score of shape `[B, C]` for `B` queries and `C` documents. Masked similarities become zero before the document maxima and query sum.
