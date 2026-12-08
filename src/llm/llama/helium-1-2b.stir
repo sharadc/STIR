@@ -1,0 +1,7 @@
+from llama_decoder import llama_gqa_decoder;
+
+module kyutai_helium_1_2b<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = llama_gqa_decoder<
+        D=2048, FFN_DIM=8192, QUERY_HEADS=16, KV_HEADS=8, LAYERS=28, VOCAB=64000, MAX_T=4096>(
+        past=past, token_ids=token_ids, logits=logits);
+}
