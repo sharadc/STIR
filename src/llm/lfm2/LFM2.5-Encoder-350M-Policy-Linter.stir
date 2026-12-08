@@ -1,0 +1,41 @@
+from lfm25_encoder_features import lfm25_encoder_features;
+from torch.binary_ops import add, div;
+from torch.creation_ops import arange;
+from torch.linalg_ops import bmm;
+from torch.nn_ops import linear;
+from torch.shape_ops import expand, swap_axis, unsqueeze;
+
+module lfm25_rule_matching<B, Q, R, D, H, KV, HD, F, KERNEL, VOCAB, P, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in rule_pool[B, R, Q],
+    out logits[B, Q, R], out hidden[B, Q, D]) {
+    const token_weight[P, D];
+    const token_bias[P];
+    const rule_weight[P, D];
+    const rule_bias[P];
+    const score_bias[];
+    const score_divisor[];
+
+    sequence = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=sequence.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    encoder = lfm25_encoder_features<H=H, KV=KV, HD=HD, F=F, KERNEL=KERNEL, VOCAB=VOCAB, PLAN=PLAN, D=D>(
+        ids=ids, valid=valid, positions=positions.y, hidden=hidden);
+    rules = bmm(a=rule_pool, b=hidden);
+    token_projection = linear(x=hidden, weight=token_weight, bias=token_bias);
+    rule_projection = linear(x=rules.y, weight=rule_weight, bias=rule_bias);
+    rule_columns = swap_axis<AXIS0=1, AXIS1=2>(x=rule_projection.y);
+    matches = bmm(a=token_projection.y, b=rule_columns.y);
+    scaled = div(a=matches.y, b=score_divisor);
+    scores = add(a=scaled.y, b=score_bias, y=logits);
+}
+
+module lfm25_encoder_350m_policy_linter<B, Q, R>(in ids[B, Q], in valid[B, Q], in rule_pool[B, R, Q],
+    out logits[B, Q, R], out hidden[B, Q, 1024]) {
+    static PLAN = [
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 0}, {attention: 1},
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0},
+        {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0}
+    ];
+    model = lfm25_rule_matching<D=1024, H=16, KV=8, HD=64, F=4608, KERNEL=3, VOCAB=65536, P=256, PLAN=PLAN>(
+        ids=ids, valid=valid, rule_pool=rule_pool, logits=logits, hidden=hidden);
+}

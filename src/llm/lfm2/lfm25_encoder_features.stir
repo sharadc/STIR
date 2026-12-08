@@ -1,0 +1,18 @@
+from lfm25_encoder import lfm25_encoder_layer, lfm25_encoder_padding, lfm25_encoder_rope;
+from llm.lfm2.ops import norm;
+from torch.nn_ops import embedding;
+
+module lfm25_encoder_features<B, Q, D, H, KV, HD, F, KERNEL, VOCAB, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out hidden[B, Q, D]) {
+    const weight[VOCAB, D];
+    tokens = embedding(indices=ids, weight=weight);
+    tables = lfm25_encoder_rope<HD=HD>(positions=positions);
+    mask = lfm25_encoder_padding(valid=valid);
+    FOR layers[i in 0:len(PLAN)] {
+        static layer = PLAN[i];
+        block = lfm25_encoder_layer<B=B, Q=Q, D=D, H=H, KV=KV, HD=HD, F=F, KERNEL=KERNEL,
+            ATTENTION=layer.attention>(x=i == 0 ? tokens.y : layers[i - 1].block.y,
+            valid=valid, bias=mask.bias, rope=tables.rope);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y, y=hidden);
+}

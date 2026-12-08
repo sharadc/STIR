@@ -1,0 +1,8 @@
+---
+title: LFM2.5 Encoder 350M Policy Linter
+description: Score each document token against a set of free-text rules.
+---
+
+Format the input with a `Policy:` heading, one bulleted rule per line, and a blank line before a `Text:` heading and the document. Tokenize the whole sequence and keep the token offsets. For each rule, assign equal weight to its overlapping tokens in the corresponding row of `rule_pool[B, R, Q]`. Use zero weights elsewhere. [Publisher example](https://huggingface.co/LiquidAI/LFM2.5-Encoder-350M-Policy-Linter#usage)
+
+Call `lfm25_encoder_350m_policy_linter` with token IDs and a validity mask of shape `[B, Q]` and the rule pool. The entry returns token-by-rule logits `[B, Q, R]` and encoder features `[B, Q, 1024]`. Apply a sigmoid to the logits and use the token offsets to select matches in the document span.
