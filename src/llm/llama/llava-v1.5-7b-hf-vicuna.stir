@@ -1,0 +1,8 @@
+from llama_decoder import llama_gqa_decoder;
+
+module nnethercott_llava_v1_5_7b_hf_vicuna<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = llama_gqa_decoder<
+        D=4096, FFN_DIM=11008, QUERY_HEADS=32, KV_HEADS=32, LAYERS=32, VOCAB=32064, MAX_T=4096>(
+        past=past, token_ids=token_ids, logits=logits);
+}
