@@ -1,0 +1,9 @@
+from apertus15_text import apertus15_text;
+
+module swiss_ai_apertus_70b_2509<B, Q>(in extent past[B], in token_ids[B, Q], out logits[B, Q,
+    131072]) {
+    decoder = apertus15_text<
+        D=8192, FFN=43008, H=64, KV=8, LAYERS=80, INPUT_VOCAB=131072, OUTPUT_VOCAB=131072,
+        MAX_T=65536, HD=128>(
+        past=past, token_ids=token_ids, logits=logits);
+}

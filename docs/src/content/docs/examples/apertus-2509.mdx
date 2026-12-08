@@ -1,0 +1,8 @@
+---
+title: Apertus 2509
+description: Run the 8B and 70B Apertus text decoders with per-sequence KV state.
+---
+
+The 8B and 70B base and instruct models use grouped-query attention, xIELU feed-forward blocks, Llama 3 rotary scaling, and separate input embeddings and output projection weights.
+
+Pass unpadded `token_ids[B, Q]` and a `past[B]` extent giving the number of cached tokens for each sequence. The decoder returns `logits[B, Q, 131072]` and updates its keys and values for the next call. Set `past` to zero for the first call, then carry each sequence’s state and length into the next chunk or single-token decode. Each sequence supports a total context of up to 65,536 tokens.
