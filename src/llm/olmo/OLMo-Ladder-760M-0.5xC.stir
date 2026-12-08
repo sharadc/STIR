@@ -1,0 +1,8 @@
+from olmo2_decoder import olmo2_decoder;
+
+module allenai_olmo_ladder_760m_0_5xc<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, 100352]) {
+    decoder = olmo2_decoder<
+        D=1536, FFN_DIM=6144, H=16, KV=16, LAYERS=16, VOCAB=100352, MAX_T=4096, HD=96>(
+        past=past, token_ids=token_ids, logits=logits);
+}
