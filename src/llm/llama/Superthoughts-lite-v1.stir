@@ -1,0 +1,7 @@
+from llama_decoder import llama_gqa_decoder;
+
+module pinkstack_superthoughts_lite_v1<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = llama_gqa_decoder<
+        D=2048, FFN_DIM=8192, QUERY_HEADS=32, KV_HEADS=32, LAYERS=24, VOCAB=49153, MAX_T=8192>(
+        past=past, token_ids=token_ids, logits=logits);
+}
