@@ -1,0 +1,9 @@
+from mixtral_decoder import mixtral_decoder;
+
+module mixtral_variant_isotonic_smol_llama_4x220m_moe<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = mixtral_decoder<
+        D=1024, FFN_DIM=4096, QUERY_HEADS=32, KV_HEADS=8, LAYERS=10, VOCAB=32128, MAX_T=2048,
+        EXPERTS=4, TOP_K=2>(
+        past=past, token_ids=token_ids, logits=logits);
+}
