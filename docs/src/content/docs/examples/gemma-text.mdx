@@ -1,0 +1,8 @@
+---
+title: Gemma text decoders
+description: Causal text inference for first-generation Gemma with a per-layer KV cache.
+---
+
+Gemma entries accept token IDs shaped `[B, Q]` and a `past` length for each sequence. They return logits shaped `[B, Q, VOCAB]`. Each key and value state uses head-first layout `[B, KV, T, HD]`, with the current query appended along the sequence axis. Pass those states into the next call to continue a prompt or decode a token.
+
+The decoder applies rotary position embeddings to queries and keys and uses Gemma's offset RMS normalization and gated GELU MLP. Grouped-query variants share key and value heads. Tied configurations use the token embedding weight for the output projection.

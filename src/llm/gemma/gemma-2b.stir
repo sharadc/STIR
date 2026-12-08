@@ -1,0 +1,7 @@
+from gemma_decoder import gemma_decoder;
+
+module google_gemma_2b<B, Q>(in extent past[B], in token_ids[B, Q], out logits[B, Q, 256000]) {
+    decoder = gemma_decoder<
+        D=2048, FFN=16384, H=8, KV=1, HD=256, LAYERS=18, VOCAB=256000, MAX_T=8192, TIED=1>(
+        past=past, token_ids=token_ids, logits=logits);
+}

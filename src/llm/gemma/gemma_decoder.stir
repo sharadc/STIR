@@ -1,0 +1,86 @@
+from llm.gemma3.gemma3_ops import fc, gemma_norm, gemma_mlp, gemma_rope, text_embedding;
+from llm.llama.ops import causal_mask, qk_scores;
+from llm.llama.prepared_rotary_attention import prepared_rotary_heads;
+from torch.binary_ops import add;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.shape_ops import cat, flatten, repeat_interleave, swap_axis, unflatten, unsqueeze;
+
+bundle gemma_kv<B, KV, T, MAX_T, HD> {
+    keys[B, KV, (T:MAX_T), HD];
+    values[B, KV, (T:MAX_T), HD];
+}
+
+bundle gemma_angles<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+module gemma_causal_attention<B, Q, D, H, KV, HD, MAX_T>(in extent past[B], in x[B, Q, D],
+    in rope: gemma_angles<B, Q, HD>, out y[B, Q, D]) {
+    state cache: gemma_kv<B, KV, jagged(past), MAX_T, HD>;
+    extent total = add(a=past, b=Q);
+    query = fc<OUTPUT=H * HD>(x=x);
+    key = fc<OUTPUT=KV * HD>(x=x);
+    value = fc<OUTPUT=KV * HD>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotated_query = prepared_rotary_heads(x=q.y, cosine=rope.cosine, sine=rope.sine);
+    rotated_key = prepared_rotary_heads(x=k.y, cosine=rope.cosine, sine=rope.sine);
+    append_keys = cat<AXIS=2>(a=cache.keys, b=rotated_key.y, y=next(cache.keys));
+    append_values = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    IF (H != KV) {
+        keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.keys), y=grouped_keys);
+        values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.values), y=grouped_values);
+    }
+    else {
+        grouped_keys = next(cache.keys);
+        grouped_values = next(cache.values);
+    }
+    scores = qk_scores(total=total.y, q=rotated_query.y, k=grouped_keys);
+    masked = causal_mask(past=past, total=total.y, scores=scores.scores);
+    weights = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=weights.y, b=grouped_values);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    rows = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module gemma_causal_block<B, Q, D, FFN, H, KV, HD, MAX_T>(in extent past[B], in x[B, Q, D],
+    in rope: gemma_angles<B, Q, HD>, out y[B, Q, D]) {
+    attention_norm = gemma_norm(x=x);
+    attention = gemma_causal_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = gemma_norm(x=residual.y);
+    mlp = gemma_mlp<FFN=FFN>(x=mlp_norm.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module gemma_decoder<B, Q, D, FFN, H, KV, HD, LAYERS, VOCAB, MAX_T, TIED>(
+    in extent past[B], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    embedded = text_embedding<VOCAB=VOCAB, D=D>(ids=token_ids);
+    indices = arange<N=Q>();
+    starts = unsqueeze<AXIS=1>(x=past);
+    offsets = unsqueeze<AXIS=0>(x=indices.y);
+    positions = add(a=starts.y, b=offsets.y);
+    rotary = gemma_rope<HD=HD>(positions=positions.y);
+    FOR layers[i in 0:LAYERS] {
+        block = gemma_causal_block<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+            past=past, x=i == 0 ? embedded.y : layers[i - 1].block.y, rope=rotary.rope);
+    }
+    norm = gemma_norm(x=layers[LAYERS - 1].block.y);
+    IF (TIED) {
+        projection = linear(x=norm.y, weight=embedded.weight, y=logits);
+    }
+    else {
+        projection = fc<OUTPUT=VOCAB>(x=norm.y, y=logits);
+    }
+}
