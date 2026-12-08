@@ -1,0 +1,33 @@
+from mistral_window_decoder import mistral_window_decoder;
+
+module mistral_window_rakuten_rakutenai_2_0_mini_instruct<B, Q>(in extent past[B],
+    in token_ids[B * Q], out logits) {
+    static PLAN = [
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1}
+    ];
+    model = mistral_window_decoder<
+        D=2048, FFN_DIM=8192, QUERY_HEADS=32, KV_HEADS=8, HEAD_DIM=64, VOCAB=48000, MAX_T=131072,
+        WINDOW=8192, PLAN=PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
