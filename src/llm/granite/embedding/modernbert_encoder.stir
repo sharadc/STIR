@@ -1,0 +1,142 @@
+from llm.llama.ops import apply_rope, default_rope_frequencies, rope_tensors;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, bitwise_and, div, le, mul, ne, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import norm;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, expand, flatten, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import abs, clamp_min, cos, gelu, silu, sin;
+
+// ModernBERT uses the weighted, bias-free form of LayerNorm.
+primitive module modernbert_biasless_layer_norm<B, Q, D>(
+    in x[B, Q, D], in weight[D], in epsilon[], out y[B, Q, D]);
+
+module modernbert_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = modernbert_biasless_layer_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module modernbert_rope<B, Q, HD>(in positions[B, Q], in inv_freq[exact_div(HD, 2)],
+    out rope: rope_tensors<B, Q, HD>) {
+    const attention_factor[];
+    columns = unsqueeze<AXIS=2>(x=positions);
+    angles = mul(a=columns.y, b=inv_freq);
+    repeated = cat<AXIS=2>(a=angles.y, b=angles.y);
+    cosine = cos(x=repeated.y);
+    sine = sin(x=repeated.y);
+    scaled_cosine = mul(a=cosine.y, b=attention_factor, y=rope.cosine);
+    scaled_sine = mul(a=sine.y, b=attention_factor, y=rope.sine);
+}
+
+module modernbert_masks<B, Q, RADIUS>(in valid[B, Q], out full_bias[B, 1, Q, Q],
+    out local_bias[B, 1, Q, Q]) {
+    const minimum[];
+    tokens = ne(a=valid, b=0);
+    heads = unsqueeze<AXIS=1>(x=tokens.y);
+    keys = unsqueeze<AXIS=2>(x=heads.y);
+    visible = expand<AXIS=2, SIZE=Q>(x=keys.y);
+    full = where(condition=visible.y, a=0, b=minimum, y=full_bias);
+
+    sequence = arange<N=Q>();
+    query_indices = unsqueeze<AXIS=1>(x=sequence.y);
+    key_indices = unsqueeze<AXIS=0>(x=sequence.y);
+    offsets = sub(a=query_indices.y, b=key_indices.y);
+    distances = abs(x=offsets.y);
+    within = le(a=distances.y, b=RADIUS);
+    batch_window = unsqueeze<AXIS=0>(x=within.y);
+    head_window = unsqueeze<AXIS=1>(x=batch_window.y);
+    local_visible = bitwise_and(a=visible.y, b=head_window.y);
+    local = where(condition=local_visible.y, a=0, b=minimum, y=local_bias);
+}
+
+module modernbert_attention<B, Q, D, H, HD>(in x[B, Q, D], in bias[B, 1, Q, Q],
+    in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    const scale[];
+    projection = fc<OUTPUT_DIM=3 * D>(x=x);
+    axes = unflatten<AXIS=2, FACTOR=3>(x=projection.y);
+    packed_heads = unflatten<AXIS=3, FACTOR=H>(x=axes.y);
+    query_heads = select<AXIS=2, INDEX=0>(x=packed_heads.y);
+    key_heads = select<AXIS=2, INDEX=1>(x=packed_heads.y);
+    value_heads = select<AXIS=2, INDEX=2>(x=packed_heads.y);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotated_queries = apply_rope(x=queries.y, rope=rope);
+    rotated_keys = apply_rope(x=keys.y, rope=rope);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=rotated_keys.y);
+    scores = matmul(a=rotated_queries.y, b=transposed.y);
+    scaled = mul(a=scores.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    mixed = matmul(a=probabilities.y, b=values.y);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    tokens = flatten<AXIS=2>(x=heads.y);
+    output = fc<OUTPUT_DIM=D>(x=tokens.y, y=y);
+}
+
+module modernbert_block<B, Q, D, H, HD, F, FIRST, SILU>(
+    in x[B, Q, D], in bias[B, 1, Q, Q], in rope: rope_tensors<B, Q, HD>,
+    out y[B, Q, D]) {
+    IF (FIRST) {
+        attention_input = x;
+    }
+    else {
+        attention_norm = modernbert_norm(x=x, y=attention_input);
+    }
+    attention = modernbert_attention<H=H>(x=attention_input, bias=bias, rope=rope);
+    attended = add(a=x, b=attention.y);
+    ffn_norm = modernbert_norm(x=attended.y);
+    wide = fc<OUTPUT_DIM=2 * F>(x=ffn_norm.y);
+    halves = chunk<AXIS=2>(x=wide.y);
+    IF (SILU) {
+        silu_activation = silu(x=halves.left, y=activated);
+    }
+    else {
+        gelu_activation = gelu<APPROXIMATE=0>(x=halves.left, y=activated);
+    }
+    gated = mul(a=activated, b=halves.right);
+    down = fc<OUTPUT_DIM=D>(x=gated.y);
+    result = add(a=attended.y, b=down.y, y=y);
+}
+
+module modernbert_encoder<B, Q, VOCAB, D, H, F, RADIUS, SILU, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out tokens[B, Q, D]) {
+    static HD = exact_div(D, H);
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=ids, weight=token_weight);
+    input_norm = modernbert_norm(x=embedded.y);
+    full_frequency = default_rope_frequencies<D=HD>();
+    local_frequency = default_rope_frequencies<D=HD>();
+    full_rope = modernbert_rope<HD=HD>(positions=positions, inv_freq=full_frequency.inv_freq);
+    local_rope = modernbert_rope<HD=HD>(positions=positions, inv_freq=local_frequency.inv_freq);
+    masks = modernbert_masks<RADIUS=RADIUS>(valid=valid);
+    FOR layers[i in 0:len(PLAN)] {
+        static LAYER = PLAN[i];
+        static LOCAL = LAYER.local;
+        block = modernbert_block<H=H, HD=HD, F=F, FIRST=(i == 0), SILU=SILU>(
+            x=i == 0 ? input_norm.y : layers[i - 1].block.y,
+            bias=LOCAL ? masks.local_bias : masks.full_bias,
+            rope=LOCAL ? local_rope.rope : full_rope.rope);
+    }
+    final_norm = modernbert_norm(x=layers[len(PLAN) - 1].block.y, y=tokens);
+}
+
+module granite_r2_embedding<B, Q, VOCAB, D, H, F, RADIUS, SILU, NORMALIZE, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out embeddings[B, D]) {
+    encoder = modernbert_encoder<VOCAB=VOCAB, D=D, H=H, F=F, RADIUS=RADIUS, SILU=SILU, PLAN=PLAN>(
+        ids=ids, valid=valid, positions=positions);
+    cls = select<AXIS=1, INDEX=0>(x=encoder.tokens);
+    IF (NORMALIZE) {
+        const normalization_epsilon[];
+        magnitude = norm<AXIS=1, KEEPDIM=1>(x=cls.y);
+        minimum = clamp_min(x=magnitude.y, minimum=normalization_epsilon);
+        denominator = expand<AXIS=1, SIZE=D>(x=minimum.y);
+        normalized = div(a=cls.y, b=denominator.y, y=embeddings);
+    }
+    else {
+        embeddings = cls.y;
+    }
+}

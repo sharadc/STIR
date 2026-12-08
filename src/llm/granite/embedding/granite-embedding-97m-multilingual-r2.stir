@@ -1,0 +1,22 @@
+from modernbert_encoder import granite_r2_embedding;
+
+module granite_embedding_97m_multilingual_r2<B, Q>(in ids[B, Q], in valid[B, Q], in positions[B,
+    Q], out embeddings[B, 384]) {
+    static LAYER_PLAN = [
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1}
+    ];
+    embed = granite_r2_embedding<
+        VOCAB=180000, D=384, H=12, F=1536, RADIUS=64, SILU=1, NORMALIZE=1, PLAN=LAYER_PLAN>(
+        ids=ids, valid=valid, positions=positions, embeddings=embeddings);
+}
