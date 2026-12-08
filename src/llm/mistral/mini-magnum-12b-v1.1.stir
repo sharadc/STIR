@@ -1,0 +1,9 @@
+from mistral_full_decoder import mistral_full_decoder;
+
+module mistral_full_intervitens_mini_magnum_12b_v1_1<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = mistral_full_decoder<
+        D=5120, FFN_DIM=14336, QUERY_HEADS=32, KV_HEADS=8, HEAD_DIM=128, LAYERS=40, VOCAB=131073,
+        MAX_T=1024000, YARN=0>(
+        past=past, token_ids=token_ids, logits=logits);
+}
