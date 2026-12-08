@@ -1,0 +1,15 @@
+from qantara import qantara_query;
+
+module qantara_cube<B, T>(
+    in latents[B, T + 1, 192], in actions[B, T, 25], in action_tau[B], in state_tau[B],
+    out state[B, 192], out velocity[B, 25]) {
+    model = qantara_query<MAX_N=4, LAYERS=6, HEADS=16, HD=64, FFN=2048, FREQ=256, P=2048>(
+        latents=latents, actions=actions, action_tau=action_tau, state_tau=state_tau, state=state, velocity=velocity);
+}
+
+module qantara_action10<B, T>(
+    in latents[B, T + 1, 192], in actions[B, T, 10], in action_tau[B], in state_tau[B],
+    out state[B, 192], out velocity[B, 10]) {
+    model = qantara_query<MAX_N=4, LAYERS=6, HEADS=16, HD=64, FFN=2048, FREQ=256, P=2048>(
+        latents=latents, actions=actions, action_tau=action_tau, state_tau=state_tau, state=state, velocity=velocity);
+}

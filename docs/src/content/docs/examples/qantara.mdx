@@ -1,0 +1,54 @@
+---
+title: Qantara state and action queries
+description: Use Qantara's shared state and action predictor for latent forecasting, action denoising, and inverse dynamics.
+---
+
+Qantara models latent observations and actions together. Each STIR query runs
+the released six-layer predictor and returns a clean next-state estimate and
+an action velocity. The two heads share attention over interleaved action and
+state tokens.
+
+## Released profiles
+
+| Checkpoint environments | Entry point | Action width |
+| --- | --- | ---: |
+| Cube | `qantara_cube<B, T>` | 25 |
+| PushT, Reacher, TwoRoom | `qantara_action10<B, T>` | 10 |
+
+Use the parameters from the selected checkpoint when loading a shared entry.
+`B` is the batch size and `T` is the number of clean observations in the
+history, from one to three. Each action contains five environment steps.
+
+| Port | Shape | Meaning |
+| --- | --- | --- |
+| `latents` | `[B, T + 1, 192]` | Projected clean observations followed by the current next-state candidate |
+| `actions` | `[B, T, A]` | Actions between the clean observations followed by the current action candidate |
+| `action_tau`, `state_tau` | `[B]` each | Current block's action and state flow times between zero and one |
+| `state` | `[B, 192]` | Latest clean observation latent plus the predicted state delta |
+| `velocity` | `[B, A]` | Action-space velocity at the supplied flow times |
+
+The predictor inserts the learned start action token and assigns time one to
+the clean history.
+
+## Calling the predictor
+
+For latent planning, hold the candidate action at `action_tau = 1` and query
+the state head. Start the state candidate at the latest clean latent.
+For behaviour cloning, hold `state_tau = 0`, keep the state candidate at the
+latest clean latent, and integrate the returned velocity as action time advances.
+For inverse dynamics, set `state_tau = 1` and supply the target latent. To produce
+that target with the video path, first query both times at zero with a noise
+sample as the current action.
+
+The caller runs observation encoding, prepares action chunks, draws noise, and
+advances the solver between queries. The checked checkpoint profiles store one
+step on each axis. The published recipe also specifies four state steps and two
+action steps.
+
+Both entry points elaborate to 398 primitive operations. Verification checks
+the four released seed-11 tensor inventories and compares reduced BF16 queries,
+state bridge steps, action integration, and video-to-inverse handoff against
+the pinned PyTorch implementation.
+
+[Published checkpoints](https://huggingface.co/t-tech/qantara-checkpoints) ·
+[Predictor and solver source](https://github.com/corl-team/qantara/blob/12429541011e8576eb4fe2bc589d059b0d29dd2e/module.py)

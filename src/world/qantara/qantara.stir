@@ -1,0 +1,171 @@
+from torch.binary_ops import add, mul;
+from torch.nn_ops import linear, rms_norm;
+from torch.series_primitives import batch_norm;
+from torch.shape_ops import cat, chunk, expand, flatten, repeat, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, gelu, neg, silu, sin;
+from vision.common.transformer_ops import biased_fc, vision_mlp;
+from world.lewm.lewm import lewm_chunk3, lewm_chunk6;
+
+primitive module qantara_pair<B, N>(in action[B, N], in state[B, N], out y[B, N, 2]);
+primitive module qantara_pair<B, N, D>(in action[B, N, D], in state[B, N, D], out y[B, N, 2, D]);
+
+// All historical slots are clean, at flow time one.
+primitive module qantara_clean_time<B, T>(in like[B], out y[B, T]);
+
+primitive module qantara_masked_sdpa<B, HEADS, L, HD>(
+    in query[B, HEADS, L, HD], in key[B, HEADS, L, HD], in value[B, HEADS, L, HD],
+    in mask[L, L], out y[B, HEADS, L, HD]);
+
+module qantara_time_embedding<B, L, D, FREQ>(in time[B, L], out y[B, L, D]) {
+    const scale[];
+    const frequencies[exact_div(FREQ, 2)];
+    scaled = mul(a=time, b=scale);
+    expanded = unsqueeze<AXIS=2>(x=scaled.y);
+    angle = mul(a=expanded.y, b=frequencies);
+    cosine = cos(x=angle.y);
+    sine = sin(x=angle.y);
+    features = cat<AXIS=2>(a=cosine.y, b=sine.y);
+    up = biased_fc<OUTPUT=D>(x=features.y);
+    activated = silu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y, y=y);
+}
+
+module qantara_rotate<B, HEADS, L, HD>(
+    in x[B, HEADS, L, HD], in cosine[L, HD], in sine[L, HD], out y[B, HEADS, L, HD]) {
+    halves = chunk<AXIS=3>(x=x);
+    negative = neg(x=halves.right);
+    swapped = cat<AXIS=3>(a=negative.y, b=halves.left);
+    straight = mul(a=x, b=cosine);
+    rotated = mul(a=swapped.y, b=sine);
+    output = add(a=straight.y, b=rotated.y, y=y);
+}
+
+module qantara_attention<B, N, D, HEADS, HD, MAX_N>(
+    in x[B, 2 * N, D], in mask_state[2 * N, 2 * N], in mask_action[2 * N, 2 * N],
+    out y[B, 2 * N, D]) {
+    const qkv_weight[3 * HEADS * HD, D];
+    const q_gain[HD];
+    const k_gain[HD];
+    const epsilon[];
+    const cosine[2 * MAX_N, HD];
+    const sine[2 * MAX_N, HD];
+
+    packed = linear(x=x, weight=qkv_weight);
+    qkv = lewm_chunk3<D=HEADS * HD>(x=packed.y);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=qkv.first);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=qkv.second);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=qkv.third);
+    q_transposed = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k_transposed = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_norm = rms_norm(x=q_transposed.y, weight=q_gain, epsilon=epsilon);
+    k_norm = rms_norm(x=k_transposed.y, weight=k_gain, epsilon=epsilon);
+    cos_prefix = slice<AXIS=0, START=0, STOP=2 * N, STEP=1>(x=cosine);
+    sin_prefix = slice<AXIS=0, START=0, STOP=2 * N, STEP=1>(x=sine);
+    query = qantara_rotate(x=q_norm.y, cosine=cos_prefix.y, sine=sin_prefix.y);
+    key = qantara_rotate(x=k_norm.y, cosine=cos_prefix.y, sine=sin_prefix.y);
+
+    from_state = qantara_masked_sdpa(query=query.y, key=key.y, value=value.y, mask=mask_state);
+    from_action = qantara_masked_sdpa(query=query.y, key=key.y, value=value.y, mask=mask_action);
+    state_tokens = swap_axis<AXIS0=1, AXIS1=2>(x=from_state.y);
+    action_tokens = swap_axis<AXIS0=1, AXIS1=2>(x=from_action.y);
+    state_features = flatten<AXIS=2>(x=state_tokens.y);
+    action_features = flatten<AXIS=2>(x=action_tokens.y);
+    action_to_action = slice<AXIS=1, START=0, STOP=2 * N, STEP=2>(x=action_features.y);
+    state_to_action = slice<AXIS=1, START=0, STOP=2 * N, STEP=2>(x=state_features.y);
+    state_to_state = slice<AXIS=1, START=1, STOP=2 * N, STEP=2>(x=state_features.y);
+    action_to_state = slice<AXIS=1, START=1, STOP=2 * N, STEP=2>(x=action_features.y);
+    aa = biased_fc<OUTPUT=D>(x=action_to_action.y);
+    az = biased_fc<OUTPUT=D>(x=state_to_action.y);
+    zz = biased_fc<OUTPUT=D>(x=state_to_state.y);
+    za = biased_fc<OUTPUT=D>(x=action_to_state.y);
+    action_result = add(a=aa.y, b=az.y);
+    state_result = add(a=zz.y, b=za.y);
+    paired = qantara_pair(action=action_result.y, state=state_result.y);
+    merged = flatten<AXIS=1>(x=paired.y, y=y);
+}
+
+module qantara_modulate<B, L, D>(in x[B, L, D], in shift[B, L, D], in scale[B, L, D], out y[B, L, D]) {
+    const epsilon[];
+    const one[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    gain = add(a=one, b=scale);
+    scaled = mul(a=normalized.y, b=gain.y);
+    shifted = add(a=scaled.y, b=shift, y=y);
+}
+
+module qantara_block<B, N, D, HEADS, HD, FFN, MAX_N>(
+    in x[B, 2 * N, D], in time[B, 2 * N, D],
+    in mask_state[2 * N, 2 * N], in mask_action[2 * N, 2 * N], out y[B, 2 * N, D]) {
+    activated = silu(x=time);
+    modulation = biased_fc<OUTPUT=6 * D>(x=activated.y);
+    gates = lewm_chunk6<D=D>(x=modulation.y);
+    attention_input = qantara_modulate(x=x, shift=gates.shift_attention, scale=gates.scale_attention);
+    attention = qantara_attention<N=N, HEADS=HEADS, HD=HD, MAX_N=MAX_N>(
+        x=attention_input.y, mask_state=mask_state, mask_action=mask_action);
+    gated_attention = mul(a=gates.gate_attention, b=attention.y);
+    residual = add(a=x, b=gated_attention.y);
+    mlp_input = qantara_modulate(x=residual.y, shift=gates.shift_mlp, scale=gates.scale_mlp);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=mlp_input.y);
+    gated_mlp = mul(a=gates.gate_mlp, b=mlp.y);
+    output = add(a=residual.y, b=gated_mlp.y, y=y);
+}
+
+module qantara_state_head<B, D, P>(in x[B, D], out delta[B, D]) {
+    const scale[P];
+    const bias[P];
+    const mean[P];
+    const variance[P];
+    const epsilon[];
+    up = biased_fc<OUTPUT=P>(x=x);
+    normalized = batch_norm(x=up.y, weight=scale, bias=bias, running_mean=mean,
+        running_var=variance, epsilon=epsilon);
+    activated = gelu<APPROXIMATE=0>(x=normalized.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y, y=delta);
+}
+
+module qantara_query<B, T, A, D, MAX_N, LAYERS, HEADS, HD, FFN, FREQ, P>(
+    in latents[B, T + 1, D], in actions[B, T, A], in action_tau[B], in state_tau[B],
+    out state[B, D], out velocity[B, A]) {
+    const start_token[1, 1, D];
+    const modality[1, 2, D];
+    const state_keys[2 * MAX_N, 2 * MAX_N];
+    const action_keys[2 * MAX_N, 2 * MAX_N];
+    const norm_weight[D];
+    const norm_epsilon[];
+
+    action_features = biased_fc<OUTPUT=D>(x=actions);
+    start = expand<AXIS=0, SIZE=B>(x=start_token);
+    action_tokens = cat<AXIS=1>(a=start.y, b=action_features.y);
+    state_tokens = biased_fc<OUTPUT=D>(x=latents);
+    paired = qantara_pair(action=action_tokens.y, state=state_tokens.y);
+    sequence = flatten<AXIS=1>(x=paired.y);
+    tiled = repeat<REPEATS=(1, T + 1, 1)>(x=modality);
+    tokens = add(a=sequence.y, b=tiled.y);
+
+    clean_time = qantara_clean_time<T=T>(like=action_tau);
+    last_action_time = unsqueeze<AXIS=1>(x=action_tau);
+    last_state_time = unsqueeze<AXIS=1>(x=state_tau);
+    action_time = cat<AXIS=1>(a=clean_time.y, b=last_action_time.y);
+    state_time = cat<AXIS=1>(a=clean_time.y, b=last_state_time.y);
+    paired_time = qantara_pair(action=action_time.y, state=state_time.y);
+    time = flatten<AXIS=1>(x=paired_time.y);
+    time_features = qantara_time_embedding<D=D, FREQ=FREQ>(time=time.y);
+
+    state_rows = slice<AXIS=0, START=0, STOP=2 * (T + 1), STEP=1>(x=state_keys);
+    mask_state = slice<AXIS=1, START=0, STOP=2 * (T + 1), STEP=1>(x=state_rows.y);
+    action_rows = slice<AXIS=0, START=0, STOP=2 * (T + 1), STEP=1>(x=action_keys);
+    mask_action = slice<AXIS=1, START=0, STOP=2 * (T + 1), STEP=1>(x=action_rows.y);
+    FOR layers[i in 0:LAYERS] {
+        block = qantara_block<N=T + 1, HEADS=HEADS, HD=HD, FFN=FFN, MAX_N=MAX_N>(
+            x=i == 0 ? tokens.y : layers[i - 1].block.y, time=time_features.y,
+            mask_state=mask_state.y, mask_action=mask_action.y);
+    }
+    normalized = rms_norm(x=layers[LAYERS - 1].block.y, weight=norm_weight, epsilon=norm_epsilon);
+    current_action = select<AXIS=1, INDEX=2 * T>(x=normalized.y);
+    current_state = select<AXIS=1, INDEX=2 * T + 1>(x=normalized.y);
+    action = biased_fc<OUTPUT=A>(x=current_action.y, y=velocity);
+    state_delta = qantara_state_head<P=P>(x=current_state.y);
+    previous = select<AXIS=1, INDEX=T - 1>(x=latents);
+    estimate = add(a=previous.y, b=state_delta.delta, y=state);
+}
