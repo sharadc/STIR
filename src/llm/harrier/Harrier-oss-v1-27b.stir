@@ -1,0 +1,156 @@
+from llm.gemma3.gemma3_ops import fc, gemma_mlp, gemma_norm, gemma_rope, rope_tensors,
+    scaled_scores, text_embedding;
+from llm.llama.ops import apply_rope;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import qwen3_vl_embedding_readout;
+from torch.binary_ops import add, bitwise_and, eq, le, lt, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import flatten, repeat_interleave, swap_axis, unflatten, unsqueeze;
+
+module harrier_attention_bias<B, Q, WINDOW>(in attention_mask[B, Q], out global_bias[B, 1, Q, Q],
+    out local_bias[B, 1, Q, Q]) {
+    const minimum[];
+    positions = arange<N=Q>();
+    query = unsqueeze<AXIS=1>(x=positions.y);
+    key = unsqueeze<AXIS=0>(x=positions.y);
+    causal = le(a=key.y, b=query.y);
+    tokens = eq(a=attention_mask, b=1);
+    keys = unsqueeze<AXIS=1>(x=tokens.y);
+    visible = bitwise_and(a=keys.y, b=causal.y);
+    distances = sub(a=query.y, b=key.y);
+    window = lt(a=distances.y, b=WINDOW);
+    local_visible = bitwise_and(a=visible.y, b=window.y);
+    full = where(condition=visible.y, a=0, b=minimum);
+    local = where(condition=local_visible.y, a=0, b=minimum);
+    global_heads = unsqueeze<AXIS=1>(x=full.y, y=global_bias);
+    local_heads = unsqueeze<AXIS=1>(x=local.y, y=local_bias);
+}
+
+module harrier_attention<B, Q, D, H, KV, HD>(in x[B, Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, Q], out y[B, Q, D]) {
+    query = fc<OUTPUT=H * HD>(x=x);
+    key = fc<OUTPUT=KV * HD>(x=x);
+    value = fc<OUTPUT=KV * HD>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    query_norm = gemma_norm(x=q.y);
+    key_norm = gemma_norm(x=k.y);
+    rotated_q = apply_rope(x=query_norm.y, rope=rope);
+    rotated_k = apply_rope(x=key_norm.y, rope=rope);
+    grouped_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=rotated_k.y);
+    grouped_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y);
+    scores = scaled_scores(total=Q, q=rotated_q.y, k=grouped_keys.y);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=grouped_values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module harrier_block<B, Q, D, FFN, H, KV, HD>(in x[B, Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, Q], out y[B, Q, D]) {
+    attention_norm = gemma_norm(x=x);
+    attention = harrier_attention<H=H, KV=KV, HD=HD>(x=attention_norm.y, rope=rope, bias=bias);
+    post_attention_norm = gemma_norm(x=attention.y);
+    residual = add(a=x, b=post_attention_norm.y);
+    mlp_norm = gemma_norm(x=residual.y);
+    mlp = gemma_mlp<FFN=FFN>(x=mlp_norm.y);
+    post_mlp_norm = gemma_norm(x=mlp.y);
+    output = add(a=residual.y, b=post_mlp_norm.y, y=y);
+}
+
+module harrier_gemma3_embedding<B, Q, VOCAB, D, FFN, H, KV, HD, WINDOW, static PLAN>(
+    in ids[B, Q], in attention_mask[B, Q], in positions[B, Q], out embedding[B, D]) {
+    words = text_embedding<VOCAB=VOCAB, D=D>(ids=ids);
+    masks = harrier_attention_bias<WINDOW=WINDOW>(attention_mask=attention_mask);
+    local_rope = gemma_rope<HD=HD>(positions=positions);
+    global_rope = gemma_rope<HD=HD>(positions=positions);
+    FOR layers[i in 0:len(PLAN)] {
+        static LOCAL = PLAN[i].local;
+        block = harrier_block<FFN=FFN, H=H, KV=KV, HD=HD>(
+            x=i == 0 ? words.y : layers[i - 1].block.y,
+            rope=LOCAL ? local_rope.rope : global_rope.rope,
+            bias=LOCAL ? masks.local_bias : masks.global_bias);
+    }
+    final_norm = gemma_norm(x=layers[len(PLAN) - 1].block.y);
+    readout = qwen3_vl_embedding_readout(
+        hidden=final_norm.y, attention_mask=attention_mask, embedding=embedding);
+}
+
+module harrier_oss_v1_27b<B, Q>(in ids[B, Q], in attention_mask[B, Q], in positions[B, Q],
+    out embedding[B, 5376]) {
+    static PLAN = [
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 1}
+    ];
+    encoder = harrier_gemma3_embedding<
+        VOCAB=262208, D=5376, FFN=21504, H=32, KV=16, HD=128, WINDOW=1024, PLAN=PLAN>(
+        ids=ids, attention_mask=attention_mask, positions=positions, embedding=embedding);
+}
