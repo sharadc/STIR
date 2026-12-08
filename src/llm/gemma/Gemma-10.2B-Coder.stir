@@ -1,0 +1,8 @@
+from gemma_decoder import gemma_decoder;
+
+module felixchao_gemma_10_2b_coder<B, Q>(in extent past[B], in token_ids[B, Q], out logits[B, Q,
+    256000]) {
+    decoder = gemma_decoder<
+        D=3072, FFN=24576, H=16, KV=16, HD=256, LAYERS=34, VOCAB=256000, MAX_T=8192, TIED=1>(
+        past=past, token_ids=token_ids, logits=logits);
+}
