@@ -1,0 +1,8 @@
+from llama_decoder import llama_gqa_decoder;
+
+module bee_spoke_data_smol_llama_101m_gqa<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = llama_gqa_decoder<
+        D=768, FFN_DIM=3072, QUERY_HEADS=24, KV_HEADS=8, LAYERS=6, VOCAB=32128, MAX_T=1024>(
+        past=past, token_ids=token_ids, logits=logits);
+}
