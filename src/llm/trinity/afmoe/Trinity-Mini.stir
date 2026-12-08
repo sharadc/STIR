@@ -1,0 +1,42 @@
+from trinity_decoder import trinity_decoder;
+
+module trinity_mini<B,Q>(in extent past[B],in token_ids[B*Q],out logits) {
+ static DECODER_PLAN = [
+     {local: 1, sparse_ffn: 0},
+     {local: 1, sparse_ffn: 0},
+     {local: 1, sparse_ffn: 1},
+     {local: 0, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 0, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 0, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 0, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 0, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 0, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 0, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 1, sparse_ffn: 1},
+     {local: 0, sparse_ffn: 1}
+ ];
+    decoder = trinity_decoder<
+        D=2048, VOCAB=200192, H=32, KV=4, HD=128, FFN_DIM=6144, MOE_DIM=1024, SHARED=1, EXPERTS=128,
+        TOP_K=8, WINDOW=2048, MAX_T=131072, PLAN=DECODER_PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
