@@ -1,0 +1,8 @@
+from llama_decoder import llama_gqa_decoder;
+
+module weyaxi_stellaris_internlm2_20b_r512<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    model = llama_gqa_decoder<
+        D=6144, FFN_DIM=16384, QUERY_HEADS=48, KV_HEADS=8, LAYERS=48, VOCAB=92546, MAX_T=32768>(
+        past=past, token_ids=token_ids, logits=logits);
+}
