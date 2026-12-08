@@ -1,0 +1,8 @@
+from llama_decoder import llama_gqa_decoder;
+
+module eleutherai_llama_multihop_n10000_p800000_omin1_omax2_wd0_01<B, Q>(in extent past[B],
+    in token_ids[B * Q], out logits) {
+    model = llama_gqa_decoder<
+        D=192, FFN_DIM=768, QUERY_HEADS=3, KV_HEADS=3, LAYERS=4, VOCAB=50277, MAX_T=2048>(
+        past=past, token_ids=token_ids, logits=logits);
+}
