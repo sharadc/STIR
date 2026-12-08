@@ -1,0 +1,147 @@
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, layer_norm, linear, softmax;
+from torch.shape_ops import cat, flatten, swap_axis, unflatten;
+from torch.unary_ops import relu;
+
+bundle opt_kv<B, H, T, MAX_T, HD> {
+    keys[B, H, (T:MAX_T), HD];
+    values[B, H, (T:MAX_T), HD];
+}
+
+module opt_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    norm = layer_norm(x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module opt_row_norm<N, D>(in x[N, D], out y[N, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    norm = layer_norm(x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module opt_projection<B, Q, D, OUT, BIAS>(in x[B, Q, D], out y[B, Q, OUT]) {
+    const weight[OUT, D];
+    IF (BIAS) {
+        const bias[OUT];
+        projected = linear(x=x, weight=weight, bias=bias, y=y);
+    }
+    else {
+        projected = linear(x=x, weight=weight, y=y);
+    }
+}
+
+module opt_row_projection<N, D, OUT, BIAS>(in x[N, D], out y[N, OUT]) {
+    const weight[OUT, D];
+    IF (BIAS) {
+        const bias[OUT];
+        projected = linear(x=x, weight=weight, bias=bias, y=y);
+    }
+    else {
+        projected = linear(x=x, weight=weight, y=y);
+    }
+}
+
+module opt_attention<B, Q, D, H, HD, MAX_T, BIAS>(in extent past[], in x[B, Q, D],
+    in attention_bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const query_scale[];
+    state cache: opt_kv<B, H, past, MAX_T, HD>;
+    query = opt_projection<D=D, OUT=D, BIAS=BIAS>(x=x);
+    key = opt_projection<D=D, OUT=D, BIAS=BIAS>(x=x);
+    value = opt_projection<D=D, OUT=D, BIAS=BIAS>(x=x);
+    scaled_query = mul(a=query.y, b=query_scale);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=scaled_query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    append_keys = cat<AXIS=2>(a=cache.keys, b=k.y, y=next(cache.keys));
+    append_values = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=next(cache.keys));
+    scores = matmul(a=q.y, b=columns.y);
+    unit_scale = mul(a=scores.y, b=1);
+    visible = add(a=unit_scale.y, b=attention_bias);
+    weights = softmax<AXIS=3>(x=visible.y);
+    context = matmul(a=weights.y, b=next(cache.values));
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    rows = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = opt_projection<D=D, OUT=D, BIAS=BIAS>(x=merged.y, y=y);
+}
+
+module opt_block<B, Q, D, FFN, H, HD, MAX_T, BIAS, PRE_NORM>(in extent past[], in x[B, Q, D],
+    in attention_bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    IF (PRE_NORM) {
+        attention_norm = opt_norm<D=D>(x=x, y=attention_input);
+    }
+    else {
+        attention_input = x;
+    }
+    attention = opt_attention<H=H, HD=HD, MAX_T=MAX_T, BIAS=BIAS>(
+        past=past, x=attention_input, attention_bias=attention_bias);
+    attention_residual = add(a=x, b=attention.y);
+    IF (PRE_NORM) {
+        ffn_residual = flatten<AXIS=0>(x=attention_residual.y, y=ffn_rows);
+        ffn_norm = opt_row_norm<D=D>(x=ffn_rows, y=ffn_input);
+    }
+    else {
+        attention_norm = opt_norm<D=D>(x=attention_residual.y);
+        ffn_residual = flatten<AXIS=0>(x=attention_norm.y, y=ffn_rows);
+        ffn_input = ffn_rows;
+    }
+    expanded = opt_row_projection<D=D, OUT=FFN, BIAS=BIAS>(x=ffn_input);
+    activated = relu(x=expanded.y);
+    contracted = opt_row_projection<D=FFN, OUT=D, BIAS=BIAS>(x=activated.y);
+    residual = add(a=ffn_rows, b=contracted.y);
+    IF (PRE_NORM) {
+        shaped = unflatten<AXIS=0, FACTOR=B>(x=residual.y, y=y);
+    }
+    else {
+        shaped = unflatten<AXIS=0, FACTOR=B>(x=residual.y);
+        ffn_norm = opt_norm<D=D>(x=shaped.y, y=y);
+    }
+}
+
+module opt_decoder<B, Q, D, E, FFN, H, HD, LAYERS, VOCAB, MAX_T, BIAS, PRE_NORM, FINAL_NORM, TIED>(
+    in extent past[], in token_ids[B, Q], in position_ids[B, Q], in attention_bias[B, 1, Q, past + Q],
+    out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, E];
+    const position_weight[MAX_T + 2, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    offset = add(a=position_ids, b=2);
+    positions = embedding(indices=offset.y, weight=position_weight);
+    IF (E != D) {
+        input_projection = opt_projection<D=E, OUT=D, BIAS=0>(x=embedded.y, y=tokens);
+    }
+    else {
+        tokens = embedded.y;
+    }
+    input_hidden = add(a=tokens, b=positions.y);
+    FOR layers[i in 0:LAYERS] {
+        block = opt_block<FFN=FFN, H=H, HD=HD, MAX_T=MAX_T, BIAS=BIAS, PRE_NORM=PRE_NORM>(
+            past=past, x=i == 0 ? input_hidden.y : layers[i - 1].block.y, attention_bias=attention_bias);
+    }
+    IF (FINAL_NORM) {
+        norm = opt_norm<D=D>(x=layers[LAYERS - 1].block.y, y=hidden);
+    }
+    else {
+        hidden = layers[LAYERS - 1].block.y;
+    }
+    IF (E != D) {
+        output_projection = opt_projection<D=D, OUT=E, BIAS=0>(x=hidden, y=visible);
+    }
+    else {
+        visible = hidden;
+    }
+    IF (TIED) {
+        output = linear(x=visible, weight=token_weight, y=logits);
+    }
+    else {
+        output = opt_projection<D=E, OUT=VOCAB, BIAS=0>(x=visible, y=logits);
+    }
+}

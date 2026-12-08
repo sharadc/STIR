@@ -1,0 +1,10 @@
+---
+title: OPT text decoders
+description: Causal OPT inference with learned positions and per-layer key and value states.
+---
+
+OPT entries accept token IDs and zero-based position IDs shaped `[B, Q]`. The `past` extent is the cached sequence length, including any padding held in that cache. The additive attention bias has shape `[B, 1, Q, past + Q]` and masks padding and future positions. Use position ID `-1` for padding. The decoder adds OPT's position-table offset internally.
+
+Each entry returns logits shaped `[B, Q, VOCAB]`. Carry each layer's updated key and value states to the next call. Both states are head-first tensors shaped `[B, H, T, HD]`, with `T` growing by `Q` on each call.
+
+The release fixes the layer-normalization order, embedding projections, and vocabulary weight sharing. OPT-350M normalizes after the residual additions and projects between the embedding and hidden widths.

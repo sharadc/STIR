@@ -1,0 +1,10 @@
+from opt_decoder import opt_decoder;
+
+module facebook_opt_350m<B, Q>(in extent past[], in token_ids[B, Q], in position_ids[B, Q],
+    in attention_bias[B, 1, Q, past + Q], out logits[B, Q, 50272]) {
+    decoder = opt_decoder<
+        D=1024, E=512, FFN=4096, H=16, LAYERS=24, VOCAB=50272, MAX_T=2048, HD=64, BIAS=1,
+        PRE_NORM=0, FINAL_NORM=0, TIED=1>(
+        past=past, token_ids=token_ids, position_ids=position_ids, attention_bias=attention_bias,
+        logits=logits);
+}
