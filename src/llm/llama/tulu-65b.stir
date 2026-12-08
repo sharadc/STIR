@@ -1,0 +1,7 @@
+from llama_decoder import llama_gqa_decoder;
+
+module allenai_tulu_65b<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = llama_gqa_decoder<
+        D=8192, FFN_DIM=22016, QUERY_HEADS=64, KV_HEADS=64, LAYERS=80, VOCAB=32001, MAX_T=2048>(
+        past=past, token_ids=token_ids, logits=logits);
+}
