@@ -1,0 +1,41 @@
+from gemma2_decoder import gemma2_decoder;
+
+module silma_ai_silma_kashif_2b_instruct_v1_0<B, Q, LAST_ONLY>(
+    in extent past[], in ids[B, Q], in positions[B, Q],
+    in local_bias[B, 1, Q, minimum(past, 12288 - 1) + Q],
+    in global_bias[B, 1, Q, past + Q], out logits[B, (LAST_ONLY ? 1 : Q), 256000]
+) {
+    static PLAN = [
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0},
+        {local: 1},
+        {local: 0}
+    ];
+    model = gemma2_decoder<
+        D=2304, FFN=9216, H=8, KV=4, HD=256, VOCAB=256000, WINDOW=12288, MAX_T=12288, PLAN=PLAN,
+        LAST_ONLY=LAST_ONLY>(
+        past=past, ids=ids, positions=positions, local_bias=local_bias, global_bias=global_bias,
+        logits=logits);
+}
