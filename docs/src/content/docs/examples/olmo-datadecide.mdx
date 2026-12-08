@@ -1,0 +1,8 @@
+---
+title: OLMo DataDecide text decoders
+description: Causal DataDecide inference with affine RMSNorm and a raw-key cache.
+---
+
+Each DataDecide model size specializes the same decoder. It accepts token IDs shaped `[B, Q]`, a scalar `past` extent, and a causal additive attention bias shaped `[B, 1, Q, past + Q]`. The logits use `[B, Q, EMBEDDING]`, where `EMBEDDING` is the checkpoint's padded vocabulary width.
+
+Carry the returned key and value states into each continuation call. The keys are stored before rotary position embedding. The next call applies the rotary tables to the complete key history, including the new keys. Each layer uses affine RMSNorm and a packed SwiGLU feed-forward projection.

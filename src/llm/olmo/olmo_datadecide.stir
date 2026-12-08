@@ -1,0 +1,64 @@
+from llm.deepseek.v4_ops import fc;
+from llm.olmo.olmo1_decoder import olmo1_attention;
+from torch.binary_ops import add, mul, pow;
+from torch.nn_ops import embedding;
+from torch.reduction_ops import mean;
+from torch.shape_ops import chunk, slice;
+from torch.unary_ops import rsqrt, silu;
+
+module olmo_datadecide_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    squared = pow(a=x, b=2);
+    average = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    stable = add(a=average.y, b=epsilon);
+    scale = rsqrt(x=stable.y);
+    normalized = mul(a=x, b=scale.y);
+    output = mul(a=weight, b=normalized.y, y=y);
+}
+
+module olmo_datadecide_block<B, Q, D, H, HD, FFN, MAX_T>(
+    in extent past[], in extent total[], in x[B, Q, D], in bias[B, 1, Q, total],
+    in query_cosine[1, 1, Q, HD], in query_sine[1, 1, Q, HD],
+    in key_cosine[1, 1, total, HD], in key_sine[1, 1, total, HD], out y[B, Q, D]) {
+    attention_input = olmo_datadecide_norm(x=x);
+    attention = olmo1_attention<H=H, HD=HD, MAX_T=MAX_T>(past=past, total=total,
+        x=attention_input.y, bias=bias, query_cosine=query_cosine, query_sine=query_sine,
+        key_cosine=key_cosine, key_sine=key_sine);
+    residual = add(a=x, b=attention.y);
+    ffn_input = olmo_datadecide_norm(x=residual.y);
+    ffn_projection = fc<OUTPUT_DIM=2 * FFN>(x=ffn_input.y);
+    split = chunk<AXIS=2>(x=ffn_projection.y);
+    gate = silu(x=split.right);
+    product = mul(a=gate.y, b=split.left);
+    ffn_output = fc<OUTPUT_DIM=D>(x=product.y);
+    output = add(a=residual.y, b=ffn_output.y, y=y);
+}
+
+module olmo_datadecide<B, Q, D, H, HD, FFN, LAYERS, EMBEDDING, MAX_T, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in bias[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), EMBEDDING]) {
+    const token_weight[EMBEDDING, D];
+    const cosine[1, 1, MAX_T, HD];
+    const sine[1, 1, MAX_T, HD];
+    words = embedding(indices=token_ids, weight=token_weight);
+    extent total = add(a=past, b=Q);
+    keys_cosine = slice<AXIS=2, START=0, STOP=total.y, STEP=1>(x=cosine);
+    keys_sine = slice<AXIS=2, START=0, STOP=total.y, STEP=1>(x=sine);
+    queries_cosine = slice<AXIS=2, START=past, STOP=total.y, STEP=1>(x=keys_cosine.y);
+    queries_sine = slice<AXIS=2, START=past, STOP=total.y, STEP=1>(x=keys_sine.y);
+    FOR layers[i in 0:LAYERS] {
+        block = olmo_datadecide_block<H=H, HD=HD, FFN=FFN, MAX_T=MAX_T>(past=past, total=total.y,
+            x=i == 0 ? words.y : layers[i - 1].block.y, bias=bias,
+            query_cosine=queries_cosine.y, query_sine=queries_sine.y,
+            key_cosine=keys_cosine.y, key_sine=keys_sine.y);
+    }
+    IF (LAST_ONLY) {
+        selected = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=layers[LAYERS - 1].block.y, y=final_input);
+    }
+    else {
+        final_input = layers[LAYERS - 1].block.y;
+    }
+    normalized = olmo_datadecide_norm(x=final_input);
+    result = fc<OUTPUT_DIM=EMBEDDING>(x=normalized.y, y=logits);
+}
