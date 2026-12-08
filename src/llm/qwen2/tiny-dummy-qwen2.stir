@@ -1,0 +1,9 @@
+from qwen2_decoder import qwen2_decoder;
+
+module peft_internal_testing_tiny_dummy_qwen2<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits) {
+    decoder = qwen2_decoder<
+        D=8, FFN_DIM=32, QUERY_HEADS=4, KV_HEADS=2, HEAD_DIM=2, LAYERS=2, VOCAB=151936,
+        MAX_T=32768>(
+        past=past, token_ids=token_ids, logits=logits);
+}
