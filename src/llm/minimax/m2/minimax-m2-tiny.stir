@@ -1,0 +1,9 @@
+from minimax_m2_bound_decoder import minimax_m2_bound_decoder;
+
+module primeintellect_minimax_m2_tiny<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, 200064]) {
+    decoder = minimax_m2_bound_decoder<
+        D=512, FFN_DIM=256, H=8, KV=4, HD=64, LAYERS=12, VOCAB=200064, MAX_T=4096, EXPERTS=8,
+        TOP_K=4, ROTARY=32>(
+        past=past, token_ids=token_ids, logits=logits);
+}
