@@ -1,0 +1,7 @@
+from llama_decoder import llama_gqa_decoder;
+
+module openeurollm_datamix_2b_50_50<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    model = llama_gqa_decoder<
+        D=2048, FFN_DIM=8192, QUERY_HEADS=32, KV_HEADS=32, LAYERS=24, VOCAB=262272, MAX_T=2048>(
+        past=past, token_ids=token_ids, logits=logits);
+}

@@ -1,0 +1,8 @@
+from llama_decoder import llama3_1_decoder;
+
+module nvidia_llama_3_1_nemotron_8b_ultralong_1m_instruct<B, Q>(in extent past[B],
+    in token_ids[B * Q], out logits) {
+    model = llama3_1_decoder<
+        D=4096, FFN_DIM=14336, QUERY_HEADS=32, KV_HEADS=8, LAYERS=32, VOCAB=129024, MAX_T=1073152>(
+        past=past, token_ids=token_ids, logits=logits);
+}
