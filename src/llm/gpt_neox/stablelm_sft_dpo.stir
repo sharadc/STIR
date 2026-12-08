@@ -1,0 +1,9 @@
+from gpt_neox_decoder import gpt_neox_decoder;
+
+module shitshow123_stablelm_sft_dpo<B, Q, LAST_ONLY>(in extent past[], in token_ids[B, Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), 50288]) {
+    decoder = gpt_neox_decoder<
+        D=6144, FF=24576, H=48, HD=128, RD=32, LAYERS=16, VOCAB=50288, MAX_T=4096, FAST_GELU=0,
+        LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+}

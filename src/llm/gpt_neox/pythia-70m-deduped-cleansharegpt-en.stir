@@ -1,0 +1,9 @@
+from gpt_neox_decoder import gpt_neox_decoder;
+
+module hweri_pythia_70m_deduped_cleansharegpt_en<B, Q, LAST_ONLY>(in extent past[], in token_ids[B,
+    Q], out logits[B, (LAST_ONLY ? 1 : Q), 50280]) {
+    decoder = gpt_neox_decoder<
+        D=512, FF=2048, H=8, HD=64, RD=16, LAYERS=6, VOCAB=50280, MAX_T=2048, FAST_GELU=0,
+        LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+}

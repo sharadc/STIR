@@ -1,0 +1,9 @@
+from gpt_neox_decoder import gpt_neox_decoder;
+
+module eleutherai_polyglot_ko_5_8b<B, Q, LAST_ONLY>(in extent past[], in token_ids[B, Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), 30080]) {
+    decoder = gpt_neox_decoder<
+        D=4096, FF=16384, H=16, HD=256, RD=64, LAYERS=28, VOCAB=30080, MAX_T=2048, FAST_GELU=0,
+        LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+}

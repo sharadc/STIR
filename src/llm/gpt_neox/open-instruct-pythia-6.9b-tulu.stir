@@ -1,0 +1,9 @@
+from gpt_neox_decoder import gpt_neox_decoder;
+
+module allenai_open_instruct_pythia_6_9b_tulu<B, Q, LAST_ONLY>(in extent past[], in token_ids[B,
+    Q], out logits[B, (LAST_ONLY ? 1 : Q), 50278]) {
+    decoder = gpt_neox_decoder<
+        D=4096, FF=16384, H=32, HD=128, RD=32, LAYERS=32, VOCAB=50278, MAX_T=2048, FAST_GELU=0,
+        LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+}

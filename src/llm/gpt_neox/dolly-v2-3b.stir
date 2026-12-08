@@ -1,0 +1,9 @@
+from gpt_neox_decoder import gpt_neox_decoder;
+
+module ddyuudd_dolly_v2_3b<B, Q, LAST_ONLY>(in extent past[], in token_ids[B, Q], out logits[B,
+    (LAST_ONLY ? 1 : Q), 50280]) {
+    decoder = gpt_neox_decoder<
+        D=2560, FF=10240, H=32, HD=80, RD=20, LAYERS=32, VOCAB=50280, MAX_T=2048, FAST_GELU=0,
+        LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+}
