@@ -1,0 +1,37 @@
+---
+title: JEPA-WM PointMaze
+description: Predict visual and proprioceptive patch features from grouped actions.
+---
+
+The PointMaze release in Meta's JEPA-WMs collection uses a six-block
+action-conditioned predictor. The STIR entries cover proprioception
+encoding and the world-model transition from prepared visual patch features.
+
+| Entry point | Inputs | Outputs |
+| --- | --- | --- |
+| `jepa_wm_pointmaze_proprio<B, T>` | Normalized pose `[B, T, 4]` | Proprioceptive patch features `[B, T, 256, 16]` |
+| `jepa_wm_pointmaze<B, T>` | Visual features `[B, T, 256, 384]`, proprioceptive features `[B, T, 256, 16]`, grouped actions `[B, T, 10]` | Next visual features `[B, T, 256, 384]` and next proprioceptive features `[B, T, 256, 16]` |
+
+The visual features follow the 16-by-16 patch grid produced by the released
+DINOv2 encoder. Each frame pairs with the five normalized two-dimensional
+actions that follow it, packed in time order. Attention mixes patches in
+the same frame and attends causally across frames.
+
+## Roll out a transition
+
+Use the proprioception encoder for the observed history. Call the predictor
+with matching visual, proprioceptive, and action frames. Take the last
+prediction from each output and append it to the corresponding history. Append
+the next action group and keep the most recent context frames. The publisher's
+planner uses two context frames. The released predictor accommodates up to
+four.
+
+The predictor and proprioception entry elaborate to 564 and five primitive
+operations, respectively. Verification checks the released tensor dimensions
+and compares reduced BF16 runs with synthetic weights. The rollout case
+feeds each graph its own predicted features for three consecutive steps.
+The caller handles image encoding, normalization of raw observations and
+actions, and planning.
+
+[Publisher model collection](https://huggingface.co/facebook/jepa-wms) ·
+[PointMaze inference configuration](https://github.com/facebookresearch/jepa-wms/blob/13cf1d9c7e476f53c17714d2e0f1dc239a883ce0/configs/evals/simu_env_planning/mz/jepa-wm/mz_L2_cem_sourcerandstate_H6_nas6_ctxt2_r224_alpha0.1_ep96_decode.yaml)

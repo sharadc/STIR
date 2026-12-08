@@ -1,0 +1,12 @@
+from jepa_pointmaze import jepa_pointmaze_predict, jepa_proprio_encode;
+
+module jepa_wm_pointmaze_proprio<B, T>(in pose[B, T, 4], out features[B, T, 256, 16]) {
+    model = jepa_proprio_encode<P=16, G=16>(pose=pose, features=features);
+}
+
+module jepa_wm_pointmaze<B, T>(
+    in visual[B, T, 256, 384], in proprio[B, T, 256, 16], in actions[B, T, 10],
+    out next_visual[B, T, 256, 384], out next_proprio[B, T, 256, 16]) {
+    model = jepa_pointmaze_predict<G=16, HEADS=16, FFN=1600, LAYERS=6, MAX_T=4, ROT=8>(
+        visual=visual, proprio=proprio, actions=actions, next_visual=next_visual, next_proprio=next_proprio);
+}

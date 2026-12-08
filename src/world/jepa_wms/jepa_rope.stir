@@ -1,0 +1,49 @@
+from torch.binary_ops import add, mul;
+from torch.shape_ops import cat, flatten, slice, unflatten;
+from torch.unary_ops import neg;
+
+// Each axis supplies cosine and sine for its portion of the attention head.
+primitive module jepa_rotary_tables<T, G, R>(
+    out time_cos[1, 1, T * G * G, R], out time_sin[1, 1, T * G * G, R],
+    out row_cos[1, 1, T * G * G, R], out row_sin[1, 1, T * G * G, R],
+    out col_cos[1, 1, T * G * G, R], out col_sin[1, 1, T * G * G, R]);
+
+primitive module jepa_unbind_pairs<B, H, N, P>(
+    in x[B, H, N, P, 2], out even[B, H, N, P], out odd[B, H, N, P]);
+
+primitive module jepa_stack_pairs<B, H, N, P>(
+    in first[B, H, N, P], in second[B, H, N, P], out y[B, H, N, P, 2]);
+
+module jepa_rotate_axis<B, H, N, R>(
+    in x[B, H, N, R], in cosine[1, 1, N, R], in sine[1, 1, N, R], out y[B, H, N, R]) {
+    pairs = unflatten<AXIS=3, FACTOR=exact_div(R, 2)>(x=x);
+    components = jepa_unbind_pairs(x=pairs.y);
+    negative = neg(x=components.odd);
+    quarter_turn = jepa_stack_pairs(first=negative.y, second=components.even);
+    interleaved = flatten<AXIS=3>(x=quarter_turn.y);
+    straight = mul(a=x, b=cosine);
+    rotated = mul(a=interleaved.y, b=sine);
+    output = add(a=straight.y, b=rotated.y, y=y);
+}
+
+module jepa_rotate_head<B, H, N, HD, R>(
+    in x[B, H, N, HD],
+    in time_cos[1, 1, N, R], in time_sin[1, 1, N, R],
+    in row_cos[1, 1, N, R], in row_sin[1, 1, N, R],
+    in col_cos[1, 1, N, R], in col_sin[1, 1, N, R], out y[B, H, N, HD]) {
+    time = slice<AXIS=3, START=0, STOP=R, STEP=1>(x=x);
+    rows = slice<AXIS=3, START=R, STOP=2 * R, STEP=1>(x=x);
+    cols = slice<AXIS=3, START=2 * R, STOP=3 * R, STEP=1>(x=x);
+    time_rot = jepa_rotate_axis(x=time.y, cosine=time_cos, sine=time_sin);
+    row_rot = jepa_rotate_axis(x=rows.y, cosine=row_cos, sine=row_sin);
+    col_rot = jepa_rotate_axis(x=cols.y, cosine=col_cos, sine=col_sin);
+    time_rows = cat<AXIS=3>(a=time_rot.y, b=row_rot.y);
+    axes = cat<AXIS=3>(a=time_rows.y, b=col_rot.y);
+    IF (HD > 3 * R) {
+        tail = slice<AXIS=3, START=3 * R, STOP=HD, STEP=1>(x=x);
+        complete = cat<AXIS=3>(a=axes.y, b=tail.y, y=y);
+    }
+    IF (HD == 3 * R) {
+        y = axes.y;
+    }
+}

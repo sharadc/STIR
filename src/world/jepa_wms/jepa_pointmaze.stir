@@ -1,0 +1,112 @@
+from jepa_rope import jepa_rotary_tables, jepa_rotate_head;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import conv1d, linear;
+from torch.shape_ops import cat, expand, flatten, permute, repeat_interleave, select, slice, swap_axis,
+    unflatten, unsqueeze;
+from torch.unary_ops import silu;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+
+primitive module jepa_adaln_chunks<B, N, D>(
+    in x[B, N, 6 * D],
+    out shift_attention[B, N, D], out scale_attention[B, N, D], out gate_attention[B, N, D],
+    out shift_mlp[B, N, D], out scale_mlp[B, N, D], out gate_mlp[B, N, D]);
+
+primitive module jepa_masked_sdpa<B, H, N, HD>(
+    in query[B, H, N, HD], in key[B, H, N, HD], in value[B, H, N, HD], in mask[N, N],
+    out y[B, H, N, HD]);
+
+module jepa_attention<B, N, D, HEADS, R>(
+    in x[B, N, D], in mask[N, N],
+    in time_cos[1, 1, N, R], in time_sin[1, 1, N, R],
+    in row_cos[1, 1, N, R], in row_sin[1, 1, N, R],
+    in col_cos[1, 1, N, R], in col_sin[1, 1, N, R], out y[B, N, D]) {
+    packed = biased_fc<OUTPUT=3 * D>(x=x);
+    triplet = unflatten<AXIS=2, FACTOR=3>(x=packed.y);
+    headed = unflatten<AXIS=3, FACTOR=HEADS>(x=triplet.y);
+    ordered = permute<ORDER=(2, 0, 3, 1, 4)>(x=headed.y);
+    q = select<AXIS=0, INDEX=0>(x=ordered.y);
+    k = select<AXIS=0, INDEX=1>(x=ordered.y);
+    v = select<AXIS=0, INDEX=2>(x=ordered.y);
+    query = jepa_rotate_head<R=R>(
+        x=q.y, time_cos=time_cos, time_sin=time_sin, row_cos=row_cos, row_sin=row_sin,
+        col_cos=col_cos, col_sin=col_sin);
+    key = jepa_rotate_head<R=R>(
+        x=k.y, time_cos=time_cos, time_sin=time_sin, row_cos=row_cos, row_sin=row_sin,
+        col_cos=col_cos, col_sin=col_sin);
+    attended = jepa_masked_sdpa(query=query.y, key=key.y, value=v.y, mask=mask);
+    tokens_first = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    features = flatten<AXIS=2>(x=tokens_first.y);
+    projection = biased_fc<OUTPUT=D>(x=features.y, y=y);
+}
+
+module jepa_modulate<B, N, D>(in x[B, N, D], in shift[B, N, D], in scale[B, N, D], out y[B, N, D]) {
+    const one[];
+    normalized = vision_norm(x=x);
+    gain = add(a=scale, b=one);
+    scaled = mul(a=normalized.y, b=gain.y);
+    shifted = add(a=scaled.y, b=shift, y=y);
+}
+
+module jepa_pointmaze_block<B, T, N, D, HEADS, FFN, R>(
+    in x[B, T * N, D], in actions[B, T, D], in mask[T * N, T * N],
+    in time_cos[1, 1, T * N, R], in time_sin[1, 1, T * N, R],
+    in row_cos[1, 1, T * N, R], in row_sin[1, 1, T * N, R],
+    in col_cos[1, 1, T * N, R], in col_sin[1, 1, T * N, R], out y[B, T * N, D]) {
+    condition = silu(x=actions);
+    projected = biased_fc<OUTPUT=6 * D>(x=condition.y);
+    patch_condition = repeat_interleave<AXIS=1, REPEATS=N>(x=projected.y);
+    gates = jepa_adaln_chunks<D=D>(x=patch_condition.y);
+    attention_input = jepa_modulate(x=x, shift=gates.shift_attention, scale=gates.scale_attention);
+    attention = jepa_attention<HEADS=HEADS, R=R>(
+        x=attention_input.y, mask=mask,
+        time_cos=time_cos, time_sin=time_sin, row_cos=row_cos, row_sin=row_sin,
+        col_cos=col_cos, col_sin=col_sin);
+    gated_attention = mul(a=attention.y, b=gates.gate_attention);
+    residual = add(a=x, b=gated_attention.y);
+    mlp_input = jepa_modulate(x=residual.y, shift=gates.shift_mlp, scale=gates.scale_mlp);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=mlp_input.y);
+    gated_mlp = mul(a=gates.gate_mlp, b=mlp.y);
+    output = add(a=residual.y, b=gated_mlp.y, y=y);
+}
+
+module jepa_proprio_encode<B, T, RAW, P, G>(in pose[B, T, RAW], out features[B, T, G * G, P]) {
+    const weight[P, RAW, 1];
+    const bias[P];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=pose);
+    projection = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+        x=channels.y, weight=weight, bias=bias);
+    time = swap_axis<AXIS0=1, AXIS1=2>(x=projection.y);
+    frame = unsqueeze<AXIS=2>(x=time.y);
+    patches = expand<AXIS=2, SIZE=G * G>(x=frame.y, y=features);
+}
+
+module jepa_pointmaze_predict<B, T, G, V, P, A, HEADS, FFN, LAYERS, MAX_T, ROT>(
+    in visual[B, T, G * G, V], in proprio[B, T, G * G, P], in actions[B, T, A],
+    out next_visual[B, T, G * G, V], out next_proprio[B, T, G * G, P]) {
+    const visual_in_weight[V, V];
+    const visual_in_bias[V];
+    const visual_out_weight[V, V];
+    const visual_out_bias[V];
+    const causal_mask[MAX_T * G * G, MAX_T * G * G];
+
+    tokens = linear(x=visual, weight=visual_in_weight, bias=visual_in_bias);
+    frame_tokens = cat<AXIS=3>(a=tokens.y, b=proprio);
+    initial = flatten<AXIS=1>(x=frame_tokens.y);
+    condition = biased_fc<OUTPUT=V + P>(x=actions);
+    mask_rows = slice<AXIS=0, START=0, STOP=T * G * G, STEP=1>(x=causal_mask);
+    mask = slice<AXIS=1, START=0, STOP=T * G * G, STEP=1>(x=mask_rows.y);
+    positions = jepa_rotary_tables<T=T, G=G, R=ROT>();
+    FOR layers[i in 0:LAYERS] {
+        block = jepa_pointmaze_block<T=T, N=G * G, HEADS=HEADS, FFN=FFN, R=ROT>(
+            x=i == 0 ? initial.y : layers[i - 1].block.y, actions=condition.y, mask=mask.y,
+            time_cos=positions.time_cos, time_sin=positions.time_sin,
+            row_cos=positions.row_cos, row_sin=positions.row_sin,
+            col_cos=positions.col_cos, col_sin=positions.col_sin);
+    }
+    normalized = vision_norm(x=layers[LAYERS - 1].block.y);
+    frames = unflatten<AXIS=1, FACTOR=T>(x=normalized.y);
+    visual_features = slice<AXIS=3, START=0, STOP=V, STEP=1>(x=frames.y);
+    pose_features = slice<AXIS=3, START=V, STOP=V + P, STEP=1>(x=frames.y, y=next_proprio);
+    visual_projection = linear(
+        x=visual_features.y, weight=visual_out_weight, bias=visual_out_bias, y=next_visual);
+}
