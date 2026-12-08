@@ -1,0 +1,8 @@
+from qwen2_decoder import qwen2_decoder;
+
+module sakalti_saba_passthrough_2<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+    decoder = qwen2_decoder<
+        D=1536, FFN_DIM=8960, QUERY_HEADS=12, KV_HEADS=2, HEAD_DIM=128, LAYERS=56, VOCAB=151936,
+        MAX_T=131072>(
+        past=past, token_ids=token_ids, logits=logits);
+}
