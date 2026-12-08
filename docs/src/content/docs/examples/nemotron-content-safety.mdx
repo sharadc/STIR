@@ -1,0 +1,19 @@
+---
+title: Nemotron Content Safety
+description: Gemma 3 image and text inference for NVIDIA's Nemotron Content Safety checkpoints.
+---
+
+Nemotron 3 and Nemotron 3.5 Content Safety use a Gemma 3 4B text decoder and a SigLIP image encoder. Each checkpoint has an image entry point and a text entry point. The models produce vocabulary logits for the safety response. Use the publisher's processor for the conversation template, image preprocessing, and decoding. [Nemotron 3 model card](https://huggingface.co/nvidia/Nemotron-3-Content-Safety) · [Nemotron 3.5 model card](https://huggingface.co/nvidia/Nemotron-3.5-Content-Safety)
+
+| Checkpoint | Image entry point | Text entry point |
+| --- | --- | --- |
+| Nemotron-3-Content-Safety | `nemotron_3_content_safety_image` | `nemotron_3_content_safety_text` |
+| Nemotron-3.5-Content-Safety | `nemotron_3_5_content_safety_image` | `nemotron_3_5_content_safety_text` |
+
+## Inputs and state
+
+Both entry points take token IDs, positions, and additive attention biases. The image entry point also takes `I` prepared crops of shape `[3, 896, 896]`. It projects each crop into 256 tokens and inserts the features at the image placeholders. Provide attention biases consistent with the image-token blocks and the text positions.
+
+Pass empty cache snapshots and `past=0` for a fresh prompt. To continue, feed the returned snapshots into the next call and advance `past` by the number of tokens processed. The 29 local layers keep up to 1,023 prior KV entries per layer. The five global layers keep the complete prefix within the model's context limit.
+
+The BF16 checks cover image and text prefill, single-token and multi-token continuation, and an image supplied after a cached prefix. The image checks also confirm that changing pixels changes the projected features, logits, and cache. The comparisons use synthetic weights.
