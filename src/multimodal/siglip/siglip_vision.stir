@@ -1,0 +1,14 @@
+from vision_ops import patch_embedding, position_embedding, vision_block, vision_norm;
+from torch.binary_ops import add;
+
+module siglip_vision<B, C, H, W, D, FFN, HEADS, PATCH, LAYERS, APPROXIMATE>(
+    in pixel_values[B, C, H, W], out features) {
+    patches = patch_embedding<D=D, PATCH=PATCH>(x=pixel_values);
+    positions = position_embedding<N=exact_div(H, PATCH) * exact_div(W, PATCH), D=D>();
+    embedded = add(a=patches.y, b=positions.y);
+    FOR layers[i in 0:LAYERS] {
+        block = vision_block<FFN=FFN, HEADS=HEADS, APPROXIMATE=APPROXIMATE>(
+            x=i == 0 ? embedded.y : layers[i - 1].block.y);
+    }
+    post_layernorm = vision_norm(x=layers[LAYERS - 1].block.y, y=features);
+}

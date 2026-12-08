@@ -1,0 +1,86 @@
+from llm.gemma3.gemma3_hybrid import gemma3_hybrid_text, local_cache_group_tensors,
+    global_cache_group_tensors;
+from llm.gemma3.gemma3_ops import gemma_norm, text_embedding, fc;
+from multimodal.siglip.siglip_vision import siglip_vision;
+from torch.binary_ops import eq;
+from torch.linalg_ops import matmul;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.pooling_primitives import avg_pool2d;
+from torch.shape_ops import flatten, swap_axis, unflatten, unsqueeze;
+
+module gemma3_image_projector<I, GRID, SIDE, INPUT, OUTPUT>(
+    in x[I, GRID * GRID, INPUT], out y[I, SIDE * SIDE, OUTPUT]) {
+    const weight[INPUT, OUTPUT];
+    static KERNEL = exact_div(GRID, SIDE);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    spatial = unflatten<AXIS=2, FACTOR=GRID>(x=channels.y);
+    pooled = avg_pool2d<
+        KH=KERNEL, KW=KERNEL, SH=KERNEL, SW=KERNEL, PH=0, PW=0, CEIL=0, COUNT_PAD=1>(
+        x=spatial.y);
+    sequence = flatten<AXIS=2>(x=pooled.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=sequence.y);
+    norm = gemma_norm(x=rows.y);
+    projected = matmul(a=norm.y, b=weight, y=y);
+}
+
+module gemma3_image_placeholders<B, Q>(in ids[B, Q], out mask[B, Q]) {
+    const image_token_id[];
+    selected = eq(a=ids, b=image_token_id, y=mask);
+}
+
+module gemma3_image<B, Q, I, C, IMAGE, PATCH, VD, VFFN, VH, VL, SIDE,
+    VOCAB, D, FFN, H, KV, HD, WINDOW, static PLAN, static LOCAL_LAYERS, static GLOBAL_LAYERS>(
+    in extent past[],
+    in pixels[I, C, IMAGE, IMAGE],
+    in ids[B, Q],
+    in positions[B, Q],
+    in local_bias[B, 1, Q, minimum(past, WINDOW - 1) + Q],
+    in global_bias[B, 1, Q, past + Q],
+    in local_cache: local_cache_group_tensors<len(LOCAL_LAYERS), B, KV, minimum(past, WINDOW - 1),
+        HD>,
+    in global_cache: global_cache_group_tensors<len(GLOBAL_LAYERS), B, KV, past, HD>,
+    out logits[B, Q, VOCAB],
+    out image_features[I, SIDE * SIDE, D],
+    out updated_local_cache: local_cache_group_tensors<len(LOCAL_LAYERS), B, KV,
+        minimum(past + Q, WINDOW - 1), HD>,
+    out updated_global_cache: global_cache_group_tensors<len(GLOBAL_LAYERS), B, KV, past + Q, HD>) {
+    vision = siglip_vision<D=VD, FFN=VFFN, HEADS=VH, PATCH=PATCH, LAYERS=VL, APPROXIMATE=1>(
+        pixel_values=pixels);
+    projector = gemma3_image_projector<GRID=exact_div(IMAGE, PATCH), SIDE=SIDE, OUTPUT=D>(
+        x=vision.features, y=image_features);
+    placeholder = gemma3_image_placeholders(ids=ids);
+    words = text_embedding<VOCAB=VOCAB, D=D>(ids=ids);
+    mask = unsqueeze<AXIS=2>(x=placeholder.mask);
+    merged = masked_scatter(x=words.y, mask=mask.y, source=image_features);
+    decoder = gemma3_hybrid_text<
+        FFN=FFN, H=H, KV=KV, HD=HD, WINDOW=WINDOW, PLAN=PLAN, LOCAL_LAYERS=LOCAL_LAYERS,
+        GLOBAL_LAYERS=GLOBAL_LAYERS>(
+        past=past, x=merged.y, positions=positions, local_bias=local_bias, global_bias=global_bias,
+        local_cache_group=local_cache, global_cache_group=global_cache,
+        updated_local_cache=updated_local_cache, updated_global_cache=updated_global_cache);
+    head = fc<OUTPUT=VOCAB>(x=decoder.y, y=logits);
+}
+
+module gemma3_text<B, Q, VOCAB, D, FFN, H, KV, HD, WINDOW,
+    static PLAN, static LOCAL_LAYERS, static GLOBAL_LAYERS>(
+    in extent past[],
+    in ids[B, Q],
+    in positions[B, Q],
+    in local_bias[B, 1, Q, minimum(past, WINDOW - 1) + Q],
+    in global_bias[B, 1, Q, past + Q],
+    in local_cache: local_cache_group_tensors<len(LOCAL_LAYERS), B, KV, minimum(past, WINDOW - 1),
+        HD>,
+    in global_cache: global_cache_group_tensors<len(GLOBAL_LAYERS), B, KV, past, HD>,
+    out logits[B, Q, VOCAB],
+    out updated_local_cache: local_cache_group_tensors<len(LOCAL_LAYERS), B, KV,
+        minimum(past + Q, WINDOW - 1), HD>,
+    out updated_global_cache: global_cache_group_tensors<len(GLOBAL_LAYERS), B, KV, past + Q, HD>) {
+    words = text_embedding<VOCAB=VOCAB, D=D>(ids=ids);
+    decoder = gemma3_hybrid_text<
+        FFN=FFN, H=H, KV=KV, HD=HD, WINDOW=WINDOW, PLAN=PLAN, LOCAL_LAYERS=LOCAL_LAYERS,
+        GLOBAL_LAYERS=GLOBAL_LAYERS>(
+        past=past, x=words.y, positions=positions, local_bias=local_bias, global_bias=global_bias,
+        local_cache_group=local_cache, global_cache_group=global_cache,
+        updated_local_cache=updated_local_cache, updated_global_cache=updated_global_cache);
+    head = fc<OUTPUT=VOCAB>(x=decoder.y, y=logits);
+}

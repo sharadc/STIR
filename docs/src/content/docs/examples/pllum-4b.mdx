@@ -1,0 +1,14 @@
+---
+title: PLLuM 4B
+description: Run PLLuM Base or Instruct with text and images.
+---
+
+The Base and Instruct releases share a Gemma 3 text decoder and a SigLIP image encoder. Each 896 × 896 RGB crop contributes 256 image tokens. Use the corresponding `_image` entry when a query includes new crops and the `_text` entry for text-only queries.
+
+Pass token IDs and their positions in `[B, Q]`. An image call takes crops in `[I, 3, 896, 896]` and requires 256 image placeholders for each crop, in the same traversal order as the crops. The image entry returns the projected features as well as logits.
+
+Provide BF16 local and global attention bias tensors with zero at visible positions and the BF16 minimum at masked positions. Text queries can see earlier tokens and their own position. Tokens in the same image crop can attend to one another. The local bias also applies the sliding window.
+
+Use empty key and value tensors with `past=0` on the first call. Carry the updated caches into the next call and advance `past` by the query length. The 29 local layers retain up to 1,023 previous tokens. The five global layers retain the full prefix, with a published context length of 131,072.
+
+Base and Instruct return 262,208 and 262,147 vocabulary logits per query token, respectively.
