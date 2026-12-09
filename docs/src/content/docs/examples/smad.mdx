@@ -1,0 +1,39 @@
+---
+title: SMAD
+description: Classify speech, music, or singing with the compact SMAD recurrent model.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Classify a four-second audio segment
+
+Elaborate `smad_crnn` with `<B, T>`. `B` is the positive number of
+segments and `T` is the number of log-mel frames per segment. The
+released feature extractor uses `T=401` for four seconds of mono audio
+at 16 kHz. The three time-pooling stages require at least eight frames.
+
+Pass BF16 `input_features[B, T, 80]` in batch, time, and mel-bin order.
+The release pads short waveforms with zeros and takes the first four
+seconds of longer waveforms. It computes mel power with a 400-sample
+FFT and a 160-sample hop, then converts power to decibels. Supply these
+features directly. The STIR entry applies the checkpoint's stored
+per-bin normalization before classification.
+
+The output is BF16 `logits[B, 4]` in the order below.
+
+| Index | Label | Meaning |
+| ---: | --- | --- |
+| 0 | `speech_noise` | Spoken voice with a non-music background. |
+| 1 | `speech_music` | Spoken voice over music. |
+| 2 | `singing_music` | Singing over music. |
+| 3 | `none` | Audio without human voice. |
+
+For the released calibration, cast logits to FP32, divide by
+`0.709507268312107`, and apply softmax across the four labels. Each
+call starts the bidirectional recurrent layer from its zero state.
+For a longer recording, prepare successive windows and invoke the
+entry for each window or batch of windows.
+
+<EntryInterfaces usage="classify-a-four-second-audio-segment" />
+
+[Released SMAD checkpoint](https://huggingface.co/duclvQ/smad/tree/157a6316366bcf8831baf23df742edb71f07eb47)

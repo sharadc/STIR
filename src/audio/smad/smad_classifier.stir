@@ -1,0 +1,60 @@
+from torch.bidirectional_gru import bidirectional_gru;
+from torch.binary_ops import div, sub;
+from torch.cnn_primitives import batch_norm, conv2d, max_pool2d;
+from torch.nn_ops import linear;
+from torch.reduction_ops import amax, mean;
+from torch.shape_ops import cat, flatten, permute, swap_axis, unsqueeze;
+from torch.unary_ops import relu;
+
+module smad_conv_block<B, CI, M, T, CO, TIME_POOL>(in x[B, CI, M, T],
+    out y[B, CO, floor_div(M, 2), floor_div(T, TIME_POOL)]) {
+    const weight[CO, CI, 3, 3];
+    const norm_weight[CO];
+    const norm_bias[CO];
+    const running_mean[CO];
+    const running_variance[CO];
+    const epsilon[];
+    convolved = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=CO>(x=x, weight=weight);
+    normalized = batch_norm(x=convolved.y, weight=norm_weight, bias=norm_bias,
+        running_mean=running_mean, running_var=running_variance, epsilon=epsilon);
+    activated = relu(x=normalized.y);
+    pooled = max_pool2d<KH=2, KW=TIME_POOL, SH=2, SW=TIME_POOL, PH=0, PW=0, DH=1, DW=1, CEIL=0>(
+        x=activated.y, y=y);
+}
+
+module smad_recurrent<B, T, D, H>(in x[B, T, D], out y[B, T, 2 * H]) {
+    const forward_input_weight[3 * H, D];
+    const forward_hidden_weight[3 * H, H];
+    const forward_input_bias[3 * H];
+    const forward_hidden_bias[3 * H];
+    const reverse_input_weight[3 * H, D];
+    const reverse_hidden_weight[3 * H, H];
+    const reverse_input_bias[3 * H];
+    const reverse_hidden_bias[3 * H];
+    gru = bidirectional_gru(x=x, forward_input_weight=forward_input_weight, forward_hidden_weight=forward_hidden_weight,
+        forward_input_bias=forward_input_bias, forward_hidden_bias=forward_hidden_bias,
+        reverse_input_weight=reverse_input_weight, reverse_hidden_weight=reverse_hidden_weight,
+        reverse_input_bias=reverse_input_bias, reverse_hidden_bias=reverse_hidden_bias, y=y);
+}
+
+module smad_classifier<B, T, M, C1, C2, C3, C4, H, LABELS>(in features[B, T, M], out logits[B, LABELS]) {
+    const feature_mean[M];
+    const feature_std[M];
+    const head_weight[LABELS, 4 * H];
+    const head_bias[LABELS];
+    centered = sub(a=features, b=feature_mean);
+    normalized = div(a=centered.y, b=feature_std);
+    frequency = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y);
+    images = unsqueeze<AXIS=1>(x=frequency.y);
+    conv1 = smad_conv_block<CO=C1, TIME_POOL=2>(x=images.y);
+    conv2 = smad_conv_block<CO=C2, TIME_POOL=2>(x=conv1.y);
+    conv3 = smad_conv_block<CO=C3, TIME_POOL=2>(x=conv2.y);
+    conv4 = smad_conv_block<CO=C4, TIME_POOL=1>(x=conv3.y);
+    by_frame = permute<ORDER=(0, 3, 1, 2)>(x=conv4.y);
+    sequence = flatten<AXIS=2>(x=by_frame.y);
+    hidden = smad_recurrent<H=H>(x=sequence.y);
+    average = mean<AXIS=1, KEEPDIM=0>(x=hidden.y);
+    highest = amax<AXIS=1, KEEPDIM=0>(x=hidden.y);
+    pooled = cat<AXIS=1>(a=average.y, b=highest.y);
+    head = linear(x=pooled.y, weight=head_weight, bias=head_bias, y=logits);
+}
