@@ -1,0 +1,81 @@
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import cat, expand, flatten, select, swap_axis, unflatten;
+from torch.video_primitives import conv3d;
+from torch.unary_ops import tanh;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module vivit_attention<B, N, D, HEADS>(in x[B, N, D], out y[B, N, D]) {
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    keys = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    scores = matmul(a=q.y, b=keys.y);
+    scaled = mul(a=scores.y, b=scale);
+    weights = softmax<AXIS=3>(x=scaled.y);
+    attended = matmul(a=weights.y, b=v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    dense = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=dense.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module vivit_fast_gelu<B, N, D>(in x[B, N, D], out y[B, N, D]) {
+    const one[];
+    const half[];
+    const cubic_coefficient[];
+    const argument_scale[];
+    weighted = mul(a=x, b=cubic_coefficient);
+    squared = mul(a=weighted.y, b=x);
+    shifted = add(a=squared.y, b=one);
+    scaled = mul(a=x, b=argument_scale);
+    argument = mul(a=scaled.y, b=shifted.y);
+    estimate = tanh(x=argument.y);
+    gate = add(a=estimate.y, b=one);
+    half_signal = mul(a=x, b=half);
+    output = mul(a=half_signal.y, b=gate.y, y=y);
+}
+
+module vivit_block<B, N, D, HEADS, FFN>(in x[B, N, D], out y[B, N, D]) {
+    before = vision_norm(x=x);
+    attention = vivit_attention<HEADS=HEADS>(x=before.y);
+    attended = add(a=attention.y, b=x);
+    after = vision_norm(x=attended.y);
+    up = biased_fc<OUTPUT=FFN>(x=after.y);
+    activated = vivit_fast_gelu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    residual = add(a=down.y, b=attended.y, y=y);
+}
+
+module vivit_classifier<B, F, H, W, TUBE, PATCH_H, PATCH_W, D, HEADS, FFN, LAYERS, LABELS>(
+    in pixel_values[B, F, 3, H, W], out logits[B, LABELS]) {
+    static PATCHES = exact_div(F, TUBE) * exact_div(H, PATCH_H) * exact_div(W, PATCH_W);
+    const patch_weight[D, 3, TUBE, PATCH_H, PATCH_W];
+    const patch_bias[D];
+    const cls_token[1, 1, D];
+    const position_table[1, 1 + PATCHES, D];
+
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=pixel_values);
+    projected = conv3d(x=channels.y, weight=patch_weight, bias=patch_bias);
+    spatial = flatten<AXIS=3>(x=projected.y);
+    spatiotemporal = flatten<AXIS=2>(x=spatial.y);
+    patches = swap_axis<AXIS0=1, AXIS1=2>(x=spatiotemporal.y);
+    class_tokens = expand<AXIS=0, SIZE=B>(x=cls_token);
+    sequence = cat<AXIS=1>(a=class_tokens.y, b=patches.y);
+    positioned = add(a=sequence.y, b=position_table);
+    FOR layers[layer in 0:LAYERS] {
+        block = vivit_block<HEADS=HEADS, FFN=FFN>(x=layer == 0 ? positioned.y : layers[layer - 1].block.y);
+    }
+    normalized = vision_norm(x=layers[LAYERS - 1].block.y);
+    class_state = select<AXIS=1, INDEX=0>(x=normalized.y);
+    classifier = biased_fc<OUTPUT=LABELS>(x=class_state.y, y=logits);
+}

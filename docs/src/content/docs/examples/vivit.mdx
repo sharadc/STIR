@@ -1,0 +1,29 @@
+---
+title: ViViT
+description: Run ViViT's spatiotemporal classifier on a complete RGB clip.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Classify a video clip
+
+Elaborate `vivit_ucf101_subset<B>` with a positive batch size. Supply
+32 frames of height and width 224 for each clip. The released
+position table follows the training grid. The model groups two
+consecutive frames and each 16 × 16 region into one tubelet.
+
+Pass normalized `pixel_values[B, 32, 3, 224, 224]` in BF16, with
+frames in chronological order and channels in RGB order. For the
+released processor, resize the shorter edge to 224, center crop to
+224 × 224, rescale by 1/127.5 and subtract 1, then normalize each
+channel with mean 0.5 and standard deviation 0.5.
+
+The classifier attends over the clip and returns BF16 `logits[B, 10]`
+from its class token. Use the released label table to interpret the
+columns. Each batch row is an independent clip. Run the same entry
+again with another clip to score the next sample.
+
+<EntryInterfaces usage="classify-a-video-clip" />
+
+[UCF101 subset checkpoint and label table](https://huggingface.co/muaibinrah/vivit-b-16x2-kinetics400-finetuned-ucf101-subset/blob/0353dc2c37b8b7d767c5bbf64df7536e3fbb22a7/config.json)
+[Released ViViT image processor settings](https://huggingface.co/muaibinrah/vivit-b-16x2-kinetics400-finetuned-ucf101-subset/blob/0353dc2c37b8b7d767c5bbf64df7536e3fbb22a7/preprocessor_config.json)
