@@ -1,0 +1,8 @@
+from bert_token_classifier import bert_token_classifier;
+
+module cellate_bioformer_ner<B, Q>(in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q],
+    out logits[B, Q, 5]) {
+    model = bert_token_classifier<
+        VOCAB=32768, POSITIONS=1024, TYPES=2, D=384, FFN=1536, HEADS=6, LAYERS=16, LABELS=5>(
+        ids=ids, positions=positions, types=types, mask=mask, logits=logits);
+}
