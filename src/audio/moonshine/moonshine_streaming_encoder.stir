@@ -1,0 +1,164 @@
+from torch.binary_ops import add, bitwise_and, bitwise_or, div, floor_divide, ge, gt, lt, mul, pow, sub;
+from torch.creation_ops import arange, full_like;
+from torch.hyperbolic_ops import asinh;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import conv1d, layer_norm, linear, softmax;
+from torch.reduction_ops import mean, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import flatten, pad, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import exp, neg, silu, sqrt;
+from torch.vision_primitives import index2d;
+from vision.common.transformer_ops import vision_mlp;
+
+module moonshine_frame_normalization<B, F, SAMPLE>(in waveform[B, F, SAMPLE], out y[B, F, SAMPLE]) {
+    const epsilon[];
+    center = mean<AXIS=2, KEEPDIM=1>(x=waveform);
+    centered = sub(a=waveform, b=center.y);
+    squared = pow(a=centered.y, b=2);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    stabilized = add(a=variance.y, b=epsilon);
+    deviation = sqrt(x=stabilized.y);
+    normalized = div(a=centered.y, b=deviation.y, y=y);
+}
+
+module moonshine_compress<B, F, SAMPLE>(in x[B, F, SAMPLE], out y[B, F, SAMPLE]) {
+    const log_gain[];
+    gain = exp(x=log_gain);
+    scaled = mul(a=gain.y, b=x);
+    compressed = asinh(x=scaled.y, y=y);
+}
+
+module moonshine_causal_features<B, C, T, OUT, KERNEL, STRIDE>(
+    in x[B, C, T], in mask[B, T], out y[B, OUT, 1 + floor_div(T - 1, STRIDE)],
+    out valid[B, 1 + floor_div(T - 1, STRIDE)]) {
+    const weight[OUT, C, KERNEL];
+    const bias[OUT];
+    const mask_window[1, 1, KERNEL];
+    const zero[];
+    framed = pad<AXIS=2, LEFT=KERNEL - 1, RIGHT=0>(x=x, value=zero);
+    filtered = conv1d<STRIDE=STRIDE, PADDING=0, DILATION=1, GROUPS=1>(
+        x=framed.y, weight=weight, bias=bias);
+    mask_pad = pad<AXIS=1, LEFT=KERNEL - 1, RIGHT=0>(x=mask, value=zero);
+    mask_channels = unsqueeze<AXIS=1>(x=mask_pad.y);
+    count = conv1d<STRIDE=STRIDE, PADDING=0, DILATION=1, GROUPS=1>(x=mask_channels.y, weight=mask_window);
+    present = gt(a=count.y, b=zero);
+    effective = mul(a=filtered.y, b=present.y, y=y);
+    frames = select<AXIS=1, INDEX=0>(x=present.y, y=valid);
+}
+
+module moonshine_audio_embedder<B, T, D, FRAME>(in waveform[B, T], in mask[B, T],
+    out hidden[B, 1 + floor_div(exact_div(T, FRAME) - 1, 4), D],
+    out valid[B, 1 + floor_div(exact_div(T, FRAME) - 1, 4)]) {
+    const projection[D, FRAME];
+    frames = unflatten<AXIS=1, FACTOR=exact_div(T, FRAME)>(x=waveform);
+    normalized = moonshine_frame_normalization(waveform=frames.y);
+    compressed = moonshine_compress(x=normalized.y);
+    projected = linear(x=compressed.y, weight=projection);
+    enabled = silu(x=projected.y);
+    samples = sum<AXIS=1, KEEPDIM=0>(x=mask);
+    counts = floor_divide(a=samples.y, b=FRAME);
+    length = unsqueeze<AXIS=1>(x=counts.y);
+    positions = arange<N=exact_div(T, FRAME)>();
+    timeline = unsqueeze<AXIS=0>(x=positions.y);
+    frame_mask = lt(a=timeline.y, b=length.y);
+    features_mask = unsqueeze<AXIS=2>(x=frame_mask.y);
+    masked = mul(a=enabled.y, b=features_mask.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=masked.y);
+    first = moonshine_causal_features<OUT=2 * D, KERNEL=5, STRIDE=2>(
+        x=channels.y, mask=frame_mask.y);
+    activated = silu(x=first.y);
+    second = moonshine_causal_features<OUT=D, KERNEL=5, STRIDE=2>(
+        x=activated.y, mask=first.valid, valid=valid);
+    time_rows = swap_axis<AXIS0=1, AXIS1=2>(x=second.y, y=hidden);
+}
+
+module moonshine_window_bias<B, N, LEFT, RIGHT>(in valid[B, N], out y[B, 1, N, N]) {
+    const zero[];
+    const negative[];
+    const enabled[];
+    positions = arange<N=N>();
+    query = unsqueeze<AXIS=1>(x=positions.y);
+    keys = unsqueeze<AXIS=0>(x=positions.y);
+    distance = sub(a=query.y, b=keys.y);
+    at_or_before = ge(a=distance.y, b=0);
+    inside_left = lt(a=distance.y, b=LEFT);
+    left_allowed = bitwise_and(a=at_or_before.y, b=inside_left.y);
+    after = lt(a=distance.y, b=0);
+    future_distance = neg(x=distance.y);
+    inside_right = lt(a=future_distance.y, b=RIGHT);
+    right_allowed = bitwise_and(a=after.y, b=inside_right.y);
+    window = bitwise_or(a=left_allowed.y, b=right_allowed.y);
+    query_valid = ge(a=positions.y, b=0);
+    ones = full_like(x=positions.y, value=enabled);
+    query_enabled = bitwise_and(a=ones.y, b=query_valid.y);
+    query_rows = unsqueeze<AXIS=1>(x=query_enabled.y);
+    within = bitwise_and(a=query_rows.y, b=window.y);
+    one_column = unsqueeze<AXIS=1>(x=ones.y);
+    with_window = bitwise_and(a=one_column.y, b=within.y);
+    batch_indices = arange<N=B>();
+    batch_rows = unsqueeze<AXIS=1>(x=batch_indices.y);
+    key_valid = index2d(x=valid, rows=batch_rows.y, columns=positions.y);
+    allowed_keys = unsqueeze<AXIS=1>(x=key_valid.y);
+    active = bitwise_and(a=with_window.y, b=allowed_keys.y);
+    heads = unsqueeze<AXIS=1>(x=active.y);
+    additive = where(condition=heads.y, a=zero, b=negative, y=y);
+}
+
+module moonshine_scaled_normalization<B, N, D>(in x[B, N, D], out y[B, N, D]) {
+    const epsilon[];
+    const gain[D];
+    const unit_offset[];
+    normalized = layer_norm(x=x, epsilon=epsilon);
+    offset = add(a=gain, b=unit_offset);
+    scaled = mul(a=normalized.y, b=offset.y, y=y);
+}
+
+module moonshine_encoder_attention<B, N, D, H, HD>(in x[B, N, D], in bias[B, 1, N, N], out y[B, N, D]) {
+    const query_weight[H * HD, D];
+    const key_weight[H * HD, D];
+    const value_weight[H * HD, D];
+    const output_weight[D, H * HD];
+    const scale[];
+    query = linear(x=x, weight=query_weight);
+    key = linear(x=x, weight=key_weight);
+    value = linear(x=x, weight=value_weight);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    keys_transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=keys_transposed.y);
+    scaled = mul(a=product.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    time_rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    dense_rows = contiguous(x=time_rows.y);
+    merged = flatten<AXIS=2>(x=dense_rows.y);
+    output = linear(x=merged.y, weight=output_weight, y=y);
+}
+
+module moonshine_audio_layer<B, N, D, H, HD, FFN>(
+    in x[B, N, D], in attention_bias[B, 1, N, N], out y[B, N, D]) {
+    before = moonshine_scaled_normalization(x=x);
+    attention = moonshine_encoder_attention<H=H, HD=HD>(x=before.y, bias=attention_bias);
+    attended = add(a=x, b=attention.y);
+    after = moonshine_scaled_normalization(x=attended.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=after.y);
+    residual = add(a=attended.y, b=mlp.y, y=y);
+}
+
+module moonshine_streaming_encoder<B, T, D, H, HD, FFN, FRAME, static WINDOWS>(
+    in waveform[B, T], in mask[B, T], out hidden[B, 1 + floor_div(exact_div(T, FRAME) - 1, 4), D],
+    out valid[B, 1 + floor_div(exact_div(T, FRAME) - 1, 4)]) {
+    embedded = moonshine_audio_embedder<D=D, FRAME=FRAME>(waveform=waveform, mask=mask, valid=valid);
+    FOR layers[i in 0:len(WINDOWS)] {
+        bias = moonshine_window_bias<LEFT=WINDOWS[i].left, RIGHT=WINDOWS[i].right>(valid=valid);
+        block = moonshine_audio_layer<H=H, HD=HD, FFN=FFN>(
+            x=i == 0 ? embedded.hidden : layers[i - 1].block.y, attention_bias=bias.y);
+    }
+    final_norm = moonshine_scaled_normalization(x=layers[len(WINDOWS) - 1].block.y, y=hidden);
+}

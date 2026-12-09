@@ -1,0 +1,239 @@
+from torch.binary_ops import add, bitwise_and, ge, le, mul;
+from torch.creation_ops import arange;
+from torch.dynamic_arange import arange_extent;
+from torch.layer_norm_no_bias import layer_norm_no_bias;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.reduction_ops import all;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, neg, silu, sin;
+from torch.vision_primitives import index2d;
+from vision.common.transformer_ops import biased_fc;
+
+bundle moonshine_kv<L, B, H, T, HD> {
+    keys[L, B, H, T, HD];
+    values[L, B, H, T, HD];
+}
+
+module moonshine_heads<B, N, H, HD, D>(in x[B, N, D], out y[B, H, N, HD]) {
+    const weight[H * HD, D];
+    projected = linear(x=x, weight=weight);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=projected.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y, y=y);
+}
+
+module moonshine_prepare_cross_cache<B, F, A, D, H, HD, L, POSITIONS>(
+    in audio[B, F, A], out cache: moonshine_kv<L, B, H, F, HD>) {
+    const audio_positions[POSITIONS, A];
+    sequence = arange<N=F>();
+    position = embedding(indices=sequence.y, weight=audio_positions);
+    positioned = add(a=audio, b=position.y);
+    IF (A != D) {
+        const projector[D, A];
+        projected = linear(x=positioned.y, weight=projector, y=context);
+    }
+    else {
+        context = positioned.y;
+    }
+    FOR layers[i in 0:L] {
+        key = moonshine_heads<H=H, HD=HD>(x=context);
+        value = moonshine_heads<H=H, HD=HD>(x=context);
+        key_layer = unsqueeze<AXIS=0>(x=key.y);
+        value_layer = unsqueeze<AXIS=0>(x=value.y);
+        IF (i == 0) {
+            keys = key_layer.y;
+            values = value_layer.y;
+        }
+        else {
+            key_stack = cat<AXIS=0>(a=layers[i - 1].keys, b=key_layer.y, y=keys);
+            value_stack = cat<AXIS=0>(a=layers[i - 1].values, b=value_layer.y, y=values);
+        }
+    }
+    cache.keys = layers[L - 1].keys;
+    cache.values = layers[L - 1].values;
+}
+
+module moonshine_rope<Q, ROTARY>(in positions[Q], out c[1, 1, Q, ROTARY], out s[1, 1, Q, ROTARY]) {
+    const inverse_frequencies[exact_div(ROTARY, 2)];
+    const gain[];
+    batched = unsqueeze<AXIS=0>(x=positions);
+    column = unsqueeze<AXIS=2>(x=batched.y);
+    frequencies = mul(a=column.y, b=inverse_frequencies);
+    angles = cat<AXIS=2>(a=frequencies.y, b=frequencies.y);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    scaled_cosine = mul(a=cosine.y, b=gain);
+    scaled_sine = mul(a=sine.y, b=gain);
+    cos_head = unsqueeze<AXIS=1>(x=scaled_cosine.y);
+    sin_head = unsqueeze<AXIS=1>(x=scaled_sine.y);
+    first_cos = slice<AXIS=3, START=0, STOP=exact_div(ROTARY, 2), STEP=1>(x=cos_head.y);
+    first_sin = slice<AXIS=3, START=0, STOP=exact_div(ROTARY, 2), STEP=1>(x=sin_head.y);
+    expanded_cosine = repeat_interleave<AXIS=3, REPEATS=2>(x=first_cos.y, y=c);
+    expanded_sine = repeat_interleave<AXIS=3, REPEATS=2>(x=first_sin.y, y=s);
+}
+
+module moonshine_rotate<B, H, Q, HD, ROTARY>(
+    in x[B, H, Q, HD], in c[1, 1, Q, ROTARY], in s[1, 1, Q, ROTARY], out y[B, H, Q, HD]) {
+    rotated_head = slice<AXIS=3, START=0, STOP=ROTARY, STEP=1>(x=x);
+    tail = slice<AXIS=3, START=ROTARY, STOP=HD, STEP=1>(x=x);
+    even = slice<AXIS=3, START=0, STOP=ROTARY, STEP=2>(x=rotated_head.y);
+    odd = slice<AXIS=3, START=1, STOP=ROTARY, STEP=2>(x=rotated_head.y);
+    negative = neg(x=odd.y);
+    negatives = unsqueeze<AXIS=4>(x=negative.y);
+    positives = unsqueeze<AXIS=4>(x=even.y);
+    stacked = cat<AXIS=4>(a=negatives.y, b=positives.y);
+    interleaved = flatten<AXIS=3>(x=stacked.y);
+    original = mul(a=rotated_head.y, b=c);
+    shifted = mul(a=interleaved.y, b=s);
+    rotated = add(a=original.y, b=shifted.y);
+    complete = cat<AXIS=3>(a=rotated.y, b=tail.y, y=y);
+}
+
+module moonshine_causal_bias<B, Q>(
+    in extent past[], in positions[Q], out y[B, 1, Q, past + Q]) {
+    const zero[];
+    const negative[];
+    extent total = add(a=past, b=Q);
+    key_indices = arange_extent(length=total.y);
+    query_column = unsqueeze<AXIS=1>(x=positions);
+    key_row = unsqueeze<AXIS=0>(x=key_indices.y);
+    causal = le(a=key_row.y, b=query_column.y);
+    head = unsqueeze<AXIS=0>(x=causal.y);
+    single = unsqueeze<AXIS=0>(x=head.y);
+    batched = expand<AXIS=0, SIZE=B>(x=single.y);
+    bias = where(condition=batched.y, a=zero, b=negative, y=y);
+}
+
+module moonshine_cross_bias<B, Q, F>(
+    in valid[B, F], out y[B, 1, Q, F], out all_valid[]) {
+    const zero[];
+    const negative[];
+    const enabled[];
+    batch_indices = arange<N=B>();
+    batch_column = unsqueeze<AXIS=1>(x=batch_indices.y);
+    batch_head = unsqueeze<AXIS=2>(x=batch_column.y);
+    batch_query = unsqueeze<AXIS=3>(x=batch_head.y);
+    frame_indices = arange<N=F>();
+    frame_row = unsqueeze<AXIS=0>(x=frame_indices.y);
+    frame_query = unsqueeze<AXIS=0>(x=frame_row.y);
+    frame_head = unsqueeze<AXIS=0>(x=frame_query.y);
+    key_valid = index2d(x=valid, rows=batch_query.y, columns=frame_head.y);
+    queries = arange<N=Q>();
+    query_row = unsqueeze<AXIS=0>(x=queries.y);
+    query_head = unsqueeze<AXIS=0>(x=query_row.y);
+    query_column = unsqueeze<AXIS=3>(x=query_head.y);
+    query_valid = ge(a=query_column.y, b=0);
+    query_enabled = bitwise_and(a=enabled, b=query_valid.y);
+    allowed = bitwise_and(a=query_enabled.y, b=key_valid.y);
+    bias = where(condition=allowed.y, a=zero, b=negative, y=y);
+    flat = flatten<AXIS=0>(x=valid);
+    complete = all<AXIS=0, KEEPDIM=0>(x=flat.y, y=all_valid);
+}
+
+module moonshine_projected_attention<B, Q, D, H, HD>(
+    in extent total[], in q[B, H, Q, HD], in k[B, H, total, HD], in v[B, H, total, HD],
+    in bias[B, 1, Q, total], in all_valid[], out y[B, Q, D]) {
+    const output_weight[D, H * HD];
+    const scale[];
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=q, b=transposed.y);
+    scaled = mul(a=product.y, b=scale);
+    if (all_valid) {
+        scores = scaled.y;
+    }
+    else {
+        biased = add(a=scaled.y, b=bias, y=scores);
+    }
+    probabilities = softmax<AXIS=3>(x=scores);
+    attended = matmul(a=probabilities.y, b=v);
+    time_rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    dense_rows = contiguous(x=time_rows.y);
+    merged = flatten<AXIS=2>(x=dense_rows.y);
+    projected = linear(x=merged.y, weight=output_weight, y=y);
+}
+
+module moonshine_decoder_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = layer_norm_no_bias(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module moonshine_decoder_mlp<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    projected = biased_fc<OUTPUT=2 * FFN>(x=x);
+    values = slice<AXIS=2, START=0, STOP=FFN, STEP=1>(x=projected.y);
+    gate = slice<AXIS=2, START=FFN, STOP=2 * FFN, STEP=1>(x=projected.y);
+    open_gate = silu(x=gate.y);
+    gated = mul(a=open_gate.y, b=values.y);
+    output = biased_fc<OUTPUT=D>(x=gated.y, y=y);
+}
+
+module moonshine_decoder_layer<B, Q, F, H, HD, D, FFN, ROTARY>(
+    in extent past[],
+    in x[B, Q, D], in c[1, 1, Q, ROTARY], in s[1, 1, Q, ROTARY],
+    in self_bias[B, 1, Q, past + Q], in cross_bias[B, 1, Q, F], in full_audio[],
+    in old_keys[B, H, past, HD], in old_values[B, H, past, HD],
+    in audio_keys[B, H, F, HD], in audio_values[B, H, F, HD],
+    out y[B, Q, D], out keys[B, H, past + Q, HD], out values[B, H, past + Q, HD]) {
+    const apply_bias[];
+    extent total = add(a=past, b=Q);
+    extent audio_length = add(a=F, b=0);
+    self_norm = moonshine_decoder_norm(x=x);
+    self_query = moonshine_heads<H=H, HD=HD>(x=self_norm.y);
+    self_key = moonshine_heads<H=H, HD=HD>(x=self_norm.y);
+    self_value = moonshine_heads<H=H, HD=HD>(x=self_norm.y);
+    query = moonshine_rotate(x=self_query.y, c=c, s=s);
+    key = moonshine_rotate(x=self_key.y, c=c, s=s);
+    append_key = cat<AXIS=2>(a=old_keys, b=key.y, y=keys);
+    append_value = cat<AXIS=2>(a=old_values, b=self_value.y, y=values);
+    attention = moonshine_projected_attention<D=D>(
+        total=total.y, q=query.y, k=keys, v=values, bias=self_bias, all_valid=apply_bias);
+    with_tokens = add(a=x, b=attention.y);
+    cross_norm = moonshine_decoder_norm(x=with_tokens.y);
+    cross_query = moonshine_heads<H=H, HD=HD>(x=cross_norm.y);
+    cross = moonshine_projected_attention<D=D>(
+        total=audio_length.y, q=cross_query.y, k=audio_keys, v=audio_values, bias=cross_bias, all_valid=full_audio);
+    with_audio = add(a=with_tokens.y, b=cross.y);
+    mlp_norm = moonshine_decoder_norm(x=with_audio.y);
+    mlp = moonshine_decoder_mlp<FFN=FFN>(x=mlp_norm.y);
+    residual = add(a=with_audio.y, b=mlp.y, y=y);
+}
+
+module moonshine_streaming_decoder<B, Q, F, D, H, HD, FFN, L, ROTARY, VOCAB>(
+    in extent past[], in token_ids[B, Q], in audio_mask[B, F],
+    in previous: moonshine_kv<L, B, H, past, HD>, in cross: moonshine_kv<L, B, H, F, HD>,
+    out logits[B, Q, VOCAB], out next_tokens: moonshine_kv<L, B, H, past + Q, HD>) {
+    const token_embeddings[VOCAB, D];
+    const language_head[VOCAB, D];
+    ids = arange<N=Q>();
+    position = add(a=ids.y, b=past);
+    token_rope = moonshine_rope<ROTARY=ROTARY>(positions=position.y);
+    token_bias = moonshine_causal_bias<B=B>(past=past, positions=position.y);
+    audio_bias = moonshine_cross_bias<Q=Q>(valid=audio_mask);
+    embedded = embedding(indices=token_ids, weight=token_embeddings);
+    FOR layers[i in 0:L] {
+        prior_key = select<AXIS=0, INDEX=i>(x=previous.keys);
+        prior_value = select<AXIS=0, INDEX=i>(x=previous.values);
+        cross_key = select<AXIS=0, INDEX=i>(x=cross.keys);
+        cross_value = select<AXIS=0, INDEX=i>(x=cross.values);
+        block = moonshine_decoder_layer<FFN=FFN>(past=past,
+            x=i == 0 ? embedded.y : layers[i - 1].block.y, c=token_rope.c, s=token_rope.s,
+            self_bias=token_bias.y, cross_bias=audio_bias.y, full_audio=audio_bias.all_valid,
+            old_keys=prior_key.y, old_values=prior_value.y, audio_keys=cross_key.y, audio_values=cross_value.y);
+        key_layer = unsqueeze<AXIS=0>(x=block.keys);
+        value_layer = unsqueeze<AXIS=0>(x=block.values);
+        IF (i == 0) {
+            keys = key_layer.y;
+            values = value_layer.y;
+        }
+        else {
+            key_stack = cat<AXIS=0>(a=layers[i - 1].keys, b=key_layer.y, y=keys);
+            value_stack = cat<AXIS=0>(a=layers[i - 1].values, b=value_layer.y, y=values);
+        }
+    }
+    next_tokens.keys = layers[L - 1].keys;
+    next_tokens.values = layers[L - 1].values;
+    norm = moonshine_decoder_norm(x=layers[L - 1].block.y);
+    output = linear(x=norm.y, weight=language_head, y=logits);
+}

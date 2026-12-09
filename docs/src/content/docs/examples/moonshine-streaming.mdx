@@ -1,0 +1,60 @@
+---
+title: Moonshine Streaming
+description: Encode waveform windows and carry the audio and token caches through transcription.
+---
+
+## Encode a waveform window
+
+Call `moonshine_streaming_tiny_encode<B, T>`. Set `B` to the
+positive batch size and `T` to the padded number of samples per row.
+Use mono 16 kHz audio and round `T` up to a multiple of 80. Each
+row needs at least one complete 80-sample frame.
+
+| Port | Layout and meaning |
+| --- | --- |
+| `waveform[B, T]` BF16 input | Audio samples in time order, padded on the right with zeros. The encoder normalizes each 80-sample frame. |
+| `mask[B, T]` INT64 input | 1 for each valid audio sample and 0 for right padding. Each row can have a different valid prefix. |
+| `audio_hidden[B, F, 320]` BF16 output | Encoded audio frames. `F` is `ceil(T / 320)`. |
+| `audio_mask[B, F]` Bool output | Mask after the strided convolutions. Carry it to the token decoder. |
+
+The encoder uses local attention within the supplied window. Each
+call starts a new encoder window.
+[Released processor settings](https://huggingface.co/moonshine-ai/moonshine-streaming-tiny/blob/f8e9dfd8c562c257c151a907b7b7f2fe8ff8511a/processor_config.json)
+
+## Prepare audio for decoding
+
+Call `moonshine_streaming_tiny_prepare_audio<B, F>` with BF16
+`audio_hidden[B, F, 320]` from the encoder. Use the same batch and
+frame counts. The learned audio position table supports up to
+4,096 encoder frames.
+
+The entry returns BF16 `cross.keys[6, B, 8, F, 40]` and
+`cross.values[6, B, 8, F, 40]` in layer, batch, head, frame,
+and channel order. Keep both tensors and the encoder's
+`audio_mask[B, F]` for each token call that uses this audio.
+
+## Decode tokens
+
+Call `moonshine_streaming_tiny_decode<B, Q, F>` with the same
+`B` and `F` as the audio cache and a positive current token count
+`Q`. Pass the INT64 scalar extent `past` at runtime. It is the
+number of cached decoder tokens in every row of this batch.
+
+| Port | Layout and meaning |
+| --- | --- |
+| `token_ids[B, Q]` INT64 input | Current decoder tokens in order. Begin a new transcription with the release's start token, ID 1. |
+| `audio_mask[B, F]` Bool input | The saved audio mask, with true for valid frames. |
+| `cross.keys` and `cross.values` BF16 inputs | The audio cache from preparation. |
+| `previous.keys[6, B, 8, past, 40]` and `previous.values[6, B, 8, past, 40]` BF16 inputs | The self-attention cache from the preceding token call. |
+| `logits[B, Q, 32768]` BF16 output | Vocabulary scores for each current position. End-of-transcription token is ID 2. |
+| `next_tokens.keys[6, B, 8, past + Q, 40]` and `next_tokens.values[6, B, 8, past + Q, 40]` BF16 outputs | Updated self-attention cache. |
+
+| Call | What to set and pass | What to carry forward |
+| --- | --- | --- |
+| Prefill | Set `past=0` and pass empty `previous` tensors along the time axis. Provide the prompt tokens. | Carry both `next_tokens` tensors and keep the same audio mask and cross cache. |
+| Continue | Set `past` to the returned cache length and pass `next_tokens` as `previous`. Provide the new tokens, typically one per row. | Increase `past` by `Q` and carry the updated self-attention cache. |
+
+For example, with `Q=1`, pass the start token with `past=0`.
+Select a token from its logits. On the next call pass that token,
+`past=1`, and the self-attention cache returned by the first call.
+[Released model configuration](https://huggingface.co/moonshine-ai/moonshine-streaming-tiny/blob/f8e9dfd8c562c257c151a907b7b7f2fe8ff8511a/config.json)
