@@ -1,0 +1,105 @@
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.scaled_bmm import scaled_bmm;
+from torch.shape_ops import cat, chunk, flatten, permute, slice, swap_axis, unflatten;
+from torch.unary_ops import gelu;
+from torch.vae_primitives import group_norm2d;
+from vision.common.transformer_ops import vision_norm;
+
+module video_depth_motion_attention<B, F, S, D, HEADS, HD, PAST, WINDOW>(in x[B * F, S, D],
+    in past[B * S, PAST, D], out y[B * F, S, D], out current[B * S, F, D]) {
+    const position_table[1, WINDOW, D];
+    const query_weight[HEADS * HD, D];
+    const key_weight[HEADS * HD, D];
+    const value_weight[HEADS * HD, D];
+    const output_weight[D, HEADS * HD];
+    const output_bias[D];
+    const scale[];
+
+    clip = unflatten<AXIS=0, FACTOR=B>(x=x);
+    by_site = permute<ORDER=(0, 2, 1, 3)>(x=clip.y);
+    temporal = flatten<AXIS=0>(x=by_site.y, y=current);
+    IF (PAST > 0) {
+        full = cat<AXIS=1>(a=past, b=current);
+        context = full.y;
+    }
+    else {
+        context = current;
+    }
+    positions = slice<AXIS=1, START=0, STOP=PAST + F, STEP=1>(x=position_table);
+    position_precision = to_float(x=positions.y);
+    positioned = add(a=context, b=position_precision.y);
+    tail = slice<AXIS=1, START=PAST, STOP=PAST + F, STEP=1>(x=positioned.y);
+    query = linear(x=tail.y, weight=query_weight);
+    key = linear(x=positioned.y, weight=key_weight);
+    value = linear(x=positioned.y, weight=value_weight);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    query_order = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    key_order = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    value_order = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    query_flat = flatten<AXIS=0>(x=query_order.y);
+    key_flat = flatten<AXIS=0>(x=key_order.y);
+    value_flat = flatten<AXIS=0>(x=value_order.y);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=key_flat.y);
+    scores = scaled_bmm(a=query_flat.y, b=columns.y, scale=scale);
+    probabilities = softmax<AXIS=2>(x=scores.y);
+    attended = matmul(a=probabilities.y, b=value_flat.y);
+    attended_heads = unflatten<AXIS=0, FACTOR=B * S>(x=attended.y);
+    arranged = swap_axis<AXIS0=1, AXIS1=2>(x=attended_heads.y);
+    merged = flatten<AXIS=2>(x=arranged.y);
+    projected = linear(x=merged.y, weight=output_weight, bias=output_bias);
+    split = unflatten<AXIS=0, FACTOR=B>(x=projected.y);
+    by_frame = permute<ORDER=(0, 2, 1, 3)>(x=split.y);
+    sequence = flatten<AXIS=0>(x=by_frame.y, y=y);
+}
+
+module video_depth_motion_ffn<N, S, D>(in x[N, S, D], out y[N, S, D]) {
+    const up_weight[8 * D, D];
+    const up_bias[8 * D];
+    const down_weight[D, 4 * D];
+    const down_bias[D];
+    normalized = vision_norm(x=x);
+    wide = linear(x=normalized.y, weight=up_weight, bias=up_bias);
+    halves = chunk<AXIS=2>(x=wide.y);
+    activated = gelu<APPROXIMATE=0>(x=halves.right);
+    gated = mul(a=halves.left, b=activated.y);
+    projected = linear(x=gated.y, weight=down_weight, bias=down_bias);
+    residual = add(a=x, b=projected.y, y=y);
+}
+
+module video_depth_motion<B, F, H, W, D, HEADS, PAST, WINDOW>(in x[B * F, D, H, W],
+    in past0[B * H * W, PAST, D], in past1[B * H * W, PAST, D],
+    out y[B * F, D, H, W], out out0[B * H * W, F, D], out out1[B * H * W, F, D]) {
+    const norm_weight[D];
+    const norm_bias[D];
+    const norm_epsilon[];
+    const in_weight[D, D];
+    const in_bias[D];
+    const out_weight[D, D];
+    const out_bias[D];
+    normalized = group_norm2d<GROUPS=32>(x=x, weight=norm_weight, bias=norm_bias, epsilon=norm_epsilon);
+    channel_last = permute<ORDER=(0, 2, 3, 1)>(x=normalized.y);
+    spatial = flatten<AXIS=1>(x=channel_last.y);
+    dense = contiguous(x=spatial.y);
+    projected = linear(x=dense.y, weight=in_weight, bias=in_bias);
+    first_norm = vision_norm(x=projected.y);
+    first = video_depth_motion_attention<B=B, F=F, HEADS=HEADS, HD=exact_div(D, HEADS), WINDOW=WINDOW>(
+        x=first_norm.y, past=past0, current=out0);
+    first_residual = add(a=first.y, b=projected.y);
+    second_norm = vision_norm(x=first_residual.y);
+    second = video_depth_motion_attention<B=B, F=F, HEADS=HEADS, HD=exact_div(D, HEADS), WINDOW=WINDOW>(
+        x=second_norm.y, past=past1, current=out1);
+    attended = add(a=second.y, b=first_residual.y);
+    feedforward = video_depth_motion_ffn(x=attended.y);
+    dense_temporal = contiguous(x=feedforward.y);
+    output = linear(x=dense_temporal.y, weight=out_weight, bias=out_bias);
+    unflattened = unflatten<AXIS=1, FACTOR=H>(x=output.y);
+    channel_first = permute<ORDER=(0, 3, 1, 2)>(x=unflattened.y);
+    spatial_output = contiguous(x=channel_first.y);
+    residual = add(a=spatial_output.y, b=x, y=y);
+}

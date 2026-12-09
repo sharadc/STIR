@@ -1,0 +1,136 @@
+from video_depth_motion import video_depth_motion;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add;
+from torch.cnn_primitives import conv2d;
+from torch.depth_primitives import bilinear2d;
+from torch.layout_primitives import contiguous;
+from torch.mask_prediction import conv_transpose2d;
+from torch.shape_ops import swap_axis, unflatten;
+from torch.unary_ops import relu;
+
+bundle video_depth_cache<B, GH, GW, F, C3, C4, C> {
+    stage3_first[B * GH * GW, F, C3];
+    stage3_second[B * GH * GW, F, C3];
+    stage4_first[B * floor_div(GH + 1, 2) * floor_div(GW + 1, 2), F, C4];
+    stage4_second[B * floor_div(GH + 1, 2) * floor_div(GW + 1, 2), F, C4];
+    path4_first[B * GH * GW, F, C];
+    path4_second[B * GH * GW, F, C];
+    path3_first[4 * B * GH * GW, F, C];
+    path3_second[4 * B * GH * GW, F, C];
+}
+
+module video_depth_grid<N, GH, GW, D, C, ADJUST>(in x[N, GH * GW, D],
+    out y[N, C, ADJUST == 0 ? floor_div(GH + 1, 2) : GH * ADJUST,
+        ADJUST == 0 ? floor_div(GW + 1, 2) : GW * ADJUST]) {
+    const projection_weight[C, D, 1, 1];
+    const projection_bias[C];
+    by_channel = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    spatial = unflatten<AXIS=2, FACTOR=GH>(x=by_channel.y);
+    grid = contiguous(x=spatial.y);
+    projected = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1, COG=C>(
+        x=grid.y, weight=projection_weight, bias=projection_bias);
+    IF (ADJUST > 1) {
+        const resize_weight[C, C, ADJUST, ADJUST];
+        const resize_bias[C];
+        upsampled = conv_transpose2d<STRIDE=ADJUST>(x=projected.y, weight=resize_weight, bias=resize_bias, y=y);
+    }
+    else {
+        IF (ADJUST == 0) {
+            const resize_weight[C, C, 3, 3];
+            const resize_bias[C];
+            downsampled = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=C>(
+                x=projected.y, weight=resize_weight, bias=resize_bias, y=y);
+        }
+        else {
+            y = projected.y;
+        }
+    }
+}
+
+module video_depth_adapter<N, H, W, D, C>(in x[N, D, H, W], out y[N, C, H, W]) {
+    const weight[C, D, 3, 3];
+    convolved = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=C>(x=x, weight=weight, y=y);
+}
+
+module video_depth_residual<N, C, H, W>(in x[N, C, H, W], out y[N, C, H, W]) {
+    const first_weight[C, C, 3, 3];
+    const first_bias[C];
+    const second_weight[C, C, 3, 3];
+    const second_bias[C];
+    first_active = relu(x=x);
+    first = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=C>(
+        x=first_active.y, weight=first_weight, bias=first_bias);
+    second_active = relu(x=first.y);
+    second = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=C>(
+        x=second_active.y, weight=second_weight, bias=second_bias);
+    residual = add(a=second.y, b=x, y=y);
+}
+
+module video_depth_fusion<N, C, H, W, OH, OW, USE_SKIP>(in x[N, C, H, W], in skip[N, C, H, W],
+    out y[N, C, OH, OW]) {
+    const output_weight[C, C, 1, 1];
+    const output_bias[C];
+    IF (USE_SKIP == 1) {
+        skip_path = video_depth_residual(x=skip);
+        combined = add(a=x, b=skip_path.y);
+        features = combined.y;
+    }
+    else {
+        features = x;
+    }
+    refined = video_depth_residual(x=features);
+    spatial = contiguous(x=refined.y);
+    resized = bilinear2d<OH=OH, OW=OW, ALIGN_CORNERS=1>(x=spatial.y);
+    mixed = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1, COG=C>(
+        x=resized.y, weight=output_weight, bias=output_bias, y=y);
+}
+
+module video_depth_readout<N, C, H, W, OH, OW>(in x[N, C, H, W], out y[N, 1, OH, OW]) {
+    const reduce_weight[exact_div(C, 2), C, 3, 3];
+    const reduce_bias[exact_div(C, 2)];
+    const features_weight[32, exact_div(C, 2), 3, 3];
+    const features_bias[32];
+    const depth_weight[1, 32, 1, 1];
+    const depth_bias[1];
+    reduced = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=exact_div(C, 2)>(
+        x=x, weight=reduce_weight, bias=reduce_bias);
+    pixels = bilinear2d<OH=OH, OW=OW, ALIGN_CORNERS=1>(x=reduced.y);
+    widen = to_float(x=pixels.y);
+    features = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=32>(
+        x=widen.y, weight=features_weight, bias=features_bias);
+    positive = relu(x=features.y);
+    depth = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1, COG=1>(
+        x=positive.y, weight=depth_weight, bias=depth_bias);
+    nonnegative = relu(x=depth.y);
+    narrow = to_float(x=nonnegative.y, y=y);
+}
+
+module video_depth_dpt<B, F, GH, GW, PATCH, D, C1, C2, C3, C4, C, WINDOW, HEADS, PAST>(
+    in stage1[B * F, GH * GW, D], in stage2[B * F, GH * GW, D],
+    in stage3[B * F, GH * GW, D], in stage4[B * F, GH * GW, D],
+    in history: video_depth_cache<B, GH, GW, PAST, C3, C4, C>,
+    out y[B * F, 1, GH * PATCH, GW * PATCH], out next: video_depth_cache<B, GH, GW, F, C3, C4, C>) {
+    level1 = video_depth_grid<GH=GH, GW=GW, C=C1, ADJUST=4>(x=stage1);
+    level2 = video_depth_grid<GH=GH, GW=GW, C=C2, ADJUST=2>(x=stage2);
+    level3 = video_depth_grid<GH=GH, GW=GW, C=C3, ADJUST=1>(x=stage3);
+    level4 = video_depth_grid<GH=GH, GW=GW, C=C4, ADJUST=0>(x=stage4);
+    motion3 = video_depth_motion<B=B, F=F, HEADS=HEADS, WINDOW=WINDOW, PAST=PAST>(
+        x=level3.y, past0=history.stage3_first, past1=history.stage3_second,
+        out0=next.stage3_first, out1=next.stage3_second);
+    motion4 = video_depth_motion<B=B, F=F, HEADS=HEADS, WINDOW=WINDOW, PAST=PAST>(
+        x=level4.y, past0=history.stage4_first, past1=history.stage4_second,
+        out0=next.stage4_first, out1=next.stage4_second);
+    adapted1 = video_depth_adapter<C=C>(x=level1.y);
+    adapted2 = video_depth_adapter<C=C>(x=level2.y);
+    adapted3 = video_depth_adapter<C=C>(x=motion3.y);
+    adapted4 = video_depth_adapter<C=C>(x=motion4.y);
+    path4 = video_depth_fusion<OH=GH, OW=GW, USE_SKIP=0>(x=adapted4.y, skip=adapted4.y);
+    refined4 = video_depth_motion<B=B, F=F, HEADS=HEADS, WINDOW=WINDOW, PAST=PAST>(
+        x=path4.y, past0=history.path4_first, past1=history.path4_second, out0=next.path4_first, out1=next.path4_second);
+    path3 = video_depth_fusion<OH=2 * GH, OW=2 * GW, USE_SKIP=1>(x=refined4.y, skip=adapted3.y);
+    refined3 = video_depth_motion<B=B, F=F, HEADS=HEADS, WINDOW=WINDOW, PAST=PAST>(
+        x=path3.y, past0=history.path3_first, past1=history.path3_second, out0=next.path3_first, out1=next.path3_second);
+    path2 = video_depth_fusion<OH=4 * GH, OW=4 * GW, USE_SKIP=1>(x=refined3.y, skip=adapted2.y);
+    path1 = video_depth_fusion<OH=8 * GH, OW=8 * GW, USE_SKIP=1>(x=path2.y, skip=adapted1.y);
+    depth = video_depth_readout<OH=GH * PATCH, OW=GW * PATCH>(x=path1.y, y=y);
+}

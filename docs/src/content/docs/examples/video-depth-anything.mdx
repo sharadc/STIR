@@ -1,0 +1,73 @@
+---
+title: Video Depth Anything
+description: Estimate depth for clips and streaming frames with Video Depth Anything Small.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Estimate depth for a clip
+
+Elaborate `video_depth_anything_small` with `<B, F, H, W>`. Set `B`
+to the positive batch size, `F` to 1–32 consecutive frames per clip,
+and `H` and `W` to the preprocessed frame height and width. Both
+spatial dimensions must be positive multiples of 14.
+
+Pass BF16 `pixel_values[B, F, 3, H, W]` in chronological RGB order.
+Scale pixels to `[0, 1]` and normalize channels with mean
+`[0.485, 0.456, 0.406]` and standard deviation `[0.229, 0.224, 0.225]`.
+The released processor uses a 518-pixel reference size and preserves
+aspect ratio while rounding the resized dimensions to a multiple of
+14. Use equal-sized, unpadded clips in a batch.
+
+The entry returns nonnegative BF16 `predicted_depth[B, F, H, W]`
+at the preprocessed resolution. For a longer recording, combine
+successive windows in the caller. The two Small checkpoints share
+the tensor interface and differ in the meaning of their output.
+
+| Checkpoint | Depth values | Alignment between windows |
+| --- | --- | --- |
+| Video Depth Anything Small | Relative inverse depth | Fit scale and offset to the overlapping reference frames when reproducing the publisher's long-video helper. |
+| Metric Video Depth Anything Small | Depth in meters | Use the checkpoint's metric scale. |
+
+<EntryInterfaces usage="estimate-depth-for-a-clip" />
+
+## Continue depth estimation frame by frame
+
+Elaborate `video_depth_anything_small_step` with `<B, H, W, P>`.
+Keep the same batch order and resized image geometry across calls.
+`P` is the number of past frames represented in each cache field.
+Use `P=0` to start and `1–31` to continue. Pass one BF16 RGB frame
+per video as `pixel_values[B, 1, 3, H, W]`, using the clip normalization.
+
+Pass eight BF16 `history` tensors. With `GH=H/14` and `GW=W/14`,
+each pair has the same shape. The first axis groups spatial locations
+by batch, then flattens each grid in row-major order. The second axis
+is temporal history, in the order selected by the caller.
+
+| History fields | Shape of each field |
+| --- | --- |
+| `stage3_first`, `stage3_second` | `[B * GH * GW, P, 192]` |
+| `stage4_first`, `stage4_second` | `[B * ceil(GH/2) * ceil(GW/2), P, 384]` |
+| `path4_first`, `path4_second` | `[B * GH * GW, P, 64]` |
+| `path3_first`, `path3_second` | `[B * 4 * GH * GW, P, 64]` |
+
+| Call | Required history | Output |
+| --- | --- | --- |
+| First frame | Eight empty tensors with `P=0` | Depth for the first frame and eight `next_history` tensors with one frame each. |
+| Following frame | Cache tensors assembled from earlier `next_history` outputs | Depth for the current frame and its eight new cache tensors. |
+
+For two calls using the released schedule, start with `P=0`. Repeat
+each returned `next_history` tensor 31 times along its time axis and
+pass the result as `history` with `P=31` on the second call. The entry
+returns just the current frame's contribution. Keep the returned
+bundles and assemble the next input in the caller.
+
+The released streaming helper starts with 32 copies of the first
+bundle. For each following frame it selects the first two and latest
+29 bundles and concatenates their corresponding fields. It appends
+that call's returned bundle and, starting at frame index 11, removes
+the second item after each append. Start again at `P=0` for a new video.
+
+<EntryInterfaces usage="continue-depth-estimation-frame-by-frame" />
+
+[Video Depth Anything upstream](https://github.com/DepthAnything/Video-Depth-Anything)

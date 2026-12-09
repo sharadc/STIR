@@ -1,0 +1,41 @@
+from video_depth_dino import video_depth_dino;
+from video_depth_dpt import video_depth_cache, video_depth_dpt;
+from torch.depth_primitives import bilinear2d;
+from torch.empty_history import empty_history;
+from torch.shape_ops import flatten, squeeze, unflatten;
+from torch.unary_ops import relu;
+
+module video_depth_empty_cache<B, GH, GW, C3, C4, C>(out history: video_depth_cache<B, GH, GW, 0, C3, C4, C>) {
+    stage3 = empty_history<B=B * GH * GW, D=C3>();
+    stage4 = empty_history<B=B * floor_div(GH + 1, 2) * floor_div(GW + 1, 2), D=C4>();
+    path4 = empty_history<B=B * GH * GW, D=C>();
+    path3 = empty_history<B=4 * B * GH * GW, D=C>();
+    history.stage3_first = stage3.y;
+    history.stage3_second = stage3.y;
+    history.stage4_first = stage4.y;
+    history.stage4_second = stage4.y;
+    history.path4_first = path4.y;
+    history.path4_second = path4.y;
+    history.path3_first = path3.y;
+    history.path3_second = path3.y;
+}
+
+module video_depth_network<B, F, H, W, PAST, PATCH, BASE, D, HEADS, HD, FFN, LAYERS, FIRST, SECOND, THIRD,
+    C1, C2, C3, C4, C, WINDOW, MOTION_HEADS>(
+    in pixel_values[B, F, 3, H, W],
+    in history: video_depth_cache<B, exact_div(H, PATCH), exact_div(W, PATCH), PAST, C3, C4, C>,
+    out predicted_depth[B, F, H, W],
+    out next_history: video_depth_cache<B, exact_div(H, PATCH), exact_div(W, PATCH), F, C3, C4, C>) {
+    static GH = exact_div(H, PATCH);
+    static GW = exact_div(W, PATCH);
+    images = flatten<AXIS=0>(x=pixel_values);
+    encoder = video_depth_dino<PATCH=PATCH, BASE=BASE, D=D, HEADS=HEADS, HD=HD, FFN=FFN, LAYERS=LAYERS,
+        FIRST=FIRST, SECOND=SECOND, THIRD=THIRD>(pixel_values=images.y);
+    head = video_depth_dpt<B=B, F=F, GH=GH, GW=GW, PATCH=PATCH, C1=C1, C2=C2, C3=C3, C4=C4, C=C,
+        WINDOW=WINDOW, HEADS=MOTION_HEADS, PAST=PAST>(stage1=encoder.stage1, stage2=encoder.stage2,
+        stage3=encoder.stage3, stage4=encoder.stage4, history=history, next=next_history);
+    resized = bilinear2d<OH=H, OW=W, ALIGN_CORNERS=1>(x=head.y);
+    active = relu(x=resized.y);
+    pixels = squeeze<AXIS=1>(x=active.y);
+    depth = unflatten<AXIS=0, FACTOR=B>(x=pixels.y, y=predicted_depth);
+}
