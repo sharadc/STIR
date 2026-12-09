@@ -1,0 +1,30 @@
+from llm.granite.embedding.modernbert_encoder import modernbert_encoder, modernbert_norm;
+from torch.nn_ops import linear;
+from torch.unary_ops import gelu;
+
+static STORIESLM_PLAN = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}
+];
+
+module storieslm_v2_mlm<B, Q, VOCAB, D, H, F, RADIUS, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, VOCAB]
+) {
+    const head_weight[D, D];
+    const decoder_weight[VOCAB, D];
+    const decoder_bias[VOCAB];
+
+    encoder = modernbert_encoder<VOCAB=VOCAB, D=D, H=H, F=F, RADIUS=RADIUS, SILU=0, PLAN=PLAN>(
+        ids=ids, valid=valid, positions=positions);
+    dense = linear(x=encoder.tokens, weight=head_weight);
+    activate = gelu<APPROXIMATE=0>(x=dense.y);
+    normalize = modernbert_norm(x=activate.y);
+    decode = linear(x=normalize.y, weight=decoder_weight, bias=decoder_bias, y=logits);
+}
+
+module storieslm_v2_1975<B, Q>(in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, 50368]) {
+    model = storieslm_v2_mlm<VOCAB=50368, D=768, H=12, F=1152, RADIUS=64, PLAN=STORIESLM_PLAN>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}

@@ -1,0 +1,32 @@
+---
+title: StoriesLM v2
+description: Score masked tokens with a ModernBERT language-model head.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+Call `storieslm_v2_1975` to score tokens in both directions. Set `B` to the
+positive batch size and `Q` to the padded input width, from 1 to 8,192.
+The checkpoint fixes 22 encoder layers, 12 heads of width 64, and a
+50,368-token vocabulary.
+
+| Port | Dtype and shape | What to pass or read |
+| --- | --- | --- |
+| `ids` | INT64 `[B,Q]` | IDs from the selected checkpoint's tokenizer. Use its `[MASK]` token at positions to predict. |
+| `valid` | INT64 `[B,Q]` | One for visible tokens, including `[MASK]`, and zero for padded slots. Include at least one visible token in every row. |
+| `positions` | INT64 `[B,Q]` | Rotary position indices from 0 through 8,191. Use consecutive positions for an ordinary padded sequence. |
+| `logits` | BF16 `[B,Q,50368]` | A vocabulary score vector for every input slot. Select the masked positions you want to decode. |
+
+Global-attention blocks can attend to any valid token in the row.
+Local-attention blocks also constrain attention to 64 input slots on
+either side. The local window counts positions in the input tensor.
+Ignore padded output slots.
+
+Each invocation processes the provided sequence and returns logits.
+To fill masks iteratively, update the chosen positions in `ids` and
+call again with the corresponding validity and position tensors.
+The caller carries no cache.
+
+<EntryInterfaces />
