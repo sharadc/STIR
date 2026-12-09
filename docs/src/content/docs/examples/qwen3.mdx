@@ -33,7 +33,12 @@ state assignments.
 | --- | ---: | ---: | --- |
 | Qwen3 Base 0.6B, 1.7B, 4B | 32,768 | 1,000,000 | Shared |
 | Qwen3 Base 8B, 14B | 32,768 | 1,000,000 | Separate |
+| Qwen3 0.6B, 1.7B, 4B | 40,960 | 1,000,000 | Shared |
+| Qwen3 8B, 14B, 32B | 40,960 | 1,000,000 | Separate |
 | Qwen3 4B Instruct-2507 and Thinking-2507 | 262,144 | 5,000,000 | Shared |
+
+Cache capacity is per sequence. Keep `past[b] + Q` within the capacity of
+the linked STIR entry for each batch item `b`.
 
 The Base entries retain each size's original attention-head geometry and
 feed-forward width. The two 2507 releases share a decoder entry because
