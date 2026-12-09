@@ -7,38 +7,48 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-Whisper Tiny speech recognition uses a prefill call and a cached decoder call. Pick the module pair that matches the checkpoint's vocabulary size and use that checkpoint's tokenizer for all token IDs.
+Whisper Tiny and Base use a prefill call and a cached decoder call.
+Pick the module pair for the checkpoint's size and vocabulary, and
+use that checkpoint's tokenizer for all token IDs. `D`, `L`, `H`, and
+`V` are fixed by the selected modules.
 
-| Checkpoint vocabulary | Prefill module | Cached decoder module | `V` |
-| --- | --- | --- | ---: |
-| Multilingual | `whisper_tiny` | `whisper_tiny_decode` | 51,865 |
-| English, including Whisper Tiny Indian Accent | `whisper_tiny_en` | `whisper_tiny_en_decode` | 51,864 |
+| Checkpoint family | Prefill module | Cached decoder module | Hidden width `D` | Decoder layers `L` | Heads `H` | Vocabulary `V` |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Tiny multilingual | `whisper_tiny` | `whisper_tiny_decode` | 384 | 4 | 6 | 51,865 |
+| Tiny English | `whisper_tiny_en` | `whisper_tiny_en_decode` | 384 | 4 | 6 | 51,864 |
+| Base multilingual | `whisper_base` | `whisper_base_decode` | 512 | 6 | 8 | 51,865 |
+| Base English | `whisper_base_en` | `whisper_base_en_decode` | 512 | 6 | 8 | 51,864 |
 
 Elaborate with `<B, Q>`. Set `B` to the positive batch size and `Q` to the number of decoder prompt tokens. The decoder position table has 448 slots. Use the checkpoint's 16 kHz mono feature extractor and its padded or trimmed 30-second window.
+
+| Phase | Module and settings | Required inputs | State for the next call |
+| --- | --- | --- | --- |
+| Prefill | Prefill module, `1 ≤ Q ≤ 448` | Audio features, prompt IDs, positions, and causal bias | Pass `cache` and `context_cache` to the cached decoder. |
+| Decode | Cached decoder module, `1 ≤ Q ≤ 448 - past` | New IDs, positions, wider causal bias, and both caches | Carry `cache` and `retained_cache` forward and increase `past` by `Q`. |
 
 | Port | Direction | Shape and dtype in the BF16 binding | Meaning |
 | --- | --- | --- | --- |
 | `features` | In | BF16 `[B, 80, 3000]` | Log-Mel features in batch, mel-bin, time order |
 | `ids` | In | INT64 `[B, Q]` | Decoder prompt IDs |
 | `positions` | In | INT64 `[B, Q]` | Zero-based positions for the prompt tokens |
-| `bias` | In | BF16 `[B, 1, Q, Q]` | Causal additive bias. Use zero for visible keys and the binding's blocking value for masked keys. |
-| `encoded` | Out | BF16 `[B, 1500, 384]` | Encoded audio frames |
+| `bias` | In | BF16 `[B, 1, Q, Q]` | Causal additive bias. Use zero for visible keys and the smallest finite BF16 value for masked keys. |
+| `encoded` | Out | BF16 `[B, 1500, D]` | Encoded audio frames |
 | `logits` | Out | BF16 `[B, Q, V]` | Scores in the checkpoint's vocabulary order |
-| `cache.keys`, `cache.values` | Out | BF16 `[4, B, 6, Q, 64]` each | Decoder self-attention cache, in layer, batch, head, token, head-width order |
-| `context_cache.keys`, `context_cache.values` | Out | BF16 `[4, B, 6, 1500, 64]` each | Audio cross-attention cache in the same axis order |
+| `cache.keys`, `cache.values` | Out | BF16 `[L, B, H, Q, 64]` each | Decoder self-attention cache, in layer, batch, head, token, head-width order |
+| `context_cache.keys`, `context_cache.values` | Out | BF16 `[L, B, H, 1500, 64]` each | Audio cross-attention cache in the same axis order |
 
 <EntryInterfaces usage="usage" />
 
 ## Call `whisper_tiny_decode`
 
-Both decoder modules use `<B, Q>` with the same batch as prefill and the number of tokens in this step. Set the INT64 scalar extent `past` to the number of already cached tokens per batch row. Keep `past + Q ≤ 448`. Pass `ids`, `positions`, and `bias` as during prefill, widening the last bias axis to `past + Q`. The decoder returns `logits[B, Q, V]` and the following cache tensors.
+The cached decoder modules in the table use `<B, Q>` with the same batch as prefill and the number of tokens in this step. Set the INT64 scalar extent `past` to the number of already cached tokens, shared by every row of the batch. Keep `past + Q ≤ 448`. Pass `ids`, `positions`, and `bias` as during prefill, widening the last bias axis to `past + Q`. The decoder returns `logits[B, Q, V]` and the following cache tensors.
 
 | Port | Direction | Shape for each key and value tensor | State handoff |
 | --- | --- | --- | --- |
-| `past_cache` | In | BF16 `[4, B, 6, past, 64]` | Self-attention cache from the preceding call |
-| `context_cache` | In | BF16 `[4, B, 6, 1500, 64]` | Audio cross-attention cache from prefill or the preceding decoder call |
-| `cache` | Out | BF16 `[4, B, 6, past + Q, 64]` | Previous tokens followed by the new tokens |
-| `retained_cache` | Out | BF16 `[4, B, 6, 1500, 64]` | Cross-attention cache to pass to the next decoder call |
+| `past_cache` | In | BF16 `[L, B, H, past, 64]` | Self-attention cache from the preceding call |
+| `context_cache` | In | BF16 `[L, B, H, 1500, 64]` | Audio cross-attention cache from prefill or the preceding decoder call |
+| `cache` | Out | BF16 `[L, B, H, past + Q, 64]` | Previous tokens followed by the new tokens |
+| `retained_cache` | Out | BF16 `[L, B, H, 1500, 64]` | Cross-attention cache to pass to the next decoder call |
 
 For example, prefill with `B=1, Q=4` and positions 0 through 3. Then decode one token at position 4 with `past=4` and `bias[1, 1, 1, 5]`. Feed the returned `cache` into `past_cache` and `retained_cache` into `context_cache` for position 5 with `past=5`.
 
