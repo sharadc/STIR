@@ -114,17 +114,20 @@ Both entries return BF16 `logits[B, F, V]`, where
 and CTC blank ID. Calls are independent and use bidirectional attention
 within each recording.
 
-| Checkpoint | Vocabulary width (`V`) | CTC blank ID |
-| --- | ---: | ---: |
-| Spanish phonemizer | 40 | 37 |
-| Italian phonemizer | 39 | 36 |
-| French phonemizer v2 | 39 | 36 |
-| Swecha Gonthuka ASR | 84 | 1 |
+| Checkpoint | Vocabulary width (`V`) | CTC blank ID | Processor returns a mask |
+| --- | ---: | ---: | --- |
+| Spanish phonemizer | 40 | 37 | No |
+| Italian phonemizer | 39 | 36 | No |
+| French phonemizer v2 | 39 | 36 | No |
+| Swecha Gonthuka ASR | 84 | 1 | No |
+| Ainu Kimura ASR | 28 | 25 | No |
+| Vedic audio aligner | 67 | 0 | No |
+| Quran phonetics | 40 | 37 | Yes |
 
 ### Score a waveform without a mask
 
-Use `wav2vec2_base_ctc_<V><B, T>` for the default processor path.
-The processor returns the normalized waveform without an attention mask.
+Use `wav2vec2_base_ctc_<V><B, T>` for equal-length recordings.
+Pass the processor’s normalized waveform in each row.
 Every output frame can attend to all other frames in its row. Batch
 full-length recordings or choose the masked entry to supply valid lengths
 for padded rows.
