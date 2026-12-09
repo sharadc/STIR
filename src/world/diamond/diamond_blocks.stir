@@ -1,0 +1,131 @@
+from torch.binary_ops import add, div, mul;
+from torch.cnn_primitives import conv2d;
+from torch.group_norm_no_affine import group_norm_no_affine2d;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.shape_ops import cat, chunk, flatten, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import silu;
+from torch.vae_primitives import group_norm2d, nearest_scale2d;
+
+module diamond_conv<B, C, H, W, OUTPUT, KERNEL, STRIDE>(
+    in x[B, C, H, W], out y[B, OUTPUT, floor_div(H - 1, STRIDE) + 1, floor_div(W - 1, STRIDE) + 1]) {
+    const weight[OUTPUT, C, KERNEL, KERNEL];
+    const bias[OUTPUT];
+    static PAD = floor_div(KERNEL, 2);
+    conv = conv2d<SH=STRIDE, SW=STRIDE, PH=PAD, PW=PAD, DH=1, DW=1, GROUPS=1>(
+        x=x, weight=weight, bias=bias, y=y);
+}
+
+module diamond_norm<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const weight[C];
+    const bias[C];
+    const epsilon[];
+    static GROUPS = C < 32 ? 1 : floor_div(C, 32);
+    norm = group_norm2d<GROUPS=GROUPS>(
+        x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module diamond_adaptive_norm<B, C, H, W, CONDITION>(
+    in x[B, C, H, W], in condition[B, CONDITION], out y[B, C, H, W]) {
+    const weight[2 * C, CONDITION];
+    const bias[2 * C];
+    const epsilon[];
+    static GROUPS = C < 32 ? 1 : floor_div(C, 32);
+    normalized = group_norm_no_affine2d<GROUPS=GROUPS>(x=x, epsilon=epsilon);
+    affine = linear(x=condition, weight=weight, bias=bias);
+    row = unsqueeze<AXIS=2>(x=affine.y);
+    image = unsqueeze<AXIS=3>(x=row.y);
+    coefficients = chunk<AXIS=1>(x=image.y);
+    scale = add(a=1, b=coefficients.left);
+    scaled = mul(a=normalized.y, b=scale.y);
+    shifted = add(a=scaled.y, b=coefficients.right, y=y);
+}
+
+module diamond_attention<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const score_scale[];
+    static HEADS = exact_div(C, 8);
+    normalized = diamond_norm(x=x);
+    qkv = diamond_conv<OUTPUT=3 * C, KERNEL=1, STRIDE=1>(x=normalized.y);
+    pixels = flatten<AXIS=2>(x=qkv.y);
+    heads = unflatten<AXIS=1, FACTOR=3 * HEADS>(x=pixels.y);
+    tokens = swap_axis<AXIS0=2, AXIS1=3>(x=heads.y);
+    packed = contiguous(x=tokens.y);
+    query = slice<AXIS=1, START=0, STOP=HEADS, STEP=1>(x=packed.y);
+    key = slice<AXIS=1, START=HEADS, STOP=2 * HEADS, STEP=1>(x=packed.y);
+    value = slice<AXIS=1, START=2 * HEADS, STOP=3 * HEADS, STEP=1>(x=packed.y);
+    key_t = swap_axis<AXIS0=2, AXIS1=3>(x=key.y);
+    product = matmul(a=query.y, b=key_t.y);
+    scores = div(a=product.y, b=score_scale);
+    weights = softmax<AXIS=3>(x=scores.y);
+    attended = matmul(a=weights.y, b=value.y);
+    spatial = swap_axis<AXIS0=2, AXIS1=3>(x=attended.y);
+    channels = flatten<AXIS=1>(x=spatial.y);
+    image = unflatten<AXIS=2, FACTOR=H>(x=channels.y);
+    projected = diamond_conv<OUTPUT=C, KERNEL=1, STRIDE=1>(x=image.y);
+    residual = add(a=normalized.y, b=projected.y, y=y);
+}
+
+module diamond_residual<B, INPUT, C, H, W, CONDITION, ATTEND>(
+    in x[B, INPUT, H, W], in condition[B, CONDITION], out y[B, C, H, W]) {
+    IF (INPUT == C) {
+        skip = x;
+    }
+    else {
+        shortcut = diamond_conv<OUTPUT=C, KERNEL=1, STRIDE=1>(x=x);
+        skip = shortcut.y;
+    }
+    first_norm = diamond_adaptive_norm(x=x, condition=condition);
+    first_gate = silu(x=first_norm.y);
+    first_conv = diamond_conv<OUTPUT=C, KERNEL=3, STRIDE=1>(x=first_gate.y);
+    second_norm = diamond_adaptive_norm(x=first_conv.y, condition=condition);
+    second_gate = silu(x=second_norm.y);
+    second_conv = diamond_conv<OUTPUT=C, KERNEL=3, STRIDE=1>(x=second_gate.y);
+    residual = add(a=second_conv.y, b=skip);
+    IF (ATTEND == 0) {
+        y = residual.y;
+    }
+    else {
+        attention = diamond_attention(x=residual.y, y=y);
+    }
+}
+
+module diamond_down<B, C, H, W, CONDITION, STRIDE, ATTEND>(
+    in x[B, C, H, W], in condition[B, CONDITION],
+    out base[B, C, floor_div(H - 1, STRIDE) + 1, floor_div(W - 1, STRIDE) + 1],
+    out skip[B, C, floor_div(H - 1, STRIDE) + 1, floor_div(W - 1, STRIDE) + 1],
+    out y[B, C, floor_div(H - 1, STRIDE) + 1, floor_div(W - 1, STRIDE) + 1]) {
+    IF (STRIDE == 1) {
+        base = x;
+    }
+    else {
+        down = diamond_conv<OUTPUT=C, KERNEL=3, STRIDE=STRIDE>(x=x, y=base);
+    }
+    FOR blocks[i in 0:2] {
+        block = diamond_residual<C=C, ATTEND=ATTEND>(
+            x=i == 0 ? base : blocks[i - 1].block.y, condition=condition);
+    }
+    skip = blocks[0].block.y;
+    y = blocks[1].block.y;
+}
+
+module diamond_up<B, C, H, W, CONDITION, SCALE>(
+    in x[B, C, H, W], in base[B, C, H * SCALE, W * SCALE], in skip[B, C, H * SCALE, W * SCALE],
+    in final_skip[B, C, H * SCALE, W * SCALE], in condition[B, CONDITION],
+    out y[B, C, H * SCALE, W * SCALE]) {
+    IF (SCALE == 1) {
+        upsampled = x;
+    }
+    else {
+        nearest = nearest_scale2d<FACTOR=SCALE>(x=x);
+        up = diamond_conv<OUTPUT=C, KERNEL=3, STRIDE=1>(x=nearest.y);
+        upsampled = up.y;
+    }
+    FOR blocks[i in 0:3] {
+        previous = i == 0 ? upsampled : blocks[i - 1].block.y;
+        lateral = i == 0 ? final_skip : (i == 1 ? skip : base);
+        joined = cat<AXIS=1>(a=previous, b=lateral);
+        block = diamond_residual<C=C, ATTEND=0>(x=joined.y, condition=condition);
+    }
+    y = blocks[2].block.y;
+}

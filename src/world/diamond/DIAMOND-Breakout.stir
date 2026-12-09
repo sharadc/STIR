@@ -1,0 +1,43 @@
+from diamond_diffusion import diamond_denoise, diamond_euler;
+from diamond_reward import diamond_reward_end;
+from torch.shape_ops import slice, unsqueeze;
+
+module diamond_breakout_transition<B>(
+    in history[B, 4, 3, 64, 64], in actions[B, 4], in noise[B, 3, 64, 64], in hidden[1, B, 512], in cell[1, B, 512],
+    out frame[B, 3, 64, 64], out reward_logits[B, 1, 3], out end_logits[B, 1, 2],
+    out next_hidden[1, B, 512], out next_cell[1, B, 512]) {
+    sampler = diamond_euler<C=64, ACTIONS=4, CONDITION=256, STEPS=3>(history=history, actions=actions, noise=noise, frame=frame);
+    latest = slice<AXIS=1, START=3, STOP=4, STEP=1>(x=history);
+    action = slice<AXIS=1, START=3, STOP=4, STEP=1>(x=actions);
+    next_frame = unsqueeze<AXIS=1>(x=frame);
+    reward = diamond_reward_end<C=32, ACTIONS=4, CONDITION=128, STATE=512>(
+        observed=latest.y, actions=action.y, predicted=next_frame.y, hidden=hidden, cell=cell,
+        reward_logits=reward_logits, end_logits=end_logits, next_hidden=next_hidden, next_cell=next_cell);
+}
+
+module diamond_breakout<B>(
+    in history[B, 4, 3, 64, 64], in actions[B, 4], in noise[B, 3, 64, 64], in hidden[1, B, 512], in cell[1, B, 512],
+    out frame[B, 3, 64, 64], out reward_logits[B, 1, 3], out end_logits[B, 1, 2],
+    out next_hidden[1, B, 512], out next_cell[1, B, 512]) {
+    model = diamond_breakout_transition(history=history, actions=actions, noise=noise, hidden=hidden, cell=cell,
+        frame=frame, reward_logits=reward_logits, end_logits=end_logits, next_hidden=next_hidden, next_cell=next_cell);
+}
+
+module diamond_breakout_denoise<B>(
+    in history[B, 4, 3, 64, 64], in actions[B, 4], in noisy_frame[B, 3, 64, 64], in sigma[], out frame[B, 3, 64, 64]) {
+    model = diamond_denoise<C=64, ACTIONS=4, CONDITION=256>(history=history, actions=actions,
+        noisy_frame=noisy_frame, sigma=sigma, frame=frame);
+}
+
+module diamond_breakout_predict_frame<B>(
+    in history[B, 4, 3, 64, 64], in actions[B, 4], in noise[B, 3, 64, 64], out frame[B, 3, 64, 64]) {
+    model = diamond_euler<C=64, ACTIONS=4, CONDITION=256, STEPS=3>(history=history, actions=actions, noise=noise, frame=frame);
+}
+
+module diamond_breakout_reward_end<B, T>(
+    in observed[B, T, 3, 64, 64], in actions[B, T], in predicted[B, T, 3, 64, 64], in hidden[1, B, 512], in cell[1, B, 512],
+    out reward_logits[B, T, 3], out end_logits[B, T, 2], out next_hidden[1, B, 512], out next_cell[1, B, 512]) {
+    model = diamond_reward_end<C=32, ACTIONS=4, CONDITION=128, STATE=512>(
+        observed=observed, actions=actions, predicted=predicted, hidden=hidden, cell=cell,
+        reward_logits=reward_logits, end_logits=end_logits, next_hidden=next_hidden, next_cell=next_cell);
+}

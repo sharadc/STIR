@@ -1,0 +1,40 @@
+from diamond_blocks import diamond_conv, diamond_down;
+from torch.lstm_sequence import lstm_sequence;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import cat, flatten, split, unflatten;
+from torch.unary_ops import silu;
+
+module diamond_reward_end<B, T, RGB, H, W, C, ACTIONS, CONDITION, STATE>(
+    in observed[B, T, RGB, H, W], in actions[B, T], in predicted[B, T, RGB, H, W],
+    in hidden[1, B, STATE], in cell[1, B, STATE],
+    out reward_logits[B, T, 3], out end_logits[B, T, 2], out next_hidden[1, B, STATE], out next_cell[1, B, STATE]) {
+    const action_table[ACTIONS, CONDITION];
+    const input_weight[4 * STATE, C * exact_div(H, 8) * exact_div(W, 8)];
+    const hidden_weight[4 * STATE, STATE];
+    const input_bias[4 * STATE];
+    const hidden_bias[4 * STATE];
+    const head_weight[STATE, STATE];
+    const head_bias[STATE];
+    const logits_weight[5, STATE];
+
+    flat_observed = flatten<AXIS=0>(x=observed);
+    flat_predicted = flatten<AXIS=0>(x=predicted);
+    flat_actions = flatten<AXIS=0>(x=actions);
+    action_features = embedding(indices=flat_actions.y, weight=action_table);
+    joined = cat<AXIS=1>(a=flat_observed.y, b=flat_predicted.y);
+    stem = diamond_conv<OUTPUT=C, KERNEL=3, STRIDE=1>(x=joined.y);
+    down0 = diamond_down<STRIDE=1, ATTEND=0>(x=stem.y, condition=action_features.y);
+    down1 = diamond_down<STRIDE=2, ATTEND=0>(x=down0.y, condition=action_features.y);
+    down2 = diamond_down<STRIDE=2, ATTEND=0>(x=down1.y, condition=action_features.y);
+    down3 = diamond_down<STRIDE=2, ATTEND=0>(x=down2.y, condition=action_features.y);
+    last = diamond_down<STRIDE=1, ATTEND=1>(x=down3.y, condition=action_features.y);
+    pixels = flatten<AXIS=2>(x=last.y);
+    features = flatten<AXIS=1>(x=pixels.y);
+    sequence = unflatten<AXIS=0, FACTOR=B>(x=features.y);
+    recurrence = lstm_sequence(x=sequence.y, h=hidden, c=cell, input_weight=input_weight,
+        hidden_weight=hidden_weight, input_bias=input_bias, hidden_bias=hidden_bias, next_h=next_hidden, next_c=next_cell);
+    mapped = linear(x=recurrence.y, weight=head_weight, bias=head_bias);
+    active = silu(x=mapped.y);
+    logits = linear(x=active.y, weight=logits_weight);
+    readout = split<AXIS=2, FIRST=3>(x=logits.y, first=reward_logits, second=end_logits);
+}

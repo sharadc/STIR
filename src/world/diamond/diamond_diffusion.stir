@@ -1,0 +1,130 @@
+from diamond_blocks import diamond_conv, diamond_down, diamond_norm, diamond_up;
+from torch.binary_ops import add, div, mul, pow, sub;
+from torch.image_byte_conversion import image_to_byte;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import cat, flatten, pad, select, slice, unsqueeze;
+from torch.unary_ops import clamp, cos, log, silu, sin, sqrt;
+
+module diamond_unet<B, C, H, W, CONDITION>(
+    in x[B, C, H, W], in condition[B, CONDITION], out y[B, C, H, W]) {
+    static PAD_H = floor_div(H + 7, 8) * 8 - H;
+    static PAD_W = floor_div(W + 7, 8) * 8 - W;
+    height = pad<AXIS=2, LEFT=0, RIGHT=PAD_H>(x=x, value=0);
+    IF (PAD_W > 0) {
+        width = pad<AXIS=3, LEFT=0, RIGHT=PAD_W>(x=height.y, value=0);
+        padded = width.y;
+    }
+    else {
+        padded = height.y;
+    }
+    down0 = diamond_down<STRIDE=1, ATTEND=0>(x=padded, condition=condition);
+    down1 = diamond_down<STRIDE=2, ATTEND=0>(x=down0.y, condition=condition);
+    down2 = diamond_down<STRIDE=2, ATTEND=0>(x=down1.y, condition=condition);
+    down3 = diamond_down<STRIDE=2, ATTEND=0>(x=down2.y, condition=condition);
+    middle = diamond_down<STRIDE=1, ATTEND=1>(x=down3.y, condition=condition);
+    up3 = diamond_up<SCALE=1>(x=middle.y, condition=condition, base=down3.base, skip=down3.skip, final_skip=down3.y);
+    up2 = diamond_up<SCALE=2>(x=up3.y, condition=condition, base=down2.base, skip=down2.skip, final_skip=down2.y);
+    up1 = diamond_up<SCALE=2>(x=up2.y, condition=condition, base=down1.base, skip=down1.skip, final_skip=down1.y);
+    up0 = diamond_up<SCALE=2>(x=up1.y, condition=condition, base=down0.base, skip=down0.skip, final_skip=down0.y);
+    crop_rows = slice<AXIS=2, START=0, STOP=H, STEP=1>(x=up0.y);
+    crop_columns = slice<AXIS=3, START=0, STOP=W, STEP=1>(x=crop_rows.y, y=y);
+}
+
+module diamond_condition<B, F, ACTIONS, CONDITION>(in noise_level[1], in actions[B, F], out y[B, CONDITION]) {
+    const frequencies[1, exact_div(CONDITION, 2)];
+    const action_table[ACTIONS, exact_div(CONDITION, F)];
+    const two_pi[];
+    const input_weight[CONDITION, CONDITION];
+    const input_bias[CONDITION];
+    const output_weight[CONDITION, CONDITION];
+    const output_bias[CONDITION];
+    level = unsqueeze<AXIS=1>(x=noise_level);
+    scaled = mul(a=two_pi, b=level.y);
+    phase = matmul(a=scaled.y, b=frequencies);
+    cosine = cos(x=phase.y);
+    sine = sin(x=phase.y);
+    noise = cat<AXIS=1>(a=cosine.y, b=sine.y);
+    action_features = embedding(indices=actions, weight=action_table);
+    flat_actions = flatten<AXIS=1>(x=action_features.y);
+    combined = add(a=noise.y, b=flat_actions.y);
+    mapped = linear(x=combined.y, weight=input_weight, bias=input_bias);
+    active = silu(x=mapped.y);
+    condition = linear(x=active.y, weight=output_weight, bias=output_bias, y=y);
+}
+
+module diamond_denoise<B, F, RGB, H, W, C, ACTIONS, CONDITION>(
+    in history[B, F, RGB, H, W], in actions[B, F], in noisy_frame[B, RGB, H, W], in sigma[],
+    out frame[B, RGB, H, W]) {
+    const offset_variance[];
+    const data_sigma[];
+    const data_variance[];
+    sigma_squared = pow(a=sigma, b=2);
+    shifted = add(a=sigma_squared.y, b=offset_variance);
+    adjusted = sqrt(x=shifted.y);
+    adjusted_squared = pow(a=adjusted.y, b=2);
+    variance = add(a=adjusted_squared.y, b=data_variance);
+    deviation = sqrt(x=variance.y);
+    input_scale = div(a=1, b=deviation.y);
+    skip_scale = div(a=data_variance, b=variance.y);
+    root_skip = sqrt(x=skip_scale.y);
+    output_scale = mul(a=adjusted.y, b=root_skip.y);
+    log_level = log(x=adjusted.y);
+    noise_level = div(a=log_level.y, b=4);
+
+    input_coeff = unsqueeze<AXIS=0>(x=input_scale.y);
+    input_channel = unsqueeze<AXIS=1>(x=input_coeff.y);
+    input_row = unsqueeze<AXIS=2>(x=input_channel.y);
+    input_image = unsqueeze<AXIS=3>(x=input_row.y);
+    skip_coeff = unsqueeze<AXIS=0>(x=skip_scale.y);
+    skip_channel = unsqueeze<AXIS=1>(x=skip_coeff.y);
+    skip_row = unsqueeze<AXIS=2>(x=skip_channel.y);
+    skip_image = unsqueeze<AXIS=3>(x=skip_row.y);
+    output_coeff = unsqueeze<AXIS=0>(x=output_scale.y);
+    output_channel = unsqueeze<AXIS=1>(x=output_coeff.y);
+    output_row = unsqueeze<AXIS=2>(x=output_channel.y);
+    output_image = unsqueeze<AXIS=3>(x=output_row.y);
+    noise_vector = unsqueeze<AXIS=0>(x=noise_level.y);
+
+    condition = diamond_condition<ACTIONS=ACTIONS, CONDITION=CONDITION>(noise_level=noise_vector.y, actions=actions);
+    previous = flatten<AXIS=1>(x=history);
+    context = div(a=previous.y, b=data_sigma);
+    noisy = mul(a=noisy_frame, b=input_image.y);
+    joined = cat<AXIS=1>(a=context.y, b=noisy.y);
+    stem = diamond_conv<OUTPUT=C, KERNEL=3, STRIDE=1>(x=joined.y);
+    features = diamond_unet(x=stem.y, condition=condition.y);
+    normalized = diamond_norm(x=features.y);
+    activated = silu(x=normalized.y);
+    predicted = diamond_conv<OUTPUT=RGB, KERNEL=3, STRIDE=1>(x=activated.y);
+
+    image_skip = mul(a=skip_image.y, b=noisy_frame);
+    learned = mul(a=output_image.y, b=predicted.y);
+    estimate = add(a=image_skip.y, b=learned.y);
+    clamped = clamp(x=estimate.y, minimum=-1, maximum=1);
+    shifted_pixels = add(a=clamped.y, b=1);
+    unit_pixels = div(a=shifted_pixels.y, b=2);
+    scaled_pixels = mul(a=unit_pixels.y, b=255);
+    // Integer true division of the byte image widens to FP32.
+    pixel_bytes = image_to_byte(x=scaled_pixels.y);
+    normalized_bytes = div(a=pixel_bytes.y, b=255);
+    stretched = mul(a=normalized_bytes.y, b=2);
+    restored = sub(a=stretched.y, b=1, y=frame);
+}
+
+module diamond_euler<B, F, RGB, H, W, C, ACTIONS, CONDITION, STEPS>(
+    in history[B, F, RGB, H, W], in actions[B, F], in noise[B, RGB, H, W], out frame[B, RGB, H, W]) {
+    const sigmas[STEPS + 1];
+    FOR steps[i in 0:STEPS] {
+        previous = i == 0 ? noise : steps[i - 1].update.y;
+        sigma = select<AXIS=0, INDEX=i>(x=sigmas);
+        next_sigma = select<AXIS=0, INDEX=i + 1>(x=sigmas);
+        denoised = diamond_denoise<C=C, ACTIONS=ACTIONS, CONDITION=CONDITION>(
+            history=history, actions=actions, noisy_frame=previous, sigma=sigma.y);
+        difference = sub(a=previous, b=denoised.frame);
+        derivative = div(a=difference.y, b=sigma.y);
+        interval = sub(a=next_sigma.y, b=sigma.y);
+        increment = mul(a=derivative.y, b=interval.y);
+        update = add(a=previous, b=increment.y);
+    }
+    frame = steps[STEPS - 1].update.y;
+}

@@ -1,0 +1,44 @@
+---
+title: DIAMOND Breakout
+description: Predict RGB frames, rewards, and termination with the DIAMOND Atari world model.
+---
+
+The DIAMOND Breakout world model predicts a 64 × 64 RGB frame from four
+recent observations and their discrete actions. Its denoiser uses a
+four-resolution U-Net with two self-attention blocks at the bottleneck.
+A separate LSTM head predicts reward and termination from consecutive
+frames. [Publisher release](https://huggingface.co/eloialonso/diamond/commit/7ecb82ebfb083967ff644ca305888a6308236933)
+
+## Advance one transition
+
+Call `diamond_breakout<B>` with the four frames and actions in chronological
+order. The fourth action is the one that takes the latest observed frame to
+the predicted frame.
+
+| Port | Shape | Meaning |
+| --- | --- | --- |
+| `history` | `[B,4,3,64,64]` | RGB frames scaled to `[-1,1]` |
+| `actions` | `[B,4]` | Breakout action IDs from `0` through `3` |
+| `noise` | `[B,3,64,64]` | Fresh standard-normal FP32 noise |
+| `hidden`, `cell` | `[1,B,512]` | Incoming LSTM state |
+| `frame` | `[B,3,64,64]` | Predicted RGB frame |
+| `reward_logits` | `[B,1,3]` | Logits for clipped rewards `-1`, `0`, and `+1` |
+| `end_logits` | `[B,1,2]` | Logits for continuing and terminating |
+| `next_hidden`, `next_cell` | `[1,B,512]` | Updated LSTM state |
+
+After a transition, append `frame` to the history, drop the oldest frame and
+action, and pass the returned state to the next invocation. The caller
+selects the next action, samples from the two logit distributions, and
+manages any episode reset or truncation. [Publisher transition implementation](https://github.com/eloialonso/diamond/blob/5bcd1599755b4f2fae8e5e079e02f0728e174965/src/envs/world_model_env.py)
+
+## Use individual components
+
+| Entry point | Use |
+| --- | --- |
+| `diamond_breakout_predict_frame<B>` | Generate a frame with the released three-step Euler schedule. |
+| `diamond_breakout_denoise<B>` | Denoise a supplied `noisy_frame[B,3,64,64]` at one scalar FP32 `sigma`. |
+| `diamond_breakout_reward_end<B,T>` | Score `T` observed and predicted frame pairs with matching actions and explicit LSTM state. |
+
+The BF16 binding keeps the image preconditioning and Euler arithmetic in
+FP32. Each denoiser call converts its clamped estimate through unsigned
+eight-bit pixels before returning it to the sampler. [Publisher preconditioning and pixel conversion](https://github.com/eloialonso/diamond/blob/5bcd1599755b4f2fae8e5e079e02f0728e174965/src/models/diffusion/denoiser.py)
