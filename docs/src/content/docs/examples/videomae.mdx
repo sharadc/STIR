@@ -1,33 +1,61 @@
 ---
 title: VideoMAE
-description: Classify actions in short clips with a VideoMAE encoder and clip-level head.
+description: Classify short clips with a VideoMAE encoder and clip-level head.
 ---
 
 ## Classify a clip
 
-Call `khoroos_action_videomae_small<B, F, R>` or
-`khoroos_action_videomae_base<B, F, R>`. Set `B` to the positive
-number of clips, `F` to the number of frames per clip, and `R` to the
-common square frame size. Both checkpoints use `F=16` and
-`R=224`. The model groups pairs of consecutive frames and
-non-overlapping 16 × 16 patches into tokens.
-[Small config](https://huggingface.co/amirivojdan/khoroos_action_videomae_small/blob/8b030618b6045ffb00baf4dad4a40272e747e71f/config.json)
-[Base config](https://huggingface.co/amirivojdan/khoroos_action_videomae_base/blob/3ed28f93cbffd48870f3430936dace269add145c/config.json)
+Set `B` to the positive number of clips, `F` to the number of frames
+per clip, and `R` to the square frame size. The released profiles use
+`F=16` and `R=224`. The model groups pairs of consecutive frames
+and 16 × 16 patches into tokens.
 
 Supply BF16 `pixel_values[B, F, 3, R, R]` in time and RGB channel
-order. Sample 16 frames evenly from the clip, keeping their original
-order. For a shorter clip, keep its frames and repeat the last one.
-Resize the shorter side to 256 pixels and center-crop to 224 × 224.
-Scale 8-bit pixels by `1/255`, then subtract `[0.485, 0.456, 0.406]`
-and divide by `[0.229, 0.224, 0.225]` per channel.
-[Publisher preprocessing](https://huggingface.co/amirivojdan/khoroos_action_videomae_small#preprocessing)
+order. Scale 8-bit pixels by `1/255`, then subtract
+`[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]`
+per channel.
 
-| Checkpoint | BF16 output |
-| --- | --- |
-| Khoroos Action VideoMAE Small and Base | `logits[B, 15]`, one score per behavior for each clip |
+| Checkpoint | STIR module | BF16 output |
+| --- | --- | --- |
+| Khoroos Action VideoMAE Small | `khoroos_action_videomae_small<B, F, R>` | `logits[B, 15]` |
+| Khoroos Action VideoMAE Base | `khoroos_action_videomae_base<B, F, R>` | `logits[B, 15]` |
+| VideoMAE Tennis Shot Type | `videomae_tennis_shot_type<B, F, R>` | `logits[B, 5]` |
 
 The encoder sees the entire clip and averages the final token states
 before classification. Apply softmax across the label axis to get
-probabilities. Use the checkpoint's label order to interpret the
-scores. Clips are independent and return no state for the next call.
+probabilities. Clips are independent and return no state for the next call.
+
+### Khoroos behavior clips
+
+Sample 16 frames evenly from the clip in chronological order. For a
+shorter clip, keep its frames and repeat the last one until you have
+16. Resize the shorter side to 256 pixels, then center-crop to 224 × 224.
+[Publisher preprocessing](https://huggingface.co/amirivojdan/khoroos_action_videomae_small#preprocessing)
 [Behavior labels](https://huggingface.co/amirivojdan/khoroos_action_videomae_small#classes-in-output-order)
+
+### Tennis shot clips
+
+Sample 16 frames around the hit timestamp. Resize the shorter side
+to 224 pixels, then center-crop to 224 × 224. The logit order is
+Topspin, Slice, Volley, Flat, and Smash.
+[Publisher model card](https://huggingface.co/vishnushenoy09/videomae-tennis-shottype)
+[Released preprocessing](https://huggingface.co/vishnushenoy09/videomae-tennis-shottype/blob/23c812e8fd3d0cf6995694c0462344a0d87e26d9/preprocessor_config.json)
+
+## Score a battery insertion
+
+Call `insert_mouse_battery_videomae_reward<B, F, H, W>`. Set `B`
+to the positive number of clips. The checkpoint uses `F=8`,
+`H=720`, and `W=320`, with 2 × 24 × 32 tubelets.
+
+For each clip, sample every fourth frame from 30 FPS camera footage.
+At each sampled time, resize each RGB view to 240 pixels high and
+320 pixels wide. Stack the views vertically in the order `top_head`,
+`hand_left`, `hand_right`. Scale pixels to `[0, 1]`, subtract
+0.45, and divide by 0.225 in each channel. Pass the BF16 result as
+`pixel_values[B, F, 3, H, W]`.
+
+The module returns BF16 `logits[B, 2]` in `not_success`, `success`
+order. Apply softmax over the two labels and use the second probability
+as the reward. The publisher selected a validation threshold of 0.92.
+Each clip is a separate call.
+[Publisher input and output formats](https://huggingface.co/qmddn/insert-mouse-battery-videomae-reward-v1#input-format)

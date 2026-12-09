@@ -1,0 +1,36 @@
+from videomae_classifier import videomae_block;
+from torch.binary_ops import add;
+from torch.nn_ops import layer_norm;
+from torch.reduction_ops import mean;
+from torch.shape_ops import flatten, swap_axis;
+from torch.video_primitives import conv3d;
+from vision.common.transformer_ops import biased_fc, normalization_parameters;
+
+module videomae_rect_classifier<B, F, H, W, PATCH_H, PATCH_W, TUBE, D, HEADS, FFN, LAYERS, LABELS>(
+    in pixel_values[B, F, 3, H, W], out logits[B, LABELS]) {
+    static ROWS = exact_div(H, PATCH_H);
+    static COLS = exact_div(W, PATCH_W);
+    const position_table[1, exact_div(F, TUBE) * ROWS * COLS, D];
+    const patch_weight[D, 3, TUBE, PATCH_H, PATCH_W];
+    const patch_bias[D];
+    const head_norm: normalization_parameters<D>;
+    const head_epsilon[];
+
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=pixel_values);
+    projected = conv3d(x=channels.y, weight=patch_weight, bias=patch_bias);
+    flatten_cols = flatten<AXIS=3>(x=projected.y);
+    flatten_time = flatten<AXIS=2>(x=flatten_cols.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=flatten_time.y);
+    positioned = add(a=sequence.y, b=position_table);
+    FOR layers[layer in 0:LAYERS] {
+        block = videomae_block<HEADS=HEADS, FFN=FFN>(x=layer == 0 ? positioned.y : layers[layer - 1].block.y);
+    }
+    pooled = mean<AXIS=1, KEEPDIM=0>(x=layers[LAYERS - 1].block.y);
+    normalized = layer_norm(x=pooled.y, weight=head_norm.weight, bias=head_norm.bias, epsilon=head_epsilon);
+    classifier = biased_fc<OUTPUT=LABELS>(x=normalized.y, y=logits);
+}
+
+module insert_mouse_battery_videomae_reward<B, F, H, W>(in pixel_values[B, F, 3, H, W], out logits[B, 2]) {
+    model = videomae_rect_classifier<PATCH_H=24, PATCH_W=32, TUBE=2, D=768, HEADS=12, FFN=3072, LAYERS=12, LABELS=2>(
+        pixel_values=pixel_values, logits=logits);
+}
