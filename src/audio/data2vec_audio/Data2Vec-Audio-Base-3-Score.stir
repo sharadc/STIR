@@ -1,0 +1,11 @@
+from data2vec_audio_base import data2vec_audio_classify;
+
+module data2vec_audio_base_3_scores<B, T>(in waveform[B, T], out scores[B, 3]) {
+    model = data2vec_audio_classify<D=768, H=12, FFN=3072, L=12, KERNEL=19, GROUPS=16,
+        POSITION_LAYERS=5, PROJECTOR=256, LABELS=3, PADDED=0>(waveform=waveform, mask=waveform, scores=scores);
+}
+
+module data2vec_audio_base_3_scores_padded<B, T>(in waveform[B, T], in mask[B, T], out scores[B, 3]) {
+    model = data2vec_audio_classify<D=768, H=12, FFN=3072, L=12, KERNEL=19, GROUPS=16,
+        POSITION_LAYERS=5, PROJECTOR=256, LABELS=3, PADDED=1>(waveform=waveform, mask=mask, scores=scores);
+}

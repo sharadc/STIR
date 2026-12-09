@@ -1,0 +1,68 @@
+from audio.hubert.hubert_classifier import hubert_waveform_projection;
+from audio.wav2vec2.wav2vec2_ops import waveform_encoder_block;
+from audio.wav2vec2.wav2vec2_padding import waveform_padding, waveform_padded_block;
+from audio.wav2vec2.wav2vec2_sequence_classifier import wav2vec2_valid_pool;
+from torch.binary_ops import add;
+from torch.nn_ops import conv1d, layer_norm;
+from torch.reduction_ops import mean;
+from torch.shape_ops import swap_axis;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+static FEATURE_PLAN = [{width:512, kernel:10, stride:5, norm:2},
+    {width:512, kernel:3, stride:2, norm:2}, {width:512, kernel:3, stride:2, norm:2},
+    {width:512, kernel:3, stride:2, norm:2}, {width:512, kernel:3, stride:2, norm:2},
+    {width:512, kernel:2, stride:2, norm:2}, {width:512, kernel:2, stride:2, norm:2}];
+
+module data2vec_audio_position_layer<B, D, T, KERNEL, GROUPS>(in x[B, D, T], out y[B, D, T]) {
+    const weight[D, exact_div(D, GROUPS), KERNEL];
+    const bias[D];
+    const epsilon[];
+    mixed = conv1d<STRIDE=1, PADDING=floor_div(KERNEL, 2), DILATION=1, GROUPS=GROUPS>(
+        x=x, weight=weight, bias=bias);
+    token_rows = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    normalized = layer_norm(x=token_rows.y, epsilon=epsilon);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y);
+    activated = gelu<APPROXIMATE=0>(x=channels.y, y=y);
+}
+
+module data2vec_audio_positions<B, T, D, KERNEL, GROUPS, N>(in x[B, T, D], out y[B, T, D]) {
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    FOR stages[i in 0:N] {
+        layer = data2vec_audio_position_layer<KERNEL=KERNEL, GROUPS=GROUPS>(
+            x=i == 0 ? channels.y : stages[i - 1].layer.y);
+    }
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=stages[N - 1].layer.y, y=y);
+}
+
+module data2vec_audio_classify<B, T, D, H, FFN, L, KERNEL, GROUPS, POSITION_LAYERS, PROJECTOR, LABELS, static PADDED>(
+    in waveform[B, T], in mask[B, T], out scores[B, LABELS]) {
+    features = hubert_waveform_projection<F=1 + floor_div(T - 400, 320), D=D, FEATURE_NORM=1, PLAN=FEATURE_PLAN>(
+        waveform=waveform);
+    IF (PADDED) {
+        padding = waveform_padding<PLAN=FEATURE_PLAN>(mask=mask, x=features.y, y=valid_features);
+    }
+    else {
+        valid_features = features.y;
+    }
+    positions = data2vec_audio_positions<KERNEL=KERNEL, GROUPS=GROUPS, N=POSITION_LAYERS>(x=valid_features);
+    positioned = add(a=valid_features, b=positions.y);
+    encoder_norm = vision_norm(x=positioned.y);
+    FOR layers[i in 0:L] {
+        IF (PADDED) {
+            block = waveform_padded_block<H=H, FFN=FFN>(
+                x=i == 0 ? encoder_norm.y : layers[i - 1].block.y, bias=padding.bias, all_valid=padding.all_valid);
+        }
+        else {
+            block = waveform_encoder_block<H=H, FFN=FFN>(x=i == 0 ? encoder_norm.y : layers[i - 1].block.y);
+        }
+    }
+    head_projection = biased_fc<OUTPUT=PROJECTOR>(x=layers[L - 1].block.y);
+    IF (PADDED) {
+        pooled = wav2vec2_valid_pool<PLAN=FEATURE_PLAN>(mask=mask, x=head_projection.y, y=clip_features);
+    }
+    else {
+        average = mean<AXIS=1, KEEPDIM=0>(x=head_projection.y, y=clip_features);
+    }
+    classifier = biased_fc<OUTPUT=LABELS>(x=clip_features, y=scores);
+}

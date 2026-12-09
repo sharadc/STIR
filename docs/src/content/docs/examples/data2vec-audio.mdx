@@ -1,0 +1,59 @@
+---
+title: Data2Vec Audio
+description: Score waveform windows with a Data2Vec Audio Base checkpoint.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Each Data2Vec Audio Base entry returns one row of BF16 scores per clip.
+Use `data2vec_audio_base_<width>_scores` or its `_padded` counterpart,
+where `<width>` is the checkpoint's score width from the table. The
+classification scores follow the checkpoint's `id2label` order. The
+IEMOCAP Dimensional checkpoint returns three raw regression scores.
+
+Elaborate each module with `<B, T>`. Set `B` to the positive batch size
+and `T` to the number of samples in each row, including any right
+padding. Each row must have at least 400 valid samples. The fixed
+12-layer encoder pools one feature frame per 320-sample stride after
+the first 400 samples.
+
+| Mode | Required ports | Output |
+| --- | --- | --- |
+| Full windows | BF16 `waveform[B, T]` | BF16 `scores[B, width]` pooled across the full window |
+| Right-padded windows | BF16 `waveform[B, T]` and INT64 `mask[B, T]` | BF16 `scores[B, width]` pooled across the valid frame prefix |
+
+## Call without a sample mask
+
+Supply 16 kHz mono audio in batch, sample order. Apply the selected
+checkpoint's waveform normalization before casting to BF16. Use this
+call for batches where all rows have exactly `T` valid samples.
+
+<EntryInterfaces usage="call-without-a-sample-mask" />
+
+## Call with a sample mask
+
+Normalize the valid audio using the checkpoint's processor, then pad on
+the right with zeros. Supply a mask with `1` for every valid sample and
+`0` for every padding sample. Each batch row can have its own valid
+length. The input mask is at sample resolution. The entry derives its
+frame-resolution version for attention and score pooling.
+
+For example, a row with 8,000 valid samples in a `T=16000` batch uses
+8,000 ones followed by 8,000 zeros. A full-length row in the same batch
+uses 16,000 ones. Each call scores a new window independently.
+
+<EntryInterfaces usage="call-with-a-sample-mask" />
+
+## Checkpoint settings
+
+| Checkpoint | Score width | Normalize waveform | Default sample mask |
+| --- | ---: | --- | --- |
+| Data2Vec Audio TESS v2 | 7 | true | true |
+| Data2Vec Audio IEMOCAP Categorical | 4 | true | true |
+| Data2Vec Audio TESS Full | 7 | true | true |
+| Data2Vec Audio CREMA-D | 6 | true | true |
+| Data2Vec Audio IEMOCAP Dimensional | 3 | true | true |
+| Data2Vec Audio SAVEE | 7 | true | true |
+| Data2Vec Audio TESS 14 Labels | 14 | true | true |
+| Data2Vec Audio IEMOCAP 10 Labels | 10 | true | true |
+| Data2Vec Audio RAVDESS | 8 | true | true |
