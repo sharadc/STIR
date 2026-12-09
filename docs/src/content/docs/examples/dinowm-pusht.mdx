@@ -1,0 +1,50 @@
+---
+title: DINO-WM Push-T
+description: Predict action-conditioned DINOv2 patch and proprioception latents with Latent Horizon's Push-T release.
+---
+
+Latent Horizon's DINO-WM release predicts the next latent frame from DINOv2
+patch features, proprioception, and actions. Every patch can attend patches
+from its own frame and earlier frames in the context.
+
+## Inputs and predictions
+
+Run the frozen DINOv2 ViT-S/14 encoder to obtain 256 patch features of width 384
+per frame. Supply the four normalized proprioception values and a normalized
+block of five two-coordinate actions. Use the coordinate convention and
+normalization from the published checkpoint.
+
+| Input | Shape | Meaning |
+| --- | --- | --- |
+| `patches` | `[B, T, 256, 384]` | DINOv2 patch features from each context frame |
+| `proprio` | `[B, T, 4]` | Pusher position and velocity |
+| `actions` | `[B, T, 10]` | One five-action block aligned to each context frame |
+
+`dinowm_pusht<B,T>` returns `predictions[B,T,256,394]`. Each prediction
+contains 384 visual features and 10 embedded proprioception features. The
+prediction at index `t` is the frame after applying `actions[:,t]`. The
+predictor accepts one to three context frames.
+
+## Advance a rollout
+
+Use `dinowm_pusht_encode` to initialize the joint visual and proprioception
+latents. `dinowm_pusht_advance` consumes one to three joint latents and the
+matching action blocks. It returns the final prediction as `next` and the
+updated context as `window`. Use that context with the shifted action window
+for the next call.
+
+For context frames `z0`, `z1`, and `z2`, passing actions `a0`, `a1`, and `a2`
+predicts `z3` and returns the window `z1`, `z2`, `z3`. Pass `a1`, `a2`, and `a3`
+on the next call. `dinowm_pusht_goal_cost` scores a trajectory by the mean
+squared distance between its final latent frame and a joint goal latent.
+
+| Entry point | Operation | Primitive operations |
+| --- | --- | ---: |
+| `dinowm_pusht` | Encode proprioception and predict every context successor | 124 |
+| `dinowm_pusht_encode` | Join DINOv2 patches and projected proprioception | 4 |
+| `dinowm_pusht_predict` | Predict successors from joint latents | 120 |
+| `dinowm_pusht_advance` | Predict the final successor and update the rolling window | 124 |
+| `dinowm_pusht_goal_cost` | Compare the final predicted frame with a goal | 5 |
+
+[Published Push-T checkpoint](https://huggingface.co/latenthorizon/dinowm-pusht) ·
+[Publisher rollout implementation](https://github.com/latent-horizon/pytorch-world/blob/0c1745f8f0f15cfc1d0e99e84cd6a4408a17367a/torch_world/models/base.py)

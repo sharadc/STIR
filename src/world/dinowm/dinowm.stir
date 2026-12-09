@@ -1,0 +1,59 @@
+from dinowm_transformer import dinowm_transformer;
+from torch.binary_ops import add, pow, sub;
+from torch.reduction_ops import mean;
+from torch.shape_ops import cat, expand, flatten, select, slice, unflatten, unsqueeze;
+from vision.common.transformer_ops import biased_fc;
+
+module dinowm_encode<B, T, P, V, S, SP>(
+    in patches[B, T, P, V], in proprio[B, T, S], out embeddings[B, T, P, V + SP]) {
+    projected = biased_fc<OUTPUT=SP>(x=proprio);
+    patch_axis = unsqueeze<AXIS=2>(x=projected.y);
+    tiled = expand<AXIS=2, SIZE=P>(x=patch_axis.y);
+    joint = cat<AXIS=3>(a=patches, b=tiled.y, y=embeddings);
+}
+
+module dinowm_predict<B, T, P, D, A, AE, HISTORY, HEADS, HD, FFN, LAYERS>(
+    in embeddings[B, T, P, D], in actions[B, T, A], out predictions[B, T, P, D]) {
+    const positions[1, HISTORY * P, D + AE];
+    const frame_mask[HISTORY * P, HISTORY * P];
+
+    action = biased_fc<OUTPUT=AE>(x=actions);
+    patch_axis = unsqueeze<AXIS=2>(x=action.y);
+    tiled = expand<AXIS=2, SIZE=P>(x=patch_axis.y);
+    conditioned = cat<AXIS=3>(a=embeddings, b=tiled.y);
+    tokens = flatten<AXIS=1>(x=conditioned.y);
+    position_prefix = slice<AXIS=1, START=0, STOP=T * P, STEP=1>(x=positions);
+    positioned = add(a=tokens.y, b=position_prefix.y);
+    mask_rows = slice<AXIS=0, START=0, STOP=T * P, STEP=1>(x=frame_mask);
+    mask = slice<AXIS=1, START=0, STOP=T * P, STEP=1>(x=mask_rows.y);
+    prediction = dinowm_transformer<HEADS=HEADS, HD=HD, FFN=FFN, LAYERS=LAYERS>(x=positioned.y, mask=mask.y);
+    frames = unflatten<AXIS=1, FACTOR=T>(x=prediction.y);
+    latent = slice<AXIS=3, START=0, STOP=D, STEP=1>(x=frames.y, y=predictions);
+}
+
+module dinowm_predict_observations<B, T, P, V, S, SP, A, AE, HISTORY, HEADS, HD, FFN, LAYERS>(
+    in patches[B, T, P, V], in proprio[B, T, S], in actions[B, T, A], out predictions[B, T, P, V + SP]) {
+    encoding = dinowm_encode<SP=SP>(patches=patches, proprio=proprio);
+    forecast = dinowm_predict<AE=AE, HISTORY=HISTORY, HEADS=HEADS, HD=HD, FFN=FFN, LAYERS=LAYERS>(
+        embeddings=encoding.embeddings, actions=actions, predictions=predictions);
+}
+
+module dinowm_advance<B, T, P, D, A, AE, HISTORY, HEADS, HD, FFN, LAYERS>(
+    in context[B, T, P, D], in actions[B, T, A],
+    out next[B, P, D], out window[B, T < HISTORY ? T + 1 : HISTORY, P, D]) {
+    forecast = dinowm_predict<AE=AE, HISTORY=HISTORY, HEADS=HEADS, HD=HD, FFN=FFN, LAYERS=LAYERS>(
+        embeddings=context, actions=actions);
+    predicted_frame = slice<AXIS=1, START=T - 1, STOP=T, STEP=1>(x=forecast.predictions);
+    extended = cat<AXIS=1>(a=context, b=predicted_frame.y);
+    next_state = select<AXIS=1, INDEX=T>(x=extended.y, y=next);
+    recent = slice<AXIS=1, START=(T < HISTORY ? 0 : T - HISTORY + 1), STOP=T + 1, STEP=1>(x=extended.y, y=window);
+}
+
+module dinowm_goal_cost<B, T, P, D>(in trajectory[B, T, P, D], in goal[B, P, D], out cost[B]) {
+    const square[];
+    final_frame = select<AXIS=1, INDEX=T - 1>(x=trajectory);
+    delta = sub(a=final_frame.y, b=goal);
+    squared = pow(a=delta.y, b=square);
+    flattened = flatten<AXIS=1>(x=squared.y);
+    aggregate = mean<AXIS=1, KEEPDIM=0>(x=flattened.y, y=cost);
+}

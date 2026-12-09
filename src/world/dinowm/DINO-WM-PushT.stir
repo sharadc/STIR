@@ -1,0 +1,28 @@
+from dinowm import dinowm_encode, dinowm_predict, dinowm_predict_observations, dinowm_advance, dinowm_goal_cost;
+
+module dinowm_pusht<B, T>(
+    in patches[B, T, 256, 384], in proprio[B, T, 4], in actions[B, T, 10], out predictions[B, T, 256, 394]) {
+    model = dinowm_predict_observations<SP=10, AE=10, HISTORY=3, HEADS=16, HD=64, FFN=2048, LAYERS=6>(
+        patches=patches, proprio=proprio, actions=actions, predictions=predictions);
+}
+
+module dinowm_pusht_encode<B, T>(in patches[B, T, 256, 384], in proprio[B, T, 4], out embeddings[B, T, 256, 394]) {
+    model = dinowm_encode<SP=10>(patches=patches, proprio=proprio, embeddings=embeddings);
+}
+
+module dinowm_pusht_predict<B, T>(
+    in embeddings[B, T, 256, 394], in actions[B, T, 10], out predictions[B, T, 256, 394]) {
+    model = dinowm_predict<AE=10, HISTORY=3, HEADS=16, HD=64, FFN=2048, LAYERS=6>(
+        embeddings=embeddings, actions=actions, predictions=predictions);
+}
+
+module dinowm_pusht_advance<B, T>(
+    in context[B, T, 256, 394], in actions[B, T, 10], out next[B, 256, 394],
+    out window[B, T < 3 ? T + 1 : 3, 256, 394]) {
+    model = dinowm_advance<AE=10, HISTORY=3, HEADS=16, HD=64, FFN=2048, LAYERS=6>(
+        context=context, actions=actions, next=next, window=window);
+}
+
+module dinowm_pusht_goal_cost<B, T>(in trajectory[B, T, 256, 394], in goal[B, 256, 394], out cost[B]) {
+    model = dinowm_goal_cost(trajectory=trajectory, goal=goal, cost=cost);
+}
