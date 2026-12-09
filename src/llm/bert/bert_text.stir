@@ -1,0 +1,31 @@
+from bert_ops import bert_embeddings, bert_padding, bert_block, bert_linear;
+from torch.shape_ops import select;
+from torch.unary_ops import tanh;
+
+module bert_encoder<B, Q, VOCAB, POSITIONS, TYPES, D, FFN, HEADS, LAYERS>(in ids[B, Q],
+    in positions[B, Q], in types[B, Q], in mask[B, Q], out last_hidden_state[B, Q, D]) {
+    embeddings = bert_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=D>(
+        ids=ids, positions=positions, types=types);
+    padding = bert_padding(mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = bert_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, bias=padding.bias,
+            all_valid=padding.all_valid);
+    }
+    last_hidden_state = layers[LAYERS - 1].block.y;
+}
+
+module bert_pooler<B, Q, D>(in hidden[B, Q, D], out pooler_output[B, D]) {
+    first_token = select<AXIS=1, INDEX=0>(x=hidden);
+    projection = bert_linear<OUTPUT=D>(x=first_token.y);
+    pooled = tanh(x=projection.y, y=pooler_output);
+}
+
+module bert_encoder_with_pooler<B, Q, VOCAB, POSITIONS, TYPES, D, FFN, HEADS, LAYERS>(in ids[B, Q],
+    in positions[B, Q], in types[B, Q], in mask[B, Q], out last_hidden_state[B, Q, D],
+    out pooler_output[B, D]) {
+    encoder = bert_encoder<
+        VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, types=types, mask=mask, last_hidden_state=last_hidden_state);
+    pooler = bert_pooler(hidden=encoder.last_hidden_state, pooler_output=pooler_output);
+}

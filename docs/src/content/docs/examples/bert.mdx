@@ -46,3 +46,30 @@ local configurations and synthetic weights. The reduced cases exercise padding,
 independent position rows, segment IDs, single-token inputs, and repeated
 encoder blocks. See the [public model catalog](../../models/) for model IDs
 and entry points.
+
+## Raw BERT encoder
+
+Set `B` to the number of sequences and `Q` to the number of input positions per
+sequence. Pass the checkpoint tokenizer's integer `ids[B,Q]`, absolute
+`positions[B,Q]`, segment `types[B,Q]`, and Boolean `mask[B,Q]`.
+
+| Port | Layout and dtype | Caller convention |
+| --- | --- | --- |
+| `ids` | `int64[B,Q]` | Use IDs from the checkpoint vocabulary. Supply a valid vocabulary ID at padded positions. |
+| `positions` | `int64[B,Q]` | Use learned absolute positions 0–511. Each sequence can have its own position row. |
+| `types` | `int64[B,Q]` | Use segment IDs 0 and 1. Pass zeros for single-segment inputs. |
+| `mask` | `bool[B,Q]` | Set `true` for visible attention keys and `false` for padding. |
+| `last_hidden_state` | `bfloat16[B,Q,384]` | Final token representation for every input position. Select valid rows using `mask`. |
+| `pooler_output` | `bfloat16[B,384]`, where declared | The trained dense layer and tanh applied to token position zero. Place the intended first token at index zero. |
+
+Use an all-true mask for unpadded batches. For a batch with five and six valid
+positions at `Q=7`, use mask rows `[true,true,true,true,true,false,false]` and
+`[true,true,true,true,true,true,false]`. Each invocation encodes a complete
+sequence batch and carries no state into the next call.
+
+The raw entry returns the native BERT tensors. Sentence-transformer pooling,
+embedding normalization, and prompt construction belong to the surrounding
+pipeline. The entry table below shows which checkpoints expose the learned
+pooler.
+
+<EntryInterfaces usage="raw-bert-encoder" />
