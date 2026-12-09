@@ -1,0 +1,36 @@
+---
+title: NanoWM-S/2 RT-1
+description: Predict video-latent velocity from four noisy frames, diffusion timesteps, and robot actions.
+---
+
+NanoWM-S/2 predicts the diffusion velocity of four RT-1 video frames in
+the publisher's VAE latent space. Six spatial blocks attend across the 256
+patches of each frame. Six temporal blocks attend across frames at each
+patch location, with attention restricted to the current and earlier frames.
+
+## Inputs and output
+
+| Port | Shape | Meaning |
+| --- | --- | --- |
+| `x` | `[B, 4, 4, 32, 32]` | Four noisy VAE latent frames per sample |
+| `timesteps` | `[B, 4]` | Integer diffusion index for each frame, from 0 to 999 |
+| `actions` | `[B, 4, 7]` | Normalized RT-1 actions aligned with the four frames |
+| `velocity` | `[B, 4, 4, 32, 32]` | Predicted diffusion velocity at each latent coordinate |
+
+`nanowm_s2_rt1<B>` shifts the action embeddings by one frame. The first
+frame receives no action embedding. For frames `z0` through `z3`, the actions
+`a0`, `a1`, and `a2` first affect `z1`, `z2`, and `z3` respectively. The last
+action has no effect within that window.
+
+## Denoising a rollout
+
+The caller encodes the observed images, normalizes the actions using the
+publisher's RT-1 data convention, and supplies the noisy latents and their
+timesteps at each scheduler step. Use the predicted velocity as the `v`
+target in the diffusion update. The caller manages the scheduler and
+decodes the resulting clean latents with the VAE.
+
+The released four-frame entry point elaborates to 712 primitive operations.
+
+[Published RT-1 checkpoint](https://huggingface.co/knightnemo/nanowm-s2-rt1-abl-scale-s2-50k) ·
+[Publisher model implementation](https://github.com/simchowitzlabpublic/nano-world-model/blob/cc1f151a9d8c7d7afd0cdc5de6a9ae220a7c90c0/src/models/nanowm.py)

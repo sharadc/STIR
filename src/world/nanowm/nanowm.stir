@@ -1,0 +1,108 @@
+from nanowm_blocks import nanowm_block, nanowm_readout, nanowm_rotary_tables;
+from torch.binary_ops import add, div, mul;
+from torch.cnn_primitives import conv2d;
+from torch.creation_ops import full_like;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import cat, expand, flatten, permute, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, exp, silu, sin;
+from vision.common.transformer_ops import biased_fc;
+
+module nanowm_timestep_embedding<B, F, R, D>(in timesteps[B, F], out y[B * F, D]) {
+    const negative_log_period[];
+    const half_width[];
+    bins = arange_interval<START=0, N=R, STEP=1>();
+    logarithms = mul(a=negative_log_period, b=bins.y);
+    exponents = div(a=logarithms.y, b=half_width);
+    frequencies = exp(x=exponents.y);
+    frequency_row = unsqueeze<AXIS=0>(x=frequencies.y);
+    steps = flatten<AXIS=0>(x=timesteps);
+    step_column = unsqueeze<AXIS=1>(x=steps.y);
+    phases = mul(a=step_column.y, b=frequency_row.y);
+    cosine = cos(x=phases.y);
+    sine = sin(x=phases.y);
+    embedding = cat<AXIS=1>(a=cosine.y, b=sine.y);
+    up = biased_fc<OUTPUT=D>(x=embedding.y);
+    active = silu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=active.y, y=y);
+}
+
+module nanowm_action_embedding<B, F, A, D>(in actions[B, F, A], out y[B, F, D]) {
+    const zero[];
+    up = biased_fc<OUTPUT=D>(x=actions);
+    active = silu(x=up.y);
+    encoded = biased_fc<OUTPUT=D>(x=active.y);
+    first = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=encoded.y);
+    initial = full_like(x=first.y, value=zero);
+    prior = slice<AXIS=1, START=0, STOP=F - 1, STEP=1>(x=encoded.y);
+    shifted = cat<AXIS=1>(a=initial.y, b=prior.y, y=y);
+}
+
+module nanowm_temporal_condition<B, F, N, D>(in condition[B, F, D], out y[B * N, F, D]) {
+    patch_axis = unsqueeze<AXIS=1>(x=condition);
+    patches = expand<AXIS=1, SIZE=N>(x=patch_axis.y);
+    temporal = flatten<AXIS=0>(x=patches.y, y=y);
+}
+
+module nanowm_swap_groups<B, M, N, D>(in x[B * M, N, D], out y[B * N, M, D]) {
+    batches = unflatten<AXIS=0, FACTOR=B>(x=x);
+    swapped = swap_axis<AXIS0=1, AXIS1=2>(x=batches.y);
+    groups = flatten<AXIS=0>(x=swapped.y, y=y);
+}
+
+module nanowm_patchify<B, F, C, G, P, D>(in x[B, F, C, G * P, G * P], out y[B * F, G * G, D]) {
+    const weight[D, C, P, P];
+    const bias[D];
+    rows = flatten<AXIS=0>(x=x);
+    patch = conv2d<SH=P, SW=P, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(x=rows.y, weight=weight, bias=bias);
+    tokens = flatten<AXIS=2>(x=patch.y);
+    features = swap_axis<AXIS0=1, AXIS1=2>(x=tokens.y, y=y);
+}
+
+module nanowm_unpatchify<B, F, C, G, P>(in x[B * F, G * G, P * P * C], out y[B, F, C, G * P, G * P]) {
+    grid = unflatten<AXIS=1, FACTOR=G>(x=x);
+    ph = unflatten<AXIS=3, FACTOR=P>(x=grid.y);
+    pw = unflatten<AXIS=4, FACTOR=P>(x=ph.y);
+    pixels = permute<ORDER=(0, 5, 1, 3, 2, 4)>(x=pw.y);
+    height = flatten<AXIS=2>(x=pixels.y);
+    width = flatten<AXIS=3>(x=height.y);
+    frames = unflatten<AXIS=0, FACTOR=B>(x=width.y, y=y);
+}
+
+module nanowm_velocity<B, F, C, G, P, A, D, HEADS, R, FFN, LAYERS, TIME_R>(
+    in x[B, F, C, G * P, G * P], in timesteps[B, F], in actions[B, F, A],
+    out velocity[B, F, C, G * P, G * P]) {
+    const spatial_positions[1, G * G, D];
+    const temporal_positions[1, F, D];
+    const spatial_frequencies[G * G, R];
+    const temporal_frequencies[F, R];
+
+    patches = nanowm_patchify<G=G, P=P, D=D>(x=x);
+    positioned = add(a=patches.y, b=spatial_positions);
+    spatial_rope = nanowm_rotary_tables(frequencies=spatial_frequencies);
+    temporal_rope = nanowm_rotary_tables(frequencies=temporal_frequencies);
+
+    time = nanowm_timestep_embedding<R=TIME_R, D=D>(timesteps=timesteps);
+    time_spatial = unsqueeze<AXIS=1>(x=time.y);
+    time_frames = unflatten<AXIS=0, FACTOR=B>(x=time.y);
+    time_temporal = nanowm_temporal_condition<N=G * G>(condition=time_frames.y);
+    action = nanowm_action_embedding<D=D>(actions=actions);
+    action_frames = flatten<AXIS=0>(x=action.y);
+    action_spatial = unsqueeze<AXIS=1>(x=action_frames.y);
+    action_temporal = nanowm_temporal_condition<N=G * G>(condition=action.y);
+
+    FOR layers[i in 0:LAYERS] {
+        IF (i == 1) {
+            with_time = add(a=layers[i - 1].swapped.y, b=temporal_positions);
+        }
+        block = nanowm_block<HEADS=HEADS, FFN=FFN, CAUSAL=(i % 2)>(
+            x=i == 0 ? positioned.y : i == 1 ? with_time.y : layers[i - 1].swapped.y,
+            timestep=i % 2 == 0 ? time_spatial.y : time_temporal.y,
+            action=i % 2 == 0 ? action_spatial.y : action_temporal.y,
+            cosine=i % 2 == 0 ? spatial_rope.cosine : temporal_rope.cosine,
+            sine=i % 2 == 0 ? spatial_rope.sine : temporal_rope.sine);
+        swapped = nanowm_swap_groups<B=B, M=(i % 2 == 0 ? F : G * G), N=(i % 2 == 0 ? G * G : F)>(x=block.y);
+    }
+
+    readout = nanowm_readout<O=P * P * C>(x=layers[LAYERS - 1].swapped.y, timestep=time_spatial.y);
+    video = nanowm_unpatchify<B=B, F=F, C=C, G=G, P=P>(x=readout.y, y=velocity);
+}
