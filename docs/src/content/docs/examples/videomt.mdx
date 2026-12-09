@@ -44,3 +44,18 @@ gets those learned queries plus a projection of the previous frame's
 queries, taken before final layer normalization. STIR carries the state
 inside the clip. To track through a frame boundary, place both frames
 in one invocation. A second clip call starts a new track history.
+
+## Segment a clip with VidEoMT Large
+
+Use the [shared clip calling convention](#segment-a-clip) for frame order, RGB normalization, output layout, and query propagation. Elaborate the entry with `<B, F, R>`. Set positive `B` and `F` for the batch and its common frame count, and set `R` to the checkpoint's frame size to match the learned position table. The published processor resizes each selected frame directly to that square. It uses two frames as the reference profile and leaves frame selection to the caller.
+
+| Checkpoint | STIR module | Frame size `R` | Class columns `C` |
+| --- | --- | ---: | ---: |
+| DINOv2 Large YTVIS2019 | `videomt_dinov2_large_ytvis` | 640 | 41 |
+| DINOv2 Large YTVIS2021 and YTVIS2022 | `videomt_dinov2_large_ytvis` | 640 | 41 |
+| DINOv2 Large OVIS | `videomt_dinov2_large_ovis` | 640 | 26 |
+| DINOv2 Large VIPSeg and VSPW | `videomt_dinov2_large_vipseg` | 1280 | 125 |
+
+Pass BF16 `pixel_values_videos[B,F,3,R,R]`. Receive BF16 `classes[F*B,200,C]`, `masks[F*B,200,R/4,R/4]`, and `hidden[F*B,205+(R/16)^2,1024]`. Use the checkpoint's label IDs for the first `C-1` score columns. The last column is the no-object score. The hidden token axis starts with the 200 queries, then the class token, four register tokens, and patches in row-major order.
+
+Each call begins with learned queries. All frames that should share one track history belong in the same call.

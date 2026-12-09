@@ -1,0 +1,25 @@
+from videomt_clip import videomt_clip;
+
+module videomt_dinov2_large_ytvis<B, F, R>(
+    in pixel_values_videos[B, F, 3, R, R], out classes[F * B, 200, 41],
+    out masks[F * B, 200, exact_div(R, 4), exact_div(R, 4)],
+    out hidden[F * B, 205 + exact_div(R, 16) * exact_div(R, 16), 1024]) {
+    clip = videomt_clip<PATCH=16, D=1024, HEADS=16, FFN=4096, REGISTERS=4, Q=200, C=41, EARLY=20, LATE=4>(
+        pixel_values_videos=pixel_values_videos, classes=classes, masks=masks, hidden=hidden);
+}
+
+module videomt_dinov2_large_ovis<B, F, R>(
+    in pixel_values_videos[B, F, 3, R, R], out classes[F * B, 200, 26],
+    out masks[F * B, 200, exact_div(R, 4), exact_div(R, 4)],
+    out hidden[F * B, 205 + exact_div(R, 16) * exact_div(R, 16), 1024]) {
+    clip = videomt_clip<PATCH=16, D=1024, HEADS=16, FFN=4096, REGISTERS=4, Q=200, C=26, EARLY=20, LATE=4>(
+        pixel_values_videos=pixel_values_videos, classes=classes, masks=masks, hidden=hidden);
+}
+
+module videomt_dinov2_large_vipseg<B, F, R>(
+    in pixel_values_videos[B, F, 3, R, R], out classes[F * B, 200, 125],
+    out masks[F * B, 200, exact_div(R, 4), exact_div(R, 4)],
+    out hidden[F * B, 205 + exact_div(R, 16) * exact_div(R, 16), 1024]) {
+    clip = videomt_clip<PATCH=16, D=1024, HEADS=16, FFN=4096, REGISTERS=4, Q=200, C=125, EARLY=20, LATE=4>(
+        pixel_values_videos=pixel_values_videos, classes=classes, masks=masks, hidden=hidden);
+}
