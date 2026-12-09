@@ -1,0 +1,28 @@
+from moonshine_streaming_encoder import moonshine_streaming_encoder;
+from moonshine_streaming_decoder import moonshine_kv, moonshine_prepare_cross_cache, moonshine_streaming_decoder;
+
+module moonshine_streaming_small_encode<B, T>(in waveform[B, T], in mask[B, T],
+    out audio_hidden[B, 1 + floor_div(exact_div(T, 80) - 1, 4), 620],
+    out audio_mask[B, 1 + floor_div(exact_div(T, 80) - 1, 4)]) {
+    encoder = moonshine_streaming_encoder<D=620, H=8, HD=64,
+        FFN=2480, FRAME=80,
+        WINDOWS=[{left:16, right:4}, {left:16, right:4}, {left:16, right:0},
+            {left:16, right:0}, {left:16, right:0}, {left:16, right:0},
+            {left:16, right:0}, {left:16, right:0}, {left:16, right:4},
+            {left:16, right:4}]>(
+        waveform=waveform, mask=mask, hidden=audio_hidden, valid=audio_mask);
+}
+
+module moonshine_streaming_small_prepare_audio<B, F>(in audio_hidden[B, F, 620],
+    out cross: moonshine_kv<10, B, 8, F, 64>) {
+    prepare = moonshine_prepare_cross_cache<D=512, H=8, HD=64, L=10, POSITIONS=4096>(
+        audio=audio_hidden, cache=cross);
+}
+
+module moonshine_streaming_small_decode<B, Q, F>(in extent past[], in token_ids[B, Q], in audio_mask[B, F],
+    in previous: moonshine_kv<10, B, 8, past, 64>, in cross: moonshine_kv<10, B, 8, F, 64>,
+    out logits[B, Q, 32768], out next_tokens: moonshine_kv<10, B, 8, past + Q, 64>) {
+    decoder = moonshine_streaming_decoder<D=512, FFN=2048, ROTARY=32, VOCAB=32768>(
+        past=past, token_ids=token_ids, audio_mask=audio_mask, previous=previous, cross=cross,
+        logits=logits, next_tokens=next_tokens);
+}
