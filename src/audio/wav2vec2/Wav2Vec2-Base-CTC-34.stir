@@ -1,0 +1,22 @@
+from wav2vec2 import wav2vec2_ctc;
+from wav2vec2_padded import wav2vec2_padded_ctc;
+
+module wav2vec2_base_ctc_34<B,T>(in waveform[B,T],out logits[B, 1 + floor_div(T - 400, 320), 34]) {
+    model = wav2vec2_ctc<
+        D=768, FFN=3072, H=12, L=12, VOCAB=34, POSITION_KERNEL=128, GROUPS=16,
+        PLAN=[{width: 512, kernel: 10, stride: 5, norm: 1}, {width: 512, kernel: 3, stride: 2,
+            norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3,
+            stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512,
+            kernel: 2, stride: 2, norm: 0}, {width: 512, kernel: 2, stride: 2, norm: 0}]>(
+        waveform=waveform, logits=logits);
+}
+
+module wav2vec2_base_ctc_34_padded<B,T>(in waveform[B,T],in mask[B,T],out logits[B, 1 + floor_div(T - 400, 320), 34]) {
+    model = wav2vec2_padded_ctc<
+        D=768, FFN=3072, H=12, L=12, VOCAB=34, POSITION_KERNEL=128, GROUPS=16,
+        PLAN=[{width: 512, kernel: 10, stride: 5, norm: 1}, {width: 512, kernel: 3, stride: 2,
+            norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3,
+            stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512,
+            kernel: 2, stride: 2, norm: 0}, {width: 512, kernel: 2, stride: 2, norm: 0}]>(
+        waveform=waveform, mask=mask, logits=logits);
+}

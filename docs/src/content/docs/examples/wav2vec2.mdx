@@ -105,8 +105,9 @@ respectively. The output still has one row per recording.
 
 Elaborate each entry with `B > 0` and the common sample extent `T`.
 Supply BF16 `waveform[B, T]` with a mono 16 kHz recording in each row.
-Normalize each recording over its valid samples to zero mean and unit
-variance. The convolutional extractor needs at least 400 valid samples.
+When the processor enables normalization, subtract the mean and divide
+by `sqrt(variance + 1e-7)` over each row’s valid samples. The convolutional
+extractor needs at least 400 valid samples.
 
 The checkpoint selects the vocabulary width `V` in both entry names.
 Both entries return BF16 `logits[B, F, V]`, where
@@ -114,20 +115,28 @@ Both entries return BF16 `logits[B, F, V]`, where
 and CTC blank ID. Calls are independent and use bidirectional attention
 within each recording.
 
-| Checkpoint | Vocabulary width (`V`) | CTC blank ID | Processor returns a mask |
-| --- | ---: | ---: | --- |
-| Spanish phonemizer | 40 | 37 | No |
-| Italian phonemizer | 39 | 36 | No |
-| French phonemizer v2 | 39 | 36 | No |
-| Swecha Gonthuka ASR | 84 | 1 | No |
-| Ainu Kimura ASR | 28 | 25 | No |
-| Vedic audio aligner | 67 | 0 | No |
-| Quran phonetics | 40 | 37 | Yes |
+| Checkpoint | Vocabulary width (`V`) | CTC blank ID | Processor returns a mask | Normalizes waveform |
+| --- | ---: | ---: | --- | --- |
+| Spanish phonemizer | 40 | 37 | No | Yes |
+| Italian phonemizer | 39 | 36 | No | Yes |
+| French phonemizer v2 | 39 | 36 | No | Yes |
+| Swecha Gonthuka ASR | 84 | 1 | No | Yes |
+| Ainu Kimura ASR | 28 | 25 | No | Yes |
+| Vedic audio aligner | 67 | 0 | No | Yes |
+| Quran phonetics | 40 | 37 | Yes | Yes |
+| Finnish Wav2Vec2 CTC | 34 | 0 | No | No |
+| English Wav2Vec2 Phonemes | 43 | 40 | No | Yes |
+| Iqra Wav2Vec2 Phonemes | 38 | 35 | Yes | Yes |
+
+The Finnish checkpoint uses the waveform amplitudes from its processor.
+The English phoneme release lists a vocabulary under `tokenizer/vocab.json`.
+The Iqra release exposes raw logits and blank ID 35. A token-to-phone
+mapping requires a vocabulary supplied by the caller.
 
 ### Score a waveform without a mask
 
 Use `wav2vec2_base_ctc_<V><B, T>` for equal-length recordings.
-Pass the processor’s normalized waveform in each row.
+Pass the processor’s waveform in each row.
 Every output frame can attend to all other frames in its row. Batch
 full-length recordings or choose the masked entry to supply valid lengths
 for padded rows.
@@ -137,8 +146,8 @@ for padded rows.
 ### Score a right-padded waveform batch
 
 Use `wav2vec2_base_ctc_<V>_padded<B, T>` when the caller tracks each
-recording's valid sample prefix. After normalization, append zeros to
-shorter waveforms. Pass int64 `mask[B, T]` with 1 over each valid prefix
+recording's valid sample prefix. After any required normalization,
+append zeros to shorter waveforms. Pass int64 `mask[B, T]` with 1 over each valid prefix
 and 0 over the padding. The model excludes padded features from the
 attention keys. Compute the output frame count using each row's valid
 sample length in place of `T` and keep only those frames when decoding.
