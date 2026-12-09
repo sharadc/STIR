@@ -1,0 +1,37 @@
+from cohere_encoder import cohere_asr_encoder;
+from cohere_decoder import cohere_kv, cohere_prepare_cross_cache, cohere_transcription_decoder;
+from cohere_alignment import cohere_alignment;
+
+module cohere_transcribe2_nano_encode<B, T>(in features[B, T, 128], in attention_mask[B, T],
+    out encoded[B, 1 + floor_div(T - 1, 8), 768],
+    out encoded_mask[B, 1 + floor_div(T - 1, 8)],
+    out ctc_state[B, 1 + floor_div(T - 1, 8), 768],
+    out boundary_state[B, 1 + floor_div(T - 1, 8), 768]) {
+    encoder = cohere_asr_encoder<C=256, S=1 + floor_div(T - 1, 8), D=768, H=8, HD=96, FFN=2304, K=9,
+        LAYERS=24, CTC_LAYER=8, BOUNDARY_LAYER=18>(
+        features=features, attention_mask=attention_mask, encoded=encoded, encoded_mask=encoded_mask,
+        ctc_state=ctc_state, boundary_state=boundary_state);
+}
+
+module cohere_transcribe2_nano_prepare_audio<B, F>(in encoded[B, F, 768],
+    out cross: cohere_kv<4, B, 8, F, 128>) {
+    prepare = cohere_prepare_cross_cache<D=1024, H=8, HD=128, L=4>(audio=encoded, cross=cross);
+}
+
+module cohere_transcribe2_nano_decode<B, Q, F>(
+    in extent past[], in token_ids[B, Q], in audio_mask[B, F],
+    in previous: cohere_kv<4, B, 4, past, 128>, in cross: cohere_kv<4, B, 8, F, 128>,
+    out logits[B, Q, 16384], out next_tokens: cohere_kv<4, B, 4, past + Q, 128>) {
+    decoder = cohere_transcription_decoder<D=1024, FFN=3072, VOCAB=16384>(past=past,
+        token_ids=token_ids, audio_mask=audio_mask, previous=previous, cross=cross,
+        logits=logits, next_tokens=next_tokens);
+}
+
+module cohere_transcribe2_nano_align<B, T>(in features[B, T, 128], in attention_mask[B, T],
+    in ctc_state[B, 1 + floor_div(T - 1, 8), 768], in boundary_state[B, 1 + floor_div(T - 1, 8), 768],
+    out timestamp_logits[B, 1 + floor_div(T - 1, 8), 14965], out word_boundary_logits[B, T, 2]) {
+    alignment = cohere_alignment<S=8, C=256, K=5, VOCAB=14965,
+        PLAN=[{dilation:1}, {dilation:2}, {dilation:4}, {dilation:8}]>(
+        ctc_state=ctc_state, boundary_state=boundary_state, features=features, attention_mask=attention_mask,
+        timestamp_logits=timestamp_logits, word_boundary_logits=word_boundary_logits);
+}

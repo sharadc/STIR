@@ -1,0 +1,133 @@
+from cohere_encoder import cohere_rms, cohere_rotary, cohere_rotary_table, cohere_apply_rotary, cohere_encoder_qk;
+from audio.moonshine.moonshine_streaming_decoder import moonshine_causal_bias, moonshine_cross_bias, moonshine_projected_attention;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import cat, repeat_interleave, select, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import silu;
+
+bundle cohere_kv<L, B, H, T, HD> {
+    keys[L, B, H, T, HD];
+    values[L, B, H, T, HD];
+}
+
+module cohere_project_heads<B, T, D, H, HD>(in x[B, T, D], out y[B, H, T, HD]) {
+    const weight[H * HD, D];
+    projected = linear(x=x, weight=weight);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=projected.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y, y=y);
+}
+
+module cohere_prepare_cross_cache<B, F, A, D, H, HD, L>(
+    in audio[B, F, A], out cross: cohere_kv<L, B, H, F, HD>) {
+    const projector[D, A];
+    projected = linear(x=audio, weight=projector);
+    FOR layers[i in 0:L] {
+        key = cohere_encoder_qk<H=H, HD=HD>(x=projected.y);
+        value = cohere_project_heads<H=H, HD=HD>(x=projected.y);
+        key_row = unsqueeze<AXIS=0>(x=key.y);
+        value_row = unsqueeze<AXIS=0>(x=value.y);
+        IF (i == 0) {
+            keys = key_row.y;
+            values = value_row.y;
+        } else {
+            add_keys = cat<AXIS=0>(a=layers[i - 1].keys, b=key_row.y, y=keys);
+            add_values = cat<AXIS=0>(a=layers[i - 1].values, b=value_row.y, y=values);
+        }
+    }
+    cross.keys = layers[L - 1].keys;
+    cross.values = layers[L - 1].values;
+}
+
+module cohere_decoder_feedforward<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    const gate_weight[FFN, D];
+    const up_weight[FFN, D];
+    const down_weight[D, FFN];
+    gate = linear(x=x, weight=gate_weight);
+    up = linear(x=x, weight=up_weight);
+    opened = silu(x=gate.y);
+    gated = mul(a=opened.y, b=up.y);
+    down = linear(x=gated.y, weight=down_weight, y=y);
+}
+
+module cohere_self_attention<B, Q, D, H, KV, HD>(
+    in extent past[], in x[B, Q, D], in table: cohere_rotary_table<Q, HD>,
+    in bias[B, 1, Q, past + Q], in previous_keys[B, KV, past, HD], in previous_values[B, KV, past, HD],
+    out keys[B, KV, past + Q, HD], out values[B, KV, past + Q, HD], out y[B, Q, D]) {
+    const unmasked[];
+    query = cohere_encoder_qk<H=H, HD=HD>(x=x);
+    key = cohere_encoder_qk<H=KV, HD=HD>(x=x);
+    value = cohere_project_heads<H=KV, HD=HD>(x=x);
+    q = cohere_apply_rotary(x=query.y, table=table);
+    k = cohere_apply_rotary(x=key.y, table=table);
+    if (past == 0) {
+        keys = k.y;
+        values = value.y;
+    } else {
+        appended_keys = cat<AXIS=2>(a=previous_keys, b=k.y, y=keys);
+        appended_values = cat<AXIS=2>(a=previous_values, b=value.y, y=values);
+    }
+    repeated_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=keys);
+    repeated_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=values);
+    extent total = add(a=past, b=Q);
+    attention = moonshine_projected_attention<D=D>(total=total.y, q=q.y, k=repeated_keys.y,
+        v=repeated_values.y, bias=bias, all_valid=unmasked, y=y);
+}
+
+module cohere_decoder_block<B, Q, F, D, H, KV, HD, FFN>(
+    in extent past[], in x[B, Q, D], in table: cohere_rotary_table<Q, HD>,
+    in self_bias[B, 1, Q, past + Q], in cross_bias[B, 1, Q, F], in full_audio[],
+    in old_keys[B, KV, past, HD], in old_values[B, KV, past, HD],
+    in audio_keys[B, H, F, HD], in audio_values[B, H, F, HD],
+    out keys[B, KV, past + Q, HD], out values[B, KV, past + Q, HD], out y[B, Q, D]) {
+    before_self = cohere_rms(x=x);
+    self_attention = cohere_self_attention<H=H>(past=past, x=before_self.y, table=table, bias=self_bias,
+        previous_keys=old_keys, previous_values=old_values, keys=keys, values=values);
+    self_residual = add(a=x, b=self_attention.y);
+    before_cross = cohere_rms(x=self_residual.y);
+    cross_query = cohere_encoder_qk<H=H, HD=HD>(x=before_cross.y);
+    cross_attention = moonshine_projected_attention<D=D>(total=F, q=cross_query.y,
+        k=audio_keys, v=audio_values, bias=cross_bias, all_valid=full_audio);
+    cross_residual = add(a=self_residual.y, b=cross_attention.y);
+    mlp_input = cohere_rms(x=cross_residual.y);
+    mlp = cohere_decoder_feedforward<FFN=FFN>(x=mlp_input.y);
+    residual = add(a=cross_residual.y, b=mlp.y, y=y);
+}
+
+module cohere_transcription_decoder<B, Q, F, D, H, KV, HD, FFN, L, VOCAB>(
+    in extent past[], in token_ids[B, Q], in audio_mask[B, F],
+    in previous: cohere_kv<L, B, KV, past, HD>, in cross: cohere_kv<L, B, H, F, HD>,
+    out logits[B, Q, VOCAB], out next_tokens: cohere_kv<L, B, KV, past + Q, HD>) {
+    const token_embeddings[VOCAB, D];
+    offset = arange<N=Q>();
+    positions = add(a=offset.y, b=past);
+    rotary = cohere_rotary<HD=HD>(positions=positions.y);
+    self_bias = moonshine_causal_bias<B=B>(past=past, positions=positions.y);
+    valid_audio = to_mask(x=audio_mask);
+    cross_bias = moonshine_cross_bias<Q=Q>(valid=valid_audio.y);
+    embedded = embedding(indices=token_ids, weight=token_embeddings);
+    FOR layers[i in 0:L] {
+        old_keys = select<AXIS=0, INDEX=i>(x=previous.keys);
+        old_values = select<AXIS=0, INDEX=i>(x=previous.values);
+        audio_keys = select<AXIS=0, INDEX=i>(x=cross.keys);
+        audio_values = select<AXIS=0, INDEX=i>(x=cross.values);
+        block = cohere_decoder_block<FFN=FFN>(past=past,
+            x=i == 0 ? embedded.y : layers[i - 1].block.y, table=rotary.table,
+            self_bias=self_bias.y, cross_bias=cross_bias.y, full_audio=cross_bias.all_valid,
+            old_keys=old_keys.y, old_values=old_values.y, audio_keys=audio_keys.y, audio_values=audio_values.y);
+        key_row = unsqueeze<AXIS=0>(x=block.keys);
+        value_row = unsqueeze<AXIS=0>(x=block.values);
+        IF (i == 0) {
+            keys = key_row.y;
+            values = value_row.y;
+        } else {
+            add_keys = cat<AXIS=0>(a=layers[i - 1].keys, b=key_row.y, y=keys);
+            add_values = cat<AXIS=0>(a=layers[i - 1].values, b=value_row.y, y=values);
+        }
+    }
+    next_tokens.keys = layers[L - 1].keys;
+    next_tokens.values = layers[L - 1].values;
+    normalization = cohere_rms(x=layers[L - 1].block.y);
+    output = linear(x=normalization.y, weight=token_embeddings, y=logits);
+}

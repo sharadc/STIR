@@ -1,0 +1,73 @@
+---
+title: Cohere Transcribe 2
+description: Transcribe log-Mel features with Cohere Transcribe 2 Nano and optionally align words to audio frames.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+| Checkpoint | Mel channels | Encoder width | Decoder layers | Decoder vocabulary | CTC vocabulary |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nano | 128 | 768 | 4 | 16,384 | 14,965 |
+
+Call the encoder once per audio window. Prepare its audio cache once, then reuse that cache for every decoder call on the same window. Run alignment when the caller needs word times.
+
+## Encode log-Mel features
+
+Elaborate with `<B, T>`. Set `B` to the positive batch size and `T` to the positive number of padded spectrogram frames per row. Use the released processor on 16 kHz mono audio. It computes 128-channel log-Mel features with a 400-sample window and 160-sample stride and right-pads with zeros. Its default chunk length is 35 seconds with 5 seconds of overlap.
+
+| Port | Layout and meaning |
+| --- | --- |
+| `features[B, T, 128]` BF16 input | Log-Mel features in batch, time, channel order. |
+| `attention_mask[B, T]` INT64 input | 1 for valid spectrogram frames and 0 for right padding. Each row needs at least one valid frame and can have its own valid prefix length. |
+| `encoded[B, F, 768]` BF16 output | Encoder features, with `F = ceil(T / 8)`. Pass these to audio preparation. |
+| `encoded_mask[B, F]` INT32 output | 1 for valid encoder frames and 0 for padding. Each row has `ceil(valid_frames / 8)` valid encoder frames. Save this mask for decoding and timestamp alignment. |
+| `ctc_state[B, F, 768]` BF16 output | Intermediate encoder state for the timestamp head. |
+| `boundary_state[B, F, 768]` BF16 output | Intermediate encoder state for the boundary head. |
+
+<EntryInterfaces usage="encode-log-mel-features" />
+
+## Prepare audio for decoding
+
+Elaborate with `<B, F>`, using the batch size and frame count of `encoded`. Pass `encoded[B, F, 768]` in BF16. The entry projects it and returns `cross.keys[4, B, 8, F, 128]` and `cross.values[4, B, 8, F, 128]` in BF16, ordered by layer, batch, head, frame, and channel.
+
+Carry both tensors and `encoded_mask` from the encoder into each decoder call. Prepare a new audio cache when the audio window changes.
+
+<EntryInterfaces usage="prepare-audio-for-decoding" />
+
+## Decode tokens
+
+Elaborate with `<B, Q, F>`. Use the same `B` and `F` as the audio cache, and set `Q` to the number of current decoder tokens per row. All `Q` positions must be valid. Use equal prompt lengths and equal cache lengths within a batch. The checkpoint declares a decoder context of 4,096 positions.
+
+| Port | Layout and meaning |
+| --- | --- |
+| `past[]` INT64 runtime extent | Number of previous decoder tokens per batch row. |
+| `token_ids[B, Q]` INT64 input | Current tokens, in order. For a new transcription, use the released processor's prompt for the chosen language and transcription mode. |
+| `audio_mask[B, F]` INT32 input | The encoder's `encoded_mask`, with 1 for valid frames. |
+| `cross.keys` and `cross.values` BF16 inputs | The prepared audio cache. |
+| `previous.keys[4, B, 4, past, 128]` and `previous.values[4, B, 4, past, 128]` BF16 inputs | Self-attention state in layer, batch, key/value head, token, and channel order. |
+| `logits[B, Q, 16384]` BF16 output | Vocabulary scores at each current token position. The caller uses the final position to choose the next token. End of transcript is token ID 3. |
+| `next_tokens.keys[4, B, 4, past + Q, 128]` and `next_tokens.values[4, B, 4, past + Q, 128]` BF16 outputs | Updated self-attention state with the current tokens appended. |
+
+| Call | What to set and pass | What to carry forward |
+| --- | --- | --- |
+| Prefill | Set `Q` to the prompt length, `past=0`, and pass empty `previous` tensors along the token axis. | Save both `next_tokens` tensors and select a token from the last prompt position. Retain the audio cache and mask. |
+| Continue | For the next token, set `Q=1`, set `past` to the length of the returned cache, and pass `next_tokens` as `previous`. | Save the updated key and value tensors and advance `past` by one. |
+
+For example, a six-token prompt returns six cache positions. Pass the chosen token to a second call with `Q=1`, `past=6`, and those six cached positions. The second call returns seven positions.
+
+<EntryInterfaces usage="decode-tokens" />
+
+## Score word alignment
+
+Elaborate with the same `<B, T>` as the encoder. Pass the original `features[B, T, 128]` in BF16, `attention_mask[B, T]` in INT64, and both BF16 tapped states `ctc_state[B, F, 768]` and `boundary_state[B, F, 768]` from that encoder call. This entry is independent of the token cache.
+
+| Port | Layout and meaning |
+| --- | --- |
+| `timestamp_logits[B, F, 14965]` FP32 output | CTC token scores per encoder frame, 80 ms apart. Limit each row to the valid prefix given by `encoded_mask`. |
+| `word_boundary_logits[B, T, 2]` FP32 output | Word start and end scores per 10 ms spectrogram frame. Padding frames contain zeros. |
+
+Give the alignment scores and decoded transcript to the released processor to compute word times.
+
+<EntryInterfaces usage="score-word-alignment" />
+
+[Released Nano configuration](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/blob/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/config.json) · [Released processor settings](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/blob/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/processor_config.json)

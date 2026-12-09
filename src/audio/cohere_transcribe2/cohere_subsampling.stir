@@ -1,0 +1,86 @@
+from torch.binary_ops import add, div, floor_divide, lt, mul, sub;
+from torch.cnn_primitives import conv2d;
+from torch.creation_ops import arange;
+from torch.reduction_ops import sum;
+from torch.shape_ops import flatten, swap_axis, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import floor, silu;
+from vision.common.transformer_ops import biased_fc;
+
+module cohere_prefix_mask<B, T>(in lengths[B], out valid[B, T]) {
+    times = arange<N=T>();
+    time = unsqueeze<AXIS=0>(x=times.y);
+    column = unsqueeze<AXIS=1>(x=lengths);
+    compare = lt(a=time.y, b=column.y, y=valid);
+}
+
+module cohere_mask_convolution<B, C, T, M>(in x[B, C, T, M], in lengths[B], out y[B, C, T, M]) {
+    mask = cohere_prefix_mask<T=T>(lengths=lengths);
+    channels = unsqueeze<AXIS=1>(x=mask.valid);
+    features = unsqueeze<AXIS=3>(x=channels.y);
+    masked = mul(a=x, b=features.y, y=y);
+}
+
+module cohere_stride_lengths<B>(in lengths[B], out next[B]) {
+    const padding[];
+    const kernel[];
+    const stride[];
+    const one[];
+    left_padded = add(a=lengths, b=padding);
+    padded = add(a=left_padded.y, b=padding);
+    shifted = sub(a=padded.y, b=kernel);
+    downsampled = floor_divide(a=shifted.y, b=stride);
+    incremented = add(a=downsampled.y, b=one, y=next);
+}
+
+module cohere_convolution_stage<B, T, M, C>(
+    in x[B, C, T, M], in lengths[B],
+    out next[B], out y[B, C, floor_div(T - 1, 2) + 1, floor_div(M - 1, 2) + 1]) {
+    const depthwise_weight[C, 1, 3, 3];
+    const depthwise_bias[C];
+    const pointwise_weight[C, C, 1, 1];
+    const pointwise_bias[C];
+    depthwise = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=C>(
+        x=x, weight=depthwise_weight, bias=depthwise_bias);
+    shortened = cohere_stride_lengths(lengths=lengths, next=next);
+    active_depthwise = cohere_mask_convolution(x=depthwise.y, lengths=next);
+    pointwise = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(
+        x=active_depthwise.y, weight=pointwise_weight, bias=pointwise_bias);
+    active_pointwise = cohere_mask_convolution(x=pointwise.y, lengths=next);
+    activated = silu(x=active_pointwise.y, y=y);
+}
+
+module cohere_encoder_output_mask<B, T, S>(in attention_mask[B, T], out valid[B, S]) {
+    const offset[];
+    const stride[];
+    const one[];
+    lengths = sum<AXIS=1, KEEPDIM=0>(x=attention_mask);
+    FOR stages[i in 0:3] {
+        shifted = add(a=i == 0 ? lengths.y : stages[i - 1].rounded.y, b=offset);
+        downsampled = div(a=shifted.y, b=stride);
+        incremented = add(a=downsampled.y, b=one);
+        rounded = floor(x=incremented.y);
+    }
+    integer_lengths = to_index(x=stages[2].rounded.y);
+    positions = cohere_prefix_mask<T=S>(lengths=integer_lengths.y, valid=valid);
+}
+
+module cohere_asr_subsampling<B, T, M, C, D>(
+    in features[B, T, M], in attention_mask[B, T], out y[B, floor_div(T - 1, 8) + 1, D]) {
+    const first_weight[C, 1, 3, 3];
+    const first_bias[C];
+    mask = unsqueeze<AXIS=2>(x=attention_mask);
+    active = mul(a=features, b=mask.y);
+    channels = unsqueeze<AXIS=1>(x=active.y);
+    lengths = sum<AXIS=1, KEEPDIM=0>(x=attention_mask);
+    first = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=1>(
+        x=channels.y, weight=first_weight, bias=first_bias);
+    first_lengths = cohere_stride_lengths(lengths=lengths.y);
+    first_active = cohere_mask_convolution(x=first.y, lengths=first_lengths.next);
+    activated = silu(x=first_active.y);
+    second = cohere_convolution_stage(x=activated.y, lengths=first_lengths.next);
+    third = cohere_convolution_stage(x=second.y, lengths=second.next);
+    channels_after_time = swap_axis<AXIS0=1, AXIS1=2>(x=third.y);
+    channel_features = flatten<AXIS=2>(x=channels_after_time.y);
+    projected = biased_fc<OUTPUT=D>(x=channel_features.y, y=y);
+}

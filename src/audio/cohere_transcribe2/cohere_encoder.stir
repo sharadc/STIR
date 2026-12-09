@@ -1,0 +1,169 @@
+from cohere_subsampling import cohere_asr_subsampling, cohere_encoder_output_mask;
+from torch.conformer_primitives import glu_channels, batch_norm1d;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import conv1d, linear, rms_norm, softmax;
+from torch.reduction_ops import all;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, flatten, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import bitwise_not, cos, neg, silu, sin;
+from audio.moonshine.moonshine_streaming_decoder import moonshine_cross_bias;
+from vision.common.transformer_ops import biased_fc;
+
+bundle cohere_rotary_table<T, HD> {
+    cosine[1, 1, T, HD];
+    sine[1, 1, T, HD];
+}
+
+module cohere_rotary<T, HD>(in positions[T], out table: cohere_rotary_table<T, HD>) {
+    const inverse_frequencies[exact_div(HD, 2)];
+    const angle_scale[];
+    batched = unsqueeze<AXIS=0>(x=positions);
+    position_columns = unsqueeze<AXIS=2>(x=batched.y);
+    frequencies = mul(a=position_columns.y, b=inverse_frequencies);
+    angles = cat<AXIS=2>(a=frequencies.y, b=frequencies.y);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    scaled_cosine = mul(a=cosine.y, b=angle_scale);
+    scaled_sine = mul(a=sine.y, b=angle_scale);
+    cosine_head = unsqueeze<AXIS=1>(x=scaled_cosine.y, y=table.cosine);
+    sine_head = unsqueeze<AXIS=1>(x=scaled_sine.y, y=table.sine);
+}
+
+module cohere_apply_rotary<B, H, T, HD>(
+    in x[B, H, T, HD], in table: cohere_rotary_table<T, HD>, out y[B, H, T, HD]) {
+    halves = chunk<AXIS=3>(x=x);
+    negative = neg(x=halves.right);
+    rotated = cat<AXIS=3>(a=negative.y, b=halves.left);
+    original = mul(a=x, b=table.cosine);
+    shifted = mul(a=rotated.y, b=table.sine);
+    result = add(a=original.y, b=shifted.y, y=y);
+}
+
+module cohere_rms<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module cohere_encoder_qk<B, T, D, H, HD>(in x[B, T, D], out y[B, H, T, HD]) {
+    const weight[H * HD, D];
+    const head_weight[HD];
+    const epsilon[];
+    projected = linear(x=x, weight=weight);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=projected.y);
+    normalized = rms_norm(x=heads.y, weight=head_weight, epsilon=epsilon);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y, y=y);
+}
+
+module cohere_encoder_attention<B, T, D, H, HD>(
+    in x[B, T, D], in table: cohere_rotary_table<T, HD>, in bias[B, 1, T, T],
+    in all_valid[], out y[B, T, D]) {
+    const value_weight[H * HD, D];
+    const scale[];
+    query = cohere_encoder_qk<H=H, HD=HD>(x=x);
+    key = cohere_encoder_qk<H=H, HD=HD>(x=x);
+    value = linear(x=x, weight=value_weight);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    q = cohere_apply_rotary(x=query.y, table=table);
+    k = cohere_apply_rotary(x=key.y, table=table);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    scores = matmul(a=q.y, b=columns.y);
+    scaled = mul(a=scores.y, b=scale);
+    if (all_valid) {
+        attention_scores = scaled.y;
+    } else {
+        masked = add(a=scaled.y, b=bias, y=attention_scores);
+    }
+    probabilities = softmax<AXIS=3>(x=attention_scores);
+    attended = matmul(a=probabilities.y, b=values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    dense = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=dense.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module cohere_conformer_convolution<B, T, D, K>(in x[B, T, D], in valid[B, T], out y[B, T, D]) {
+    static PAD = exact_div(K - 1, 2);
+    const point_in_weight[2 * D, D, 1];
+    const point_in_bias[2 * D];
+    const depth_weight[D, 1, K];
+    const depth_bias[D];
+    const norm_weight[D];
+    const norm_bias[D];
+    const running_mean[D];
+    const running_var[D];
+    const epsilon[];
+    const point_out_weight[D, D, 1];
+    const point_out_bias[D];
+    const zero[];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    expanded = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+        x=channels.y, weight=point_in_weight, bias=point_in_bias);
+    gated = glu_channels(x=expanded.y);
+    validity = unsqueeze<AXIS=1>(x=valid);
+    singleton = unsqueeze<AXIS=2>(x=validity.y);
+    inverted = bitwise_not(x=singleton.y);
+    blocked = all<AXIS=2, KEEPDIM=0>(x=inverted.y);
+    active = where(condition=blocked.y, a=zero, b=gated.y);
+    local = conv1d<STRIDE=1, PADDING=PAD, DILATION=1, GROUPS=D>(
+        x=active.y, weight=depth_weight, bias=depth_bias);
+    normalized = batch_norm1d(x=local.y, weight=norm_weight, bias=norm_bias,
+        running_mean=running_mean, running_var=running_var, epsilon=epsilon);
+    activated = silu(x=normalized.y);
+    projected = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+        x=activated.y, weight=point_out_weight, bias=point_out_bias);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=projected.y, y=y);
+}
+
+module cohere_encoder_feedforward<B, T, D, FFN>(in x[B, T, D], out y[B, T, D]) {
+    gate = biased_fc<OUTPUT=FFN>(x=x);
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    opened = silu(x=gate.y);
+    gated = mul(a=opened.y, b=up.y);
+    down = biased_fc<OUTPUT=D>(x=gated.y, y=y);
+}
+
+module cohere_conformer_block<B, T, D, H, HD, FFN, K>(in x[B, T, D],
+    in table: cohere_rotary_table<T, HD>, in valid[B, T], in bias[B, 1, T, T],
+    in all_valid[], out y[B, T, D]) {
+    const residual_scale[];
+    first_norm = cohere_rms(x=x);
+    first = cohere_encoder_feedforward<FFN=FFN>(x=first_norm.y);
+    first_scaled = mul(a=first.y, b=residual_scale);
+    ff_residual = add(a=x, b=first_scaled.y);
+    attention_norm = cohere_rms(x=ff_residual.y);
+    attention = cohere_encoder_attention<H=H, HD=HD>(x=attention_norm.y, table=table,
+        bias=bias, all_valid=all_valid);
+    attention_residual = add(a=ff_residual.y, b=attention.y);
+    convolution_norm = cohere_rms(x=attention_residual.y);
+    convolution = cohere_conformer_convolution<K=K>(x=convolution_norm.y, valid=valid);
+    convolution_residual = add(a=attention_residual.y, b=convolution.y);
+    last_norm = cohere_rms(x=convolution_residual.y);
+    last = cohere_encoder_feedforward<FFN=FFN>(x=last_norm.y);
+    last_scaled = mul(a=last.y, b=residual_scale);
+    output = add(a=convolution_residual.y, b=last_scaled.y, y=y);
+}
+
+module cohere_asr_encoder<B, T, M, C, S, D, H, HD, FFN, K, LAYERS, CTC_LAYER, BOUNDARY_LAYER>(
+    in features[B, T, M], in attention_mask[B, T], out encoded[B, S, D],
+    out encoded_mask[B, S], out ctc_state[B, S, D], out boundary_state[B, S, D]) {
+    sampled = cohere_asr_subsampling<C=C, D=D>(features=features, attention_mask=attention_mask);
+    mask = cohere_encoder_output_mask<S=S>(attention_mask=attention_mask);
+    mask_output = to_index(x=mask.valid, y=encoded_mask);
+    bias = moonshine_cross_bias<Q=S>(valid=mask.valid);
+    positions = arange<N=S>();
+    rotary = cohere_rotary<HD=HD>(positions=positions.y);
+    FOR layers[layer in 0:LAYERS] {
+        block = cohere_conformer_block<H=H, HD=HD, FFN=FFN, K=K>(
+            x=layer == 0 ? sampled.y : layers[layer - 1].block.y, table=rotary.table,
+            valid=mask.valid, bias=bias.y, all_valid=bias.all_valid);
+    }
+    ctc_state = layers[CTC_LAYER].block.y;
+    boundary_state = layers[BOUNDARY_LAYER].block.y;
+    normalized = cohere_rms(x=layers[LAYERS - 1].block.y, y=encoded);
+}

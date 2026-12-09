@@ -1,0 +1,84 @@
+from torch.binary_ops import add, div, mul, sub;
+from torch.conformer_primitives import masked_mean_over_time, masked_variance_over_time;
+from torch.nn_ops import conv1d;
+from torch.shape_ops import expand, flatten, slice, squeeze, swap_axis, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import gelu, sqrt;
+from vision.common.transformer_ops import biased_fc;
+
+module cohere_masked_group_norm<B, C, T>(in x[B, C, T], in mask[B, C, T], out y[B, C, T]) {
+    const weight[C];
+    const bias[C];
+    const epsilon[];
+    group = unsqueeze<AXIS=1>(x=x);
+    group_mask = unsqueeze<AXIS=1>(x=mask);
+    valid = to_mask(x=group_mask.y);
+    mean = masked_mean_over_time(x=group.y, mask=valid.y);
+    variance = masked_variance_over_time(x=group.y, mask=valid.y);
+    centered = sub(a=group.y, b=mean.y);
+    stable_variance = add(a=variance.y, b=epsilon);
+    deviation = sqrt(x=stable_variance.y);
+    normalized = div(a=centered.y, b=deviation.y);
+    channels = squeeze<AXIS=1>(x=normalized.y);
+    weight_column = unsqueeze<AXIS=1>(x=weight);
+    weight_plane = unsqueeze<AXIS=0>(x=weight_column.y);
+    bias_column = unsqueeze<AXIS=1>(x=bias);
+    bias_plane = unsqueeze<AXIS=0>(x=bias_column.y);
+    scaled = mul(a=channels.y, b=weight_plane.y);
+    shifted = add(a=scaled.y, b=bias_plane.y);
+    masked = mul(a=shifted.y, b=mask, y=y);
+}
+
+module cohere_boundary_block<B, C, T, K, DILATION>(
+    in x[B, C, T], in mask[B, C, T], out y[B, C, T]) {
+    const depth_weight[C, C, K];
+    const depth_bias[C];
+    const point_weight[C, C, 1];
+    const point_bias[C];
+    norm = cohere_masked_group_norm(x=x, mask=mask);
+    filtered = conv1d<STRIDE=1, PADDING=DILATION * exact_div(K - 1, 2), DILATION=DILATION, GROUPS=1>(
+        x=norm.y, weight=depth_weight, bias=depth_bias);
+    activated = gelu<APPROXIMATE=0>(x=filtered.y);
+    projected = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+        x=activated.y, weight=point_weight, bias=point_bias);
+    residual = add(a=x, b=projected.y, y=y);
+}
+
+module cohere_alignment<B, T, F, A, M, S, C, K, VOCAB, static PLAN>(
+    in ctc_state[B, F, A], in boundary_state[B, F, A], in features[B, T, M],
+    in attention_mask[B, T], out timestamp_logits[B, F, VOCAB], out word_boundary_logits[B, T, 2]) {
+    const ctc_weight[VOCAB, A, 1];
+    const ctc_bias[VOCAB];
+    const subframes[S, C];
+    const mel_weight[C, M, 5];
+    const mel_bias[C];
+    const head_weight[2, C, 1];
+    const head_bias[2];
+
+    ctc_channels = swap_axis<AXIS0=1, AXIS1=2>(x=ctc_state);
+    ctc_logits = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+        x=ctc_channels.y, weight=ctc_weight, bias=ctc_bias);
+    ctc_rows = swap_axis<AXIS0=1, AXIS1=2>(x=ctc_logits.y, y=timestamp_logits);
+
+    projected = biased_fc<OUTPUT=C>(x=boundary_state);
+    frame_offsets = unsqueeze<AXIS=2>(x=projected.y);
+    subframe_tokens = add(a=frame_offsets.y, b=subframes);
+    unfolded = flatten<AXIS=1>(x=subframe_tokens.y);
+    matching_frames = slice<AXIS=1, START=0, STOP=T, STEP=1>(x=unfolded.y);
+    input_channels = swap_axis<AXIS0=1, AXIS1=2>(x=features);
+    mel = conv1d<STRIDE=1, PADDING=2, DILATION=1, GROUPS=1>(
+        x=input_channels.y, weight=mel_weight, bias=mel_bias);
+    projected_channels = swap_axis<AXIS0=1, AXIS1=2>(x=matching_frames.y);
+    combined = add(a=projected_channels.y, b=mel.y);
+    mask_row = unsqueeze<AXIS=1>(x=attention_mask);
+    channel_mask = expand<AXIS=1, SIZE=C>(x=mask_row.y);
+    FOR layers[i in 0:len(PLAN)] {
+        block = cohere_boundary_block<K=K, DILATION=PLAN[i].dilation>(
+            x=i == 0 ? combined.y : layers[i - 1].block.y, mask=channel_mask.y);
+    }
+    boundaries = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+        x=layers[len(PLAN) - 1].block.y, weight=head_weight, bias=head_bias);
+    word_rows = swap_axis<AXIS0=1, AXIS1=2>(x=boundaries.y);
+    out_mask = unsqueeze<AXIS=2>(x=attention_mask);
+    masked = mul(a=word_rows.y, b=out_mask.y, y=word_boundary_logits);
+}
