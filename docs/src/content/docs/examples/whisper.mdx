@@ -7,28 +7,40 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-Elaborate `whisper_tiny<B, Q>` with a positive batch size and decoder
-prompt length. Supply processor log-Mel `features[B, 80, 3000]` with Mel
-bins first, plus integer `ids[B, Q]`, integer `positions[B, Q]`, and the
-causal additive `bias[B, 1, Q, Q]`. The entry returns encoder states
-`[B, 1500, 384]`, decoder logits
-`[B, Q, 51865]`, and self- and cross-attention key and value caches.
+Whisper Tiny speech recognition uses a prefill call and a cached decoder call. Pick the module pair that matches the checkpoint's vocabulary size and use that checkpoint's tokenizer for all token IDs.
 
-For example, prefill with `B=1, Q=4` and decoder positions 0 through 3.
-For the next token, call `whisper_tiny_decode<B=1, Q=1>` with `past=4`
-and position 4. Bind the prefill's `cache` to `past_cache` and pass its
-`context_cache` to the decoder. Supply `bias[1, 1, 1, 5]` for the
-five visible positions.
+| Checkpoint vocabulary | Prefill module | Cached decoder module | `V` |
+| --- | --- | --- | ---: |
+| Multilingual | `whisper_tiny` | `whisper_tiny_decode` | 51,865 |
+| English, including Whisper Tiny Indian Accent | `whisper_tiny_en` | `whisper_tiny_en_decode` | 51,864 |
 
-<EntryInterfaces />
+Elaborate with `<B, Q>`. Set `B` to the positive batch size and `Q` to the number of decoder prompt tokens. The decoder position table has 448 slots. Use the checkpoint's 16 kHz mono feature extractor and its padded or trimmed 30-second window.
+
+| Port | Direction | Shape and dtype in the BF16 binding | Meaning |
+| --- | --- | --- | --- |
+| `features` | In | BF16 `[B, 80, 3000]` | Log-Mel features in batch, mel-bin, time order |
+| `ids` | In | INT64 `[B, Q]` | Decoder prompt IDs |
+| `positions` | In | INT64 `[B, Q]` | Zero-based positions for the prompt tokens |
+| `bias` | In | BF16 `[B, 1, Q, Q]` | Causal additive bias. Use zero for visible keys and the binding's blocking value for masked keys. |
+| `encoded` | Out | BF16 `[B, 1500, 384]` | Encoded audio frames |
+| `logits` | Out | BF16 `[B, Q, V]` | Scores in the checkpoint's vocabulary order |
+| `cache.keys`, `cache.values` | Out | BF16 `[4, B, 6, Q, 64]` each | Decoder self-attention cache, in layer, batch, head, token, head-width order |
+| `context_cache.keys`, `context_cache.values` | Out | BF16 `[4, B, 6, 1500, 64]` each | Audio cross-attention cache in the same axis order |
+
+<EntryInterfaces usage="usage" />
 
 ## Call `whisper_tiny_decode`
 
-Use scalar `past` for the number of cached tokens in each batch row.
-For subsequent calls, feed `cache` back into `past_cache` and
-`retained_cache` back into `context_cache`. Keep `past + Q` within
-448 decoder positions. Use zero additive bias for visible keys and
-the binding's blocking value for masked positions.
+Both decoder modules use `<B, Q>` with the same batch as prefill and the number of tokens in this step. Set the INT64 scalar extent `past` to the number of already cached tokens per batch row. Keep `past + Q ≤ 448`. Pass `ids`, `positions`, and `bias` as during prefill, widening the last bias axis to `past + Q`. The decoder returns `logits[B, Q, V]` and the following cache tensors.
+
+| Port | Direction | Shape for each key and value tensor | State handoff |
+| --- | --- | --- | --- |
+| `past_cache` | In | BF16 `[4, B, 6, past, 64]` | Self-attention cache from the preceding call |
+| `context_cache` | In | BF16 `[4, B, 6, 1500, 64]` | Audio cross-attention cache from prefill or the preceding decoder call |
+| `cache` | Out | BF16 `[4, B, 6, past + Q, 64]` | Previous tokens followed by the new tokens |
+| `retained_cache` | Out | BF16 `[4, B, 6, 1500, 64]` | Cross-attention cache to pass to the next decoder call |
+
+For example, prefill with `B=1, Q=4` and positions 0 through 3. Then decode one token at position 4 with `past=4` and `bias[1, 1, 1, 5]`. Feed the returned `cache` into `past_cache` and `retained_cache` into `context_cache` for position 5 with `past=5`.
 
 <EntryInterfaces usage="call-whisper_tiny_decode" />
 
