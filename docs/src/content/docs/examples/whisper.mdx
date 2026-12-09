@@ -1,6 +1,6 @@
 ---
-title: Whisper Tiny speech recognition
-description: OpenAI Whisper Tiny prefill and cached token inference in STIR.
+title: Whisper
+description: Run Whisper speech recognition and audio classification in STIR.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -31,3 +31,29 @@ For subsequent calls, feed `cache` back into `past_cache` and
 the binding's blocking value for masked positions.
 
 <EntryInterfaces usage="call-whisper_tiny_decode" />
+
+## Classify an audio window
+
+Elaborate the recorded classifier with `<B>`, where `B` is the number
+of independent audio windows. Supply BF16 `features[B, 80, frames]` in
+Mel-bin-first order. Use the checkpoint's Whisper feature extractor with
+mono audio at 16 kHz. Pad or trim the audio to the listed window before
+building the log-Mel tensor. The entry uses the full feature window.
+
+| Checkpoint family | Log-Mel frames | Audio window | Output labels |
+| --- | ---: | ---: | ---: |
+| Tiny Telephony AMD | 3,000 | 30 seconds | 4 |
+| Tiny Audio Classifier | 3,000 | 30 seconds | 13 |
+| DSN 2026 Base 10s | 1,000 | 10 seconds | 13 |
+| DSN 2026 Base 30s | 3,000 | 30 seconds | 13 |
+| Base CREMA-D | 3,000 | 30 seconds | 6 |
+| Base TESS | 3,000 | 30 seconds | 7 |
+| Base RAVDESS | 3,000 | 30 seconds | 8 |
+
+Use the checkpoint's `id2label` table to interpret BF16
+`logits[B, labels]`. The DSN entries mix the encoder's layer states
+using the checkpoint's learned weights. The other classifiers use its
+final normalized state. Classify a new window by invoking the same
+entry with another feature tensor.
+
+<EntryInterfaces usage="classify-an-audio-window" />

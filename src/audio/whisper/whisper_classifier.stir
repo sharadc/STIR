@@ -1,0 +1,52 @@
+from whisper import whisper_encoder;
+from whisper_ops import encoder_positions, mel_convolution, whisper_encoder_block;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import mean, sum;
+from torch.shape_ops import cat, swap_axis, unsqueeze;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module whisper_mix_hidden_layers<B, N, T, D>(in hidden[B, N, T, D], out y[B, T, D]) {
+    const weights[N];
+    normalized = softmax(x=weights);
+    rows = unsqueeze<AXIS=1>(x=normalized.y);
+    coefficients = unsqueeze<AXIS=2>(x=rows.y);
+    weighted = mul(a=hidden, b=coefficients.y);
+    reduced = sum<AXIS=1, KEEPDIM=0>(x=weighted.y, y=y);
+}
+
+module whisper_weighted_encoder<B, MEL, SOURCE, D, FFN, H, L>(
+    in features[B, MEL, 2 * SOURCE], out y[B, SOURCE, D]) {
+    conv1 = mel_convolution<OUTPUT=D, STRIDE=1>(x=features);
+    gelu1 = gelu<APPROXIMATE=0>(x=conv1.y);
+    conv2 = mel_convolution<OUTPUT=D, STRIDE=2>(x=gelu1.y);
+    gelu2 = gelu<APPROXIMATE=0>(x=conv2.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=gelu2.y);
+    positions = encoder_positions<T=SOURCE, D=D>();
+    embedded = add(a=rows.y, b=positions.y);
+    first = unsqueeze<AXIS=1>(x=embedded.y);
+    FOR layers[i in 0:L] {
+        block = whisper_encoder_block<FFN=FFN, H=H>(x=i == 0 ? embedded.y : layers[i - 1].block.y);
+        IF (i < L - 1) {
+            row = unsqueeze<AXIS=1>(x=block.y);
+            sequence = cat<AXIS=1>(a=i == 0 ? first.y : layers[i - 1].sequence.y, b=row.y);
+        }
+    }
+    final_norm = vision_norm(x=layers[L - 1].block.y);
+    last = unsqueeze<AXIS=1>(x=final_norm.y);
+    hidden_layers = cat<AXIS=1>(a=L == 1 ? first.y : layers[L - 2].sequence.y, b=last.y);
+    mix = whisper_mix_hidden_layers(hidden=hidden_layers.y, y=y);
+}
+
+module whisper_audio_classifier<B, MEL, SOURCE, D, FFN, H, L, PROJECTOR, LABELS, WEIGHTED>(
+    in features[B, MEL, 2 * SOURCE], out logits[B, LABELS]) {
+    IF (WEIGHTED == 1) {
+        encoder = whisper_weighted_encoder<D=D, FFN=FFN, H=H, L=L>(features=features, y=encoded);
+    } else {
+        encoder = whisper_encoder<D=D, FFN=FFN, H=H, L=L>(features=features, y=encoded);
+    }
+    projected = biased_fc<OUTPUT=PROJECTOR>(x=encoded);
+    averaged = mean<AXIS=1, KEEPDIM=0>(x=projected.y);
+    classifier = biased_fc<OUTPUT=LABELS>(x=averaged.y, y=logits);
+}
