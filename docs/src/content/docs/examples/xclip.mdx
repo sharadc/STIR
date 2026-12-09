@@ -1,0 +1,79 @@
+---
+title: X-CLIP
+description: Encode video clips and text prompts, then score them with X-CLIP Base Patch32.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+X-CLIP Base Patch32 exposes three independent entries for contrastive
+video and text inference. Bind all three to the same checkpoint. The
+2026 CondadosAI release uses the Microsoft Base Patch32 architecture.
+[Checkpoint configuration](https://huggingface.co/CondadosAI/xclip_base_patch32/blob/430a28ad5cb4ae301f4c434fd50aa2193fe0e409/config.json)
+
+| Configuration | Value |
+| --- | ---: |
+| Frames per clip | 8 |
+| Channels and frame size | 3 × 224 × 224 |
+| Spatial patch size | 32 × 32 |
+| Text vocabulary | 49,408 |
+| Maximum prompt length | 77 tokens |
+| Video and text feature width | 512 |
+
+## Encode a video clip
+
+Elaborate `xclip_video<B>` with a positive clip batch size. Pass
+`pixels[B, 8, 3, 224, 224]` as BF16, in clip, time, RGB channel,
+height, width order. Sample eight frames per clip in temporal order.
+Use the release's resize and center crop, rescale RGB values to `[0, 1]`,
+then normalize each channel with means `(0.485, 0.456, 0.406)` and
+standard deviations `(0.229, 0.224, 0.225)`. The host handles video decode,
+frame sampling, and normalization.
+[Video preprocessor](https://huggingface.co/CondadosAI/xclip_base_patch32/blob/430a28ad5cb4ae301f4c434fd50aa2193fe0e409/preprocessor_config.json)
+
+The encoder returns BF16 `video_features[B, 512]` and
+`patch_features[B, 49, 512]`. The first tensor is the integrated clip
+representation. The second contains the time-averaged patch features
+for the 7 × 7 spatial patch grid in row-major order. Pass both tensors
+as returned to `xclip_score`.
+
+<EntryInterfaces usage="encode-a-video-clip" />
+
+## Encode a set of text prompts
+
+Elaborate `xclip_text<K, Q>` with `K > 0` prompts and a common token extent
+`1 <= Q <= 77`, including the tokenizer's special tokens. Supply int64
+`ids[K, Q]` from the checkpoint tokenizer, int64 `positions[K, Q]`
+containing `0` through `Q - 1` in each row, and Boolean `mask[K, Q]`.
+Use `true` for real tokens and `false` for right padding. Each prompt
+should contain the tokenizer's end-of-text ID 49407. The release uses
+legacy pooling at the first occurrence of the highest token ID, which
+also supports padding with the end token.
+
+The text encoder returns unnormalized BF16 `text_features[K, 512]` in
+prompt order. Reuse these features for any batch of clips scored with
+the same prompts and checkpoint.
+
+<EntryInterfaces usage="encode-a-set-of-text-prompts" />
+
+## Score video and text pairs
+
+Elaborate `xclip_score<B, K>` with the clip batch size and the number
+of text prompts. Pass the three BF16 tensors from the two encoders as
+`video_features[B, 512]`, `patch_features[B, 49, 512]`, and
+`text_features[K, 512]`. This entry conditions each prompt on the clip's
+patch features, normalizes the resulting embeddings, and returns BF16
+`logits[B, K]` with one score per clip and prompt pair. Apply softmax
+across the `K` dimension if you want probabilities over the provided
+candidate prompts.
+
+```text
+video_features, patch_features = xclip_video<B>(pixels)
+text_features = xclip_text<K, Q>(ids, positions, mask)
+logits = xclip_score<B, K>(video_features, patch_features, text_features)
+```
+
+Keep both video outputs when scoring the same clip batch against a
+second set of prompts. Elaborate the scoring entry with the new `K`.
+The caller retains reusable clip or prompt tensors.
+
+<EntryInterfaces usage="score-video-and-text-pairs" />

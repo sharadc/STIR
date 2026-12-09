@@ -1,0 +1,136 @@
+from multimodal.clip.clip_text_ops import clip_projection, clip_text;
+from multimodal.clip.clip_vision import clip_embeddings, clip_mlp, vision_block;
+from vision.common.attention_ops import vision_attention;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.convnext.convnext_ops import channel_vector_norm;
+from torch.binary_ops import add, div, mul;
+from torch.linalg_ops import bmm, matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import mean, norm;
+from torch.shape_ops import cat, expand, flatten, select, slice, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import exp;
+
+module xclip_frame_block<B, F, N, D, FFN, HEADS>(in x[B * F, N, D], out y[B * F, N, D]) {
+    cls = select<AXIS=1, INDEX=0>(x=x);
+    projected = biased_fc<OUTPUT=D>(x=cls.y);
+    message_rows = unflatten<AXIS=0, FACTOR=B>(x=projected.y);
+    message_norm = vision_norm(x=message_rows.y);
+    message_attention = vision_attention<HEADS=HEADS>(x=message_norm.y);
+    temporal_residual = add(a=message_rows.y, b=message_attention.y);
+    message_flat = flatten<AXIS=0>(x=temporal_residual.y);
+    message = unsqueeze<AXIS=1>(x=message_flat.y);
+    joined = cat<AXIS=1>(a=x, b=message.y);
+    spatial_norm = vision_norm(x=joined.y);
+    spatial_attention = vision_attention<HEADS=HEADS>(x=spatial_norm.y);
+    spatial_residual = add(a=joined.y, b=spatial_attention.y);
+    patches = slice<AXIS=1, START=0, STOP=N, STEP=1>(x=spatial_residual.y);
+    mlp_norm = vision_norm(x=patches.y);
+    mlp = clip_mlp<FFN=FFN>(x=mlp_norm.y);
+    residual = add(a=patches.y, b=mlp.y, y=y);
+}
+
+module xclip_video_tower<B>(in pixels[B, 8, 3, 224, 224], out video_features[B, 512],
+    out patch_features[B, 49, 512]) {
+    const integration_positions[1, 8, 512];
+    const patch_projection[768, 512];
+    frames = flatten<AXIS=0>(x=pixels);
+    embeddings = clip_embeddings<D=768, PATCH=32>(pixels=frames.y);
+    input_norm = vision_norm(x=embeddings.y);
+    FOR layers[i in 0:12] {
+        frame = xclip_frame_block<B=B, F=8, FFN=3072, HEADS=12>(
+            x=i == 0 ? input_norm.y : layers[i - 1].frame.y);
+    }
+    cls = select<AXIS=1, INDEX=0>(x=layers[11].frame.y);
+    output_norm = channel_vector_norm(x=cls.y);
+    projection = clip_projection<OUTPUT=512>(x=output_norm.y);
+    frame_rows = unflatten<AXIS=0, FACTOR=B>(x=projection.y);
+    positioned = add(a=frame_rows.y, b=integration_positions);
+    integration = vision_block<FFN=2048, HEADS=8, APPROXIMATE=0>(x=positioned.y);
+    replace integration.mlp with clip_mlp<FFN=2048>;
+    temporal_skip = add(a=integration.y, b=frame_rows.y);
+    video = mean<AXIS=1, KEEPDIM=0>(x=temporal_skip.y, y=video_features);
+    patches = slice<AXIS=1, START=1, STOP=50, STEP=1>(x=layers[11].frame.y);
+    patch_norm = vision_norm(x=patches.y);
+    projected_patches = matmul(a=patch_norm.y, b=patch_projection);
+    patch_rows = unflatten<AXIS=0, FACTOR=B>(x=projected_patches.y);
+    visual_prompt = mean<AXIS=1, KEEPDIM=0>(x=patch_rows.y, y=patch_features);
+}
+
+module xclip_text_tower<K, Q>(in ids[K, Q], in positions[K, Q], in mask[K, Q], out text_features[K, 512]) {
+    text = clip_text<VOCAB=49408, POSITIONS=77, D=512, FFN=2048, HEADS=8, LAYERS=12, EOS=2>(
+        ids=ids, positions=positions, mask=mask);
+    text_projection = clip_projection<OUTPUT=512>(x=text.y, y=text_features);
+}
+
+module xclip_cross_attention<B, K, P, D, HEADS>(in x[B, K, D], in visual[B, P, D], out y[B, K, D]) {
+    const query_weight[D, D];
+    const key_weight[D, D];
+    const value_weight[D, D];
+    const scale[];
+    queries = linear(x=x, weight=query_weight);
+    keys = linear(x=visual, weight=key_weight);
+    values = linear(x=visual, weight=value_weight);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=queries.y);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=keys.y);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=values.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    dots = matmul(a=q.y, b=kt.y);
+    scores = mul(a=dots.y, b=scale);
+    probabilities = softmax<AXIS=3>(x=scores.y);
+    heads = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    projection = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module xclip_prompt_layer<B, K, P, D, HEADS>(in x[B, K, D], in visual[B, P, D], out y[B, K, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = xclip_cross_attention<HEADS=HEADS>(x=attention_norm.y, visual=visual);
+    conditioned = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=conditioned.y);
+    mlp = clip_mlp<FFN=D * 4>(x=mlp_norm.y);
+    output = add(a=conditioned.y, b=mlp.y, y=y);
+}
+
+module xclip_prompt_score<B, K>(in video_features[B, 512], in patch_features[B, 49, 512],
+    in text_features[K, 512], out logits[B, K]) {
+    const alpha[512];
+    const logit_scale[];
+    rows = unsqueeze<AXIS=0>(x=text_features);
+    repeated = expand<AXIS=0, SIZE=B>(x=rows.y);
+    patch_norm = vision_norm(x=patch_features);
+    FOR layers[i in 0:2] {
+        prompt = xclip_prompt_layer<HEADS=8>(
+            x=i == 0 ? repeated.y : layers[i - 1].prompt.y, visual=patch_norm.y);
+    }
+    adjustment = mul(a=alpha, b=layers[1].prompt.y);
+    conditioned = add(a=repeated.y, b=adjustment.y);
+    video_length = norm<AXIS=1, KEEPDIM=1>(x=video_features);
+    video = div(a=video_features, b=video_length.y);
+    text_length = norm<AXIS=2, KEEPDIM=1>(x=conditioned.y);
+    text = div(a=conditioned.y, b=text_length.y);
+    scale = exp(x=logit_scale);
+    scaled_text = mul(a=scale.y, b=text.y);
+    video_row = unsqueeze<AXIS=1>(x=video.y);
+    text_transposed = swap_axis<AXIS0=1, AXIS1=2>(x=scaled_text.y);
+    dot_products = bmm(a=video_row.y, b=text_transposed.y);
+    similarities = squeeze<AXIS=1>(x=dot_products.y, y=logits);
+}
+
+module xclip_video<B>(in pixels[B, 8, 3, 224, 224], out video_features[B, 512],
+    out patch_features[B, 49, 512]) {
+    model = xclip_video_tower(pixels=pixels, video_features=video_features, patch_features=patch_features);
+}
+
+module xclip_text<K, Q>(in ids[K, Q], in positions[K, Q], in mask[K, Q], out text_features[K, 512]) {
+    model = xclip_text_tower(ids=ids, positions=positions, mask=mask, text_features=text_features);
+}
+
+module xclip_score<B, K>(in video_features[B, 512], in patch_features[B, 49, 512],
+    in text_features[K, 512], out logits[B, K]) {
+    model = xclip_prompt_score(video_features=video_features, patch_features=patch_features,
+        text_features=text_features, logits=logits);
+}
