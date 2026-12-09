@@ -1,57 +1,64 @@
 ---
 title: Marian translation
-description: Run Xhosa-to-Spanish translation with an explicit encoder-decoder cache.
+description: Translate tokenized source text with Marian and carry the encoder-decoder cache across calls.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-The Xhosa-to-Spanish checkpoint exposes `marian_xh_es_prefill` and
-`marian_xh_es_decode`. Use the publisher's source tokenizer for the input
-text and its target tokenizer for output tokens. The graph returns target
-logits so the caller can choose a decoding strategy.
+Each checkpoint exposes a prefill entry and a cached decode entry. Use its
+published source tokenizer to prepare input IDs and its target tokenizer to
+interpret the generated IDs. The graph returns target logits. The caller
+chooses tokens and handles generation settings such as beam search and
+end-of-sequence stopping.
 
-Set `B` to batch size, `E` to padded source width, and `Q` to the number
-of target slots in this call. All are positive integers. The source and
-target position limits are 512. The checkpoint fixes six layers per stack,
-eight attention heads, head width 64, and a 61,702-token output vocabulary.
+Set `B` to the batch size, `E` to the padded source width, and `Q` to the
+number of target slots in this call. These are positive elaboration sizes.
+`E` and the total target width each fit within 512 positions. Checkpoints on
+this page fix six layers per stack, eight 64-wide attention heads, and the
+vocabulary size `V` shown below.
 
 | Call | Set at elaboration or runtime | Supply | Receive |
 | --- | --- | --- | --- |
-| Prefill | `B`, `E`, `Q` at elaboration | Source and target IDs with their validity masks | `logits[B,Q,61702]`, self cache, and cross cache |
-| Cached decode | `B`, `E`, `Q` at elaboration and scalar extent `past` at runtime | The source validity mask, new target IDs, complete target validity mask, and both prior caches | `logits[B,Q,61702]`, appended self cache, and retained cross cache |
+| Prefill | `B`, `E`, `Q` at elaboration | Source and target IDs with their validity masks | `logits[B,Q,V]`, self cache, and cross cache |
+| Cached decode | `B`, `E`, `Q` at elaboration and INT64 scalar extent `past` at runtime | The source validity mask, new target IDs, complete target validity mask, and both prior caches | `logits[B,Q,V]`, appended self cache, and retained cross cache |
 
 Use INT64 `source_ids[B,E]` and `target_ids[B,Q]`. Set Boolean
 `source_valid[B,E]` entries to true for visible source tokens. During
 prefill, pass Boolean `target_valid[B,Q]`. During decode its width is
 `past + Q`. Keep earlier mask entries and append one for each new slot,
-including any masked slots. Keep at least one valid source token per row
+including any masked slots. Each row needs at least one valid source token
 and a valid initial target token.
 
-The published decoder-start ID is 61,701. It is also the pad ID. Mark the
-initial decoder-start slot as valid. Target position indices count slots,
-including padded slots. `past` is a common cached target width across the
-batch and `past + Q` must fit the target position limit.
+Every checkpoint below uses its pad ID as the decoder-start ID. Mark the
+initial decoder-start slot as valid. Target position indices count all slots,
+including masked slots. `past` is the common cached target width across the
+batch, and `past + Q` can be at most 512.
 
 <EntryInterfaces />
 
 ## Cached continuation
 
-Use `marian_xh_es_decode` for the next target chunk.
-
 ### Carry state into the next call
 
-Prefill with `B=1, E=6, Q=1`, six source slots, and the valid
-decoder-start token. Save the returned self-cache keys and values of
-shape `[6,1,8,1,64]` and cross-cache keys and values of shape
-`[6,1,8,6,64]`. Cache ordering is layer, batch, head, sequence, channel.
-The logits and all four cache tensors use BF16.
+Prefill with `B=1, E=6, Q=1`, six source slots, and the valid decoder-start
+token. Save the returned self-cache keys and values of shape `[6,1,8,1,64]`
+and cross-cache keys and values of shape `[6,1,8,6,64]`. Cache ordering is
+layer, batch, head, sequence, channel. Logits and all four cache tensors use
+BF16.
 
-For the next token, call decode with `Q=1, past=1`. Pass the original
-source validity mask, the new target ID, and the two-slot target validity
-mask. Bind the first call's self and cross caches to `prior_self` and
-`prior_cross`. Carry forward the returned self cache with target width two
-and the retained cross cache. A new source sequence starts with prefill.
+Call the same checkpoint's cached decode entry with `Q=1, past=1`. Pass the
+original source validity mask, the new target ID, and the two-slot target
+validity mask. Bind the first call's self and cross caches to `prior_self`
+and `prior_cross`. Carry forward the returned self cache with target width
+two and the retained cross cache. A new source sequence starts with prefill.
 
 <EntryInterfaces usage="cached-continuation" />
+
+## Checkpoints
+
+| Translation | Vocabulary | Decoder-start and pad ID | Native cache default |
+| --- | ---: | ---: | --- |
+| Xhosa to Spanish | 61,702 | 61,701 | Enabled |
+| Ukrainian to French | 61,899 | 61,898 | Enabled |
