@@ -1,0 +1,27 @@
+---
+title: VideoPrism
+description: Classify a clip with a VideoPrism Base checkpoint fine-tuned on a UCF101 subset.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Classify a video clip
+
+Call `videoprism_base_ucf101<B, F, H, W>` with `B > 0`, `F=16`,
+`H=288`, and `W=288` for the UCF101 subset checkpoint. The last three
+parameters set the number of frames and the spatial size. Use the
+released extents to match the learned spatial and temporal position tables.
+
+Pass BF16 `pixels[B, F, 3, H, W]` with eight-bit RGB frames ordered by
+time after sample selection, bicubic resize, and rescaling by `1/255`.
+The checkpoint processor leaves the rescaled channels unnormalized.
+The model uses spatial patches of 18 × 18 pixels, then attends across
+frames at each patch position. It treats each clip independently.
+[Released video preprocessor](https://huggingface.co/MHRDYN7/videoprism-base-f16r288-finetuned-ucf101/blob/0470c2903b025b0bd0f1036f6e2f927da717c5a1/video_preprocessor_config.json)
+
+The BF16 output `logits[B, 1, 10]` has one learned pooling query per
+clip and 10 class scores in checkpoint `id2label` order. For one class
+prediction per clip, take the argmax over the last axis.
+[Checkpoint label order](https://huggingface.co/MHRDYN7/videoprism-base-f16r288-finetuned-ucf101/blob/0470c2903b025b0bd0f1036f6e2f927da717c5a1/config.json)
+
+<EntryInterfaces usage="classify-a-video-clip" />

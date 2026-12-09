@@ -1,0 +1,129 @@
+from torch.binary_ops import add, div, mul;
+from torch.erf import erf;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import layer_norm, softmax;
+from torch.shape_ops import expand, flatten, permute, swap_axis, unflatten;
+from torch.unary_ops import softplus, tanh;
+from torch.video_primitives import conv3d;
+from vision.common.transformer_ops import biased_fc;
+
+module videoprism_norm<B, N, D>(in x[B, N, D], out y[B, N, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    const one[];
+    gain = add(a=weight, b=one);
+    normalized = layer_norm(x=x, weight=gain.y, bias=bias, epsilon=epsilon, y=y);
+}
+
+module videoprism_gelu<B, N, D>(in x[B, N, D], out y[B, N, D]) {
+    const sqrt_two[];
+    const one[];
+    const half[];
+    input = div(a=x, b=sqrt_two);
+    error = erf(x=input.y);
+    shift = add(a=error.y, b=one);
+    scaled = mul(a=x, b=half);
+    product = mul(a=scaled.y, b=shift.y, y=y);
+}
+
+module videoprism_pool_query<B, Q, H, HD>(in x[B, H, Q, HD], out y[B, H, Q, HD]) {
+    const scale[];
+    const per_dim_scale[HD];
+    scaled = mul(a=x, b=scale);
+    feature_scale = softplus(x=per_dim_scale);
+    result = mul(a=scaled.y, b=feature_scale.y, y=y);
+}
+
+module videoprism_capped_logits<B, H, Q, N>(in x[B, H, Q, N], out y[B, H, Q, N]) {
+    const scale[];
+    const softcap[];
+    scaled = mul(a=x, b=scale);
+    capped = div(a=scaled.y, b=softcap);
+    bounded = tanh(x=capped.y);
+    restored = mul(a=bounded.y, b=softcap, y=y);
+}
+
+module videoprism_attention<B, Q, N, D, INNER, H, static POOL>(in x[B, Q, D], in context[B, N, D],
+    out y[B, Q, D]) {
+    query = biased_fc<OUTPUT=INNER>(x=x);
+    key = biased_fc<OUTPUT=INNER>(x=context);
+    value = biased_fc<OUTPUT=INNER>(x=context);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    keys = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    IF (POOL) {
+        const logit_scale[];
+        pooled_query = videoprism_pool_query(x=q.y);
+        dots = matmul(a=pooled_query.y, b=keys.y);
+        scaled = mul(a=dots.y, b=logit_scale, y=scores);
+    } else {
+        dots = matmul(a=q.y, b=keys.y);
+        logits = videoprism_capped_logits(x=dots.y, y=scores);
+    }
+    weights = softmax<AXIS=3>(x=scores);
+    attended = matmul(a=weights.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    dense = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=dense.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module videoprism_block<B, N, D, FFN, HEADS>(in x[B, N, D], out y[B, N, D]) {
+    before = videoprism_norm(x=x);
+    attention = videoprism_attention<INNER=D, H=HEADS, POOL=0>(x=before.y, context=before.y);
+    attended = add(a=attention.y, b=x);
+    after = videoprism_norm(x=attended.y);
+    up = biased_fc<OUTPUT=FFN>(x=after.y);
+    activation = videoprism_gelu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y);
+    residual = add(a=down.y, b=attended.y, y=y);
+}
+
+module videoprism_classifier<B, F, H, W, PATCH, D, HEADS, FFN, SPATIAL, TEMPORAL, LABELS>(
+    in pixels[B, F, 3, H, W], out logits[B, 1, LABELS]) {
+    static PATCHES = exact_div(H, PATCH) * exact_div(W, PATCH);
+    const patch_weight[D, 3, 1, PATCH, PATCH];
+    const patch_bias[D];
+    const spatial_positions[1, PATCHES, D];
+    const temporal_positions[1, F, D];
+    const pooling_query[1, 1, D];
+
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=pixels);
+    embedded = conv3d(x=channels.y, weight=patch_weight, bias=patch_bias);
+    grid = flatten<AXIS=3>(x=embedded.y);
+    grid_rows = permute<ORDER=(0, 2, 3, 1)>(x=grid.y);
+    frame_rows = flatten<AXIS=0>(x=grid_rows.y);
+    positioned = add(a=frame_rows.y, b=spatial_positions);
+    FOR spatial[i in 0:SPATIAL] {
+        block = videoprism_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? positioned.y : spatial[i - 1].block.y);
+    }
+    spatial_norm = videoprism_norm(x=spatial[SPATIAL - 1].block.y);
+    frames = unflatten<AXIS=0, FACTOR=B>(x=spatial_norm.y);
+    patches = swap_axis<AXIS0=1, AXIS1=2>(x=frames.y);
+    tracks = flatten<AXIS=0>(x=patches.y);
+    temporal_input = add(a=tracks.y, b=temporal_positions);
+    FOR temporal[i in 0:TEMPORAL] {
+        block = videoprism_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? temporal_input.y : temporal[i - 1].block.y);
+    }
+    temporal_norm = videoprism_norm(x=temporal[TEMPORAL - 1].block.y);
+    patch_time = unflatten<AXIS=0, FACTOR=B>(x=temporal_norm.y);
+    time_patch = swap_axis<AXIS0=1, AXIS1=2>(x=patch_time.y);
+    flat = flatten<AXIS=1>(x=time_patch.y);
+    query = expand<AXIS=0, SIZE=B>(x=pooling_query);
+    pooled = videoprism_attention<INNER=FFN, H=HEADS, POOL=1>(x=query.y, context=flat.y);
+    pooled_norm = videoprism_norm(x=pooled.y);
+    classes = biased_fc<OUTPUT=LABELS>(x=pooled_norm.y, y=logits);
+}
+
+module videoprism_base_ucf101<B, F, H, W>(in pixels[B, F, 3, H, W], out logits[B, 1, 10]) {
+    model = videoprism_classifier<PATCH=18, D=768, HEADS=12, FFN=3072, SPATIAL=12, TEMPORAL=4, LABELS=10>(
+        pixels=pixels, logits=logits);
+}
