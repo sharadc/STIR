@@ -1,0 +1,108 @@
+from clip_model import clip_contrastive;
+
+bundle image_result_tensors<I, PROJECTION, N, D> {
+    embeddings[I, PROJECTION];
+    hidden[I, N, D];
+    projected[I, PROJECTION];
+}
+
+bundle text_result_tensors<T, PROJECTION, Q, D> {
+    embeddings[T, PROJECTION];
+    hidden[T, Q, D];
+    projected[T, PROJECTION];
+}
+
+
+module clip_vit_b16<T, I, Q>(
+    in pixels[I, 3, 224, 224],
+    in ids[T, Q],
+    in positions[T, Q],
+    in mask[T, Q],
+    out image_result: image_result_tensors<I, 512, 197, 768>,
+    out text_result: text_result_tensors<T, 512, Q, 512>,
+    out image_logits[I, T],
+    out text_logits[T, I]
+) {
+    model = clip_contrastive<
+        PATCH=16, VD=768, VFFN=3072, VH=12, VL=12,
+        VOCAB=49408, POSITIONS=77, D=512, FFN=2048, HEADS=8, LAYERS=12, EOS=2,
+        PROJECTION=512>(
+        pixels=pixels, ids=ids, positions=positions, mask=mask, image_result=image_result,
+        text_result=text_result, image_logits=image_logits, text_logits=text_logits);
+}
+
+
+module clip_vit_l14<T, I, Q>(
+    in pixels[I, 3, 224, 224],
+    in ids[T, Q],
+    in positions[T, Q],
+    in mask[T, Q],
+    out image_result: image_result_tensors<I, 768, 257, 1024>,
+    out text_result: text_result_tensors<T, 768, Q, 768>,
+    out image_logits[I, T],
+    out text_logits[T, I]
+) {
+    model = clip_contrastive<
+        PATCH=14, VD=1024, VFFN=4096, VH=16, VL=24,
+        VOCAB=49408, POSITIONS=77, D=768, FFN=3072, HEADS=12, LAYERS=12, EOS=49407,
+        PROJECTION=768>(
+        pixels=pixels, ids=ids, positions=positions, mask=mask, image_result=image_result,
+        text_result=text_result, image_logits=image_logits, text_logits=text_logits);
+}
+
+
+module clip_vit_l14_336<T, I, Q>(
+    in pixels[I, 3, 336, 336],
+    in ids[T, Q],
+    in positions[T, Q],
+    in mask[T, Q],
+    out image_result: image_result_tensors<I, 768, 577, 1024>,
+    out text_result: text_result_tensors<T, 768, Q, 768>,
+    out image_logits[I, T],
+    out text_logits[T, I]
+) {
+    model = clip_contrastive<
+        PATCH=14, VD=1024, VFFN=4096, VH=16, VL=24,
+        VOCAB=49408, POSITIONS=77, D=768, FFN=3072, HEADS=12, LAYERS=12, EOS=49407,
+        PROJECTION=768>(
+        pixels=pixels, ids=ids, positions=positions, mask=mask, image_result=image_result,
+        text_result=text_result, image_logits=image_logits, text_logits=text_logits);
+}
+
+
+module metaclip_vit_b32_400m<T, I, Q>(
+    in pixels[I, 3, 224, 224],
+    in ids[T, Q],
+    in positions[T, Q],
+    in mask[T, Q],
+    out image_result: image_result_tensors<I, 512, 50, 768>,
+    out text_result: text_result_tensors<T, 512, Q, 512>,
+    out image_logits[I, T],
+    out text_logits[T, I]
+) {
+    model = clip_contrastive<
+        PATCH=32, VD=768, VFFN=3072, VH=12, VL=12,
+        VOCAB=49408, POSITIONS=77, D=512, FFN=2048, HEADS=8, LAYERS=12, EOS=49407,
+        PROJECTION=512>(
+        pixels=pixels, ids=ids, positions=positions, mask=mask, image_result=image_result,
+        text_result=text_result, image_logits=image_logits, text_logits=text_logits);
+}
+
+
+module metaclip_vit_b16_400m<T, I, Q>(
+    in pixels[I, 3, 224, 224],
+    in ids[T, Q],
+    in positions[T, Q],
+    in mask[T, Q],
+    out image_result: image_result_tensors<I, 512, 197, 768>,
+    out text_result: text_result_tensors<T, 512, Q, 512>,
+    out image_logits[I, T],
+    out text_logits[T, I]
+) {
+    model = clip_contrastive<
+        PATCH=16, VD=768, VFFN=3072, VH=12, VL=12,
+        VOCAB=49408, POSITIONS=77, D=512, FFN=2048, HEADS=8, LAYERS=12, EOS=49407,
+        PROJECTION=512>(
+        pixels=pixels, ids=ids, positions=positions, mask=mask, image_result=image_result,
+        text_result=text_result, image_logits=image_logits, text_logits=text_logits);
+}

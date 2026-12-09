@@ -1,19 +1,48 @@
 ---
-title: CLIP ViT-B/32
-description: OpenAI CLIP image and text similarity in STIR.
+title: CLIP
+description: Call OpenAI CLIP and MetaCLIP image and text similarity entries in STIR.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-The `clip_vit_b32` entry takes preprocessed images `[I, 3, 224, 224]` and
-token IDs, position IDs, and a valid-token mask of shape `[T, Q]`.
-Choose the image and text batch sizes independently. The token sequence
-fits a 77-position table.
+Elaborate the selected entry with `<T, I, Q>`. Choose the text batch
+size `T` and image batch size `I` independently. Set `Q` to the padded text
+length, with `1 ≤ Q ≤ 77`.
 
-The image and text towers each produce 512-dimensional projected
-vectors and their normalized embeddings. The model returns both towers’
-hidden states and the scaled similarity matrices `[I, T]` and `[T, I]`.
+| Input | Shape and dtype | Caller preparation |
+| --- | --- | --- |
+| `pixels` | BF16 `[I, 3, S, S]` | RGB in batch, channel, height, width order. Resize the shortest edge to `S` with bicubic resampling, center crop to `S × S`, rescale by 1/255, and normalize using the checkpoint processor. |
+| `ids` | INT64 `[T, Q]` | Token IDs in the checkpoint vocabulary. Include the end-of-text token in each valid row. |
+| `positions` | INT64 `[T, Q]` | Zero-based position IDs in the 77-row position table. |
+| `mask` | BOOL `[T, Q]` | `true` for valid text tokens and `false` for right padding. |
+
+Use RGB mean `[0.48145466, 0.4578275, 0.40821073]` and standard deviation
+`[0.26862954, 0.26130258, 0.27577711]` after rescaling.
+
+The legacy OpenAI B/32 and B/16 entries gather the first position with
+the highest numeric token ID. Use the release tokenizer so the end-of-text
+token has that role. The L/14 and MetaCLIP entries gather the first EOS
+match, including when later padding repeats the EOS token. The stock L/14
+config loader expands the archived `text_config_dict`, giving an effective
+EOS of 49407. Text attention uses the valid-token mask and causal order.
+
+| Checkpoint | Image size | Patch | Image tokens | Projection | Text pooling |
+| --- | ---: | ---: | ---: | ---: | --- |
+| CLIP ViT-B/32 | 224 | 32 | 50 | 512 | Highest token ID |
+| CLIP ViT-B/16 | 224 | 16 | 197 | 512 | Highest token ID |
+| CLIP ViT-L/14 | 224 | 14 | 257 | 768 | First EOS, ID 49407 |
+| CLIP ViT-L/14 336 | 336 | 14 | 577 | 768 | First EOS, ID 49407 |
+| MetaCLIP ViT-B/32 400M | 224 | 32 | 50 | 512 | First EOS, ID 49407 |
+| MetaCLIP ViT-B/16 400M | 224 | 16 | 197 | 512 | First EOS, ID 49407 |
+
+Both result bundles return BF16 hidden states, the learned pooled projections,
+and their unit-normalized embeddings. The image hidden state includes the
+class token at index zero. Text hidden states retain all `Q` positions. Read
+`image_logits[I, T]` and `text_logits[T, I]` as learned-temperature-scaled
+similarity scores. Use the entry's fixed image size and the release tokenizer
+and processor. Calls are independent and carry no state. The entries cover
+the default combined `CLIPModel` tensor forward.
 
 <EntryInterfaces />
