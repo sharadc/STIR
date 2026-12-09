@@ -1,0 +1,66 @@
+from audio.cohere_transcribe2.cohere_encoder import cohere_apply_rotary, cohere_rotary, cohere_rotary_table;
+from audio.moonshine.moonshine_streaming_decoder import moonshine_causal_bias, moonshine_heads,
+    moonshine_kv, moonshine_projected_attention;
+from torch.binary_ops import add;
+from torch.creation_ops import arange;
+from torch.nn_ops import linear;
+from torch.shape_ops import cat, select, unsqueeze;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module phonon_decoder_layer<B, Q, D, H, HD, FFN>(
+    in extent past[], in x[B, Q, D], in rope: cohere_rotary_table<Q, HD>, in mask[B, 1, Q, past + Q],
+    in old_keys[B, H, past, HD], in old_values[B, H, past, HD],
+    out y[B, Q, D], out keys[B, H, past + Q, HD], out values[B, H, past + Q, HD]) {
+    const valid[];
+    const up_weight[FFN, D];
+    const down_weight[D, FFN];
+
+    norm = vision_norm(x=x);
+    query_heads = moonshine_heads<H=H, HD=HD>(x=norm.y);
+    key_heads = moonshine_heads<H=H, HD=HD>(x=norm.y);
+    value_heads = moonshine_heads<H=H, HD=HD>(x=norm.y);
+    query = cohere_apply_rotary(x=query_heads.y, table=rope);
+    key = cohere_apply_rotary(x=key_heads.y, table=rope);
+    append_key = cat<AXIS=2>(a=old_keys, b=key.y, y=keys);
+    append_value = cat<AXIS=2>(a=old_values, b=value_heads.y, y=values);
+    extent total = add(a=past, b=Q);
+    attention = moonshine_projected_attention<D=D>(
+        total=total.y, q=query.y, k=keys, v=values, bias=mask, all_valid=valid);
+    with_attention = add(a=x, b=attention.y);
+    after = vision_norm(x=with_attention.y);
+    expanded = linear(x=after.y, weight=up_weight);
+    nonlinear = gelu<APPROXIMATE=0>(x=expanded.y);
+    compressed = linear(x=nonlinear.y, weight=down_weight);
+    residual = add(a=with_attention.y, b=compressed.y, y=y);
+}
+
+module phonon_decoder<B, Q, D, H, HD, FFN, L>(
+    in extent past[], in embeddings[B, Q, D], in previous: moonshine_kv<L, B, H, past, HD>,
+    out condition[B, Q, D], out eos[B, Q, 1], out next_tokens: moonshine_kv<L, B, H, past + Q, HD>) {
+    ids = arange<N=Q>();
+    positions = add(a=ids.y, b=past);
+    rope = cohere_rotary<HD=HD>(positions=positions.y);
+    mask = moonshine_causal_bias<B=B>(past=past, positions=positions.y);
+    FOR layers[i in 0:L] {
+        old_keys = select<AXIS=0, INDEX=i>(x=previous.keys);
+        old_values = select<AXIS=0, INDEX=i>(x=previous.values);
+        block = phonon_decoder_layer<FFN=FFN>(past=past,
+            x=i == 0 ? embeddings : layers[i - 1].block.y, rope=rope.table, mask=mask.y,
+            old_keys=old_keys.y, old_values=old_values.y);
+        key_layer = unsqueeze<AXIS=0>(x=block.keys);
+        value_layer = unsqueeze<AXIS=0>(x=block.values);
+        IF (i == 0) {
+            keys = key_layer.y;
+            values = value_layer.y;
+        }
+        else {
+            key_stack = cat<AXIS=0>(a=layers[i - 1].keys, b=key_layer.y, y=keys);
+            value_stack = cat<AXIS=0>(a=layers[i - 1].values, b=value_layer.y, y=values);
+        }
+    }
+    next_tokens.keys = layers[L - 1].keys;
+    next_tokens.values = layers[L - 1].values;
+    norm = vision_norm(x=layers[L - 1].block.y, y=condition);
+    scores = biased_fc<OUTPUT=1>(x=condition, y=eos);
+}

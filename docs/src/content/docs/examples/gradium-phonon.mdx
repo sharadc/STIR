@@ -1,0 +1,89 @@
+---
+title: Gradium Phonon
+description: Prepare a voice and text prompt, generate audio latents, and continue with the same decoder cache.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+| Checkpoint | Languages | Decoder layers |
+| --- | --- | ---: |
+| Phonon 31M English | English | 6 |
+| Phonon 40M English | English | 9 |
+| Phonon 40M French | French | 9 |
+| Phonon 40M German | German | 9 |
+| Phonon 40M Spanish | Spanish | 9 |
+| Phonon 40M Portuguese | Portuguese | 9 |
+| Phonon 40M Multilingual | English, French, German, Spanish, Portuguese | 9 |
+
+Use all four entries from the same checkpoint. The 40M releases share
+entry signatures. Their tokenizer and learned resources come from the
+chosen language checkpoint.
+
+## Prepare a voice and text prompt
+
+Elaborate with `<B, Q, P>`. Set `B` to the positive batch size,
+`Q` to the number of prompt positions per row, and `P` to the
+number of voice frames per row. Use unpadded rows with the same
+`Q` and `P` within the batch.
+
+| Port | Layout and meaning |
+| --- | --- |
+| `token_ids[B, Q]` INT64 input | Use the released tokenizer and chat template. Each row has `P` voice placeholders, token ID 5, in voice-frame order and ends with audio start token ID 4. |
+| `voice[B, P, 512]` FP32 input | Prepared voice latents in batch, frame, and channel order. Use the checkpoint's default voice or latents from the publisher's voice catalogue. |
+| `embeddings[B, Q, 512]` BF16 output | Prompt embeddings. The module replaces the voice placeholders and projects the learned audio start latent. Pass these embeddings to the decoder. |
+
+<EntryInterfaces usage="prepare-a-voice-and-text-prompt" />
+
+## Decode embeddings
+
+Elaborate with `<B, Q>` for the number of rows and current
+positions. Set the runtime INT64 scalar extent `past[]` to
+the cache length shared by the batch. The released decoder
+declares 8,192 positions.
+
+| Port | Layout and meaning |
+| --- | --- |
+| `embeddings[B, Q, 512]` BF16 input | The prepared prompt or the embedded generated latents. All positions are valid. |
+| `previous.keys[L, B, 8, past, 64]` and `previous.values[L, B, 8, past, 64]` BF16 inputs | Keys and values in layer, batch, head, position, and channel order. Use the checkpoint's layer count `L`. |
+| `condition[B, Q, 512]` BF16 output | Normalized decoder states. Select the last position to sample the next audio latent. |
+| `eos[B, Q, 1]` BF16 output | End-of-speech logits. The released sampling policy uses a threshold of 4.0. |
+| `next_tokens.keys[L, B, 8, past + Q, 64]` and `next_tokens.values[L, B, 8, past + Q, 64]` BF16 outputs | Updated keys and values with the current positions appended. |
+
+| Call | What to pass | What to carry forward |
+| --- | --- | --- |
+| Prefill | Pass the prepared prompt, set `past=0`, and provide empty cache tensors along the position axis. | Save both cache tensors and sample a latent from the last conditioning state. |
+| Continue | Embed the sampled latent and pass it with `Q=1`. Use the saved cache as `previous` and its length as `past`. | Save both updated tensors and use the new conditioning state to sample again. |
+
+For example, a ten-position prompt returns ten cache positions.
+Sample and embed its first latent, then call the decoder with
+`Q=1`, `past=10`, and the ten saved positions. The second call
+returns eleven cache positions.
+
+<EntryInterfaces usage="decode-embeddings" />
+
+## Sample an audio latent
+
+Elaborate with `<B>` for the number of streams. Pass
+`condition[B, 512]` in BF16 from the last decoded position and
+`noise[B, 32]` in BF16. Use zero noise for deterministic generation.
+For sampling, the released setting scales standard Gaussian noise by
+`sqrt(0.3)`.
+
+The module performs the released one-step flow update and returns
+two BF16 tensors shaped `[B, 32]`. Pass the normalized `latent`
+to the embedding entry for the next decoder call. Collect
+`codec_latent` in time order for the Phonon Mimi decoder.
+Each latent represents 80 ms of audio at 24 kHz.
+
+<EntryInterfaces usage="sample-an-audio-latent" />
+
+## Embed generated latents
+
+Elaborate with `<B, Q>`. Pass the normalized BF16
+`latent[B, Q, 32]` values, with `Q=1` for ordinary continuation.
+The module applies the latent projection and checkpoint speaker
+conditioning. Pass its BF16 `embeddings[B, Q, 512]` to the decoder.
+
+<EntryInterfaces usage="embed-generated-latents" />
+
+[Released Phonon 31M configuration](https://huggingface.co/gradium/phonon-31m-en/blob/8f7a37c94a4c58b04c8287300c53f11d2e208eae/config.json) · [Voice catalogue](https://huggingface.co/gradium/phonon-voices) · [Phonon Mimi codec](https://huggingface.co/gradium/phonon-mimi)

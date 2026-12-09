@@ -1,0 +1,105 @@
+from torch.binary_ops import add, div, mul, pow, sub;
+from torch.reduction_ops import mean;
+from torch.shape_ops import cat, slice;
+from torch.unary_ops import cos, ones_like, rsqrt, silu, sin;
+from torch.variance import variance;
+from vision.common.transformer_ops import biased_fc;
+
+module phonon_timestep_norm<B, D>(in x[B, D], out y[B, D]) {
+    const weight[D];
+    const epsilon[];
+    squared = pow(a=x, b=2);
+    magnitude = mean<AXIS=1, KEEPDIM=1>(x=squared.y);
+    stabilized = add(a=magnitude.y, b=epsilon);
+    inverse = rsqrt(x=stabilized.y);
+    scaled = mul(a=weight, b=x);
+    normalized = mul(a=scaled.y, b=inverse.y, y=y);
+}
+
+module phonon_time_embedding<B, D, FREQS>(in time[B, 1], out y[B, D]) {
+    const frequencies[exact_div(FREQS, 2)];
+    angles = mul(a=time, b=frequencies);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    sinusoidal = cat<AXIS=1>(a=cosine.y, b=sine.y);
+    first = biased_fc<OUTPUT=D>(x=sinusoidal.y);
+    activated = silu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=activated.y);
+    normalized = phonon_timestep_norm(x=second.y, y=y);
+}
+
+module phonon_flow_normalization<B, D, AFFINE>(in x[B, D], out y[B, D]) {
+    const epsilon[];
+    average = mean<AXIS=1, KEEPDIM=1>(x=x);
+    dispersion = variance<AXIS=1, KEEPDIM=1, CORRECTION=0>(x=x);
+    centered = sub(a=x, b=average.y);
+    stabilized = add(a=dispersion.y, b=epsilon);
+    inverse = rsqrt(x=stabilized.y);
+    standardized = mul(a=centered.y, b=inverse.y);
+    IF (AFFINE == 1) {
+        const weight[D];
+        const bias[D];
+        weighted = mul(a=standardized.y, b=weight);
+        shifted = add(a=weighted.y, b=bias, y=y);
+    }
+    else {
+        y = standardized.y;
+    }
+}
+
+module phonon_flow_modulation<B, D, COEFFICIENTS, AFFINE>(
+    in x[B, D], in condition[B, D], out modified[B, D], out coefficients[B, COEFFICIENTS * D]) {
+    activated = silu(x=condition);
+    parameters = biased_fc<OUTPUT=COEFFICIENTS * D>(x=activated.y, y=coefficients);
+    shift = slice<AXIS=1, START=0, STOP=D, STEP=1>(x=coefficients);
+    scale = slice<AXIS=1, START=D, STOP=2 * D, STEP=1>(x=coefficients);
+    magnitude = add(a=1, b=scale.y);
+    normalized = phonon_flow_normalization<AFFINE=AFFINE>(x=x);
+    weighted = mul(a=normalized.y, b=magnitude.y);
+    shifted = add(a=weighted.y, b=shift.y, y=modified);
+}
+
+module phonon_flow_layer<B, D>(in x[B, D], in condition[B, D], out y[B, D]) {
+    adaptive = phonon_flow_modulation<COEFFICIENTS=3, AFFINE=1>(x=x, condition=condition);
+    gate = slice<AXIS=1, START=2 * D, STOP=3 * D, STEP=1>(x=adaptive.coefficients);
+    first = biased_fc<OUTPUT=D>(x=adaptive.modified);
+    activated = silu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=activated.y);
+    weighted = mul(a=gate.y, b=second.y);
+    residual = add(a=x, b=weighted.y, y=y);
+}
+
+module phonon_lsd_velocity<B, D, C, LATENT, FREQS, LAYERS>(
+    in noise[B, LATENT], in condition[B, C], in start[B, 1], in end[B, 1],
+    out velocity[B, LATENT]) {
+    projected = biased_fc<OUTPUT=D>(x=noise);
+    conditioned = biased_fc<OUTPUT=D>(x=condition);
+    start_embedding = phonon_time_embedding<D=D, FREQS=FREQS>(time=start);
+    end_embedding = phonon_time_embedding<D=D, FREQS=FREQS>(time=end);
+    beginning = add(a=0, b=start_embedding.y);
+    times = add(a=beginning.y, b=end_embedding.y);
+    averaged = div(a=times.y, b=2);
+    context = add(a=conditioned.y, b=averaged.y);
+    FOR layers[i in 0:LAYERS] {
+        block = phonon_flow_layer(x=i == 0 ? projected.y : layers[i - 1].block.y, condition=context.y);
+    }
+    final = phonon_flow_modulation<COEFFICIENTS=2, AFFINE=0>(
+        x=layers[LAYERS - 1].block.y, condition=context.y);
+    result = biased_fc<OUTPUT=LATENT>(x=final.modified, y=velocity);
+}
+
+module phonon_sample_latent<B, C, LATENT, D, FREQS, LAYERS>(
+    in condition[B, C], in noise[B, LATENT], out latent[B, LATENT], out codec_latent[B, LATENT]) {
+    const latent_mean[LATENT];
+    const latent_std[LATENT];
+    column = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=noise);
+    unit = ones_like(x=column.y);
+    start = mul(a=unit.y, b=0);
+    end = mul(a=unit.y, b=1);
+    prediction = phonon_lsd_velocity<D=D, FREQS=FREQS, LAYERS=LAYERS>(
+        noise=noise, condition=condition, start=start.y, end=end.y);
+    one_step = div(a=prediction.velocity, b=1);
+    sampled = add(a=noise, b=one_step.y, y=latent);
+    scaled = mul(a=latent, b=latent_std);
+    denormalized = add(a=scaled.y, b=latent_mean, y=codec_latent);
+}
