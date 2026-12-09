@@ -1,0 +1,48 @@
+---
+title: LeWAM Push-T
+description: Encode Push-T images, propose goal-conditioned action chunks, and predict the next visual latent.
+---
+
+LeWAM Push-T uses a four-block transformer with separate state and action
+projections. The action policy conditions on the two history latents, the
+goal image latent, and the remaining horizon. The dynamics head predicts a
+visual latent from the history and five proposed actions.
+
+## Encode observations and goals
+
+`lewam_pusht_encode<B>` takes ImageNet-normalized RGB images shaped
+`[B, 3, 224, 224]` and returns one `[B, 192]` latent per image. The encoder
+center-crops to 202 × 202, runs a ResNet-18 trunk with GroupNorm, and reads
+32 spatial keypoints into the latent projection. Use the same encoder for
+history and goal images. [Published encoder](https://github.com/MinghaoFu/lewam/blob/85f014f2c7b503dedd2cb2cd195ce573b1c7737a/lewam/models/encoders.py)
+
+## Propose a goal-conditioned action chunk
+
+| Port | Shape | Meaning |
+| --- | --- | --- |
+| `history` | `[B, 2, 192]` | History latents in chronological order |
+| `history_pad` | `[B, 2]` | Boolean mask with `true` for padded frames |
+| `action_noise` | `[B, 10, 2]` | Initial standard-normal action noise |
+| `goal` | `[B, 1, 192]` | Encoded goal image |
+| `horizon` | `[B]` | Remaining steps in the model rollout, clipped to 1–10 and divided by 10 |
+| `actions` | `[B, 10, 2]` | Predicted action chunk in the checkpoint's z-score coordinates |
+
+`lewam_pusht<B>` integrates eight Euler steps at times `0/8` through
+`7/8`. To run one flow step separately, call `lewam_pusht_action_velocity<B>`
+with the current `noisy_actions`, a flow time `tau[B]`, and a Boolean
+`goal_keep[B]` mask. A false value removes both the goal attention and
+the horizon conditioning for that sample. [Publisher action and dynamics methods](https://github.com/MinghaoFu/lewam/blob/85f014f2c7b503dedd2cb2cd195ce573b1c7737a/lewam/models/lewam.py)
+
+## Advance a latent rollout
+
+`lewam_pusht_dynamics<B,T>` accepts the same history and padding mask with a
+normalized action sequence `actions[B,T,2]`. It uses the first five actions
+and zero-pads shorter sequences. The output `next_latent[B,1,192]` becomes
+the newest frame for the next rollout step. Retain the previous newest
+frame and its padding flag, then mark the prediction valid.
+
+The caller selects candidate plans, scores the predicted latents against
+the goal, and denormalizes actions for execution. The published planner
+advances the latent history by five actions per rollout step.
+[Published Push-T checkpoint](https://huggingface.co/LeWAM/lewam-pusht) ·
+[Publisher rollout](https://github.com/MinghaoFu/lewam/blob/85f014f2c7b503dedd2cb2cd195ce573b1c7737a/lewam/eval/planners.py)

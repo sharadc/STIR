@@ -1,0 +1,98 @@
+from torch.binary_ops import add, mul;
+from torch.cnn_primitives import conv2d, max_pool2d;
+from torch.creation_ops import arange, full_like;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import sum;
+from torch.series_primitives import batch_norm;
+from torch.shape_ops import cat, flatten, repeat, repeat_interleave;
+from torch.unary_ops import gelu, relu;
+from torch.vae_primitives import group_norm2d;
+from torch.window_ops import index_windows, linspace, unfold;
+from vision.common.transformer_ops import biased_fc;
+
+static CHANNELS = [{width: 64}, {width: 128}, {width: 256}, {width: 512}];
+
+module lewam_crop<B, C, H, W, CROP>(in pixels[B, C, H, W], out y[B, C, CROP, CROP]) {
+    const first_row[];
+    const first_column[];
+    batch = arange<N=B>();
+    rows = full_like(x=batch.y, value=first_row);
+    columns = full_like(x=batch.y, value=first_column);
+    row_windows = unfold<AXIS=2, SIZE=CROP, STEP=1>(x=pixels);
+    windows = unfold<AXIS=3, SIZE=CROP, STEP=1>(x=row_windows.y);
+    center = index_windows(x=windows.y, batch=batch.y, top=rows.y, left=columns.y, y=y);
+}
+
+module lewam_group_conv<B, C, H, W, O, K, STRIDE, GROUPS, ACT>(in x[B, C, H, W], out y) {
+    const weight[O, C, K, K];
+    const scale[O];
+    const bias[O];
+    const epsilon[];
+    convolution = conv2d<SH=STRIDE, SW=STRIDE, PH=floor_div(K, 2), PW=floor_div(K, 2),
+        DH=1, DW=1, GROUPS=1>(x=x, weight=weight);
+    normalized = group_norm2d<GROUPS=GROUPS>(x=convolution.y, weight=scale, bias=bias, epsilon=epsilon);
+    IF (ACT > 0) {
+        activation = relu(x=normalized.y, y=y);
+    }
+    else {
+        y = normalized.y;
+    }
+}
+
+module lewam_residual<B, C, H, W, O, STRIDE, GROUPS>(in x[B, C, H, W], out y) {
+    first = lewam_group_conv<O=O, K=3, STRIDE=STRIDE, GROUPS=GROUPS, ACT=1>(x=x);
+    second = lewam_group_conv<O=O, K=3, STRIDE=1, GROUPS=GROUPS, ACT=0>(x=first.y);
+    IF (C == O ? STRIDE != 1 : 1) {
+        shortcut = lewam_group_conv<O=O, K=1, STRIDE=STRIDE, GROUPS=GROUPS, ACT=0>(x=x, y=residual);
+    }
+    else {
+        residual = x;
+    }
+    combined = add(a=second.y, b=residual);
+    activation = relu(x=combined.y, y=y);
+}
+
+module lewam_keypoints<B, K, H, W>(in x[B, K, H, W], out y[B, 2 * K]) {
+    const minimum[];
+    const maximum[];
+    cells = flatten<AXIS=2>(x=x);
+    distribution = softmax<AXIS=2>(x=cells.y);
+    xs = linspace<N=W>(start=minimum, stop=maximum);
+    ys = linspace<N=H>(start=minimum, stop=maximum);
+    grid_x = repeat<REPEATS=(H,)>(x=xs.y);
+    grid_y = repeat_interleave<REPEATS=W>(x=ys.y);
+    weighted_x = mul(a=distribution.y, b=grid_x.y);
+    weighted_y = mul(a=distribution.y, b=grid_y.y);
+    x_mean = sum<AXIS=2, KEEPDIM=0>(x=weighted_x.y);
+    y_mean = sum<AXIS=2, KEEPDIM=0>(x=weighted_y.y);
+    points = cat<AXIS=1>(a=x_mean.y, b=y_mean.y, y=y);
+}
+
+module lewam_image_encoder<B, C, H, W, Z, CROP, GROUPS, KEYPOINTS, HIDDEN>(
+    in pixels[B, C, H, W], out latent[B, Z]) {
+    const keypoint_weight[KEYPOINTS, 512, 1, 1];
+    const keypoint_bias[KEYPOINTS];
+    const bn_weight[HIDDEN];
+    const bn_bias[HIDDEN];
+    const bn_mean[HIDDEN];
+    const bn_variance[HIDDEN];
+    const epsilon[];
+
+    crop = lewam_crop<CROP=CROP>(pixels=pixels);
+    stem = lewam_group_conv<O=64, K=7, STRIDE=2, GROUPS=GROUPS, ACT=1>(x=crop.y);
+    pooled = max_pool2d<KH=3, KW=3, SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, CEIL=0>(x=stem.y);
+    FOR stages[i in 0:4] {
+        static WIDTH = CHANNELS[i].width;
+        downsample = lewam_residual<O=WIDTH, STRIDE=(i == 0 ? 1 : 2), GROUPS=GROUPS>(
+            x=i == 0 ? pooled.y : stages[i - 1].refine.y);
+        refine = lewam_residual<O=WIDTH, STRIDE=1, GROUPS=GROUPS>(x=downsample.y);
+    }
+    maps = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(
+        x=stages[3].refine.y, weight=keypoint_weight, bias=keypoint_bias);
+    points = lewam_keypoints(x=maps.y);
+    projected = biased_fc<OUTPUT=HIDDEN>(x=points.y);
+    normalized = batch_norm(x=projected.y, weight=bn_weight, bias=bn_bias, running_mean=bn_mean,
+        running_var=bn_variance, epsilon=epsilon);
+    active = gelu<APPROXIMATE=0>(x=normalized.y);
+    readout = biased_fc<OUTPUT=Z>(x=active.y, y=latent);
+}

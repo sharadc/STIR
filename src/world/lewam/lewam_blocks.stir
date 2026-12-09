@@ -1,0 +1,77 @@
+from torch.binary_ops import add, mul;
+from torch.creation_ops import full_like;
+from torch.nn_ops import layer_norm;
+from torch.shape_ops import cat, expand, flatten, permute, select, slice, slice_scatter, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import silu;
+from vision.common.transformer_ops import biased_fc, vision_mlp;
+from world.lewm.lewm import lewm_chunk6;
+
+primitive module lewam_masked_sdpa<B, HEADS, N, HD>(in query[B, HEADS, N, HD],
+    in key[B, HEADS, N, HD], in value[B, HEADS, N, HD], in mask[B, 1, N, N], out y[B, HEADS, N, HD]);
+
+module lewam_modulation<B, N, U, D>(
+    in x[B, N, D], in slot[B, 1, D], in base[], out y[B, N, D]) {
+    defaults = full_like(x=x, value=base);
+    slots = expand<AXIS=1, SIZE=U>(x=slot);
+    conditioned = slice_scatter<AXIS=1, START=N - U, STOP=N, STEP=1>(x=defaults.y, src=slots.y, y=y);
+}
+
+module lewam_pre_norm<B, N, D>(
+    in x[B, N, D], in shift[B, N, D], in scale[B, N, D], in one[], out y[B, N, D]) {
+    const epsilon[];
+    normalized = layer_norm(x=x, epsilon=epsilon);
+    gain = add(a=one, b=scale);
+    scaled = mul(a=normalized.y, b=gain.y);
+    shifted = add(a=scaled.y, b=shift, y=y);
+}
+
+module lewam_stream_projection<B, N, CUT, D, O>(in x[B, N, D], out y[B, N, O]) {
+    states = slice<AXIS=1, START=0, STOP=CUT, STEP=1>(x=x);
+    actions = slice<AXIS=1, START=CUT, STOP=N, STEP=1>(x=x);
+    state_projection = biased_fc<OUTPUT=O>(x=states.y);
+    action = biased_fc<OUTPUT=O>(x=actions.y);
+    sequence = cat<AXIS=1>(a=state_projection.y, b=action.y, y=y);
+}
+
+module lewam_stream_mlp<B, N, CUT, D, FFN>(in x[B, N, D], out y[B, N, D]) {
+    states = slice<AXIS=1, START=0, STOP=CUT, STEP=1>(x=x);
+    actions = slice<AXIS=1, START=CUT, STOP=N, STEP=1>(x=x);
+    state_feedforward = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=states.y);
+    action = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=actions.y);
+    sequence = cat<AXIS=1>(a=state_feedforward.y, b=action.y, y=y);
+}
+
+module lewam_mot_block<B, N, D, CUT, U, HEADS, FFN>(
+    in x[B, N, D], in condition[B, D], in mask[B, 1, N, N], out y[B, N, D]) {
+    const zero[];
+    const one[];
+    active = silu(x=condition);
+    ada = biased_fc<OUTPUT=6 * D>(x=active.y);
+    row = unsqueeze<AXIS=1>(x=ada.y);
+    slots = lewm_chunk6<D=D>(x=row.y);
+    ashift = lewam_modulation<U=U>(x=x, slot=slots.shift_attention, base=zero);
+    ascale = lewam_modulation<U=U>(x=x, slot=slots.scale_attention, base=zero);
+    agate = lewam_modulation<U=U>(x=x, slot=slots.gate_attention, base=one);
+    mshift = lewam_modulation<U=U>(x=x, slot=slots.shift_mlp, base=zero);
+    mscale = lewam_modulation<U=U>(x=x, slot=slots.scale_mlp, base=zero);
+    mgate = lewam_modulation<U=U>(x=x, slot=slots.gate_mlp, base=one);
+
+    attn_input = lewam_pre_norm(x=x, shift=ashift.y, scale=ascale.y, one=one);
+    packed = lewam_stream_projection<CUT=CUT, O=3 * D>(x=attn_input.y);
+    triplet = unflatten<AXIS=2, FACTOR=3>(x=packed.y);
+    heads = unflatten<AXIS=3, FACTOR=HEADS>(x=triplet.y);
+    ordered = permute<ORDER=(2, 0, 3, 1, 4)>(x=heads.y);
+    query = select<AXIS=0, INDEX=0>(x=ordered.y);
+    key = select<AXIS=0, INDEX=1>(x=ordered.y);
+    value = select<AXIS=0, INDEX=2>(x=ordered.y);
+    attention = lewam_masked_sdpa(query=query.y, key=key.y, value=value.y, mask=mask);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    projection = lewam_stream_projection<CUT=CUT, O=D>(x=merged.y);
+    attn_delta = mul(a=agate.y, b=projection.y);
+    residual = add(a=x, b=attn_delta.y);
+    mlp_input = lewam_pre_norm(x=residual.y, shift=mshift.y, scale=mscale.y, one=one);
+    feedforward = lewam_stream_mlp<CUT=CUT, FFN=FFN>(x=mlp_input.y);
+    mlp_delta = mul(a=mgate.y, b=feedforward.y);
+    combined = add(a=residual.y, b=mlp_delta.y, y=y);
+}

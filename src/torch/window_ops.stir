@@ -1,0 +1,18 @@
+// The selected axis enumerates strided windows and the final axis holds the samples.
+primitive module unfold<static AXIS, SIZE, STEP, A0, A1, A2, A3>(in x[A0, A1, A2, A3],
+    out y[AXIS == 0 ? floor_div(A0 - SIZE, STEP) + 1 : A0,
+        AXIS == 1 ? floor_div(A1 - SIZE, STEP) + 1 : A1,
+        AXIS == 2 ? floor_div(A2 - SIZE, STEP) + 1 : A2,
+        AXIS == 3 ? floor_div(A3 - SIZE, STEP) + 1 : A3, SIZE]);
+
+primitive module unfold<static AXIS, SIZE, STEP, A0, A1, A2, A3, A4>(in x[A0, A1, A2, A3, A4],
+    out y[AXIS == 0 ? floor_div(A0 - SIZE, STEP) + 1 : A0,
+        AXIS == 1 ? floor_div(A1 - SIZE, STEP) + 1 : A1,
+        AXIS == 2 ? floor_div(A2 - SIZE, STEP) + 1 : A2,
+        AXIS == 3 ? floor_div(A3 - SIZE, STEP) + 1 : A3,
+        AXIS == 4 ? floor_div(A4 - SIZE, STEP) + 1 : A4, SIZE]);
+
+primitive module index_windows<B, C, TOPS, LEFTS, H, W>(
+    in x[B, C, TOPS, LEFTS, H, W], in batch[B], in top[B], in left[B], out y[B, C, H, W]);
+
+primitive module linspace<N>(in start[], in stop[], out y[N]);
