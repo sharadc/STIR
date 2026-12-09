@@ -1,0 +1,33 @@
+---
+title: AlphaEdge mmBERT
+description: Encode tokenized text with the native ModernBERT encoder.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+Choose the entry listed for your checkpoint. Set `B` to the number of input
+sequences and `Q` to the padded sequence width at elaboration. Both are positive
+integers, with `Q` at most 8,192. The checkpoint fixes the vocabulary and width.
+
+| STIR module | Vocabulary | Token width |
+| --- | ---: | ---: |
+| `mmbert_small_16k` | 16,384 | 384 |
+| `mmbert_small_32k` | 32,768 | 384 |
+| `mmbert_base_16k` | 16,384 | 768 |
+| `mmbert_base_32k` | 32,768 | 768 |
+
+| Port | Shape | Dtype | Contents |
+| --- | --- | --- | --- |
+| `ids` | `[B, Q]` | INT64 | Token IDs produced by the tokenizer published with the chosen checkpoint. |
+| `valid` | `[B, Q]` | INT64 | Set valid tokens to 1 and padding to 0. Use at least one valid token per sequence. |
+| `positions` | `[B, Q]` | INT64 | Rotary position IDs from 0 to 8,191. Positions may start at different offsets in each batch row. |
+| `tokens` | `[B, Q, D]` | BF16 | Final hidden states in batch, token, feature order. Use `valid` to select the output rows you need. |
+
+Full and local attention are bidirectional. Local layers include valid keys at
+most 64 token slots away in either direction. The encoder has no persistent
+state. Each call accepts a complete token sequence. Apply pooling and any
+normalization required for your application after the encoder call.
+
+<EntryInterfaces />

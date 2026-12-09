@@ -1,0 +1,46 @@
+from llm.granite.embedding.modernbert_encoder import modernbert_encoder;
+
+static MMBERT_PLAN = [
+    {local: 0},
+    {local: 1},
+    {local: 1},
+    {local: 0},
+    {local: 1},
+    {local: 1},
+    {local: 0},
+    {local: 1},
+    {local: 1},
+    {local: 0},
+    {local: 1},
+    {local: 1},
+    {local: 0},
+    {local: 1},
+    {local: 1},
+    {local: 0},
+    {local: 1},
+    {local: 1},
+    {local: 0},
+    {local: 1},
+    {local: 1},
+    {local: 0}
+];
+
+module mmbert_small_16k<B, Q>(in ids[B, Q], in valid[B, Q], in positions[B, Q], out tokens[B, Q, 384]) {
+    encoder = modernbert_encoder<VOCAB=16384, D=384, H=6, F=1152, RADIUS=64, SILU=0, PLAN=MMBERT_PLAN>(
+        ids=ids, valid=valid, positions=positions, tokens=tokens);
+}
+
+module mmbert_small_32k<B, Q>(in ids[B, Q], in valid[B, Q], in positions[B, Q], out tokens[B, Q, 384]) {
+    encoder = modernbert_encoder<VOCAB=32768, D=384, H=6, F=1152, RADIUS=64, SILU=0, PLAN=MMBERT_PLAN>(
+        ids=ids, valid=valid, positions=positions, tokens=tokens);
+}
+
+module mmbert_base_16k<B, Q>(in ids[B, Q], in valid[B, Q], in positions[B, Q], out tokens[B, Q, 768]) {
+    encoder = modernbert_encoder<VOCAB=16384, D=768, H=12, F=1152, RADIUS=64, SILU=0, PLAN=MMBERT_PLAN>(
+        ids=ids, valid=valid, positions=positions, tokens=tokens);
+}
+
+module mmbert_base_32k<B, Q>(in ids[B, Q], in valid[B, Q], in positions[B, Q], out tokens[B, Q, 768]) {
+    encoder = modernbert_encoder<VOCAB=32768, D=768, H=12, F=1152, RADIUS=64, SILU=0, PLAN=MMBERT_PLAN>(
+        ids=ids, valid=valid, positions=positions, tokens=tokens);
+}
