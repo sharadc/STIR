@@ -1,0 +1,29 @@
+from lewam_encoder import lewam_image_encoder;
+from lewam_mot import lewam_action_velocity, lewam_dynamics, lewam_policy;
+
+module lewam_cube<B>(
+    in history[B, 2, 192], in history_pad[B, 2], in action_noise[B, 10, 5],
+    in goal[B, 1, 192], in horizon[B], out actions[B, 10, 5]) {
+    model = lewam_policy<C=5, D=192, HEADS=4, FFN=768, LAYERS=4, STEPS=8>(
+        history=history, history_pad=history_pad, action_noise=action_noise,
+        goal=goal, horizon=horizon, actions=actions);
+}
+
+module lewam_cube_encode<B>(in pixels[B, 3, 224, 224], out latent[B, 192]) {
+    model = lewam_image_encoder<Z=192, CROP=202, GROUPS=16, KEYPOINTS=32, HIDDEN=384>(
+        pixels=pixels, latent=latent);
+}
+
+module lewam_cube_dynamics<B, T>(
+    in history[B, 2, 192], in history_pad[B, 2], in actions[B, T, 5], out next_latent[B, 1, 192]) {
+    model = lewam_dynamics<C=5, U=10, D=192, HEADS=4, FFN=768, LAYERS=4>(
+        history=history, history_pad=history_pad, actions=actions, next_latent=next_latent);
+}
+
+module lewam_cube_action_velocity<B>(
+    in history[B, 2, 192], in history_pad[B, 2], in noisy_actions[B, 10, 5],
+    in tau[B], in goal[B, 1, 192], in horizon[B], in goal_keep[B], out velocity[B, 10, 5]) {
+    model = lewam_action_velocity<C=5, D=192, HEADS=4, FFN=768, LAYERS=4>(
+        history=history, history_pad=history_pad, noisy_actions=noisy_actions,
+        tau=tau, goal=goal, horizon=horizon, goal_keep=goal_keep, velocity=velocity);
+}

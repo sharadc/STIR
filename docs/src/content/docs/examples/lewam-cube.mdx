@@ -1,0 +1,42 @@
+---
+title: LeWAM Cube
+description: Plan five-coordinate actions and predict visual latents for the OGBench Cube task.
+---
+
+The LeWAM v1 Cube checkpoint uses a four-block transformer with separate
+state and action projections. Each Cube action has five coordinates.
+Use the action statistics from the Cube checkpoint when converting
+between environment actions and normalized model inputs.
+[Publisher checkpoint and configuration](https://huggingface.co/LeWAM/lewam-cube)
+
+## Encode observations and goals
+
+`lewam_cube_encode<B>` takes ImageNet-normalized RGB images shaped
+`[B,3,224,224]` and returns one `[B,192]` latent per image. The shared
+LeWAM image encoder center-crops the image to 202 × 202 and uses a
+GroupNorm ResNet-18 to read 32 spatial keypoints. Use it for both
+observations and goals. [Publisher encoder](https://github.com/MinghaoFu/lewam/blob/85f014f2c7b503dedd2cb2cd195ce573b1c7737a/lewam/models/encoders.py)
+
+## Propose actions
+
+| Port | Shape | Meaning |
+| --- | --- | --- |
+| `history` | `[B,2,192]` | History latents in chronological order |
+| `history_pad` | `[B,2]` | Boolean mask with `true` for padded frames |
+| `action_noise` | `[B,10,5]` | Initial standard-normal action noise |
+| `goal` | `[B,1,192]` | Encoded goal image |
+| `horizon` | `[B]` | Remaining latent steps, clipped to 1–10 and divided by 10 |
+| `actions` | `[B,10,5]` | Predicted actions in the checkpoint's normalized coordinates |
+
+`lewam_cube<B>` integrates the action flow at eight Euler times from
+`0/8` through `7/8`. Use `lewam_cube_action_velocity<B>` to evaluate the
+flow at an explicit `tau[B]`. Set `goal_keep[B]` to false for samples
+whose goal and horizon conditioning should be masked.
+
+## Advance latent dynamics
+
+`lewam_cube_dynamics<B,T>` takes the history and `actions[B,T,5]`.
+It consumes the first five action rows and zero-pads shorter sequences.
+Use the returned `next_latent[B,1,192]` as the newest state in the next
+history window. The caller searches and scores plans, then denormalizes
+the selected actions for execution. [Publisher action and dynamics methods](https://github.com/MinghaoFu/lewam/blob/85f014f2c7b503dedd2cb2cd195ce573b1c7737a/lewam/models/lewam.py)
