@@ -1,0 +1,8 @@
+// Transposed 2D convolution with zero padding, unit dilation, and one group.
+primitive module conv_transpose2d<static STRIDE, B, CI, CO, H, W, K>(
+    in x[B, CI, H, W], in weight[CI, CO, K, K], in bias[CO],
+    out y[B, CO, (H - 1) * STRIDE + K, (W - 1) * STRIDE + K]);
+
+// Dot each query with every spatial feature to form its mask logits.
+primitive module query_mask_logits<B, Q, D, H, W>(
+    in queries[B, Q, D], in features[B, D, H, W], out y[B, Q, H, W]);

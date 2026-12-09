@@ -1,0 +1,9 @@
+from videomt_clip import videomt_clip;
+
+module videomt_dinov2_small_ytvis2019<B, F, R>(
+    in pixel_values_videos[B, F, 3, R, R], out classes[F * B, 200, 41],
+    out masks[F * B, 200, exact_div(R, 4), exact_div(R, 4)],
+    out hidden[F * B, 205 + exact_div(R, 16) * exact_div(R, 16), 384]) {
+    clip = videomt_clip<PATCH=16, D=384, HEADS=6, FFN=1536, REGISTERS=4, Q=200, C=41, EARLY=9, LATE=3>(
+        pixel_values_videos=pixel_values_videos, classes=classes, masks=masks, hidden=hidden);
+}

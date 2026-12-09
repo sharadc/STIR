@@ -1,0 +1,71 @@
+from torch.binary_ops import add;
+from torch.nn_ops import embedding;
+from torch.shape_ops import cat, expand, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.dinov2.dino_ops import dino_block;
+from videomt_readout import videomt_readout;
+
+module videomt_embeddings<N, R, PATCH, D, REGISTERS>(
+    in pixels[N, 3, R, R], out tokens[N, 1 + REGISTERS + exact_div(R, PATCH) * exact_div(R, PATCH), D]) {
+    static GRID = exact_div(R, PATCH);
+    const cls[1, 1, D];
+    const registers[1, REGISTERS, D];
+    const position_ids[1, GRID * GRID];
+    const position_weight[GRID * GRID, D];
+    convolution = spatial_conv<OUTPUT=D, KERNEL=PATCH, STRIDE=PATCH, PADDING=0, GROUPS=1>(x=pixels);
+    spatial = flatten<AXIS=2>(x=convolution.y);
+    patches = swap_axis<AXIS0=1, AXIS1=2>(x=spatial.y);
+    positions = embedding(indices=position_ids, weight=position_weight);
+    positioned = add(a=patches.y, b=positions.y);
+    cls_rows = expand<AXIS=0, SIZE=N>(x=cls);
+    register_rows = expand<AXIS=0, SIZE=N>(x=registers);
+    prefix = cat<AXIS=1>(a=cls_rows.y, b=register_rows.y);
+    sequence = cat<AXIS=1>(a=prefix.y, b=positioned.y, y=tokens);
+}
+
+module videomt_clip<B, F, R, PATCH, D, HEADS, FFN, REGISTERS, Q, C, EARLY, LATE>(
+    in pixel_values_videos[B, F, 3, R, R],
+    out classes[F * B, Q, C],
+    out masks[F * B, Q, 4 * exact_div(R, PATCH), 4 * exact_div(R, PATCH)],
+    out hidden[F * B, Q + 1 + REGISTERS + exact_div(R, PATCH) * exact_div(R, PATCH), D]) {
+    const learned_queries[Q, D];
+    clip_frames = flatten<AXIS=0>(x=pixel_values_videos);
+    embedded = videomt_embeddings<PATCH=PATCH, D=D, REGISTERS=REGISTERS>(pixels=clip_frames.y);
+    FOR trunk[layer in 0:EARLY] {
+        block = dino_block<FFN=FFN, HEADS=HEADS>(x=layer == 0 ? embedded.tokens : trunk[layer - 1].block.y);
+    }
+    frame_rows = unflatten<AXIS=0, FACTOR=B>(x=trunk[EARLY - 1].block.y);
+    learned = unsqueeze<AXIS=0>(x=learned_queries);
+    FOR frames[frame in 0:F] {
+        input = select<AXIS=1, INDEX=frame>(x=frame_rows.y);
+        IF (frame == 0) {
+            initial = expand<AXIS=0, SIZE=B>(x=learned.y);
+            queries = initial.y;
+        }
+        else {
+            propagated = biased_fc<OUTPUT=D>(x=frames[frame - 1].next_queries.y);
+            fused = add(a=propagated.y, b=learned.y, y=queries);
+        }
+        joined = cat<AXIS=1>(a=queries, b=input.y);
+        FOR tail[layer in 0:LATE] {
+            block = dino_block<FFN=FFN, HEADS=HEADS>(x=layer == 0 ? joined.y : tail[layer - 1].block.y);
+        }
+        next_queries = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=tail[LATE - 1].block.y);
+        norm = vision_norm(x=tail[LATE - 1].block.y);
+        readout = videomt_readout<Q=Q, G=exact_div(R, PATCH), REGISTERS=REGISTERS, C=C>(x=norm.y);
+        IF (frame == 0) {
+            clip_classes = readout.classes;
+            clip_masks = readout.masks;
+            clip_hidden = norm.y;
+        }
+        else {
+            append_classes = cat<AXIS=0>(a=frames[frame - 1].clip_classes, b=readout.classes, y=clip_classes);
+            append_masks = cat<AXIS=0>(a=frames[frame - 1].clip_masks, b=readout.masks, y=clip_masks);
+            append_hidden = cat<AXIS=0>(a=frames[frame - 1].clip_hidden, b=norm.y, y=clip_hidden);
+        }
+    }
+    classes = frames[F - 1].clip_classes;
+    masks = frames[F - 1].clip_masks;
+    hidden = frames[F - 1].clip_hidden;
+}

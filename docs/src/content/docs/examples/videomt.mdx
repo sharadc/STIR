@@ -1,0 +1,36 @@
+---
+title: VidEoMT
+description: Segment and track object instances across a clip with VidEoMT.
+---
+
+## Segment a clip
+
+Call `videomt_dinov2_small_ytvis2019<B, F, R>`. Set `B` to the number of
+videos, `F` to the number of frames per video, and `R` to the common frame
+height and width. Use positive sizes and frames ordered from earliest to
+latest. The released weights have a learned position table for `R=640`
+with a patch stride of 16. The video processor defaults to two frames.
+Use clips of equal length in one batch. [Checkpoint config](https://huggingface.co/tue-mps/videomt-dinov2-small-ytvis2019/blob/a8c9855154c4825bbdc738e5496840cbfa48987c/config.json)
+
+Supply BF16 `pixel_values_videos[B, F, 3, R, R]` in RGB order. Resize
+frames to `R × R`, rescale 8-bit values by `1/255`, then subtract
+`[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]` per
+channel. Stack equal-length clips after preprocessing. [Video processor config](https://huggingface.co/tue-mps/videomt-dinov2-small-ytvis2019/blob/a8c9855154c4825bbdc738e5496840cbfa48987c/video_preprocessor_config.json)
+
+| BF16 output | Layout and meaning |
+| --- | --- |
+| `classes[F*B, 200, 41]` | Class logits for 200 queries, with the no-object class last |
+| `masks[F*B, 200, R/4, R/4]` | Mask logits in row-column order, one mask per query |
+| `hidden[F*B, 205+(R/16)^2, 384]` | Final normalized tokens in query, class, register, then row-major patch order |
+
+All outputs use time-major rows. Frame index `f` and batch index `b`
+are at row `f*B+b`. With `B=2`, rows 0 and 1 are frame 0 of the two
+videos, and rows 2 and 3 are frame 1. Use the checkpoint's segmentation
+postprocessor to turn class and mask logits into tracked instances at the
+target resolution. [VidEoMT inference](https://huggingface.co/docs/transformers/model_doc/videomt)
+
+Every call starts with learned queries on frame 0. Each later frame
+gets those learned queries plus a projection of the previous frame's
+queries, taken before final layer normalization. STIR carries the state
+inside the clip. To track through a frame boundary, place both frames
+in one invocation. A second clip call starts a new track history.

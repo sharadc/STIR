@@ -1,0 +1,38 @@
+from torch.cnn_primitives import conv2d;
+from torch.mask_prediction import conv_transpose2d, query_mask_logits;
+from torch.shape_ops import permute, slice, swap_axis, unflatten;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import biased_fc;
+from vision.convnext.convnext_ops import channels_last_norm;
+
+module videomt_upscale<B, D, H, W>(in x[B, D, H, W], out y[B, D, 2 * H, 2 * W]) {
+    const up_weight[D, D, 2, 2];
+    const up_bias[D];
+    const spatial_weight[D, 1, 3, 3];
+    up = conv_transpose2d<STRIDE=2>(x=x, weight=up_weight, bias=up_bias);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    spatial = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=D>(
+        x=activated.y, weight=spatial_weight);
+    channels_last = permute<ORDER=(0, 2, 3, 1)>(x=spatial.y);
+    norm = channels_last_norm(x=channels_last.y);
+    channels_first = permute<ORDER=(0, 3, 1, 2)>(x=norm.y, y=y);
+}
+
+module videomt_readout<B, T, D, Q, G, REGISTERS, C>(
+    in x[B, T, D], out classes[B, Q, C], out masks[B, Q, 4 * G, 4 * G]) {
+    queries = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=x);
+    classifier = biased_fc<OUTPUT=C>(x=queries.y, y=classes);
+
+    patches = slice<AXIS=1, START=Q + 1 + REGISTERS, STOP=T, STEP=1>(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=patches.y);
+    grid = unflatten<AXIS=2, FACTOR=G>(x=channels.y);
+    upscale1 = videomt_upscale(x=grid.y);
+    upscale2 = videomt_upscale(x=upscale1.y);
+
+    head1 = biased_fc<OUTPUT=D>(x=queries.y);
+    gate1 = gelu<APPROXIMATE=0>(x=head1.y);
+    head2 = biased_fc<OUTPUT=D>(x=gate1.y);
+    gate2 = gelu<APPROXIMATE=0>(x=head2.y);
+    head3 = biased_fc<OUTPUT=D>(x=gate2.y);
+    masks_from_queries = query_mask_logits(queries=head3.y, features=upscale2.y, y=masks);
+}
