@@ -1,0 +1,9 @@
+from wavlm_base import wavlm_sequence_classifier;
+
+module wavlm_base_classify_13<B, T>(in waveform[B, T], out logits[B, 13]) {
+    model = wavlm_sequence_classifier<LABELS=13, PADDED=0>(waveform=waveform, mask=waveform, logits=logits);
+}
+
+module wavlm_base_classify_13_padded<B, T>(in waveform[B, T], in mask[B, T], out logits[B, 13]) {
+    model = wavlm_sequence_classifier<LABELS=13, PADDED=1>(waveform=waveform, mask=mask, logits=logits);
+}

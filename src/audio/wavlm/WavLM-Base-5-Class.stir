@@ -1,0 +1,9 @@
+from wavlm_base import wavlm_sequence_classifier;
+
+module wavlm_base_classify_5<B, T>(in waveform[B, T], out logits[B, 5]) {
+    model = wavlm_sequence_classifier<LABELS=5, PADDED=0>(waveform=waveform, mask=waveform, logits=logits);
+}
+
+module wavlm_base_classify_5_padded<B, T>(in waveform[B, T], in mask[B, T], out logits[B, 5]) {
+    model = wavlm_sequence_classifier<LABELS=5, PADDED=1>(waveform=waveform, mask=mask, logits=logits);
+}

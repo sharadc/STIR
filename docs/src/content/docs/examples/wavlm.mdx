@@ -1,0 +1,67 @@
+---
+title: WavLM
+description: Call the unmasked and right-padded WavLM Base clip classifiers.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Choose the checkpoint's pair of classifier modules from the table. Both
+entries return BF16 `logits[B, labels]` in the checkpoint's `id2label` order.
+Each call classifies an independent audio window.
+
+Elaborate with `<B, T>`. Set `B` to the positive batch size and `T` to
+the number of waveform samples per row, including any right padding.
+Use at least 400 valid samples per row. The encoder produces
+`1 + floor((T - 400) / 320)` feature frames before pooling. The 12-layer
+encoder, 768-wide features, 256-wide classifier projection, and number
+of labels are fixed by the selected module.
+
+| Call | Required inputs | Pooled frames |
+| --- | --- | --- |
+| `wavlm_base_classify_<labels>` | `waveform` | All frames from the supplied window |
+| `wavlm_base_classify_<labels>_padded` | `waveform` and `mask` | Frames in the valid prefix of each waveform |
+
+## Call without a sample mask
+
+Pass BF16 `waveform[B, T]` in batch, sample order. Resample to
+16 kHz mono and apply the selected checkpoint's waveform normalization.
+Use this entry when every row has `T` valid samples.
+
+<EntryInterfaces usage="call-without-a-sample-mask" />
+
+## Call with a sample mask
+
+Pass the same BF16 `waveform` tensor with zero-filled right padding and an
+INT64 `mask[B, T]`. Mark valid samples with `1` and padding with `0`.
+The valid prefix can differ for each row. Normalize the valid segment
+using the checkpoint's processor before padding. The entry converts
+each sample prefix to a feature-frame prefix for attention and pooling.
+The model expects right padding with a contiguous valid prefix.
+
+For example, batch two clips with 16,000 and 8,000 samples using
+`B=2, T=16000`. Give the first row an all-one mask and the second row
+8,000 ones followed by 8,000 zeros. Use the returned row for each
+clip's scores. Run a new window with its own waveform and mask.
+
+<EntryInterfaces usage="call-with-a-sample-mask" />
+
+## Checkpoint settings
+
+Use the checkpoint's own label vocabulary. The default mask column
+records whether the mirrored feature extractor emits a sample mask.
+
+| Checkpoint | Labels | Normalize waveform | Default sample mask |
+| --- | ---: | --- | --- |
+| Kora v2 | 2 | false | true |
+| Kora v1 | 2 | false | true |
+| WavLM Nigerian Language ID | 13 | false | true |
+| WavLM ESD | 5 | false | true |
+| WavLM CREMA-D October | 6 | false | true |
+| WavLM GTZAN by Fasih779 | 10 | true | true |
+| WavLM CREMA-D August | 6 | false | true |
+| WavLM Depression Classification | 2 | false | true |
+| VeriLens Audio Detector v2 | 2 | false | true |
+| WavLM TESS | 14 | false | true |
+| WavLM IEMOCAP | 4 | false | true |
+| WavLM Optimized Speech Emotion Recognition | 8 | false | true |
+| WavLM GTZAN by gouri100 | 10 | true | true |
