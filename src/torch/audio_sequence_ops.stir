@@ -1,0 +1,11 @@
+from torch.dimensions import bcast, chunk_dim;
+
+generic primitive module to_float(in x&, out y&x.dim);
+
+generic primitive module glu<static AXIS>(in x&, out y&chunk_dim(x.dim, AXIS));
+
+generic primitive module masked_zero(in x&, in mask&, out y&bcast(x.dim, mask.dim));
+
+// A key can participate when the corresponding Boolean mask entry is true.
+primitive module key_masked_sdpa<B, H, Q, K, D, V>(in query[B, H, Q, D], in key[B, H, K, D],
+    in value[B, H, K, V], in key_mask[B, 1, 1, K], out y[B, H, Q, V]);

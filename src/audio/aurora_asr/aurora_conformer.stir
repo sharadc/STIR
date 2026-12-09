@@ -1,0 +1,69 @@
+from aurora_attention import aurora_attention;
+from torch.audio_sequence_ops import glu, masked_zero;
+from torch.binary_ops import add;
+from torch.nn_ops import conv1d, layer_norm, linear;
+from torch.shape_ops import swap_axis, unsqueeze;
+from torch.unary_ops import bitwise_not, silu;
+
+module aurora_conformer<B, T, D, H, HD, FFN, KERNEL, REPEATS>(in x[B, T, D], in valid[B, T],
+    in cosine[1, 1, T, HD], in sine[1, 1, T, HD], in key_mask[B, 1, 1, T], out y[B, T, D]) {
+    const qkv_weight[3 * H * HD, D];
+    const qkv_bias[3 * H * HD];
+    const attention_weight[D, H * HD];
+    const attention_bias[D];
+    const gate_weight[2 * D, D];
+    const gate_bias[2 * D];
+    const depth_weight[D, 1, KERNEL];
+    const depth_bias[D];
+    const point_weight[D, D];
+    const point_bias[D];
+    const up_weight[FFN, D];
+    const up_bias[FFN];
+    const down_weight[D, FFN];
+    const down_bias[D];
+
+    FOR repeats[i in 0:REPEATS] {
+        const attention_norm_weight[D];
+        const attention_norm_bias[D];
+        const attention_epsilon[];
+        const convolution_norm_weight[D];
+        const convolution_norm_bias[D];
+        const convolution_epsilon[];
+        const inner_norm_weight[D];
+        const inner_norm_bias[D];
+        const inner_epsilon[];
+        const feedforward_norm_weight[D];
+        const feedforward_norm_bias[D];
+        const feedforward_epsilon[];
+        previous = i == 0 ? x : repeats[i - 1].updated.y;
+        attention_norm = layer_norm(x=previous, weight=attention_norm_weight,
+            bias=attention_norm_bias, epsilon=attention_epsilon);
+        attention = aurora_attention<H=H, HD=HD>(x=attention_norm.y, cosine=cosine, sine=sine, key_mask=key_mask,
+            qkv_weight=qkv_weight, qkv_bias=qkv_bias, out_weight=attention_weight, out_bias=attention_bias);
+        attended = add(a=previous, b=attention.y);
+
+        convolution_norm = layer_norm(x=attended.y, weight=convolution_norm_weight,
+            bias=convolution_norm_bias, epsilon=convolution_epsilon);
+        expanded = linear(x=convolution_norm.y, weight=gate_weight, bias=gate_bias);
+        gated = glu<AXIS=2>(x=expanded.y);
+        rows = unsqueeze<AXIS=2>(x=valid);
+        ignore = bitwise_not(x=rows.y);
+        masked = masked_zero(x=gated.y, mask=ignore.y);
+        channels = swap_axis<AXIS0=1, AXIS1=2>(x=masked.y);
+        depthwise = conv1d<STRIDE=1, PADDING=floor_div(KERNEL, 2), DILATION=1, GROUPS=D>(
+            x=channels.y, weight=depth_weight, bias=depth_bias);
+        by_frame = swap_axis<AXIS0=1, AXIS1=2>(x=depthwise.y);
+        inner = layer_norm(x=by_frame.y, weight=inner_norm_weight, bias=inner_norm_bias, epsilon=inner_epsilon);
+        nonlinear = silu(x=inner.y);
+        projected = linear(x=nonlinear.y, weight=point_weight, bias=point_bias);
+        convolved = add(a=attended.y, b=projected.y);
+
+        feedforward = layer_norm(x=convolved.y, weight=feedforward_norm_weight,
+            bias=feedforward_norm_bias, epsilon=feedforward_epsilon);
+        wide = linear(x=feedforward.y, weight=up_weight, bias=up_bias);
+        active = silu(x=wide.y);
+        narrow = linear(x=active.y, weight=down_weight, bias=down_bias);
+        updated = add(a=convolved.y, b=narrow.y);
+    }
+    y = repeats[REPEATS - 1].updated.y;
+}

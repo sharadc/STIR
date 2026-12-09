@@ -1,0 +1,7 @@
+from aurora_encoder import aurora_encoder;
+
+module aurora_asr_1m<B, T>(in input_features[B, T, 80], in input_lengths[B],
+    out logits[B, floor_div(T + 3, 4), 257], out output_lengths[B]) {
+    encoder = aurora_encoder<STEM=16, D=128, H=4, HD=32, FFN=384, KERNEL=15, BLOCKS=4, REPEATS=2, VOCAB=257>(
+        input_features=input_features, input_lengths=input_lengths, logits=logits, output_lengths=output_lengths);
+}

@@ -1,0 +1,34 @@
+---
+title: AuroraASR
+description: Run the compact AuroraASR Conformer encoder and read its CTC logits.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score speech with CTC
+
+Elaborate `aurora_asr_1m` with `<B, T>`. `B` is the positive number
+of utterances and `T` is their common padded length in input feature
+frames. The released encoder applies four distinct Conformer blocks
+twice each, reusing the block weights across repeats.
+
+| Port | Shape and dtype | Meaning |
+| --- | --- | --- |
+| `input_features` | `BF16[B, T, 80]` | Finite log-mel features in batch, time, and mel-bin order. Pad rows on the right. |
+| `input_lengths` | `INT64[B]` | Valid prefix frame count for each utterance, from `1` through `T`. If using the publisher feature extractor, sum its attention mask along time. |
+| `logits` | `BF16[B, ceil(T / 4), 257]` | CTC scores on the subsampled time axis. |
+| `output_lengths` | `INT64[B]` | Valid scored prefix for each row, equal to its input length divided by four and rounded up. |
+
+Use the publisher's 80-bin log-mel features for mono audio at 16 kHz.
+It uses a 512-point FFT, a 400-sample Hann window, and a 160-sample
+hop. It standardizes each mel bin over each utterance before padding.
+
+For greedy decoding, take the argmax over the 257 logits at each valid
+time step. Collapse consecutive repeated IDs, remove blank ID `0`,
+and subtract one from the remaining IDs before passing them to the
+checkpoint's 256-piece SentencePiece tokenizer. Each call processes
+its input independently.
+
+<EntryInterfaces usage="score-speech-with-ctc" />
+
+[Released AuroraASR-1M checkpoint](https://huggingface.co/AuroraAI-Research/AuroraASR-1M/tree/cd307b54b4d666d6ad7dc982a7a58a96d6e7f942)

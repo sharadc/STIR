@@ -1,0 +1,70 @@
+from aurora_attention import aurora_temporal_rope;
+from aurora_conformer import aurora_conformer;
+from torch.binary_ops import add, floor_divide, lt, mul, sub;
+from torch.clipping import clamp_max;
+from torch.cnn_primitives import conv2d;
+from torch.creation_ops import arange;
+from torch.nn_ops import layer_norm, linear;
+from torch.shape_ops import flatten, permute, unsqueeze;
+from torch.unary_ops import relu;
+
+module aurora_encoder<B, T, M, STEM, D, H, HD, FFN, KERNEL, BLOCKS, REPEATS, VOCAB>(
+    in input_features[B, T, M], in input_lengths[B], out logits[B, floor_div(T + 3, 4), VOCAB],
+    out output_lengths[B]) {
+    static OUTPUT = floor_div(T + 3, 4);
+    const conv1_weight[STEM, 1, 3, 3];
+    const conv1_bias[STEM];
+    const depth_weight[STEM, 1, 3, 3];
+    const depth_bias[STEM];
+    const point_weight[STEM, STEM, 1, 1];
+    const point_bias[STEM];
+    const stem_weight[D, STEM * exact_div(M, 4)];
+    const stem_bias[D];
+    const final_weight[D];
+    const final_bias[D];
+    const final_epsilon[];
+    const head_weight[VOCAB, D];
+    const head_bias[VOCAB];
+
+    frames = arange<N=T>();
+    frame_row = unsqueeze<AXIS=0>(x=frames.y);
+    length_column = unsqueeze<AXIS=1>(x=input_lengths);
+    valid_input = lt(a=frame_row.y, b=length_column.y);
+    feature_mask = unsqueeze<AXIS=2>(x=valid_input.y);
+    masked = mul(a=input_features, b=feature_mask.y);
+    images = unsqueeze<AXIS=1>(x=masked.y);
+    stride_two = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=STEM>(
+        x=images.y, weight=conv1_weight, bias=conv1_bias);
+    active_first = relu(x=stride_two.y);
+    depthwise = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=STEM, COG=1>(
+        x=active_first.y, weight=depth_weight, bias=depth_bias);
+    pointwise = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1, COG=STEM>(
+        x=depthwise.y, weight=point_weight, bias=point_bias);
+    active_second = relu(x=pointwise.y);
+    by_frame = permute<ORDER=(0, 2, 1, 3)>(x=active_second.y);
+    packed = flatten<AXIS=2>(x=by_frame.y);
+    stem = linear(x=packed.y, weight=stem_weight, bias=stem_bias);
+
+    before_first = sub(a=input_lengths, b=1);
+    half_first = floor_divide(a=before_first.y, b=2);
+    after_first = add(a=half_first.y, b=1);
+    before_second = sub(a=after_first.y, b=1);
+    half_second = floor_divide(a=before_second.y, b=2);
+    after_second = add(a=half_second.y, b=1);
+    bounded = clamp_max(x=after_second.y, maximum=OUTPUT, y=output_lengths);
+    reduced_frames = arange<N=OUTPUT>();
+    key_row = unsqueeze<AXIS=0>(x=reduced_frames.y);
+    output_column = unsqueeze<AXIS=1>(x=output_lengths);
+    valid_output = lt(a=key_row.y, b=output_column.y);
+    visible = unsqueeze<AXIS=1>(x=valid_output.y);
+    key_mask = unsqueeze<AXIS=2>(x=visible.y);
+    rotary = aurora_temporal_rope<T=OUTPUT, HD=HD>();
+
+    FOR blocks[i in 0:BLOCKS] {
+        previous = i == 0 ? stem.y : blocks[i - 1].block.y;
+        block = aurora_conformer<H=H, HD=HD, FFN=FFN, KERNEL=KERNEL, REPEATS=REPEATS>(
+            x=previous, valid=valid_output.y, cosine=rotary.cosine, sine=rotary.sine, key_mask=key_mask.y);
+    }
+    normalized = layer_norm(x=blocks[BLOCKS - 1].block.y, weight=final_weight, bias=final_bias, epsilon=final_epsilon);
+    scores = linear(x=normalized.y, weight=head_weight, bias=head_bias, y=logits);
+}
