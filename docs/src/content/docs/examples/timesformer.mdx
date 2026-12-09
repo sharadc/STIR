@@ -1,0 +1,37 @@
+---
+title: TimeSformer
+description: Classify an RGB video clip with divided temporal and spatial attention.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Classify a video clip
+
+Elaborate the selected entry with `<B>`, a positive count of independent
+clips. Pass BF16 `pixel_values[B, frames, 3, 224, 224]` in chronological
+frame order with RGB channels. Use the checkpoint's frame count so the
+input matches its learned temporal position table. Its spatial position
+table covers 16 × 16 pixel patches.
+
+| Checkpoint | Frames | Labels |
+| --- | ---: | ---: |
+| UCF101 Baseline | 8 | 101 |
+| TimesNet UCF101 | 32 | 101 |
+| Cricket V2.0 and V5.0 | 8 | 10 |
+| HMDB51 | 8 | 51 |
+| RetFormer HMDB51 | 32 | 51 |
+
+For the Cricket release processors, resize the shorter edge to
+224, center crop to 224 × 224, and rescale RGB to `[0, 1]` before applying
+the checkpoint's normalization.
+
+| Checkpoint | RGB mean | RGB standard deviation |
+| --- | --- | --- |
+| Cricket V5.0 | 0.45, 0.45, 0.45 | 0.225, 0.225, 0.225 |
+| Cricket V2.0 | 0.485, 0.456, 0.406 | 0.229, 0.224, 0.225 |
+
+The entry returns BF16 `logits[B, labels]`. Interpret the columns using
+the checkpoint's label table. To score another clip, invoke the same
+entry again with the new frames.
+
+<EntryInterfaces usage="classify-a-video-clip" />
