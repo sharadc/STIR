@@ -1,0 +1,63 @@
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import layer_norm, linear, softmax;
+from torch.reduction_ops import mean;
+from torch.shape_ops import flatten, swap_axis, unflatten;
+from torch.video_primitives import conv3d;
+from vision.common.transformer_ops import biased_fc, normalization_parameters, vision_mlp, vision_norm;
+
+module videomae_attention<B, N, D, HEADS>(in x[B, N, D], out y[B, N, D]) {
+    const key_weight[D, D];
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = linear(x=x, weight=key_weight);
+    value = biased_fc<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    scores = matmul(a=q.y, b=transposed.y);
+    scaled = mul(a=scores.y, b=scale);
+    probabilities = softmax<AXIS=3>(x=scaled.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    dense_rows = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=dense_rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module videomae_block<B, N, D, HEADS, FFN>(in x[B, N, D], out y[B, N, D]) {
+    before = vision_norm(x=x);
+    attention = videomae_attention<HEADS=HEADS>(x=before.y);
+    attended = add(a=attention.y, b=x);
+    after = vision_norm(x=attended.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=after.y);
+    residual = add(a=mlp.y, b=attended.y, y=y);
+}
+
+module videomae_classifier<B, F, R, PATCH, TUBE, D, HEADS, FFN, LAYERS, LABELS>(
+    in pixel_values[B, F, 3, R, R], out logits[B, LABELS]) {
+    static GRID = exact_div(R, PATCH);
+    const position_table[1, exact_div(F, TUBE) * GRID * GRID, D];
+    const patch_weight[D, 3, TUBE, PATCH, PATCH];
+    const patch_bias[D];
+    const head_norm: normalization_parameters<D>;
+    const head_epsilon[];
+
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=pixel_values);
+    projected = conv3d(x=channels.y, weight=patch_weight, bias=patch_bias);
+    flatten_cols = flatten<AXIS=3>(x=projected.y);
+    flatten_time = flatten<AXIS=2>(x=flatten_cols.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=flatten_time.y);
+    positioned = add(a=sequence.y, b=position_table);
+    FOR layers[layer in 0:LAYERS] {
+        block = videomae_block<HEADS=HEADS, FFN=FFN>(x=layer == 0 ? positioned.y : layers[layer - 1].block.y);
+    }
+    pooled = mean<AXIS=1, KEEPDIM=0>(x=layers[LAYERS - 1].block.y);
+    normalized = layer_norm(x=pooled.y, weight=head_norm.weight, bias=head_norm.bias, epsilon=head_epsilon);
+    classifier = biased_fc<OUTPUT=LABELS>(x=normalized.y, y=logits);
+}
