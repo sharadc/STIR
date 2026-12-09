@@ -89,3 +89,28 @@ The selected entry fixes `D`, the residual width returned for each token, and th
 | Washington State Law Embedding Large | 1,024 | 30,522 | Yes |
 
 <EntryInterfaces usage="raw-bert-encoder" />
+
+## Token classification
+
+Use the [raw BERT encoder input conventions](#raw-bert-encoder) for batch
+size `B`, sequence length `Q`, and mask polarity. Pass `ids`, `positions`, and
+`types` as `int64[B,Q]`, and `mask` as `bool[B,Q]`. Take the vocabulary and
+absolute position bounds from the checkpoint table.
+
+The entry returns `logits[B,Q,C]` in BF16. The checkpoint fixes `C` and its
+`id2label` mapping identifies every column. The classifier projects each
+token’s final encoder representation. Each call consumes one complete
+batch and carries no state. The classifier uses no learned pooler.
+
+Use the checkpoint tokenizer and its offsets when mapping subword logits
+back to text spans. Select valid rows using `mask` before decoding labels.
+Thresholds, BIO span merging, and output redaction belong to the caller’s
+pipeline.
+
+### Token classifier checkpoints
+
+| Checkpoint | Vocabulary rows | Absolute positions | Labels |
+| --- | ---: | ---: | ---: |
+| PIIGuard BERT Noisy S2 | 30,522 | 0–511 | 51 |
+
+<EntryInterfaces usage="token-classification" />
