@@ -1,0 +1,75 @@
+from audio.phonon.phonon_mimi_decoder import phonon_mimi_causal_conv, phonon_mimi_upsample;
+from audio.phonon.phonon_mimi_transformer import phonon_mimi_transformer;
+from torch.binary_ops import add, div;
+from torch.codec_primitives import elu;
+from torch.nn_ops import conv1d, embedding;
+from torch.scalar_creation import scalar_fill;
+from torch.shape_ops import permute, slice, swap_axis, unsqueeze;
+from torch.unary_ops import clamp_min;
+from torch.unbiased_conv_transpose1d import unbiased_conv_transpose1d;
+
+primitive module mimi_rvq_code<B, K, F, INDEX>(in codes[B, K, F], out y[B, F]);
+
+module mimi_quantizer_lookup<B, F>(in ids[B, F], out y[B, 256, F]) {
+    const usage[2048];
+    const embeddings[2048, 256];
+    const epsilon[];
+    minimum = clamp_min(x=usage, minimum=epsilon);
+    count = unsqueeze<AXIS=1>(x=minimum.y);
+    vectors = div(a=embeddings, b=count.y);
+    looked_up = embedding(indices=ids, weight=vectors.y);
+    channels = permute<ORDER=(0, 2, 1)>(x=looked_up.y, y=y);
+}
+
+module mimi_codec_embeddings<B, K, F>(in codes[B, K, F], out latent[B, 512, F]) {
+    const semantic_projection[512, 256, 1];
+    const zero[];
+    semantic_seed = scalar_fill(value=zero);
+    semantic_codes = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=codes);
+    semantic_ids = mimi_rvq_code<INDEX=0>(codes=semantic_codes.y);
+    semantic = mimi_quantizer_lookup(ids=semantic_ids.y);
+    semantic_sum = add(a=semantic_seed.y, b=semantic.y);
+    embedded = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=semantic_sum.y, weight=semantic_projection);
+    IF (K > 1) {
+        const acoustic_projection[512, 256, 1];
+        acoustic_seed = scalar_fill(value=zero);
+        acoustic_codes = slice<AXIS=1, START=1, STOP=K, STEP=1>(x=codes);
+        FOR codebooks[i in 0:K - 1] {
+            ids = mimi_rvq_code<INDEX=i>(codes=acoustic_codes.y);
+            book = mimi_quantizer_lookup(ids=ids.y);
+            IF (i == 0) {
+                accumulate = add(a=acoustic_seed.y, b=book.y, y=acc);
+            }
+            else {
+                accumulate = add(a=codebooks[i - 1].acc, b=book.y, y=acc);
+            }
+        }
+        acoustic = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+            x=codebooks[K - 2].acc, weight=acoustic_projection);
+        combined = add(a=embedded.y, b=acoustic.y, y=latent);
+    }
+    else {
+        latent = embedded.y;
+    }
+}
+
+module mimi_waveform_decoder<B, K, F>(in codes[B, K, F], out waveform[B, 1, 1920 * F]) {
+    const upsample_weight[512, 1, 4];
+    quantized = mimi_codec_embeddings(codes=codes);
+    expanded = unbiased_conv_transpose1d<STRIDE=2, GROUPS=512>(x=quantized.latent, weight=upsample_weight);
+    trimmed = slice<AXIS=2, START=0, STOP=2 * F, STEP=1>(x=expanded.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=trimmed.y);
+    transformed = phonon_mimi_transformer<H=8, HD=64, FFN=2048, LAYERS=8, WINDOW=250>(x=rows.y);
+    decoded = swap_axis<AXIS0=1, AXIS1=2>(x=transformed.y);
+    first = phonon_mimi_causal_conv<CO=1024, K=7>(x=decoded.y);
+    up0 = phonon_mimi_upsample<CO=512, RATIO=8, K=3, COMPRESS=2>(x=first.y);
+    up1 = phonon_mimi_upsample<CO=256, RATIO=6, K=3, COMPRESS=2>(x=up0.y);
+    up2 = phonon_mimi_upsample<CO=128, RATIO=5, K=3, COMPRESS=2>(x=up1.y);
+    up3 = phonon_mimi_upsample<CO=64, RATIO=4, K=3, COMPRESS=2>(x=up2.y);
+    activated = elu(x=up3.y);
+    audio = phonon_mimi_causal_conv<CO=1, K=3>(x=activated.y, y=waveform);
+}
+
+module mimi_decode_24k<B, K, F>(in codes[B, K, F], out waveform[B, 1, 1920 * F]) {
+    model = mimi_waveform_decoder(codes=codes, waveform=waveform);
+}

@@ -1,0 +1,32 @@
+---
+title: Mimi
+description: Decode Mimi audio codebook indices into a 24 kHz waveform.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Decode audio codes
+
+Elaborate `mimi_decode_24k<B, K, F>` with a positive batch size `B`,
+`1 <= K <= 32` codebooks, and a positive number of codec frames `F`.
+Pass int64 `codes[B, K, F]` in batch, codebook, time order. Each index
+is in `0` through `2047`. The first codebook is semantic. Select the
+first `K - 1` acoustic codebooks in their checkpoint order for the
+remaining rows. Use `K=1` for semantic codes alone and `K=32` for all
+codebooks. The decoder uses the quantizer and waveform weights from
+the same checkpoint that produced the codes.
+[Checkpoint configuration](https://huggingface.co/Amdkn7/mimi/blob/d3d43a87658ab5f5dab47490299fb5ab4d726353/config.json)
+
+The entry returns BF16 `waveform[B, 1, 1920 * F]`, with one channel at
+24 kHz. For a recording originally padded to a whole codec frame,
+trim the output to the original number of valid audio samples. For
+example, `F=10` returns 19,200 samples per recording.
+
+Each invocation starts at the beginning of the supplied code sequence.
+To extend a waveform in the released stateless mode, append code frames
+along the last axis and call again with the total `F`. Retain the prior
+indices in the same codebook order. This entry covers the waveform
+stage, so the caller supplies codes from the codec encoder or another
+compatible source.
+
+<EntryInterfaces usage="decode-audio-codes" />
