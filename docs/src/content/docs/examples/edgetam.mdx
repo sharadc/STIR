@@ -1,0 +1,41 @@
+---
+title: EdgeTAM
+description: Encode the object-mask memory used to track objects across video frames.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Write a frame to memory
+
+Elaborate `edgetam_write_memory<S, FROM_POINTS>` with `S=64` for the
+published checkpoint. `S` is the side length of the lowest-resolution
+frame feature grid. The resampler partitions each axis into 16 groups.
+`FROM_POINTS` selects how to convert the current mask logits before
+fusing them with frame features.
+
+| `FROM_POINTS` | Current mask | Mask values used for the memory write |
+| ---: | --- | --- |
+| `0` | Logits from a propagated or unprompted mask prediction | Sigmoid probabilities |
+| `1` | Logits for a mask generated from point prompts in evaluation mode | 1 for logits above zero, 0 otherwise |
+
+Pass BF16 `frame_features[S * S, 1, 256]`, with the row-major spatial
+sequence first, and BF16 `mask_logits[1, 1, 16 * S, 16 * S]`. Use mask
+logits at 1,024 × 1,024 for the published configuration. Run one call
+per object. Calls for multiple objects in the same frame can share the
+frame features and pass each object's own mask.
+[Released checkpoint configuration](https://huggingface.co/t3ta/EdgeTAM-hf/blob/fee55469659780179b9008f4d3c4f129ff28696b/config.json)
+
+The entry returns BF16 `memory[1, 512, 64]` and
+`positions[1, 512, 64]`. The first 256 tokens summarize the frame globally
+and have zero positional features. The next 256 tokens summarize regions
+in a row-major 16 × 16 grid and have matching sine positional features.
+
+For a prompting frame, pass its feature grid and point-derived mask with
+`FROM_POINTS=1`. Store both outputs with that frame and object in the
+inference session. Use the stored tensors during memory attention for the
+next frame. Once the mask decoder has produced the next frame's mask,
+call `edgetam_write_memory` with the new features, the new mask, and
+`FROM_POINTS=0`. Store both new outputs for subsequent frames.
+The caller manages the frame encoder, mask decoder, and tracking session.
+
+<EntryInterfaces usage="write-a-frame-to-memory" />
