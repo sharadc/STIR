@@ -1,0 +1,276 @@
+from llm.bert.bert_ops import bert_norm;
+from llm.t5.t5 import attention_cache, layer_cache;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, bitwise_and, le, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import silu;
+
+module marian_embedding<B, Q, VOCAB, D, MAX_T>(
+    in extent past[], in ids[B, Q], out y[B, Q, D]
+) {
+    const token_weight[VOCAB, D];
+    const position_weight[MAX_T, D];
+    const scale[];
+
+    tokens = embedding(indices=ids, weight=token_weight);
+    scaled = mul(a=tokens.y, b=scale);
+    positions = arange<N=Q>();
+    offsets = add(a=positions.y, b=past);
+    positional = embedding(indices=offsets.y, weight=position_weight);
+    combined = add(a=scaled.y, b=positional.y, y=y);
+}
+
+module marian_padding_bias<B, Q, E>(in valid[B, E], out bias[B, 1, Q, E]) {
+    const minimum[];
+    heads = unsqueeze<AXIS=1>(x=valid);
+    keys = unsqueeze<AXIS=2>(x=heads.y);
+    visible = expand<AXIS=2, SIZE=Q>(x=keys.y);
+    mask = where(condition=visible.y, a=0, b=minimum, y=bias);
+}
+
+module marian_causal_bias<B, Q>(
+    in extent past[], in valid[B, (past + Q)], out bias[B, 1, Q, (past + Q)]
+) {
+    const minimum[];
+    extent total = add(a=past, b=Q);
+
+    query = arange<N=Q>();
+    positions = add(a=query.y, b=past);
+    rows = unsqueeze<AXIS=1>(x=positions.y);
+    keys = arange<N=total.y>();
+    columns = unsqueeze<AXIS=0>(x=keys.y);
+    causal = le(a=columns.y, b=rows.y);
+    heads = unsqueeze<AXIS=1>(x=valid);
+    visible = unsqueeze<AXIS=2>(x=heads.y);
+    allowed = bitwise_and(a=visible.y, b=causal.y);
+    mask = where(condition=allowed.y, a=0, b=minimum, y=bias);
+}
+
+module marian_head_projection<B, T, D, H>(in x[B, T, D], out y[B, H, T, exact_div(D, H)]) {
+    projection = biased_fc<OUTPUT=D>(x=x);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=projection.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y, y=y);
+}
+
+module marian_attention_output<B, Q, D, H>(
+    in extent length[],
+    in queries[B, H, Q, exact_div(D, H)],
+    in keys[B, H, length, exact_div(D, H)],
+    in values[B, H, length, exact_div(D, H)],
+    in bias[B, 1, Q, length],
+    out y[B, Q, D]
+) {
+    const query_scale[];
+    transpose = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
+    product = matmul(a=queries, b=transpose.y);
+    scores = mul(a=product.y, b=query_scale);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=values);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    projection = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module marian_attention<B, Q, K, D, H>(
+    in x[B, Q, D],
+    in source[B, K, D],
+    in bias[B, 1, Q, K],
+    out y[B, Q, D],
+    out cache: attention_cache<B, H, K, exact_div(D, H)>
+) {
+    query = marian_head_projection<H=H>(x=x);
+    key = marian_head_projection<H=H>(x=source, y=cache.keys);
+    value = marian_head_projection<H=H>(x=source, y=cache.values);
+    mix = marian_attention_output<D=D>(
+        length=K, queries=query.y, keys=cache.keys, values=cache.values, bias=bias, y=y);
+}
+
+module marian_cached_self<B, Q, D, H>(
+    in extent past[],
+    in x[B, Q, D],
+    in bias[B, 1, Q, (past + Q)],
+    in prior: attention_cache<B, H, past, exact_div(D, H)>,
+    out y[B, Q, D],
+    out cache: attention_cache<B, H, (past + Q), exact_div(D, H)>
+) {
+    extent total = add(a=past, b=Q);
+    query = marian_head_projection<H=H>(x=x);
+    key = marian_head_projection<H=H>(x=x);
+    value = marian_head_projection<H=H>(x=x);
+    append_keys = cat<AXIS=2>(a=prior.keys, b=key.y, y=cache.keys);
+    append_values = cat<AXIS=2>(a=prior.values, b=value.y, y=cache.values);
+    mix = marian_attention_output<D=D>(
+        length=total.y, queries=query.y, keys=cache.keys, values=cache.values, bias=bias, y=y);
+}
+
+module marian_cached_cross<B, E, Q, D, H>(
+    in x[B, Q, D],
+    in bias[B, 1, Q, E],
+    in context: attention_cache<B, H, E, exact_div(D, H)>,
+    out y[B, Q, D]
+) {
+    query = marian_head_projection<H=H>(x=x);
+    mix = marian_attention_output<D=D>(
+        length=E, queries=query.y, keys=context.keys, values=context.values, bias=bias, y=y);
+}
+
+module marian_ffn<B, Q, D, F>(in x[B, Q, D], out y[B, Q, D]) {
+    up = biased_fc<OUTPUT=F>(x=x);
+    activated = silu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    residual = add(a=x, b=down.y);
+    normalization = bert_norm(x=residual.y, y=y);
+}
+
+module marian_encoder_block<B, E, D, H, F>(
+    in x[B, E, D], in bias[B, 1, E, E], out y[B, E, D]
+) {
+    self_attention = marian_attention<H=H>(x=x, source=x, bias=bias);
+    residual = add(a=x, b=self_attention.y);
+    self_norm = bert_norm(x=residual.y);
+    ffn = marian_ffn<F=F>(x=self_norm.y, y=y);
+}
+
+module marian_encoder<B, E, D, H, F, L, VOCAB, MAX_T>(
+    in source_ids[B, E], in source_valid[B, E], out y[B, E, D]
+) {
+    embed = marian_embedding<VOCAB=VOCAB, D=D, MAX_T=MAX_T>(past=0, ids=source_ids);
+    mask = marian_padding_bias<Q=E>(valid=source_valid);
+    FOR layers[i in 0:L] {
+        block = marian_encoder_block<H=H, F=F>(
+            x=i == 0 ? embed.y : layers[i - 1].block.y, bias=mask.bias);
+    }
+    y = layers[L - 1].block.y;
+}
+
+module marian_prefill_block<B, E, Q, D, H, F>(
+    in x[B, Q, D],
+    in encoded[B, E, D],
+    in self_bias[B, 1, Q, Q],
+    in cross_bias[B, 1, Q, E],
+    out y[B, Q, D],
+    out self_cache: attention_cache<B, H, Q, exact_div(D, H)>,
+    out cross_cache: attention_cache<B, H, E, exact_div(D, H)>
+) {
+    self_attention = marian_attention<H=H>(x=x, source=x, bias=self_bias, cache=self_cache);
+    self_residual = add(a=x, b=self_attention.y);
+    self_norm = bert_norm(x=self_residual.y);
+    cross_attention = marian_attention<H=H>(
+        x=self_norm.y, source=encoded, bias=cross_bias, cache=cross_cache);
+    cross_residual = add(a=self_norm.y, b=cross_attention.y);
+    cross_norm = bert_norm(x=cross_residual.y);
+    ffn = marian_ffn<F=F>(x=cross_norm.y, y=y);
+}
+
+module marian_decode_block<B, E, Q, D, H, F>(
+    in extent past[],
+    in x[B, Q, D],
+    in self_bias[B, 1, Q, (past + Q)],
+    in cross_bias[B, 1, Q, E],
+    in self_prior: attention_cache<B, H, past, exact_div(D, H)>,
+    in cross_prior: attention_cache<B, H, E, exact_div(D, H)>,
+    out y[B, Q, D],
+    out self_cache: attention_cache<B, H, (past + Q), exact_div(D, H)>
+) {
+    self_attention = marian_cached_self<H=H>(
+        past=past, x=x, bias=self_bias, prior=self_prior, cache=self_cache);
+    self_residual = add(a=x, b=self_attention.y);
+    self_norm = bert_norm(x=self_residual.y);
+    cross_attention = marian_cached_cross<H=H>(x=self_norm.y, bias=cross_bias, context=cross_prior);
+    cross_residual = add(a=self_norm.y, b=cross_attention.y);
+    cross_norm = bert_norm(x=cross_residual.y);
+    ffn = marian_ffn<F=F>(x=cross_norm.y, y=y);
+}
+
+module marian_logits<B, Q, D, VOCAB>(in x[B, Q, D], out logits[B, Q, VOCAB]) {
+    const weight[VOCAB, D];
+    const final_bias[1, VOCAB];
+    projected = linear(x=x, weight=weight);
+    output = add(a=projected.y, b=final_bias, y=logits);
+}
+
+module marian_prefill<B, E, Q, D, H, F, L, VOCAB, MAX_T>(
+    in source_ids[B, E], in source_valid[B, E],
+    in target_ids[B, Q], in target_valid[B, Q],
+    out logits[B, Q, VOCAB],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>
+) {
+    encoder = marian_encoder<D=D, H=H, F=F, L=L, VOCAB=VOCAB, MAX_T=MAX_T>(
+        source_ids=source_ids, source_valid=source_valid);
+    embed = marian_embedding<VOCAB=VOCAB, D=D, MAX_T=MAX_T>(past=0, ids=target_ids);
+    self_mask = marian_causal_bias<Q=Q>(past=0, valid=target_valid);
+    cross_mask = marian_padding_bias<Q=Q>(valid=source_valid);
+    FOR layers[i in 0:L] {
+        block = marian_prefill_block<H=H, F=F>(
+            x=i == 0 ? embed.y : layers[i - 1].block.y, encoded=encoder.y,
+            self_bias=self_mask.bias, cross_bias=cross_mask.bias);
+        self_key_row = unsqueeze<AXIS=0>(x=block.self_cache.keys);
+        self_value_row = unsqueeze<AXIS=0>(x=block.self_cache.values);
+        cross_key_row = unsqueeze<AXIS=0>(x=block.cross_cache.keys);
+        cross_value_row = unsqueeze<AXIS=0>(x=block.cross_cache.values);
+        IF (i == 0) {
+            self_keys = self_key_row.y;
+            self_values = self_value_row.y;
+            cross_keys = cross_key_row.y;
+            cross_values = cross_value_row.y;
+        }
+        else {
+            append_sk = cat<AXIS=0>(a=layers[i - 1].self_keys, b=self_key_row.y, y=self_keys);
+            append_sv = cat<AXIS=0>(a=layers[i - 1].self_values, b=self_value_row.y, y=self_values);
+            append_ck = cat<AXIS=0>(a=layers[i - 1].cross_keys, b=cross_key_row.y, y=cross_keys);
+            append_cv = cat<AXIS=0>(a=layers[i - 1].cross_values, b=cross_value_row.y, y=cross_values);
+        }
+    }
+    head = marian_logits<VOCAB=VOCAB>(x=layers[L - 1].block.y, logits=logits);
+    self_cache.keys = layers[L - 1].self_keys;
+    self_cache.values = layers[L - 1].self_values;
+    cross_cache.keys = layers[L - 1].cross_keys;
+    cross_cache.values = layers[L - 1].cross_values;
+}
+
+module marian_decode<B, E, Q, D, H, F, L, VOCAB, MAX_T>(
+    in extent past[],
+    in source_valid[B, E],
+    in target_ids[B, Q], in target_valid[B, (past + Q)],
+    in prior_self: layer_cache<L, B, H, past, exact_div(D, H)>,
+    in prior_cross: layer_cache<L, B, H, E, exact_div(D, H)>,
+    out logits[B, Q, VOCAB],
+    out self_cache: layer_cache<L, B, H, (past + Q), exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>
+) {
+    embed = marian_embedding<VOCAB=VOCAB, D=D, MAX_T=MAX_T>(past=past, ids=target_ids);
+    self_mask = marian_causal_bias<Q=Q>(past=past, valid=target_valid);
+    cross_mask = marian_padding_bias<Q=Q>(valid=source_valid);
+    FOR layers[i in 0:L] {
+        old_keys = select<AXIS=0, INDEX=i>(x=prior_self.keys);
+        old_values = select<AXIS=0, INDEX=i>(x=prior_self.values);
+        context_keys = select<AXIS=0, INDEX=i>(x=prior_cross.keys);
+        context_values = select<AXIS=0, INDEX=i>(x=prior_cross.values);
+        block = marian_decode_block<H=H, F=F>(
+            past=past, x=i == 0 ? embed.y : layers[i - 1].block.y,
+            self_bias=self_mask.bias, cross_bias=cross_mask.bias,
+            self_prior.keys=old_keys.y, self_prior.values=old_values.y,
+            cross_prior.keys=context_keys.y, cross_prior.values=context_values.y);
+        key_row = unsqueeze<AXIS=0>(x=block.self_cache.keys);
+        value_row = unsqueeze<AXIS=0>(x=block.self_cache.values);
+        IF (i == 0) {
+            self_keys = key_row.y;
+            self_values = value_row.y;
+        }
+        else {
+            append_keys = cat<AXIS=0>(a=layers[i - 1].self_keys, b=key_row.y, y=self_keys);
+            append_values = cat<AXIS=0>(a=layers[i - 1].self_values, b=value_row.y, y=self_values);
+        }
+    }
+    head = marian_logits<VOCAB=VOCAB>(x=layers[L - 1].block.y, logits=logits);
+    self_cache.keys = layers[L - 1].self_keys;
+    self_cache.values = layers[L - 1].self_values;
+    cross_cache.keys = prior_cross.keys;
+    cross_cache.values = prior_cross.values;
+}
