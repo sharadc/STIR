@@ -1,0 +1,37 @@
+---
+title: Google Speech Embedding
+description: Extract 96-channel audio features with the PyTorch port of Google Speech Embedding.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode a speech waveform
+
+Elaborate `google_speech_embedding<T>` with the number of samples in
+one mono 16 kHz clip. The released runtime accepts `T` from 8,000
+through 32,000. Pass `waveform[T]` as finite FP32 samples scaled to
+`[-1, 1]`. Resample to 16 kHz before calling. Pass the clip directly.
+The entry adds 11,120 zeros at the beginning, creates 400-sample
+Hann-windowed frames with a 160-sample hop, and takes the log of the
+32-bin mel magnitude plus 0.001.
+
+The BF16 binding returns `embeddings[floor(T / 1280), 96]` in temporal
+order, one output per 80 ms of input. For example, 16,000 samples
+produce 12 rows. Process each clip as its own call to reproduce the
+released frontend's left padding. Each call produces embeddings for
+that clip independently.
+
+<EntryInterfaces usage="encode-a-speech-waveform" />
+
+## Encode log-mel features
+
+Elaborate `google_speech_embedding_features<F>` with the number of
+feature frames. Use 118–268 frames for the released clip lengths. Pass
+FP32 `features[F, 32]` arranged in time-major
+order. Produce them with the waveform entry's padding and mel
+conventions. For a clip of length `T`, use `F = floor(T / 160) + 68`.
+The BF16 result has shape `[floor((F - 68) / 8), 96]`.
+
+<EntryInterfaces usage="encode-log-mel-features" />
+
+[PyTorch conversion and preprocessing](https://huggingface.co/androiddrew/google-speech-embedding-pytorch)

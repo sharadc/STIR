@@ -1,0 +1,9 @@
+from google_speech_embedding import google_speech_network, google_speech_embeddings;
+
+module google_speech_embedding<T>(in waveform[T], out embeddings[floor_div(T, 1280), 96]) {
+    network = google_speech_network(x=waveform, embeddings=embeddings);
+}
+
+module google_speech_embedding_features<F>(in features[F, 32], out embeddings[google_speech_embeddings(F), 96]) {
+    network = google_speech_network(x=features, embeddings=embeddings);
+}
