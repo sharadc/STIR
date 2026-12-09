@@ -1,13 +1,20 @@
 ---
 title: Video Depth Anything
-description: Estimate depth for clips and streaming frames with Video Depth Anything Small.
+description: Estimate depth for clips and streaming frames with Video Depth Anything Small and Base.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
+Small and Base share the same clip and streaming calling conventions. Pick the module for the checkpoint's size.
+
+| Checkpoint size | Clip module | Streaming module |
+| --- | --- | --- |
+| Small | `video_depth_anything_small` | `video_depth_anything_small_step` |
+| Base | `video_depth_anything_base` | `video_depth_anything_base_step` |
+
 ## Estimate depth for a clip
 
-Elaborate `video_depth_anything_small` with `<B, F, H, W>`. Set `B`
+Elaborate the clip module with `<B, F, H, W>`. Set `B`
 to the positive batch size, `F` to 1–32 consecutive frames per clip,
 and `H` and `W` to the preprocessed frame height and width. Both
 spatial dimensions must be positive multiples of 14.
@@ -21,19 +28,19 @@ aspect ratio while rounding the resized dimensions to a multiple of
 
 The entry returns nonnegative BF16 `predicted_depth[B, F, H, W]`
 at the preprocessed resolution. For a longer recording, combine
-successive windows in the caller. The two Small checkpoints share
-the tensor interface and differ in the meaning of their output.
+successive windows in the caller. The meaning of the depth values
+depends on whether you use a relative or metric checkpoint.
 
 | Checkpoint | Depth values | Alignment between windows |
 | --- | --- | --- |
-| Video Depth Anything Small | Relative inverse depth | Fit scale and offset to the overlapping reference frames when reproducing the publisher's long-video helper. |
-| Metric Video Depth Anything Small | Depth in meters | Use the checkpoint's metric scale. |
+| Video Depth Anything Small or Base | Relative inverse depth | Fit scale and offset to the overlapping reference frames when reproducing the publisher's long-video helper. |
+| Metric Video Depth Anything Small or Base | Depth in meters | Use the checkpoint's metric scale. |
 
 <EntryInterfaces usage="estimate-depth-for-a-clip" />
 
 ## Continue depth estimation frame by frame
 
-Elaborate `video_depth_anything_small_step` with `<B, H, W, P>`.
+Elaborate the streaming module with `<B, H, W, P>`.
 Keep the same batch order and resized image geometry across calls.
 `P` is the number of past frames represented in each cache field.
 Use `P=0` to start and `1–31` to continue. Pass one BF16 RGB frame
@@ -44,12 +51,12 @@ each pair has the same shape. The first axis groups spatial locations
 by batch, then flattens each grid in row-major order. The second axis
 is temporal history, in the order selected by the caller.
 
-| History fields | Shape of each field |
-| --- | --- |
-| `stage3_first`, `stage3_second` | `[B * GH * GW, P, 192]` |
-| `stage4_first`, `stage4_second` | `[B * ceil(GH/2) * ceil(GW/2), P, 384]` |
-| `path4_first`, `path4_second` | `[B * GH * GW, P, 64]` |
-| `path3_first`, `path3_second` | `[B * 4 * GH * GW, P, 64]` |
+| History fields | Shape of each field | `C` for Small | `C` for Base |
+| --- | --- | ---: | ---: |
+| `stage3_first`, `stage3_second` | `[B * GH * GW, P, C]` | 192 | 384 |
+| `stage4_first`, `stage4_second` | `[B * ceil(GH/2) * ceil(GW/2), P, C]` | 384 | 768 |
+| `path4_first`, `path4_second` | `[B * GH * GW, P, C]` | 64 | 128 |
+| `path3_first`, `path3_second` | `[B * 4 * GH * GW, P, C]` | 64 | 128 |
 
 | Call | Required history | Output |
 | --- | --- | --- |
