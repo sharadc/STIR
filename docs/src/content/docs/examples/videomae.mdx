@@ -88,12 +88,18 @@ applies the RGB rescaling and normalization above.
 | `AnnaelleMyriam/videomaev2-finetuned-finebio` | `videomae_base_mean_32` | `logits[B, 32]` | Mean over tokens |
 | `HappyGook/videomae-violence-detector` | `videomae_base_first_2` | `logits[B, 2]` | First token after final normalization |
 | `KhoiBui/tiktok-video-safety-classifier` | `videomae_accident_classifier` | `logits[B, 2]` | Mean over tokens |
+| Khoroos Action VideoMAE Large | `videomae_large_khoroos_action` | `logits[B, 15]` | Mean over tokens |
+| VideoMAE Large Ten Objects | `videomae_large_ten_objects` | `logits[B, 10]` | Mean over tokens |
 
 Both readouts use attention over the entire clip. The first-token
 variants read the first tubelet position. Match each score column to the
 checkpoint's `id2label`. For mutually exclusive classes, apply softmax
 across the label axis. Anticipa Colisiones returns a single raw collision
 score. Each call returns only scores, so later clips need no state.
+
+Khoroos Large resizes the shortest edge to 256 before the 224-pixel center crop.
+The ten-object classifier resizes the shortest edge to 224 before cropping.
+Both use their released label maps for the returned scores.
 
 ### FineBio normalization
 

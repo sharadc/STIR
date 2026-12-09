@@ -1,0 +1,13 @@
+from videomae_classifier import videomae_classifier;
+
+module videomae_large_khoroos_action<B>(
+    in pixel_values[B, 16, 3, 224, 224], out logits[B, 15]) {
+    model = videomae_classifier<PATCH=16, TUBE=2, D=1024, HEADS=16, FFN=4096, LAYERS=24, LABELS=15>(
+        pixel_values=pixel_values, logits=logits);
+}
+
+module videomae_large_ten_objects<B>(
+    in pixel_values[B, 16, 3, 224, 224], out logits[B, 10]) {
+    model = videomae_classifier<PATCH=16, TUBE=2, D=1024, HEADS=16, FFN=4096, LAYERS=24, LABELS=10>(
+        pixel_values=pixel_values, logits=logits);
+}
