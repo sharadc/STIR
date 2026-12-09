@@ -14,7 +14,7 @@ recording per row. It computes 128 log-Mel bins per frame and pads
 or truncates to `T`. It normalizes features using
 `(x - mean) / (2 * std)`. Use a mean of `-4.2677393` and a
 standard deviation of `4.5689974` for the 1,024-frame checkpoints
-in the table. Cali v1.2 uses a mean of `-6.845978` and a
+in the first table. Cali v1.2 uses a mean of `-6.845978` and a
 standard deviation of `5.5654526`. Pass its output as BF16
 `mel[B, T, 128]`, with time before frequency.
 
@@ -48,3 +48,34 @@ no state for the next window.
 [Coffee config](https://huggingface.co/syamaner/coffee-first-crack-detection/blob/3915edc048071e2f81dc13bdce2c80efa09861b4/config.json)
 [Bird Sound config](https://huggingface.co/ritigya04/bird-sound-classifier/blob/f07113e3fab5182885ce4f8fd2cee5c7e412c546/config.json)
 [Peruvian Music Genre config](https://huggingface.co/pollitoconpapass/genre-classifier-peruvian-music-ast-v1/blob/5d5d963301e3c2b6c98caa948fbcd61c797e852d/config.json)
+
+### 2026 checkpoints
+
+Use the STIR module listed for your checkpoint.
+Elaborate with `<B, T>` using a positive clip batch size `B` and the
+listed frame count for `T`. The entry accepts BF16 `mel[B, T, 128]` and returns
+BF16 `logits[B, labels]` ordered by the checkpoint's `id2label` mapping.
+Prepare every input using its listed mean and standard deviation with
+the same log-Mel normalization above. The model classifies each clip
+independently.
+
+| Checkpoint | STIR module | Frames | Labels | Extractor mean | Extractor standard deviation |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Alessio Di Como AST GTZAN | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
+| Sadikul Fahim AST GTZAN | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
+| Ib Olajie AST GTZAN | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
+| Raihan Pratama AST GTZAN | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
+| VorisML AST GTZAN | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
+| AST Baby Cry | `ast_base_classify_5` | 1024 | 5 | -4.2677393 | 4.5689974 |
+| HosseinSch AST GTZAN | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
+| AST Pig Respiratory Sounds | `ast_base_classify_3` | 1024 | 3 | -4.2677393 | 4.5689974 |
+| HAizelf AST GTZAN | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
+| Syanissa AST GTZAN | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
+| Apase AST GTZAN | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
+| Calista AST Wakeword 1.0 | `ast_base_classify_2` | 128 | 2 | -6.845978 | 5.5654526 |
+| Cali AST Wakeword 1.1 | `ast_base_classify_2` | 128 | 2 | -6.845978 | 5.5654526 |
+| Cali AST Wakeword v3 | `ast_base_classify_3` | 128 | 3 | -6.845978 | 5.5654526 |
+| AST CREMA-D | `ast_base_classify_6` | 1024 | 6 | -4.2677393 | 4.5689974 |
+| AST ESC-50 | `ast_base_classify_50` | 1024 | 50 | -4.2677393 | 4.5689974 |
+| AST TESS | `ast_base_classify_7` | 1024 | 7 | -4.2677393 | 4.5689974 |
+| BeeWatch AST | `ast_base_classify_3` | 1024 | 3 | -4.2677393 | 4.5689974 |
