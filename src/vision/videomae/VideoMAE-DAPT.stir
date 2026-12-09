@@ -1,0 +1,11 @@
+from videomae_features import videomae_full_features, videomae_visible_features;
+
+module videomae_dapt<B>(in pixel_values[B, 16, 3, 224, 224], out features[B, 1568, 768]) {
+    model = videomae_full_features<PATCH=16, TUBE=2, D=768, HEADS=12, FFN=3072, LAYERS=12>(
+        pixel_values=pixel_values, features=features);
+}
+
+module videomae_dapt_visible<B, V>(in pixel_values[B, 16, 3, 224, 224], in visible_ids[B, V], out features[B, V, 768]) {
+    model = videomae_visible_features<PATCH=16, TUBE=2, D=768, HEADS=12, FFN=3072, LAYERS=12>(
+        pixel_values=pixel_values, visible_ids=visible_ids, features=features);
+}

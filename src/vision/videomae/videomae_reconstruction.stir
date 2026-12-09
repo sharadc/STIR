@@ -1,0 +1,32 @@
+from videomae_classifier import videomae_block;
+from videomae_features import videomae_gather_tokens, videomae_patch_count, videomae_visible_features;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add;
+from torch.nn_ops import linear;
+from torch.shape_ops import cat, expand, slice;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module videomae_patch_reconstruction<B, F, R, V, PATCH, TUBE, D, HEADS, FFN, LAYERS, DD, DH, DFFN, DL>(
+    in pixel_values[B, F, 3, R, R], in visible_ids[B, V], in masked_ids[B, videomae_patch_count(F, R, PATCH, TUBE) - V],
+    out patches[B, videomae_patch_count(F, R, PATCH, TUBE) - V, TUBE * PATCH * PATCH * 3]) {
+    static N = videomae_patch_count(F, R, PATCH, TUBE);
+    const project_weight[DD, D];
+    const position_table[1, N, DD];
+    const mask_token[1, 1, DD];
+    encoded = videomae_visible_features<PATCH=PATCH, TUBE=TUBE, D=D, HEADS=HEADS, FFN=FFN, LAYERS=LAYERS>(
+        pixel_values=pixel_values, visible_ids=visible_ids);
+    mapped = linear(x=encoded.features, weight=project_weight);
+    positions = expand<AXIS=0, SIZE=B>(x=position_table);
+    typed_positions = to_float(x=positions.y);
+    visible_positions = videomae_gather_tokens(x=typed_positions.y, ids=visible_ids);
+    masked_positions = videomae_gather_tokens(x=typed_positions.y, ids=masked_ids);
+    visible = add(a=mapped.y, b=visible_positions.y);
+    masked = add(a=mask_token, b=masked_positions.y);
+    reordered = cat<AXIS=1>(a=visible.y, b=masked.y);
+    FOR layers[i in 0:DL] {
+        block = videomae_block<HEADS=DH, FFN=DFFN>(x=i == 0 ? reordered.y : layers[i - 1].block.y);
+    }
+    missing = slice<AXIS=1, START=V, STOP=N, STEP=1>(x=layers[DL - 1].block.y);
+    normalized = vision_norm(x=missing.y);
+    prediction = biased_fc<OUTPUT=TUBE * PATCH * PATCH * 3>(x=normalized.y, y=patches);
+}

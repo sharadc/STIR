@@ -1,0 +1,47 @@
+from videomae_classifier import videomae_block;
+from torch.binary_ops import add;
+from torch.selection_ops import gather;
+from torch.shape_ops import expand, flatten, swap_axis, unsqueeze;
+from torch.video_primitives import conv3d;
+from vision.common.transformer_ops import vision_norm;
+
+paramfn videomae_patch_count(F, R, PATCH, TUBE) = exact_div(F, TUBE) * exact_div(R, PATCH) * exact_div(R, PATCH);
+
+module videomae_tube_embeddings<B, F, R, PATCH, TUBE, D>(in pixel_values[B, F, 3, R, R],
+    out tokens[B, videomae_patch_count(F, R, PATCH, TUBE), D]) {
+    const position_table[1, videomae_patch_count(F, R, PATCH, TUBE), D];
+    const patch_weight[D, 3, TUBE, PATCH, PATCH];
+    const patch_bias[D];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=pixel_values);
+    projected = conv3d(x=channels.y, weight=patch_weight, bias=patch_bias);
+    flattened_width = flatten<AXIS=3>(x=projected.y);
+    flattened_time = flatten<AXIS=2>(x=flattened_width.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=flattened_time.y);
+    output = add(a=rows.y, b=position_table, y=tokens);
+}
+
+module videomae_gather_tokens<B, N, V, D>(in x[B, N, D], in ids[B, V], out y[B, V, D]) {
+    index_column = unsqueeze<AXIS=2>(x=ids);
+    row_index = expand<AXIS=2, SIZE=D>(x=index_column.y);
+    selected = gather<AXIS=1>(x=x, indices=row_index.y, y=y);
+}
+
+module videomae_token_encoder<B, N, D, HEADS, FFN, LAYERS>(in tokens[B, N, D], out features[B, N, D]) {
+    FOR layers[i in 0:LAYERS] {
+        block = videomae_block<HEADS=HEADS, FFN=FFN>(x=i == 0 ? tokens : layers[i - 1].block.y);
+    }
+    normalized = vision_norm(x=layers[LAYERS - 1].block.y, y=features);
+}
+
+module videomae_full_features<B, F, R, PATCH, TUBE, D, HEADS, FFN, LAYERS>(in pixel_values[B, F, 3, R, R],
+    out features[B, videomae_patch_count(F, R, PATCH, TUBE), D]) {
+    embeddings = videomae_tube_embeddings<PATCH=PATCH, TUBE=TUBE, D=D>(pixel_values=pixel_values);
+    encoder = videomae_token_encoder<HEADS=HEADS, FFN=FFN, LAYERS=LAYERS>(tokens=embeddings.tokens, features=features);
+}
+
+module videomae_visible_features<B, F, R, V, PATCH, TUBE, D, HEADS, FFN, LAYERS>(in pixel_values[B, F, 3, R, R],
+    in visible_ids[B, V], out features[B, V, D]) {
+    embeddings = videomae_tube_embeddings<PATCH=PATCH, TUBE=TUBE, D=D>(pixel_values=pixel_values);
+    visible = videomae_gather_tokens(x=embeddings.tokens, ids=visible_ids);
+    encoder = videomae_token_encoder<HEADS=HEADS, FFN=FFN, LAYERS=LAYERS>(tokens=visible.y, features=features);
+}

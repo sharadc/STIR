@@ -1,6 +1,6 @@
 ---
 title: VideoMAE
-description: Classify short clips with a VideoMAE encoder and clip-level head.
+description: Classify clips, encode video patches, and reconstruct masked patches with VideoMAE.
 ---
 
 ## Classify a clip
@@ -100,3 +100,40 @@ Scale pixels to `[0, 1]`, then subtract `0.5` and divide by `0.5` in
 each RGB channel. Supply the same 16-frame tensor
 layout and read the 32 scores in label order.
 [Clip calling convention](#classify-a-16-frame-clip)
+## Encode all patches
+
+Call `videomae_dapt<B>` with `B > 0` separate clips. Pass BF16
+`pixel_values[B, 16, 3, 224, 224]` using the RGB rescaling and
+normalization above. The encoder groups consecutive frames in pairs and
+uses 16 × 16 spatial patches. It returns BF16 `features[B, 1568, 768]`
+in time, patch row, then patch column order. Each call computes fresh
+clip features.
+
+## Encode selected patches
+
+Call `videomae_dapt_visible<B, V>` or `videomae_base_reconstruction_visible<B, V>`.
+Use the same `pixel_values` layout and set `V` to the common number of
+visible patches, from `1` through `1568`. Pass int64 `visible_ids[B, V]`.
+Each row lists increasing, unique patch IDs in `[0, 1568)` for its clip.
+For tubelet `t`, patch row `r`, and patch column `c`, the ID is
+`(t * 14 + r) * 14 + c`.
+
+The encoder gathers those patches before attention and returns BF16
+`features[B, V, 768]` in the supplied order. The positional embeddings
+retain each patch's original clip coordinates.
+
+## Reconstruct masked patches
+
+Call `videomae_base_reconstruction<B, V>` with `1 ≤ V < 1568`.
+Pass the same `pixel_values` and `visible_ids`, plus int64
+`masked_ids[B, 1568 - V]`. For each clip, list the masked IDs in
+increasing order. Its visible and masked IDs form a complete partition
+of the patch grid.
+
+The entry encodes the visible patches and returns BF16
+`patches[B, 1568 - V, 1536]` in the `masked_ids` order. Reshape each
+prediction row to `[2, 16, 16, 3]` for frame within the tubelet, pixel
+row, pixel column, and RGB channel. The predictions use the checkpoint's
+normalized pretraining target space. The publisher standardizes each
+channel within its tubelet using the patch mean and sample standard
+deviation plus `1e-6`.
