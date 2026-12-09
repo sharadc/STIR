@@ -1,0 +1,66 @@
+---
+title: TinyVoca
+description: Prepare phoneme features and render 24 kHz audio with TinyVoca and MicroVoca English checkpoints.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+| Checkpoint | Preparation module | Rendering module | Hidden width `D` | Voice IDs |
+| --- | --- | --- | ---: | --- |
+| TinyVoca | `tiny_voca_prepare` | `tiny_voca_render` | 192 | `0`–`1` |
+| TinyVoca English | `tiny_voca_english_prepare` | `tiny_voca_english_render` | 192 | `0`–`7` |
+| MicroVoca English | `micro_voca_english_prepare` | `micro_voca_english_render` | 128 | `0`–`7` |
+
+Use the checkpoint's voice list and its 76-symbol phoneme vocabulary.
+Prepare the phoneme and stress IDs in the caller.
+
+## Prepare phoneme features and durations
+
+Elaborate the preparation module with `<B, N>`. `B` is the number
+of utterances and `N` is their common padded token length, at most 512.
+Use positive lengths and a right-padded batch. Pad token IDs with
+zero and supply valid stress IDs for every position.
+
+| Port | Shape and dtype | Meaning |
+| --- | --- | --- |
+| `tokens` | int64 `[B, N]` | Phoneme and special-symbol IDs. |
+| `stress` | int64 `[B, N]` | `0` for unmarked, `1` for primary stress, `2` for secondary stress. |
+| `lengths` | int64 `[B]` | Valid token count for each utterance, from `1` through `N`. |
+| `speakers` | int64 `[B]` | Voice ID from the selected checkpoint. |
+| `speed` | FP32 scalar | Divides predicted durations. Use `0.25` through `4`, with `1` for the trained timing. |
+| `hidden` | BF16 `[B, N, D]` | Conditioned token features. |
+| `token_mask` | Boolean `[B, N]` | True over valid token prefixes. |
+| `durations` | int64 `[B, N]` | Predicted acoustic frames per token. Pause symbols may have zero duration. |
+| `frame_lengths` | int64 `[B]` | Sum of durations for each utterance. |
+
+<EntryInterfaces usage="prepare-phoneme-features-and-durations" />
+
+## Render a batch of utterances
+
+Elaborate the rendering module with the same `B` and `N` and set
+`F` to the largest `frame_lengths` value returned by preparation.
+Every utterance needs 1–3,000 frames. Pass `hidden` and `durations`
+from preparation together with the original `tokens` and `speakers`.
+
+| Port | Shape and dtype | Meaning |
+| --- | --- | --- |
+| `voiced_vowels` | Boolean scalar | Set true to apply the publisher's vowel-voicing rule. |
+| `pitch_range` | FP32 scalar | Scale pitch movement around each voiced mean. Use `1` for the published default. Values range from `0` through `3`. |
+| `pitch_shift` | FP32 scalar | Finite natural-log frequency offset. Use `0` for the published default. |
+| `use_wobble` | Boolean scalar | Set true to apply the supplied pitch variation. |
+| `wobble` | FP32 `[B, F]` | Per-frame natural-log frequency variation. Pass zeros with `use_wobble=false`. |
+| `noise` | FP32 `[B, 256 * F]` | Standard-normal noise for the waveform head. Generate each row for its valid length, then right-pad it with zeros. |
+| `waveform` | FP32 `[B, 256 * F]` | Mono waveform samples at 24 kHz. |
+| `sample_lengths` | int64 `[B]` | Valid waveform samples per utterance. |
+| `prosody` | BF16 `[B, F, 3]` | Log pitch, voicing logit, and normalized energy, before the final oscillator pitch shift and wobble. |
+
+For two calls with `B=2`, suppose preparation returns frame lengths
+`[12, 7]`. Carry `hidden`, `durations`, `tokens`, and `speakers` into
+the render call with `F=12`. Draw 3,072 noise samples for the first
+utterance and 1,792 for the second. Right-pad the second noise row to
+3,072. The result has those same valid sample counts. Keep the valid
+prefix of each waveform row.
+
+<EntryInterfaces usage="render-a-batch-of-utterances" />
+
+[Publisher architecture and phoneme frontend](https://github.com/n4ze3m/tiny-voca)

@@ -1,0 +1,144 @@
+from tiny_voca_ops import clamp_upper, concat_prosody, search_frame_owner, stack_frame_features, token_flags;
+from tiny_voca_transformer import tiny_voca_stack;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, bitwise_and, div, gt, lt, mul, ne, sub;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding;
+from torch.reduction_ops import cumsum, sum;
+from torch.scalar_creation import arange_interval;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, expand, select, slice, unsqueeze;
+from torch.unary_ops import clamp, clamp_min, exp, log1p;
+from vision.common.transformer_ops import biased_fc;
+
+module tiny_voca_expand<B, N, F, D, VOICES>(in hidden[B, N, D], in durations[B, N], in speakers[B],
+    out frames[B, F, D], out frame_mask[B, F], out owners[B, F], out lengths[B]) {
+    const speaker_embedding[VOICES, D];
+    const half[];
+    summed = sum<AXIS=1, KEEPDIM=0>(x=durations, y=lengths);
+    stops = cumsum<AXIS=1>(x=durations);
+    positions = arange_interval<START=0, N=F, STEP=1>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    repeated = expand<AXIS=0, SIZE=B>(x=row.y);
+    indexed = contiguous(x=repeated.y);
+    owner = search_frame_owner(ends=stops.y, frames=indexed.y);
+    bounded = clamp_upper<MAXIMUM=N - 1>(x=owner.owner, y=owners);
+    token_durations = gather<AXIS=1>(x=durations, indices=owners);
+    token_stop = gather<AXIS=1>(x=stops.y, indices=owners);
+    owned = clamp_min(x=token_durations.y, minimum=1);
+    token_start = sub(a=token_stop.y, b=token_durations.y);
+    offset = sub(a=indexed.y, b=token_start.y);
+    offset_float = to_float(x=offset.y);
+    owned_float = to_float(x=owned.y);
+    centered = add(a=offset_float.y, b=half);
+    relative = div(a=centered.y, b=owned.y);
+    remaining = sub(a=1, b=relative.y);
+    log_length = log1p(x=owned_float.y);
+    scale_length = div(a=log_length.y, b=4);
+    position_features = stack_frame_features(position=relative.y, remaining=remaining.y, log_length=scale_length.y);
+    position = biased_fc<OUTPUT=D>(x=position_features.y);
+    destination = unsqueeze<AXIS=1>(x=lengths);
+    mask = lt(a=indexed.y, b=destination.y, y=frame_mask);
+    owner_column = unsqueeze<AXIS=2>(x=owners);
+    owner_index = expand<AXIS=2, SIZE=D>(x=owner_column.y);
+    gathered = gather<AXIS=1>(x=hidden, indices=owner_index.y);
+    voice = embedding(indices=speakers, weight=speaker_embedding);
+    voice_rows = unsqueeze<AXIS=1>(x=voice.y);
+    positioned = add(a=gathered.y, b=position.y);
+    combined = add(a=positioned.y, b=voice_rows.y);
+    keep = unsqueeze<AXIS=2>(x=frame_mask);
+    valid = mul(a=combined.y, b=keep.y, y=frames);
+}
+
+module tiny_voca_voice_prosody<B, N, F, VOCAB>(in x[B, F, 3], in mask[B, F], in tokens[B, N], in owners[B, F],
+    out y[B, F, 3]) {
+    const vowel_tokens[VOCAB];
+    vowels = token_flags(flags=vowel_tokens, tokens=tokens);
+    voiced_owners = gather<AXIS=1>(x=vowels.values, indices=owners);
+    force = bitwise_and(a=voiced_owners.y, b=mask);
+    pitch = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=x);
+    voicing = select<AXIS=2, INDEX=1>(x=x);
+    raised = clamp_min(x=voicing.y, minimum=2);
+    chosen = where(condition=force.y, a=raised.y, b=voicing.y);
+    gate = unsqueeze<AXIS=2>(x=chosen.y);
+    energy = slice<AXIS=2, START=2, STOP=3, STEP=1>(x=x);
+    output = concat_prosody(pitch=pitch.y, voice=gate.y, energy=energy.y, y=y);
+}
+
+module tiny_voca_widen<B, F>(in x[B, F, 3], in mask[B, F], in pitch_range[], out y[B, F, 3]) {
+    pitch = select<AXIS=2, INDEX=0>(x=x);
+    voicing = select<AXIS=2, INDEX=1>(x=x);
+    voiced = gt(a=voicing.y, b=0);
+    valid_voiced = bitwise_and(a=voiced.y, b=mask);
+    weights = to_float(x=valid_voiced.y);
+    voiced_pitch = mul(a=pitch.y, b=weights.y);
+    total = sum<AXIS=1, KEEPDIM=1>(x=voiced_pitch.y);
+    count = sum<AXIS=1, KEEPDIM=1>(x=weights.y);
+    nonzero = clamp_min(x=count.y, minimum=1);
+    average = div(a=total.y, b=nonzero.y);
+    difference = sub(a=pitch.y, b=average.y);
+    changed = mul(a=difference.y, b=pitch_range);
+    shifted = add(a=average.y, b=changed.y);
+    column = unsqueeze<AXIS=2>(x=shifted.y);
+    other = slice<AXIS=2, START=1, STOP=3, STEP=1>(x=x);
+    together = cat<AXIS=2>(a=column.y, b=other.y);
+    keep = unsqueeze<AXIS=2>(x=mask);
+    output = mul(a=together.y, b=keep.y, y=y);
+}
+
+module tiny_voca_hard_prosody<B, F>(in x[B, F, 3], out y[B, F, 3]) {
+    const pitch_max[];
+    const energy_min[];
+    pitch = select<AXIS=2, INDEX=0>(x=x);
+    voiced = select<AXIS=2, INDEX=1>(x=x);
+    energy = select<AXIS=2, INDEX=2>(x=x);
+    bounded_pitch = clamp(x=pitch.y, minimum=-2, maximum=pitch_max);
+    positive = gt(a=voiced.y, b=0);
+    hard_voiced = to_float(x=positive.y);
+    bounded_energy = clamp(x=energy.y, minimum=energy_min, maximum=3);
+    condition = stack_frame_features(position=bounded_pitch.y, remaining=hard_voiced.y, log_length=bounded_energy.y, y=y);
+}
+
+module tiny_voca_acoustic<B, N, F, D, H, FFN, K, PROSODY, ACOUSTIC, VOICES, VOCAB>(in hidden[B, N, D],
+    in tokens[B, N], in durations[B, N], in speakers[B], in voiced_vowels[], in pitch_range[], in pitch_shift[],
+    in use_wobble[], in wobble[B, F], out acoustic[B, F, D], out f0[B, F], out prosody[B, F, 3], out lengths[B]) {
+    const f0_reference[];
+    const f0_min[];
+    const f0_max[];
+    expanded = tiny_voca_expand<F=F, VOICES=VOICES>(hidden=hidden, durations=durations, speakers=speakers, lengths=lengths);
+    prosody_hidden = tiny_voca_stack<H=H, FFN=FFN, K=K, L=PROSODY>(x=expanded.frames, mask=expanded.frame_mask);
+    predicted = biased_fc<OUTPUT=3>(x=prosody_hidden.y);
+    keep = unsqueeze<AXIS=2>(x=expanded.frame_mask);
+    valid = mul(a=predicted.y, b=keep.y);
+    if (voiced_vowels) {
+        vowels = tiny_voca_voice_prosody<VOCAB=VOCAB>(x=valid.y, mask=expanded.frame_mask,
+            tokens=tokens, owners=expanded.owners, y=voiced);
+    }
+    else {
+        voiced = valid.y;
+    }
+    has_range = ne(a=pitch_range, b=1);
+    if (has_range.y) {
+        restyled = tiny_voca_widen(x=voiced, mask=expanded.frame_mask, pitch_range=pitch_range, y=prosody);
+    }
+    else {
+        prosody = voiced;
+    }
+    condition = tiny_voca_hard_prosody(x=prosody);
+    projection = biased_fc<OUTPUT=D>(x=condition.y);
+    combined = add(a=prosody_hidden.y, b=projection.y);
+    conditioned = mul(a=combined.y, b=keep.y);
+    decoder = tiny_voca_stack<H=H, FFN=FFN, K=K, L=ACOUSTIC>(x=conditioned.y, mask=expanded.frame_mask, y=acoustic);
+    pitch = select<AXIS=2, INDEX=0>(x=prosody);
+    shifted = add(a=pitch.y, b=pitch_shift);
+    if (use_wobble) {
+        bent = add(a=shifted.y, b=wobble, y=tuned);
+    }
+    else {
+        tuned = shifted.y;
+    }
+    wide = to_float(x=tuned);
+    ratio = exp(x=wide.y);
+    hertz = mul(a=f0_reference, b=ratio.y);
+    clipped = clamp(x=hertz.y, minimum=f0_min, maximum=f0_max, y=f0);
+}

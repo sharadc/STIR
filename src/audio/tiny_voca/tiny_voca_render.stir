@@ -1,0 +1,17 @@
+from tiny_voca_acoustic import tiny_voca_acoustic;
+from tiny_voca_vocoder import tiny_voca_vocoder;
+from torch.binary_ops import mul;
+
+module tiny_voca_render<B, N, F, D, H, FFN, K, PROSODY, ACOUSTIC, VOICES, VOCAB, HOP, RATE,
+    SYNTH_FFT, SYNTH_HOP, NOISE_FFT, NOISE_HOP, CAUSAL, ANTI, NOISE_CEP>(in hidden[B, N, D], in tokens[B, N],
+    in durations[B, N], in speakers[B], in voiced_vowels[], in pitch_range[], in pitch_shift[],
+    in use_wobble[], in wobble[B, F], in noise[B, F * HOP], out waveform[B, F * HOP], out sample_lengths[B],
+    out prosody[B, F, 3]) {
+    acoustic = tiny_voca_acoustic<H=H, FFN=FFN, K=K, PROSODY=PROSODY, ACOUSTIC=ACOUSTIC, VOICES=VOICES, VOCAB=VOCAB>(
+        hidden=hidden, tokens=tokens, durations=durations, speakers=speakers, voiced_vowels=voiced_vowels,
+        pitch_range=pitch_range, pitch_shift=pitch_shift, use_wobble=use_wobble, wobble=wobble, prosody=prosody);
+    vocoder = tiny_voca_vocoder<HOP=HOP, RATE=RATE, SYNTH_FFT=SYNTH_FFT, SYNTH_HOP=SYNTH_HOP,
+        NOISE_FFT=NOISE_FFT, NOISE_HOP=NOISE_HOP, CAUSAL=CAUSAL, ANTI=ANTI, NOISE_CEP=NOISE_CEP>(
+        acoustic=acoustic.acoustic, f0=acoustic.f0, lengths=acoustic.lengths, noise=noise, waveform=waveform);
+    valid_samples = mul(a=acoustic.lengths, b=HOP, y=sample_lengths);
+}

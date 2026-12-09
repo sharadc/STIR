@@ -1,0 +1,10 @@
+primitive module stack_rotary<B, H, T, R>(in real[B, H, T, R], in imaginary[B, H, T, R], out pair[B, H, T, R, 2]);
+primitive module token_flags<B, T, VOCAB>(in flags[VOCAB], in tokens[B, T], out values[B, T]);
+primitive module search_frame_owner<B, N, T>(in ends[B, N], in frames[B, T], out owner[B, T]);
+primitive module stack_frame_features<B, T>(in position[B, T], in remaining[B, T], in log_length[B, T], out y[B, T, 3]);
+generic primitive module clamp_upper<static MAXIMUM>(in x&, out y&x.dim);
+primitive module index_columns<B, N, T>(in x[B, N], in ids[T], out y[B, T]);
+primitive module cepstrum_buffer<B, F, N, static FFT>(in reference[B, F, N], out y[B, F, FFT]);
+primitive module cepstrum_fft<B, F, FFT>(in x[B, F, FFT], out y[B, F, 1 + floor_div(FFT, 2)]);
+generic primitive module fft_imaginary(in x&, out y&x.dim);
+primitive module concat_prosody<B, F>(in pitch[B, F, 1], in voice[B, F, 1], in energy[B, F, 1], out y[B, F, 3]);

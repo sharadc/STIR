@@ -1,0 +1,201 @@
+from tiny_voca_ops import cepstrum_buffer, cepstrum_fft, fft_imaginary, index_columns;
+from tiny_voca_prepare import tiny_voca_valid;
+from torch.audio_sequence_ops import to_float;
+from torch.audio_waveform_ops import centered_istft, centered_stft;
+from torch.binary_ops import add, div, floor_divide, lt, minimum, mul, polar, remainder, sub;
+from torch.creation_ops import full_like;
+from torch.reduction_ops import cumsum;
+from torch.scalar_creation import arange_interval;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, expand, flatten, pad, slice, slice_scatter, swap_axis, unsqueeze;
+from torch.spectral_primitives import real;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import abs, clamp, clamp_min, cos, exp, floor, log, sin, sqrt;
+from torch.audio_primitives import flip;
+from vision.common.transformer_ops import biased_fc;
+
+module tiny_voca_pulse_train<B, F, HOP, RATE>(in f0[B, F], out pulse[B, F * HOP]) {
+    const half[];
+    const tau[];
+    const harmonic_ceiling[];
+    const denominator_threshold[];
+    wide = to_float(x=f0);
+    safe = clamp_min(x=wide.y, minimum=1);
+    logarithm = log(x=safe.y);
+    last = slice<AXIS=1, START=F - 1, STOP=F, STEP=1>(x=logarithm.y);
+    knots = cat<AXIS=1>(a=logarithm.y, b=last.y);
+    position = arange_interval<START=0, N=F * HOP, STEP=1>();
+    per_frame = div(a=position.y, b=HOP);
+    integer = floor(x=per_frame.y);
+    low = to_index(x=integer.y);
+    blend = sub(a=per_frame.y, b=low.y);
+    following = add(a=low.y, b=1);
+    first = index_columns(x=knots.y, ids=low.y);
+    second = index_columns(x=knots.y, ids=following.y);
+    before = sub(a=1, b=blend.y);
+    partly_first = mul(a=first.y, b=before.y);
+    partly_second = mul(a=second.y, b=blend.y);
+    mixed = add(a=partly_first.y, b=partly_second.y);
+    frequency = exp(x=mixed.y);
+    increments = div(a=frequency.y, b=RATE);
+    accumulated = cumsum<AXIS=1>(x=increments.y);
+    phase = mul(a=tau, b=accumulated.y);
+    theta = remainder(a=phase.y, b=tau);
+    maximum = div(a=harmonic_ceiling, b=frequency.y);
+    harmonics = clamp_min(x=maximum.y, minimum=1);
+    whole = floor(x=harmonics.y);
+    half_angle = div(a=theta.y, b=2);
+    sines = sin(x=half_angle.y);
+    denominator = mul(a=2, b=sines.y);
+    magnitude = abs(x=denominator.y);
+    tiny = lt(a=magnitude.y, b=denominator_threshold);
+    ones = full_like(x=denominator.y, value=1);
+    divisor = where(condition=tiny.y, a=ones.y, b=denominator.y);
+    center = add(a=whole.y, b=half);
+    product = mul(a=center.y, b=theta.y);
+    raw = sin(x=product.y);
+    quotient = div(a=raw.y, b=divisor.y);
+    shifted = sub(a=quotient.y, b=half);
+    base = where(condition=tiny.y, a=whole.y, b=shifted.y);
+    remainder_weight = sub(a=harmonics.y, b=whole.y);
+    next_harmonic = add(a=whole.y, b=1);
+    next_phase = mul(a=next_harmonic.y, b=theta.y);
+    next_cosine = cos(x=next_phase.y);
+    added = mul(a=remainder_weight.y, b=next_cosine.y);
+    wave = add(a=base.y, b=added.y);
+    amplitude = div(a=2, b=harmonics.y);
+    rms = sqrt(x=amplitude.y);
+    scaled = mul(a=wave.y, b=rms.y);
+    output = to_float(x=scaled.y, y=pulse);
+}
+
+module tiny_voca_gather_frames<B, N, T, D>(in x[B, N, D], in ids[B, T], out y[B, T, D]) {
+    column = unsqueeze<AXIS=2>(x=ids);
+    index = expand<AXIS=2, SIZE=D>(x=column.y);
+    rows = gather<AXIS=1>(x=x, indices=index.y, y=y);
+}
+
+module tiny_voca_subframes<B, F, STEPS>(in lengths[B], out sub[B, F * STEPS + 3]) {
+    positions = arange_interval<START=0, N=F * STEPS + 3, STEP=1>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    repeated = expand<AXIS=0, SIZE=B>(x=row.y);
+    end = mul(a=STEPS, b=lengths);
+    last = sub(a=end.y, b=1);
+    valid = clamp_min(x=last.y, minimum=0);
+    column = unsqueeze<AXIS=1>(x=valid.y);
+    bounded = minimum(a=repeated.y, b=column.y, y=sub);
+}
+
+module tiny_voca_add_gain<B, T, C>(in cepstra[B, T, C], in gain[B, T], out y[B, T, C]) {
+    first = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=cepstra);
+    remaining = slice<AXIS=2, START=1, STOP=C, STEP=1>(x=cepstra);
+    column = unsqueeze<AXIS=2>(x=gain);
+    gained = add(a=first.y, b=column.y);
+    response = cat<AXIS=2>(a=gained.y, b=remaining.y, y=y);
+}
+
+module tiny_voca_response<B, T, FFT>(in cepstrum[B, T, FFT], out response[B, T, 1 + floor_div(FFT, 2)]) {
+    spectrum = cepstrum_fft(x=cepstrum);
+    log_magnitude = real(x=spectrum.y);
+    rotation = fft_imaginary(x=spectrum.y);
+    bounded = clamp(x=log_magnitude.y, minimum=-14, maximum=6);
+    magnitude = exp(x=bounded.y);
+    complex = polar(a=magnitude.y, b=rotation.y, y=response);
+}
+
+module tiny_voca_response<B, T, C, A, FFT>(in causal[B, T, C], in anti[B, T, A],
+    out response[B, T, 1 + floor_div(FFT, 2)]) {
+    zero = cepstrum_buffer<FFT=FFT>(reference=causal);
+    first = slice_scatter<AXIS=2, START=0, STOP=C, STEP=1>(x=zero.y, src=causal);
+    anticausal = flip<AXIS=2>(x=anti);
+    filled = slice_scatter<AXIS=2, START=FFT - A, STOP=FFT, STEP=1>(x=first.y, src=anticausal.y);
+    spectral = tiny_voca_response(cepstrum=filled.y, response=response);
+}
+
+module tiny_voca_causal_response<B, T, C, FFT>(in causal[B, T, C], out response[B, T, 1 + floor_div(FFT, 2)]) {
+    zero = cepstrum_buffer<FFT=FFT>(reference=causal);
+    filled = slice_scatter<AXIS=2, START=0, STOP=C, STEP=1>(x=zero.y, src=causal);
+    spectral = tiny_voca_response(cepstrum=filled.y, response=response);
+}
+
+module tiny_voca_harmonic_head<B, F, D, CAUSAL, ANTI, STEPS, FFT>(in x[B, F, D], in lengths[B],
+    in last[B, 1], out response[B, F * STEPS + 3, 1 + floor_div(FFT, 2)]) {
+    const causal_lifter[CAUSAL];
+    const anti_lifter[ANTI];
+    const half[];
+    head = biased_fc<OUTPUT=CAUSAL + ANTI + STEPS>(x=x);
+    subs = tiny_voca_subframes<F=F, STEPS=STEPS>(lengths=lengths);
+    here = floor_divide(a=subs.sub, b=STEPS);
+    adjacent = add(a=subs.sub, b=1);
+    owner_next = floor_divide(a=adjacent.y, b=STEPS);
+    following = minimum(a=owner_next.y, b=last);
+    causal_part = slice<AXIS=2, START=0, STOP=CAUSAL, STEP=1>(x=head.y);
+    anti_part = slice<AXIS=2, START=CAUSAL, STOP=CAUSAL + ANTI, STEP=1>(x=head.y);
+    first_causal = tiny_voca_gather_frames(x=causal_part.y, ids=here.y);
+    second_causal = tiny_voca_gather_frames(x=causal_part.y, ids=following.y);
+    first_anti = tiny_voca_gather_frames(x=anti_part.y, ids=here.y);
+    second_anti = tiny_voca_gather_frames(x=anti_part.y, ids=following.y);
+    sum_causal = add(a=first_causal.y, b=second_causal.y);
+    sum_anti = add(a=first_anti.y, b=second_anti.y);
+    mean_causal = mul(a=half, b=sum_causal.y);
+    mean_anti = mul(a=half, b=sum_anti.y);
+    shaped_causal = mul(a=mean_causal.y, b=causal_lifter);
+    shaped_anti = mul(a=mean_anti.y, b=anti_lifter);
+    gains = slice<AXIS=2, START=CAUSAL + ANTI, STOP=CAUSAL + ANTI + STEPS, STEP=1>(x=head.y);
+    gains_flat = flatten<AXIS=1>(x=gains.y);
+    gain = gather<AXIS=1>(x=gains_flat.y, indices=subs.sub);
+    amplified = tiny_voca_add_gain(cepstra=shaped_causal.y, gain=gain.y);
+    spectral = tiny_voca_response<FFT=FFT>(causal=amplified.y, anti=shaped_anti.y, response=response);
+}
+
+module tiny_voca_noise_head<B, F, D, CAUSAL, STEPS, FFT>(in x[B, F, D], in lengths[B],
+    out response[B, F * STEPS + 3, 1 + floor_div(FFT, 2)]) {
+    const lifter[CAUSAL];
+    head = biased_fc<OUTPUT=CAUSAL + STEPS>(x=x);
+    subs = tiny_voca_subframes<F=F, STEPS=STEPS>(lengths=lengths);
+    owner = floor_divide(a=subs.sub, b=STEPS);
+    causal = slice<AXIS=2, START=0, STOP=CAUSAL, STEP=1>(x=head.y);
+    picked = tiny_voca_gather_frames(x=causal.y, ids=owner.y);
+    shaped = mul(a=picked.y, b=lifter);
+    gains = slice<AXIS=2, START=CAUSAL, STOP=CAUSAL + STEPS, STEP=1>(x=head.y);
+    gains_flat = flatten<AXIS=1>(x=gains.y);
+    gain = gather<AXIS=1>(x=gains_flat.y, indices=subs.sub);
+    amplified = tiny_voca_add_gain(cepstra=shaped.y, gain=gain.y);
+    spectral = tiny_voca_causal_response<FFT=FFT>(causal=amplified.y, response=response);
+}
+
+module tiny_voca_filter<B, T, FFT, HOP>(in x[B, T], in response[B, floor_div(T + floor_div(FFT, 2), HOP) + 1,
+    1 + floor_div(FFT, 2)], out y[B, T]) {
+    const window[FFT];
+    padded = pad<AXIS=1, LEFT=0, RIGHT=floor_div(FFT, 2)>(x=x, value=0);
+    spectrum = centered_stft<FFT=FFT, HOP=HOP>(x=padded.y, window=window);
+    bins = swap_axis<AXIS0=1, AXIS1=2>(x=response);
+    shaped = mul(a=spectrum.spectrum, b=bins.y);
+    reconstructed = centered_istft<T=T + floor_div(FFT, 2), FFT=FFT, HOP=HOP>(spectrum=shaped.y, window=window);
+    cropped = slice<AXIS=1, START=0, STOP=T, STEP=1>(x=reconstructed.waveform, y=y);
+}
+
+module tiny_voca_vocoder<B, F, D, HOP, RATE, SYNTH_FFT, SYNTH_HOP, NOISE_FFT, NOISE_HOP, CAUSAL, ANTI, NOISE_CEP>(
+    in acoustic[B, F, D], in f0[B, F], in lengths[B], in noise[B, F * HOP], out waveform[B, F * HOP]) {
+    hidden = to_float(x=acoustic);
+    samples = mul(a=lengths, b=HOP);
+    audio_mask = tiny_voca_valid<N=F * HOP>(lengths=samples.y);
+    last = sub(a=lengths, b=1);
+    bounded = clamp_min(x=last.y, minimum=0);
+    last_column = unsqueeze<AXIS=1>(x=bounded.y);
+    harmonic = tiny_voca_harmonic_head<CAUSAL=CAUSAL, ANTI=ANTI, STEPS=exact_div(HOP, SYNTH_HOP), FFT=SYNTH_FFT>(
+        x=hidden.y, lengths=lengths, last=last_column.y);
+    noise_response = tiny_voca_noise_head<CAUSAL=NOISE_CEP, STEPS=exact_div(HOP, NOISE_HOP), FFT=NOISE_FFT>(
+        x=hidden.y, lengths=lengths);
+    position = arange_interval<START=0, N=F, STEP=1>();
+    row = unsqueeze<AXIS=0>(x=position.y);
+    valid = minimum(a=row.y, b=last_column.y);
+    pitch = gather<AXIS=1>(x=f0, indices=valid.y);
+    pulse = tiny_voca_pulse_train<HOP=HOP, RATE=RATE>(f0=pitch.y);
+    audible_pulse = mul(a=pulse.pulse, b=audio_mask.mask);
+    audible_noise = mul(a=noise, b=audio_mask.mask);
+    shaped_pulse = tiny_voca_filter<FFT=SYNTH_FFT, HOP=SYNTH_HOP>(x=audible_pulse.y, response=harmonic.response);
+    shaped_noise = tiny_voca_filter<FFT=NOISE_FFT, HOP=NOISE_HOP>(x=audible_noise.y, response=noise_response.response);
+    mixed = add(a=shaped_pulse.y, b=shaped_noise.y);
+    output = mul(a=mixed.y, b=audio_mask.mask, y=waveform);
+}

@@ -1,0 +1,19 @@
+from tiny_voca_prepare import tiny_voca_prepare as prepare_network;
+from tiny_voca_render import tiny_voca_render as render_network;
+
+module tiny_voca_prepare<B, N>(in tokens[B, N], in stress[B, N], in lengths[B], in speakers[B], in speed[],
+    out hidden[B, N, 192], out token_mask[B, N], out durations[B, N], out frame_lengths[B]) {
+    model = prepare_network<D=192, VOCAB=76, VOICES=2, H=4, FFN=640, K=7, L=4, P=128>(tokens=tokens,
+        stress=stress, lengths=lengths, speakers=speakers, speed=speed, hidden=hidden, token_mask=token_mask,
+        durations=durations, frame_lengths=frame_lengths);
+}
+
+module tiny_voca_render<B, N, F>(in hidden[B, N, 192], in tokens[B, N], in durations[B, N], in speakers[B],
+    in voiced_vowels[], in pitch_range[], in pitch_shift[], in use_wobble[], in wobble[B, F], in noise[B, F * 256],
+    out waveform[B, F * 256], out sample_lengths[B], out prosody[B, F, 3]) {
+    model = render_network<D=192, H=4, FFN=640, K=7, PROSODY=2, ACOUSTIC=5, VOICES=2, VOCAB=76, HOP=256,
+        RATE=24000, SYNTH_FFT=512, SYNTH_HOP=128, NOISE_FFT=256, NOISE_HOP=64, CAUSAL=80, ANTI=16, NOISE_CEP=32>(
+        hidden=hidden, tokens=tokens, durations=durations, speakers=speakers, voiced_vowels=voiced_vowels,
+        pitch_range=pitch_range, pitch_shift=pitch_shift, use_wobble=use_wobble, wobble=wobble, noise=noise,
+        waveform=waveform, sample_lengths=sample_lengths, prosody=prosody);
+}
