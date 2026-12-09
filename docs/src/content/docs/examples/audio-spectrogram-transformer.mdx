@@ -5,23 +5,46 @@ description: Classify a fixed window of log-Mel features with an AST checkpoint.
 
 ## Classify a spectrogram
 
-Call `komdigiits_86m_dfk<B, T>`. Set `B` to the positive number of
-recordings and `T` to the number of Mel frames in each row. Use
-`T=1024` for the released position table. The classifier uses the
-class and distillation tokens from the entire spectrogram.
-[Checkpoint config](https://huggingface.co/aitf-komdigi/KomdigiITS-86M-DFK-DeepfakeAudioClassification/blob/415b261300196e854f0b3993a2c8282dad491f8b/config.json)
+Set `B` to the positive number of recordings and `T` to the released
+frame count in the table. The classifier uses the class and
+distillation tokens from the entire spectrogram.
 
-Prepare one mono 16 kHz recording per row with the checkpoint's
-`ASTFeatureExtractor`. It computes 128 log-Mel bins per frame, pads
-or truncates to 1,024 frames, and applies `(x - mean) / (2 * std)` with
-mean `-4.2677393` and standard deviation `4.5689974`. Pass the result
-as BF16 `mel[B, T, 128]`, with time before frequency.
-[Feature extractor config](https://huggingface.co/aitf-komdigi/KomdigiITS-86M-DFK-DeepfakeAudioClassification/blob/415b261300196e854f0b3993a2c8282dad491f8b/preprocessor_config.json)
+Use the checkpoint's `ASTFeatureExtractor` on one mono 16 kHz
+recording per row. It computes 128 log-Mel bins per frame and pads
+or truncates to `T`. It normalizes features using
+`(x - mean) / (2 * std)`. Use a mean of `-4.2677393` and a
+standard deviation of `4.5689974` for the 1,024-frame checkpoints
+in the table. Cali v1.2 uses a mean of `-6.845978` and a
+standard deviation of `5.5654526`. Pass its output as BF16
+`mel[B, T, 128]`, with time before frequency.
 
-| Checkpoint | BF16 output |
+| Checkpoint | STIR module | Frames | BF16 output |
+| --- | --- | ---: | --- |
+| KomdigiITS 86M DFK | `komdigiits_86m_dfk<B, T>` | 1,024 | `logits[B, 1]` |
+| YORENG100 SSAST Emotion Recognition | `yoreng100_ssast_emotion<B, T>` | 1,024 | `logits[B, 7]` |
+| Cali AST Wakeword v1.2 | `cali_ast_wakeword_v12<B, T>` | 128 | `logits[B, 2]` |
+| Coffee First Crack Detection | `coffee_first_crack_ast<B, T>` | 1,024 | `logits[B, 2]` |
+| Bird Sound Classifier | `bird_sound_classifier_ast<B, T>` | 1,024 | `logits[B, 6]` |
+| Peruvian Music Genre AST v1 | `peruvian_music_genre_ast_v1<B, T>` | 1,024 | `logits[B, 5]` |
+
+KomdigiITS returns its single raw `LABEL_0` logit. For the other
+checkpoints, apply softmax across the label axis if you need
+probabilities. Each invocation classifies its own window and returns
+no state for the next window.
+
+### Checkpoint labels
+
+| Checkpoint | Labels in logit order |
 | --- | --- |
-| KomdigiITS 86M DFK | `logits[B, 1]`, one raw score per recording |
+| YORENG100 | angry, disgusted, fearful, happy, neutral, sad, surprised |
+| Cali v1.2 | cali, unknown |
+| Coffee First Crack | no_first_crack, first_crack |
+| Bird Sound | Asian_Koel, Common_Myna, House_Sparrow, Indian_Peafowl, Other_bird, Red-vented_Bulbul |
+| Peruvian Music Genre | chicha, criolla, cumbia_amazonica, huayno, rock |
 
-The checkpoint calls its single output label `LABEL_0`. The entry
-returns that logit directly. Each invocation classifies its own window
-and returns no state for the next window.
+[KomdigiITS feature extractor](https://huggingface.co/aitf-komdigi/KomdigiITS-86M-DFK-DeepfakeAudioClassification/blob/415b261300196e854f0b3993a2c8282dad491f8b/preprocessor_config.json)
+[YORENG100 calling example](https://huggingface.co/LyngualLabs/YORENG100-SSAST-Emotion-Recognition#-how-to-use-manual-inference)
+[Cali feature extractor](https://huggingface.co/1Developer/cali-ast-wakeword_v1.2/blob/01ceb7a7254c68bd41103c2bb28a3e8877f6427a/preprocessor_config.json)
+[Coffee config](https://huggingface.co/syamaner/coffee-first-crack-detection/blob/3915edc048071e2f81dc13bdce2c80efa09861b4/config.json)
+[Bird Sound config](https://huggingface.co/ritigya04/bird-sound-classifier/blob/f07113e3fab5182885ce4f8fd2cee5c7e412c546/config.json)
+[Peruvian Music Genre config](https://huggingface.co/pollitoconpapass/genre-classifier-peruvian-music-ast-v1/blob/5d5d963301e3c2b6c98caa948fbcd61c797e852d/config.json)
