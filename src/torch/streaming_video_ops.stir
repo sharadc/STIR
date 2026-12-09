@@ -1,0 +1,18 @@
+from torch.cnn_primitives import pool_extent;
+
+generic primitive module hardswish(in x&, out y&x.dim);
+
+// Zero padding on the spatial axes of a batch, channels, frames, height, width tensor.
+primitive module spatial_pad_5d<static TOP, static BOTTOM, static LEFT, static RIGHT, B, C, F, H, W>(
+    in x[B, C, F, H, W], out y[B, C, F, H + TOP + BOTTOM, W + LEFT + RIGHT]);
+
+primitive module spatial_mean_5d<B, C, F, H, W>(in x[B, C, F, H, W], out y[B, C, F, 1, 1]);
+
+
+primitive module adaptive_avg_pool3d<static OF, static OH, static OW, B, C, F, H, W>(
+    in x[B, C, F, H, W], out y[B, C, OF, OH, OW]);
+
+primitive module avg_pool3d<static KF, static KH, static KW, static SF, static SH, static SW,
+    static PF, static PH, static PW, static COUNT_PADDING, B, C, F, H, W>(in x[B, C, F, H, W],
+    out y[B, C, pool_extent(F, KF, SF, PF, 1, 0), pool_extent(H, KH, SH, PH, 1, 0),
+        pool_extent(W, KW, SW, PW, 1, 0)]);

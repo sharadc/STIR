@@ -1,0 +1,119 @@
+from torch.binary_ops import add, div, mul;
+from torch.cnn_primitives import batch_norm, conv2d;
+from torch.reduction_ops import cumsum;
+from torch.shape_ops import cat, flatten, permute, select, slice, slice_scatter, unflatten, unsqueeze;
+from torch.streaming_video_ops import avg_pool3d, hardswish, spatial_pad_5d;
+
+paramfn movinet_ceil_div(A, B) = floor_div(A + B - 1, B);
+
+module movinet_spatial_conv<B, CI, F, R, CO, K, S, G, NORMALIZE, ACTIVATE, BIAS, SAME>(
+    in x[B, CI, F, R, R], out y[B, CO, F, SAME == 1 ? movinet_ceil_div(R, S) : floor_div(R - K, S) + 1,
+        SAME == 1 ? movinet_ceil_div(R, S) : floor_div(R - K, S) + 1]) {
+    const weight[CO, exact_div(CI, G), K, K];
+    IF (SAME == 1) {
+        static TOTAL = (movinet_ceil_div(R, S) - 1) * S + K - R;
+        static PAD = TOTAL > 0 ? TOTAL : 0;
+        static START = floor_div(PAD, 2);
+        padded = spatial_pad_5d<TOP=START, BOTTOM=PAD - START, LEFT=START, RIGHT=PAD - START>(x=x);
+        spatial_input = padded.y;
+    }
+    else {
+        spatial_input = x;
+    }
+    by_frame = permute<ORDER=(0, 2, 1, 3, 4)>(x=spatial_input);
+    images = flatten<AXIS=0>(x=by_frame.y);
+    IF (BIAS == 1) {
+        const bias[CO];
+        convolution = conv2d<SH=S, SW=S, PH=0, PW=0, DH=1, DW=1, GROUPS=G, COG=exact_div(CO, G)>(
+            x=images.y, weight=weight, bias=bias);
+    }
+    else {
+        convolution = conv2d<SH=S, SW=S, PH=0, PW=0, DH=1, DW=1, GROUPS=G, COG=exact_div(CO, G)>(
+            x=images.y, weight=weight);
+    }
+    IF (NORMALIZE == 1) {
+        const norm_weight[CO];
+        const norm_bias[CO];
+        const norm_mean[CO];
+        const norm_variance[CO];
+        const epsilon[];
+        normalized = batch_norm(x=convolution.y, weight=norm_weight, bias=norm_bias,
+            running_mean=norm_mean, running_var=norm_variance, epsilon=epsilon);
+        features = normalized.y;
+    }
+    else {
+        features = convolution.y;
+    }
+    IF (ACTIVATE == 1) {
+        activated = hardswish(x=features);
+        result = activated.y;
+    }
+    else {
+        result = features;
+    }
+    clips = unflatten<AXIS=0, FACTOR=B>(x=result);
+    channels_first = permute<ORDER=(0, 2, 1, 3, 4)>(x=clips.y, y=y);
+}
+
+module movinet_temporal_conv<B, C, F, R, K, HN, HO>(in x[B, C, F, R, R], in history[B, HN],
+    out y[B, C, F, R, R], out history_out[B, HN]) {
+    static END = HO + C * (K - 1) * R * R;
+    const weight[C, 1, K, 1];
+    const norm_weight[C];
+    const norm_bias[C];
+    const norm_mean[C];
+    const norm_variance[C];
+    const epsilon[];
+    history_slice = slice<AXIS=1, START=HO, STOP=END, STEP=1>(x=history);
+    past_channels = unflatten<AXIS=1, FACTOR=C>(x=history_slice.y);
+    past_frames = unflatten<AXIS=2, FACTOR=K - 1>(x=past_channels.y);
+    past_images = unflatten<AXIS=3, FACTOR=R>(x=past_frames.y);
+    joined = cat<AXIS=2>(a=past_images.y, b=x);
+    retained = slice<AXIS=2, START=F, STOP=F + K - 1, STEP=1>(x=joined.y);
+    pixels = flatten<AXIS=3>(x=retained.y);
+    flattened_frames = flatten<AXIS=2>(x=pixels.y);
+    packed = flatten<AXIS=1>(x=flattened_frames.y);
+    stored = slice_scatter<AXIS=1, START=HO, STOP=END, STEP=1>(x=history, src=packed.y, y=history_out);
+    spatial = flatten<AXIS=3>(x=joined.y);
+    convolved = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=C, COG=1>(x=spatial.y, weight=weight);
+    normalized = batch_norm(x=convolved.y, weight=norm_weight, bias=norm_bias,
+        running_mean=norm_mean, running_var=norm_variance, epsilon=epsilon);
+    activated = hardswish(x=normalized.y);
+    restored = unflatten<AXIS=3, FACTOR=R>(x=activated.y, y=y);
+}
+
+module movinet_cumulative_avg<B, C, F, SN, SO>(in x[B, C, F, 1, 1], in sums[B, SN],
+    in divisor[1, 1, F, 1, 1], out y[B, C, F, 1, 1], out sums_out[B, SN]) {
+    previous = slice<AXIS=1, START=SO, STOP=SO + C, STEP=1>(x=sums);
+    time = unsqueeze<AXIS=2>(x=previous.y);
+    rows = unsqueeze<AXIS=3>(x=time.y);
+    columns = unsqueeze<AXIS=4>(x=rows.y);
+    running = cumsum<AXIS=2>(x=x);
+    numerator = add(a=running.y, b=columns.y);
+    last_frame = select<AXIS=2, INDEX=F - 1>(x=numerator.y);
+    last_row = select<AXIS=2, INDEX=0>(x=last_frame.y);
+    last = select<AXIS=2, INDEX=0>(x=last_row.y);
+    stored = slice_scatter<AXIS=1, START=SO, STOP=SO + C, STEP=1>(x=sums, src=last.y, y=sums_out);
+    averaged = div(a=numerator.y, b=divisor, y=y);
+}
+
+module movinet_skip_pool<B, C, F, R>(in x[B, C, F, R, R], out y[B, C, F, movinet_ceil_div(R, 2), movinet_ceil_div(R, 2)]) {
+    static O = movinet_ceil_div(R, 2);
+    IF (2 * floor_div(R, 2) == R) {
+        padded = spatial_pad_5d<TOP=0, BOTTOM=1, LEFT=0, RIGHT=1>(x=x);
+        pooled = avg_pool3d<KF=1, KH=3, KW=3, SF=1, SH=2, SW=2, PF=0, PH=0, PW=0, COUNT_PADDING=1>(x=padded.y);
+        last_column = slice<AXIS=4, START=O - 1, STOP=O, STEP=1>(x=pooled.y);
+        column_total = mul(a=last_column.y, b=9);
+        column_avg = div(a=column_total.y, b=6);
+        fixed_column = slice_scatter<AXIS=4, START=O - 1, STOP=O, STEP=1>(x=pooled.y, src=column_avg.y);
+        last_row = slice<AXIS=3, START=O - 1, STOP=O, STEP=1>(x=fixed_column.y);
+        row_total = mul(a=last_row.y, b=9);
+        row_avg = div(a=row_total.y, b=6);
+        fixed_row = slice_scatter<AXIS=3, START=O - 1, STOP=O, STEP=1>(x=fixed_column.y, src=row_avg.y, y=y);
+    }
+    else {
+        padded = spatial_pad_5d<TOP=0, BOTTOM=0, LEFT=0, RIGHT=0>(x=x);
+        pooled = avg_pool3d<KF=1, KH=3, KW=3, SF=1, SH=2, SW=2, PF=0, PH=1, PW=1, COUNT_PADDING=0>(
+            x=padded.y, y=y);
+    }
+}

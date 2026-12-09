@@ -1,0 +1,43 @@
+---
+title: MoViNet
+description: Classify clips and continue video streams with MoViNet-A0.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Classify clips and continue a stream
+
+Elaborate `movinet_a0_stream` with `<B, F, R>`. `B` is the positive
+batch size, `F` is the positive number of frames in this call, and `R`
+is the square frame side. Use `R=172` for the released Kinetics-600
+checkpoint. Keep batch membership and `R` fixed during a stream. `F`
+can change between calls. All rows consume the same number of frames.
+
+| Port | Shape and dtype | Meaning |
+| --- | --- | --- |
+| `pixel_values` | `BF16[B, F, 3, R, R]` | Chronological RGB frames with pixel values scaled to `[0, 1]`. |
+| `conv_history` | `BF16[B, H]` | Packed past activations for the temporal convolutions. At `R=172`, `H=670944`. |
+| `running_sums` | `BF16[B, 3248]` | Packed sums for the squeeze-and-excitation blocks and final average pool. |
+| `seen_frames` | Scalar `INT64` | Frames consumed before this call, shared by the batch. |
+| `logits` | `BF16[B, 600]` | Scores for the prefix through the last frame. Use the checkpoint label table for class IDs. |
+| `next_conv_history`, `next_running_sums`, `next_seen_frames` | Same shapes and dtypes as their input counterparts | State for the following call. The frame count advances by `F`. |
+
+To size the convolution state, let `D8`, `D16`, and `D32` be `R`
+divided by 8, 16, and 32 respectively, rounded up. Allocate `H = 480 * D8² + 3168 * D16² + 1536 * D32²` values per video.
+Carry the packed tensors as returned.
+
+| Call | State to pass | Result |
+| --- | --- | --- |
+| First chunk or independent clip | Zero convolution history, zero running sums, and `seen_frames=0` | Logits and state after the supplied frames. |
+| Following chunk | All three state outputs from the preceding call | Logits for the extended prefix and updated state. |
+
+For example, call the entry with `<1, 4, 172>` and the first four
+frames. Then elaborate `<1, 2, 172>` for frames five and six. Pass the
+first call's `next_conv_history`, `next_running_sums`, and
+`next_seen_frames` as the three state inputs to the second call. The
+second call returns logits through frame six and `next_seen_frames=6`.
+Start from zero state again when switching videos.
+
+<EntryInterfaces usage="classify-clips-and-continue-a-stream" />
+
+[Released MoViNet-A0 checkpoint](https://huggingface.co/kfkas/movinet-a0-stream-pytorch/tree/fc6f3cc2fabd68b725678e147ddb91c5a96bb6de)

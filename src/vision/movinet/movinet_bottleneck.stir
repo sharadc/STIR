@@ -1,0 +1,61 @@
+from movinet_ops import movinet_ceil_div, movinet_cumulative_avg, movinet_skip_pool, movinet_spatial_conv, movinet_temporal_conv;
+from torch.binary_ops import add, mul;
+from torch.shape_ops import cat;
+from torch.streaming_video_ops import hardswish, spatial_mean_5d;
+from torch.unary_ops import clamp;
+
+module movinet_bottleneck<B, CI, F, R, CO, E, KT, KS, S, HN, HO, SN, SO>(
+    in x[B, CI, F, R, R], in history[B, HN], in sums[B, SN], in divisor[1, 1, F, 1, 1],
+    out y[B, CO, F, movinet_ceil_div(R, S), movinet_ceil_div(R, S)], out history_out[B, HN], out sums_out[B, SN]) {
+    const alpha[];
+    const gate_slope[];
+    const gate_offset[];
+    IF (S != 1) {
+        pooled = movinet_skip_pool(x=x);
+        skip = pooled.y;
+    }
+    else {
+        skip = x;
+    }
+    static PROJECT_SKIP = S != 1 ? 1 : (CI != CO ? 1 : 0);
+    IF (PROJECT_SKIP == 1) {
+        skip_projection = movinet_spatial_conv<CO=CO, K=1, S=1, G=1, NORMALIZE=1, ACTIVATE=0, BIAS=0, SAME=1>(x=skip);
+        residual = skip_projection.y;
+    }
+    else {
+        residual = skip;
+    }
+
+    IF (E != CO) {
+        expand = movinet_spatial_conv<CO=E, K=1, S=1, G=1, NORMALIZE=1, ACTIVATE=1, BIAS=0, SAME=1>(x=x);
+        expanded = expand.y;
+    }
+    else {
+        expanded = x;
+    }
+    spatial = movinet_spatial_conv<CO=E, K=KS, S=S, G=E, NORMALIZE=1, ACTIVATE=1, BIAS=0, SAME=1>(x=expanded);
+    IF (KT > 1) {
+        temporal = movinet_temporal_conv<K=KT, HO=HO>(x=spatial.y, history=history, history_out=history_out);
+        features = temporal.y;
+    }
+    else {
+        history_out = history;
+        features = spatial.y;
+    }
+
+    per_frame = spatial_mean_5d(x=features);
+    prefix = movinet_cumulative_avg<SO=SO>(x=per_frame.y, sums=sums, divisor=divisor, sums_out=sums_out);
+    statistics = cat<AXIS=1>(a=prefix.y, b=per_frame.y);
+    se_reduce = movinet_spatial_conv<CO=8 * movinet_ceil_div(E, 16), K=1, S=1, G=1, NORMALIZE=0, ACTIVATE=0, BIAS=1, SAME=0>(
+        x=statistics.y);
+    se_activated = hardswish(x=se_reduce.y);
+    se_expand = movinet_spatial_conv<CO=E, K=1, S=1, G=1, NORMALIZE=0, ACTIVATE=0, BIAS=1, SAME=0>(x=se_activated.y);
+    scaled = mul(a=se_expand.y, b=gate_slope);
+    shifted = add(a=scaled.y, b=gate_offset);
+    gate = clamp(x=shifted.y, minimum=0, maximum=1);
+    gated = mul(a=gate.y, b=features);
+
+    project = movinet_spatial_conv<CO=CO, K=1, S=1, G=1, NORMALIZE=1, ACTIVATE=0, BIAS=0, SAME=1>(x=gated.y);
+    weighted = mul(a=alpha, b=project.y);
+    result = add(a=residual, b=weighted.y, y=y);
+}

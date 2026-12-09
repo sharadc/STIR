@@ -1,0 +1,82 @@
+from movinet_bottleneck import movinet_bottleneck;
+from movinet_ops import movinet_ceil_div, movinet_cumulative_avg, movinet_spatial_conv;
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import permute, select, slice, unsqueeze;
+from torch.streaming_video_ops import adaptive_avg_pool3d;
+from torch.unary_ops import sigmoid;
+
+paramfn area(R, STRIDE) = movinet_ceil_div(R, STRIDE) * movinet_ceil_div(R, STRIDE);
+paramfn history_size(R) = 480 * area(R, 8) + 3168 * area(R, 16) + 1536 * area(R, 32);
+
+module movinet_a0_stream<B, F, R>(in pixel_values[B, F, 3, R, R],
+    in conv_history[B, history_size(R)], in running_sums[B, 3248], in seen_frames[],
+    out logits[B, 600], out next_conv_history[B, history_size(R)],
+    out next_running_sums[B, 3248], out next_seen_frames[]) {
+    network = movinet_a0_network(pixel_values=pixel_values, conv_history=conv_history,
+        running_sums=running_sums, seen_frames=seen_frames, logits=logits,
+        next_conv_history=next_conv_history, next_running_sums=next_running_sums, next_seen_frames=next_seen_frames);
+}
+
+module movinet_a0_network<B, F, R>(in pixel_values[B, F, 3, R, R],
+    in conv_history[B, history_size(R)], in running_sums[B, 3248], in seen_frames[],
+    out logits[B, 600], out next_conv_history[B, history_size(R)],
+    out next_running_sums[B, 3248], out next_seen_frames[]) {
+    permuted = permute<ORDER=(0, 2, 1, 3, 4)>(x=pixel_values);
+    channels = contiguous(x=permuted.y);
+    stem = movinet_spatial_conv<CO=8, K=3, S=2, G=1, NORMALIZE=1, ACTIVATE=1, BIAS=0, SAME=1>(x=channels.y);
+
+    counts = arange_interval<START=1, N=F, STEP=1>();
+    batch_counts = unsqueeze<AXIS=0>(x=counts.y);
+    channel_counts = unsqueeze<AXIS=0>(x=batch_counts.y);
+    rows = unsqueeze<AXIS=3>(x=channel_counts.y);
+    columns = unsqueeze<AXIS=4>(x=rows.y);
+    divisor = add(a=seen_frames, b=columns.y);
+    advanced = add(a=seen_frames, b=F, y=next_seen_frames);
+
+    // The history and running sums follow the native stage order.
+    b0_l0 = movinet_bottleneck<CO=8, E=24, KT=1, KS=5, S=2,
+        HO=0, SO=0>(x=stem.y, history=conv_history, sums=running_sums, divisor=divisor.y);
+    b1_l0 = movinet_bottleneck<CO=32, E=80, KT=3, KS=3, S=2,
+        HO=0, SO=24>(x=b0_l0.y, history=b0_l0.history_out, sums=b0_l0.sums_out, divisor=divisor.y);
+    b1_l1 = movinet_bottleneck<CO=32, E=80, KT=3, KS=3, S=1,
+        HO=160 * area(R, 8), SO=104>(x=b1_l0.y, history=b1_l0.history_out, sums=b1_l0.sums_out, divisor=divisor.y);
+    b1_l2 = movinet_bottleneck<CO=32, E=80, KT=3, KS=3, S=1,
+        HO=320 * area(R, 8), SO=184>(x=b1_l1.y, history=b1_l1.history_out, sums=b1_l1.sums_out, divisor=divisor.y);
+    b2_l0 = movinet_bottleneck<CO=56, E=184, KT=5, KS=3, S=2,
+        HO=480 * area(R, 8), SO=264>(x=b1_l2.y, history=b1_l2.history_out, sums=b1_l2.sums_out, divisor=divisor.y);
+    b2_l1 = movinet_bottleneck<CO=56, E=112, KT=3, KS=3, S=1,
+        HO=480 * area(R, 8) + 736 * area(R, 16), SO=448>(x=b2_l0.y, history=b2_l0.history_out, sums=b2_l0.sums_out, divisor=divisor.y);
+    b2_l2 = movinet_bottleneck<CO=56, E=184, KT=3, KS=3, S=1,
+        HO=480 * area(R, 8) + 960 * area(R, 16), SO=560>(x=b2_l1.y, history=b2_l1.history_out, sums=b2_l1.sums_out, divisor=divisor.y);
+    b3_l0 = movinet_bottleneck<CO=56, E=184, KT=5, KS=3, S=1,
+        HO=480 * area(R, 8) + 1328 * area(R, 16), SO=744>(x=b2_l2.y, history=b2_l2.history_out, sums=b2_l2.sums_out, divisor=divisor.y);
+    b3_l1 = movinet_bottleneck<CO=56, E=184, KT=3, KS=3, S=1,
+        HO=480 * area(R, 8) + 2064 * area(R, 16), SO=928>(x=b3_l0.y, history=b3_l0.history_out, sums=b3_l0.sums_out, divisor=divisor.y);
+    b3_l2 = movinet_bottleneck<CO=56, E=184, KT=3, KS=3, S=1,
+        HO=480 * area(R, 8) + 2432 * area(R, 16), SO=1112>(x=b3_l1.y, history=b3_l1.history_out, sums=b3_l1.sums_out, divisor=divisor.y);
+    b3_l3 = movinet_bottleneck<CO=56, E=184, KT=3, KS=3, S=1,
+        HO=480 * area(R, 8) + 2800 * area(R, 16), SO=1296>(x=b3_l2.y, history=b3_l2.history_out, sums=b3_l2.sums_out, divisor=divisor.y);
+    b4_l0 = movinet_bottleneck<CO=104, E=384, KT=5, KS=3, S=2,
+        HO=480 * area(R, 8) + 3168 * area(R, 16), SO=1480>(x=b3_l3.y, history=b3_l3.history_out, sums=b3_l3.sums_out, divisor=divisor.y);
+    b4_l1 = movinet_bottleneck<CO=104, E=280, KT=1, KS=5, S=1,
+        HO=0, SO=1864>(x=b4_l0.y, history=b4_l0.history_out, sums=b4_l0.sums_out, divisor=divisor.y);
+    b4_l2 = movinet_bottleneck<CO=104, E=280, KT=1, KS=5, S=1,
+        HO=0, SO=2144>(x=b4_l1.y, history=b4_l1.history_out, sums=b4_l1.sums_out, divisor=divisor.y);
+    b4_l3 = movinet_bottleneck<CO=104, E=344, KT=1, KS=5, S=1,
+        HO=0, SO=2424>(x=b4_l2.y, history=b4_l2.history_out, sums=b4_l2.sums_out, divisor=divisor.y, history_out=next_conv_history);
+
+    conv7 = movinet_spatial_conv<CO=480, K=1, S=1, G=1, NORMALIZE=1, ACTIVATE=1, BIAS=0, SAME=1>(x=b4_l3.y);
+    spatial_avg = adaptive_avg_pool3d<OF=F, OH=1, OW=1>(x=conv7.y);
+    pooled = movinet_cumulative_avg<SO=2768>(x=spatial_avg.y, sums=b4_l3.sums_out, divisor=divisor.y,
+        sums_out=next_running_sums);
+    last = slice<AXIS=2, START=F - 1, STOP=F, STEP=1>(x=pooled.y);
+    dense = movinet_spatial_conv<CO=2048, K=1, S=1, G=1, NORMALIZE=0, ACTIVATE=0, BIAS=1, SAME=1>(x=last.y);
+    sigmoid_dense = sigmoid(x=dense.y);
+    activated = mul(a=dense.y, b=sigmoid_dense.y);
+    classifier = movinet_spatial_conv<CO=600, K=1, S=1, G=1, NORMALIZE=0, ACTIVATE=0, BIAS=1, SAME=1>(x=activated.y);
+    only_frame = select<AXIS=2, INDEX=0>(x=classifier.y);
+    only_row = select<AXIS=2, INDEX=0>(x=only_frame.y);
+    only_column = select<AXIS=2, INDEX=0>(x=only_row.y, y=logits);
+}
