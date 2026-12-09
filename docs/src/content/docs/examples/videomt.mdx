@@ -5,12 +5,16 @@ description: Segment and track object instances across a clip with VidEoMT.
 
 ## Segment a clip
 
-Call `videomt_dinov2_small_ytvis2019<B, F, R>`. Set `B` to the number of
+Call `videomt_dinov2_small_ytvis2019<B, F, R>` or
+`videomt_dinov2_base_ytvis2019<B, F, R>`. Set `B` to the number of
 videos, `F` to the number of frames per video, and `R` to the common frame
 height and width. Use positive sizes and frames ordered from earliest to
-latest. The released weights have a learned position table for `R=640`
-with a patch stride of 16. The video processor defaults to two frames.
-Use clips of equal length in one batch. [Checkpoint config](https://huggingface.co/tue-mps/videomt-dinov2-small-ytvis2019/blob/a8c9855154c4825bbdc738e5496840cbfa48987c/config.json)
+latest. Both released checkpoints have a learned position table for
+`R=640` with a patch stride of 16. Their reference profile uses two
+frames. Choose the input frames as the caller and use clips of equal
+length in one batch.
+[Small config](https://huggingface.co/tue-mps/videomt-dinov2-small-ytvis2019/blob/a8c9855154c4825bbdc738e5496840cbfa48987c/config.json)
+[Base config](https://huggingface.co/tue-mps/videomt-dinov2-base-ytvis2019/blob/914036bf90d729ff280e64af575a52563c17903a/config.json)
 
 Supply BF16 `pixel_values_videos[B, F, 3, R, R]` in RGB order. Resize
 frames to `R × R`, rescale 8-bit values by `1/255`, then subtract
@@ -21,13 +25,19 @@ channel. Stack equal-length clips after preprocessing. [Video processor config](
 | --- | --- |
 | `classes[F*B, 200, 41]` | Class logits for 200 queries, with the no-object class last |
 | `masks[F*B, 200, R/4, R/4]` | Mask logits in row-column order, one mask per query |
-| `hidden[F*B, 205+(R/16)^2, 384]` | Final normalized tokens in query, class, register, then row-major patch order |
+| `hidden[F*B, 205+(R/16)^2, D]` | Final normalized tokens in query, class, register, then row-major patch order |
+
+| Checkpoint | Hidden width `D` |
+| --- | --- |
+| DINOv2 Small YTVIS2019 | 384 |
+| DINOv2 Base YTVIS2019 | 768 |
 
 All outputs use time-major rows. Frame index `f` and batch index `b`
 are at row `f*B+b`. With `B=2`, rows 0 and 1 are frame 0 of the two
-videos, and rows 2 and 3 are frame 1. Use the checkpoint's segmentation
-postprocessor to turn class and mask logits into tracked instances at the
-target resolution. [VidEoMT inference](https://huggingface.co/docs/transformers/model_doc/videomt)
+videos, and rows 2 and 3 are frame 1. Gather the rows for each video as
+`b, b+B, b+2*B, ...` before applying the segmentation postprocessor with
+that video's target frame sizes.
+[VidEoMT inference](https://huggingface.co/docs/transformers/model_doc/videomt)
 
 Every call starts with learned queries on frame 0. Each later frame
 gets those learned queries plus a projection of the previous frame's
