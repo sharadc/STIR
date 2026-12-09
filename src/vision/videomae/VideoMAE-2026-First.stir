@@ -1,0 +1,16 @@
+from videomae_first_token import videomae_first_token_classifier;
+
+module videomae_four_actions<B>(in pixel_values[B, 16, 3, 224, 224], out logits[B, 4]) {
+    model = videomae_first_token_classifier<PATCH=16, TUBE=2, D=768, HEADS=12, FFN=3072,
+        LAYERS=12, LABELS=4>(pixel_values=pixel_values, logits=logits);
+}
+
+module videomae_table_tennis_strokes<B>(in pixel_values[B, 16, 3, 224, 224], out logits[B, 21]) {
+    model = videomae_first_token_classifier<PATCH=16, TUBE=2, D=768, HEADS=12, FFN=3072,
+        LAYERS=12, LABELS=21>(pixel_values=pixel_values, logits=logits);
+}
+
+module videomae_ucf101_ten_actions<B>(in pixel_values[B, 16, 3, 224, 224], out logits[B, 10]) {
+    model = videomae_first_token_classifier<PATCH=16, TUBE=2, D=768, HEADS=12, FFN=3072,
+        LAYERS=12, LABELS=10>(pixel_values=pixel_values, logits=logits);
+}

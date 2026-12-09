@@ -59,3 +59,29 @@ order. Apply softmax over the two labels and use the second probability
 as the reward. The publisher selected a validation threshold of 0.92.
 Each clip is a separate call.
 [Publisher input and output formats](https://huggingface.co/qmddn/insert-mouse-battery-videomae-reward-v1#input-format)
+
+## Classify a 16-frame clip
+
+Elaborate these entries with `<B>`, where `B` is the positive number
+of independent clips. Each clip has 16 ordered frames. Pass
+`pixel_values[B, 16, 3, 224, 224]` in BF16, in batch, time, RGB, height,
+and width order. Use the checkpoint's frame sampling and preprocessing.
+The standard VideoMAE processor center-crops the resized frames and
+applies the RGB rescaling and normalization above.
+
+| Checkpoint | STIR module | BF16 output | Readout |
+| --- | --- | --- | --- |
+| Anticipa Colisiones | `videomae_collision_score` | `logits[B, 1]` | Mean over tokens |
+| Accident Classifier | `videomae_accident_classifier` | `logits[B, 2]` | Mean over tokens |
+| Tennis Ball Events | `videomae_tennis_ball_events` | `logits[B, 3]` | Mean over tokens |
+| Football Events | `videomae_football_events` | `logits[B, 5]` | Mean over tokens |
+| Kinetics-400 | `videomae_kinetics400_actions` | `logits[B, 400]` | Mean over tokens |
+| Four Actions | `videomae_four_actions` | `logits[B, 4]` | First token after final normalization |
+| Table Tennis Strokes | `videomae_table_tennis_strokes` | `logits[B, 21]` | First token after final normalization |
+| UCF101 Ten Actions | `videomae_ucf101_ten_actions` | `logits[B, 10]` | First token after final normalization |
+
+Both readouts use attention over the entire clip. The first-token
+variants read the first tubelet position. Match each score column to the
+checkpoint's `id2label`. For mutually exclusive classes, apply softmax
+across the label axis. Anticipa Colisiones returns a single raw collision
+score. Each call returns only scores, so later clips need no state.

@@ -1,0 +1,26 @@
+from videomae_classifier import videomae_classifier;
+
+module videomae_collision_score<B>(in pixel_values[B, 16, 3, 224, 224], out logits[B, 1]) {
+    model = videomae_classifier<PATCH=16, TUBE=2, D=768, HEADS=12, FFN=3072,
+        LAYERS=12, LABELS=1>(pixel_values=pixel_values, logits=logits);
+}
+
+module videomae_accident_classifier<B>(in pixel_values[B, 16, 3, 224, 224], out logits[B, 2]) {
+    model = videomae_classifier<PATCH=16, TUBE=2, D=768, HEADS=12, FFN=3072,
+        LAYERS=12, LABELS=2>(pixel_values=pixel_values, logits=logits);
+}
+
+module videomae_tennis_ball_events<B>(in pixel_values[B, 16, 3, 224, 224], out logits[B, 3]) {
+    model = videomae_classifier<PATCH=16, TUBE=2, D=768, HEADS=12, FFN=3072,
+        LAYERS=12, LABELS=3>(pixel_values=pixel_values, logits=logits);
+}
+
+module videomae_football_events<B>(in pixel_values[B, 16, 3, 224, 224], out logits[B, 5]) {
+    model = videomae_classifier<PATCH=16, TUBE=2, D=768, HEADS=12, FFN=3072,
+        LAYERS=12, LABELS=5>(pixel_values=pixel_values, logits=logits);
+}
+
+module videomae_kinetics400_actions<B>(in pixel_values[B, 16, 3, 224, 224], out logits[B, 400]) {
+    model = videomae_classifier<PATCH=16, TUBE=2, D=768, HEADS=12, FFN=3072,
+        LAYERS=12, LABELS=400>(pixel_values=pixel_values, logits=logits);
+}

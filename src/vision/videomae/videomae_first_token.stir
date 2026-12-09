@@ -1,0 +1,35 @@
+from torch.binary_ops import add;
+from torch.shape_ops import flatten, select, swap_axis;
+from torch.video_primitives import conv3d;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from videomae_classifier import videomae_block;
+
+module videomae_token_encoder<B, F, R, PATCH, TUBE, D, HEADS, FFN, LAYERS>(
+    in pixel_values[B, F, 3, R, R],
+    out tokens[B, exact_div(F, TUBE) * exact_div(R, PATCH) * exact_div(R, PATCH), D]) {
+    static GRID = exact_div(R, PATCH);
+    const position_table[1, exact_div(F, TUBE) * GRID * GRID, D];
+    const patch_weight[D, 3, TUBE, PATCH, PATCH];
+    const patch_bias[D];
+
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=pixel_values);
+    projected = conv3d(x=channels.y, weight=patch_weight, bias=patch_bias);
+    flatten_cols = flatten<AXIS=3>(x=projected.y);
+    flatten_time = flatten<AXIS=2>(x=flatten_cols.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=flatten_time.y);
+    positioned = add(a=sequence.y, b=position_table);
+    FOR layers[layer in 0:LAYERS] {
+        block = videomae_block<HEADS=HEADS, FFN=FFN>(
+            x=layer == 0 ? positioned.y : layers[layer - 1].block.y);
+    }
+    tokens = layers[LAYERS - 1].block.y;
+}
+
+module videomae_first_token_classifier<B, F, R, PATCH, TUBE, D, HEADS, FFN, LAYERS, LABELS>(
+    in pixel_values[B, F, 3, R, R], out logits[B, LABELS]) {
+    encoder = videomae_token_encoder<PATCH=PATCH, TUBE=TUBE, D=D, HEADS=HEADS, FFN=FFN, LAYERS=LAYERS>(
+        pixel_values=pixel_values);
+    normalized = vision_norm(x=encoder.tokens);
+    first = select<AXIS=1, INDEX=0>(x=normalized.y);
+    classifier = biased_fc<OUTPUT=LABELS>(x=first.y, y=logits);
+}
