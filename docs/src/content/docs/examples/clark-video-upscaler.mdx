@@ -1,0 +1,19 @@
+---
+title: Clark Realtime UI Video Upscaler
+description: Double the width and height of normalized RGB frames with the Clark x2 upscaler.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Upscale RGB frames
+
+Elaborate `clark_realtime_ui_video_upscaler_x2` with `B ≥ 1` frames and positive, even `H` and `W`. `H` and `W` are the dimensions of each input frame. Doubling both gives the output dimensions. Each row is processed independently, so a batch can hold consecutive frames of one clip or frames from different clips with the same dimensions.
+
+| Port | Direction | Shape and dtype in the BF16 binding | Caller convention |
+| --- | --- | --- | --- |
+| `rgb` | In | BF16 `[B, 3, H, W]` | RGB channels in NCHW order, scaled to `[0, 1]`. Divide 8-bit samples by 255 before conversion. |
+| `rgb_x2` | Out | BF16 `[B, 3, 2*H, 2*W]` | Upscaled RGB in the same channel order, clamped to `[0, 1]` |
+
+For a 200 by 112 clip, set `H=112` and `W=200`. A batch of four frames yields `[4, 3, 224, 400]`. Keep the original frame order when assembling the upscaled clip. Each call starts with its own input frames.
+
+<EntryInterfaces usage="upscale-rgb-frames" />

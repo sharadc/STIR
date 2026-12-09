@@ -1,0 +1,40 @@
+from torch.binary_ops import add, mul;
+from torch.cnn_primitives import conv2d;
+from torch.layout_primitives import pixel_shuffle;
+from torch.pixel_unshuffle import pixel_unshuffle;
+from torch.scaled_resize_primitives import bilinear2d_scale;
+from torch.unary_ops import clamp, relu;
+
+module clark_sr_trunk<B, H, W, C, BLOCKS>(in x[B, 12, H, W], out y[B, 48, H, W]) {
+    const input_weight[C, 12, 1, 1];
+    const output_weight[48, C, 1, 1];
+    project = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1, COG=C>(x=x, weight=input_weight);
+    initial = relu(x=project.y);
+    FOR blocks[i in 0:BLOCKS] {
+        const first_weight[C, C, 3, 3];
+        const second_weight[C, C, 3, 3];
+        previous = i == 0 ? initial.y : blocks[i - 1].finished.y;
+        first = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=C>(x=previous, weight=first_weight);
+        active = relu(x=first.y);
+        second = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=C>(x=active.y, weight=second_weight);
+        combined = add(a=second.y, b=previous);
+        finished = relu(x=combined.y);
+    }
+    head = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1, COG=48>(x=blocks[BLOCKS - 1].finished.y,
+        weight=output_weight, y=y);
+}
+
+module clark_sr_x2<B, H, W, C, BLOCKS>(in rgb[B, 3, H, W], out rgb_x2[B, 3, H * 2, W * 2]) {
+    const residual_scale[];
+    baseline = bilinear2d_scale<H_NUM=2, H_DEN=1, W_NUM=2, W_DEN=1>(x=rgb);
+    packed = pixel_unshuffle<FACTOR=2>(x=rgb);
+    low_grid = clark_sr_trunk<C=C, BLOCKS=BLOCKS>(x=packed.y);
+    correction = pixel_shuffle<FACTOR=4, C=3>(x=low_grid.y);
+    scaled = mul(a=correction.y, b=residual_scale);
+    estimated = add(a=baseline.y, b=scaled.y);
+    bounded = clamp(x=estimated.y, minimum=0, maximum=1, y=rgb_x2);
+}
+
+module clark_realtime_ui_video_upscaler_x2<B, H, W>(in rgb[B, 3, H, W], out rgb_x2[B, 3, H * 2, W * 2]) {
+    model = clark_sr_x2<C=12, BLOCKS=3>(rgb=rgb, rgb_x2=rgb_x2);
+}
