@@ -1,0 +1,36 @@
+---
+title: Voice2Policy
+description: Call the Voice2Policy reader on Korean speech features.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score a spoken command
+
+Elaborate `voice2policy_audio_read<B, T>` with positive `B` and `T`.
+`B` is the number of clips and `T` is the padded frame count.
+Use the same `T` for all rows in a batch. The entry has one mode and
+each call processes a complete clip.
+
+Pass `layer_12[B, T, 1024]` in FP32 from the pinned EmbeddingGemma-2
+audio tower's layer-12 feature tap, using the publisher's layer indexing.
+Convert the tower output to FP32 before passing it to the reader. Pass
+`mask[B, T]` as a Boolean tensor where `true` marks a valid frame.
+The upstream audio processor accepts mono 16 kHz audio for clips of up
+to 30 seconds. Its output has about 25 frames per second.
+[Published encoder revision and reader labels](https://huggingface.co/ThakiCloud/Voice2Policy-Audio-Reader-v0.1-alpha/blob/5a720d6f839cec5feeff42a74db3ffa76c4a92e7/config.json)
+
+| Outputs | Shape in the BF16 binding | Caller use |
+| --- | --- | --- |
+| `intent`, `structure`, `action`, `facet`, `type_word` | `[B, 4]`, `[B, 7]`, `[B, 20]`, `[B, 8]`, `[B, 17]` | Command classification logits in the checkpoint's label order |
+| `decision_aux`, `action_ambiguity`, `slot_mentioned` | `[B, 6]`, `[B, 4]`, `[B, 2]` | Auxiliary classification logits in the checkpoint's label order |
+| `ctc` | `[B, T, 106]` | Korean jamo and other character logits for candidate-name alignment |
+| `frame_mask` | Boolean `[B, T]` | Select valid CTC frames with the same mask supplied on input |
+
+All score tensors use BF16 in this binding. Apply softmax across the
+last axis for classification or log-softmax before CTC scoring. The
+caller supplies candidate names and runs name alignment and calibration.
+Start the next call with that clip's features and mask.
+[Checkpoint usage and license](https://huggingface.co/ThakiCloud/Voice2Policy-Audio-Reader-v0.1-alpha/blob/5a720d6f839cec5feeff42a74db3ffa76c4a92e7/README.md)
+
+<EntryInterfaces usage="score-a-spoken-command" />

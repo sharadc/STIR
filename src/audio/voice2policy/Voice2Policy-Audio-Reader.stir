@@ -1,0 +1,63 @@
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import div, mul;
+from torch.reduction_ops import sum;
+from torch.nn_ops import softmax;
+from torch.shape_ops import unsqueeze;
+from torch.unary_ops import bitwise_not, clamp_min;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from world.hjepa.hjepa_macro_actions import hjepa_padding_bias, hjepa_sequence_layer;
+
+primitive module voice2policy_stack_feature_layer<B, T>(in x[B, T, 1024], out y[1, B, T, 1024]);
+
+module voice2policy_reader<B, T>(in layer_12[B, T, 1024], in mask[B, T],
+    out intent[B, 4], out structure[B, 7], out action[B, 20], out facet[B, 8], out type_word[B, 17],
+    out decision_aux[B, 6], out action_ambiguity[B, 4], out slot_mentioned[B, 2], out ctc[B, T, 106],
+    out frame_mask[B, T]) {
+    const mix_logits[1];
+    const minimum[];
+    probabilities = softmax(x=mix_logits);
+    acoustic_weights = to_float(x=probabilities.y);
+    weights_2d = unsqueeze<AXIS=1>(x=acoustic_weights.y);
+    weights_3d = unsqueeze<AXIS=2>(x=weights_2d.y);
+    weights_4d = unsqueeze<AXIS=3>(x=weights_3d.y);
+    source_layers = voice2policy_stack_feature_layer(x=layer_12);
+    weighted = mul(a=weights_4d.y, b=source_layers.y);
+    mixed = sum<AXIS=0, KEEPDIM=0>(x=weighted.y);
+    projection_input = to_float(x=mixed.y);
+    feature_norm = vision_norm(x=projection_input.y);
+    projection = biased_fc<OUTPUT=256>(x=feature_norm.y);
+    valid = unsqueeze<AXIS=2>(x=mask);
+    embedding_mask = to_float(x=valid.y);
+    embeddings = mul(a=projection.y, b=embedding_mask.y);
+    padding = bitwise_not(x=mask);
+    bias = hjepa_padding_bias(pad=padding.y, like=embeddings.y);
+    FOR layers[i in 0:4] {
+        block = hjepa_sequence_layer<HEADS=4, FFN=1024>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, bias=bias.bias);
+    }
+    hidden = layers[3].block.y;
+    selected = mul(a=hidden, b=valid.y);
+    totals = sum<AXIS=1, KEEPDIM=0>(x=selected.y);
+    counts = sum<AXIS=1, KEEPDIM=1>(x=mask);
+    nonzero = clamp_min(x=counts.y, minimum=minimum);
+    pooled = div(a=totals.y, b=nonzero.y);
+    intent_head = biased_fc<OUTPUT=4>(x=pooled.y, y=intent);
+    structure_head = biased_fc<OUTPUT=7>(x=pooled.y, y=structure);
+    action_head = biased_fc<OUTPUT=20>(x=pooled.y, y=action);
+    facet_head = biased_fc<OUTPUT=8>(x=pooled.y, y=facet);
+    type_head = biased_fc<OUTPUT=17>(x=pooled.y, y=type_word);
+    decision_head = biased_fc<OUTPUT=6>(x=pooled.y, y=decision_aux);
+    ambiguity_head = biased_fc<OUTPUT=4>(x=pooled.y, y=action_ambiguity);
+    slot_head = biased_fc<OUTPUT=2>(x=pooled.y, y=slot_mentioned);
+    ctc_head = biased_fc<OUTPUT=106>(x=hidden, y=ctc);
+    frame_mask = mask;
+}
+
+module voice2policy_audio_read<B, T>(in layer_12[B, T, 1024], in mask[B, T],
+    out intent[B, 4], out structure[B, 7], out action[B, 20], out facet[B, 8], out type_word[B, 17],
+    out decision_aux[B, 6], out action_ambiguity[B, 4], out slot_mentioned[B, 2], out ctc[B, T, 106],
+    out frame_mask[B, T]) {
+    model = voice2policy_reader(layer_12=layer_12, mask=mask, intent=intent, structure=structure, action=action,
+        facet=facet, type_word=type_word, decision_aux=decision_aux, action_ambiguity=action_ambiguity,
+        slot_mentioned=slot_mentioned, ctc=ctc, frame_mask=frame_mask);
+}
