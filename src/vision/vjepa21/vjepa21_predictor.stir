@@ -1,0 +1,41 @@
+from vjepa21_ops import argsort_rows;
+from vjepa21_transformer import vjepa21_block;
+from torch.binary_ops import add;
+from torch.selection_ops import gather;
+from torch.shape_ops import cat, expand, repeat, slice, unsqueeze;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module vjepa21_predictor<B, K, Q, INPUT, D, H, HD, FFN, R, GRID, BASE, TEACHER, MASKS, static IMAGE, static MASK_INDEX>(
+    in context[B, K, INPUT], in context_ids[B, K], in target_ids[B, Q],
+    out target_features[B, Q, TEACHER], out context_features[B, K, TEACHER]) {
+    const image_modality[1, 1, D];
+    const video_modality[1, 1, D];
+    FOR mask_tokens[i in 0:MASKS] {
+        const weight[1, 1, D];
+    }
+    embed = biased_fc<OUTPUT=D>(x=context);
+    target = repeat<REPEATS=(B, Q, 1)>(x=mask_tokens[MASK_INDEX % MASKS].weight);
+    tokens = cat<AXIS=1>(a=embed.y, b=target.y);
+    positions = cat<AXIS=1>(a=context_ids, b=target_ids);
+    order = argsort_rows(x=positions.y);
+    order_axis = unsqueeze<AXIS=2>(x=order.indices);
+    token_order = expand<AXIS=2, SIZE=D>(x=order_axis.y);
+    sorted_tokens = gather<AXIS=1>(x=tokens.y, indices=token_order.y);
+    sorted_positions = gather<AXIS=1>(x=positions.y, indices=order.indices);
+    modality = IMAGE == 1 ? image_modality : video_modality;
+    embedded = add(a=sorted_tokens.y, b=modality);
+    FOR layers[i in 0:12] {
+        previous = i == 0 ? embedded.y : layers[i - 1].block.y;
+        block = vjepa21_block<HEADS=H, HD=HD, FFN=FFN, R=R, GH=GRID, GW=GRID, BASE=BASE>(
+            x=previous, token_ids=sorted_positions.y);
+    }
+    normalized = vision_norm(x=layers[11].block.y);
+    reverse = argsort_rows(x=order.indices);
+    reverse_axis = unsqueeze<AXIS=2>(x=reverse.indices);
+    reverse_indices = expand<AXIS=2, SIZE=D>(x=reverse_axis.y);
+    original_order = gather<AXIS=1>(x=normalized.y, indices=reverse_indices.y);
+    context_slice = slice<AXIS=1, START=0, STOP=K, STEP=1>(x=original_order.y);
+    target_slice = slice<AXIS=1, START=K, STOP=K + Q, STEP=1>(x=original_order.y);
+    target_head = biased_fc<OUTPUT=TEACHER>(x=target_slice.y, y=target_features);
+    context_head = biased_fc<OUTPUT=TEACHER>(x=context_slice.y, y=context_features);
+}

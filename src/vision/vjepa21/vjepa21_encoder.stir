@@ -1,0 +1,71 @@
+from vjepa21_transformer import vjepa21_block;
+from torch.binary_ops import add;
+from torch.scalar_creation import arange_interval;
+from torch.selection_ops import gather;
+from torch.shape_ops import expand, flatten, swap_axis, unsqueeze;
+from torch.video_primitives import conv3d;
+from vision.common.transformer_ops import vision_norm;
+
+paramfn video_patches(T, H, W, PATCH) = (T == 1 ? 1 : floor_div(T, 2)) * floor_div(H, PATCH) * floor_div(W, PATCH);
+
+bundle vjepa21_features<B, N, D> {
+    layer3[B, N, D];
+    layer6[B, N, D];
+    layer9[B, N, D];
+    last[B, N, D];
+}
+
+module vjepa21_patch_embedding<B, T, H, W, PATCH, D>(in pixels[B, 3, T, H, W], out y[B, video_patches(T, H, W, PATCH), D]) {
+    IF (T == 1) {
+        const image_weight[D, 3, 1, PATCH, PATCH];
+        const image_bias[D];
+        const image_modality[1, 1, D];
+        image = conv3d(x=pixels, weight=image_weight, bias=image_bias);
+        image_spatial = flatten<AXIS=3>(x=image.y);
+        image_tokens = flatten<AXIS=2>(x=image_spatial.y);
+        image_rows = swap_axis<AXIS0=1, AXIS1=2>(x=image_tokens.y);
+        image_features = add(a=image_rows.y, b=image_modality, y=y);
+    }
+    else {
+        const video_weight[D, 3, 2, PATCH, PATCH];
+        const video_bias[D];
+        const video_modality[1, 1, D];
+        video = conv3d(x=pixels, weight=video_weight, bias=video_bias);
+        video_spatial = flatten<AXIS=3>(x=video.y);
+        video_tokens = flatten<AXIS=2>(x=video_spatial.y);
+        video_rows = swap_axis<AXIS0=1, AXIS1=2>(x=video_tokens.y);
+        video_features = add(a=video_rows.y, b=video_modality, y=y);
+    }
+}
+
+module vjepa21_feature_encoder<B, N, D, HEADS, HD, FFN, GH, GW, BASE, R>(in tokens[B, N, D], in token_ids[B, N],
+    out features: vjepa21_features<B, N, D>) {
+    FOR layers[i in 0:12] {
+        previous = i == 0 ? tokens : layers[i - 1].block.y;
+        block = vjepa21_block<HEADS=HEADS, HD=HD, FFN=FFN, R=R, GH=GH, GW=GW, BASE=BASE>(x=previous, token_ids=token_ids);
+    }
+    first = vision_norm(x=layers[2].block.y, y=features.layer3);
+    second = vision_norm(x=layers[5].block.y, y=features.layer6);
+    third = vision_norm(x=layers[8].block.y, y=features.layer9);
+    final = vision_norm(x=layers[11].block.y, y=features.last);
+}
+
+module vjepa21_encode<B, T, H, W, PATCH, D, HEADS, HD, FFN, BASE, R>(in pixels[B, 3, T, H, W],
+    out features: vjepa21_features<B, video_patches(T, H, W, PATCH), D>) {
+    embedding = vjepa21_patch_embedding<PATCH=PATCH, D=D>(pixels=pixels);
+    positions = arange_interval<START=0, N=video_patches(T, H, W, PATCH), STEP=1>();
+    single_batch = unsqueeze<AXIS=0>(x=positions.y);
+    token_ids = expand<AXIS=0, SIZE=B>(x=single_batch.y);
+    trunk = vjepa21_feature_encoder<HEADS=HEADS, HD=HD, FFN=FFN, GH=floor_div(H, PATCH), GW=floor_div(W, PATCH),
+        BASE=BASE, R=R>(tokens=embedding.y, token_ids=token_ids.y, features=features);
+}
+
+module vjepa21_encode_context<B, T, H, W, K, PATCH, D, HEADS, HD, FFN, BASE, R>(in pixels[B, 3, T, H, W],
+    in context_ids[B, K], out features: vjepa21_features<B, K, D>) {
+    embedding = vjepa21_patch_embedding<PATCH=PATCH, D=D>(pixels=pixels);
+    context_axis = unsqueeze<AXIS=2>(x=context_ids);
+    gather_index = expand<AXIS=2, SIZE=D>(x=context_axis.y);
+    subset = gather<AXIS=1>(x=embedding.y, indices=gather_index.y);
+    trunk = vjepa21_feature_encoder<HEADS=HEADS, HD=HD, FFN=FFN, GH=floor_div(H, PATCH), GW=floor_div(W, PATCH),
+        BASE=BASE, R=R>(tokens=subset.y, token_ids=context_ids, features=features);
+}

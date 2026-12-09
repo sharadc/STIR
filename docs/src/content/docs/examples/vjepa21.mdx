@@ -1,0 +1,85 @@
+---
+title: V-JEPA 2.1
+description: Encode an image or video, select context patches, and predict masked features with V-JEPA 2.1 ViT-Base.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+The ViT-Base checkpoint exposes the video and image encoder, the same
+encoder restricted to selected context patches, and the masked feature
+predictor. The three entries share the checkpoint's learned resources.
+
+## Encode a clip or image
+
+Elaborate `vjepa21_vit_base_384<B, T, H, W>`. Use a positive batch size
+`B` and the same frame count `T`, height `H`, and width `W` for each
+sample. Pass BF16 `pixels[B, 3, T, H, W]` in RGB channel order with
+frames in chronological order. Use positive multiples of 16 for `H`
+and `W` to cover the entire image. For the published preprocessing,
+resize the short side to 384 and take a 384 × 384 crop. Scale samples
+to `[0, 1]`, then normalize RGB channels with mean
+`[0.485, 0.456, 0.406]` and standard deviation `[0.229, 0.224, 0.225]`.
+
+| Input | `T` at elaboration | Temporal patch count |
+| --- | --- | --- |
+| Image | `1` | `1` using the image patch projection and modality embedding |
+| Video | `2` or more, with 64 frames in the release configuration | `floor(T / 2)` using the video projection and embedding. A trailing unpaired frame contributes no patch. |
+
+Each field of `features`, `layer3`, `layer6`, `layer9`, and `last`, is
+BF16 `[B, N, 768]`. The fields contain separately normalized features
+from blocks 3, 6, 9, and 12. With `GH = floor(H / 16)` and
+`GW = floor(W / 16)`, `N` is the temporal patch count times `GH * GW`.
+Token ID `(t * GH + row) * GW + column` addresses the patch at
+`(t, row, column)`. The entry accepts a complete clip on each call and
+returns no cache.
+
+<EntryInterfaces usage="encode-a-clip-or-image" />
+
+## Encode selected context
+
+Elaborate `vjepa21_vit_base_384_context<B, T, H, W, K>` with the same
+pixel conventions and `K > 0` context positions per sample. Pass
+`context_ids[B, K]` as int64 token IDs in `[0, N)`. Each row belongs to
+one sample. IDs select patches and determine their order, and the
+encoder runs attention over just the selected patches at their original
+positions. Each BF16 output field has shape `[B, K, 768]` in the order
+of the IDs. Keep `features.last` and the matching IDs when feeding the
+predictor.
+
+<EntryInterfaces usage="encode-selected-context" />
+
+## Predict target features
+
+Elaborate `vjepa21_vit_base_384_predict<B, K, Q, IMAGE, MASK_INDEX>`.
+`B`, `K`, and `Q` are positive sizes for the batch, context rows, and
+target rows. `IMAGE` selects the learned modality embedding. Set it to
+`1` for a still image and `0` for a video. `MASK_INDEX` selects one of
+8 learned mask tokens (`0`–`7`). The publisher's default is `1`.
+
+| Port | Shape and dtype | Meaning |
+| --- | --- | --- |
+| `context` | BF16 `[B, K, 768]` | Final encoder rows in the same order as `context_ids`. |
+| `context_ids` | int64 `[B, K]` | Original patch IDs for those rows. |
+| `target_ids` | int64 `[B, Q]` | Patch IDs to predict for each sample. Pass one context and target pair per sample. |
+| `target_features` | BF16 `[B, Q, 1664]` | Predicted teacher features in the caller's `target_ids` order. |
+| `context_features` | BF16 `[B, K, 1664]` | Predicted teacher features in the caller's `context_ids` order. |
+
+The predictor interprets position IDs with the published 24 × 24
+spatial rotary grid. At 384 × 384 this agrees with the encoder's patch
+coordinates. For other sizes, the encoder uses the actual grid while
+the predictor still uses the published grid. Both entries apply the
+checkpoint's spatial position interpolation toward its 16 × 16
+pretraining grid.
+
+For two consecutive calls on a four-frame 384 × 384 clip, elaborate
+the context encoder with `B=1`, `T=4`, `H=W=384`, `K=3` and pass
+`context_ids=[[0, 7, 576]]`. Carry the returned `features.last` and the
+same `context_ids` into a predictor with `B=1`, `K=3`, `Q=2`, `IMAGE=0`,
+`MASK_INDEX=1`. Pass `target_ids=[[575, 577]]` to obtain two target
+feature rows and three context feature rows. For prediction conditioned
+on a full encode, gather the selected rows from the full encoder's
+`features.last` before passing them as `context`.
+
+<EntryInterfaces usage="predict-target-features" />
+
+[Published V-JEPA 2.1 ViT-Base port](https://huggingface.co/apiantonio/vjepa2.1-vit-base-384)

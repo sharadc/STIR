@@ -1,0 +1,105 @@
+from vjepa21_ops import rotary_angles, stack_rotary_pair;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, div, floor_divide, mul, pow, sub;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import cat, flatten, repeat, repeat_interleave, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, neg, sin;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+
+module vjepa21_positions<B, N, HEADS, GH, GW, BASE>(in token_ids[B, N],
+    out time[B, HEADS, N], out height[B, HEADS, N], out width[B, HEADS, N]) {
+    static ROW_SPAN = GH > 1 ? GH - 1 : 1;
+    static COLUMN_SPAN = GW > 1 ? GW - 1 : 1;
+    single_head = unsqueeze<AXIS=1>(x=token_ids);
+    rows = repeat<REPEATS=(1, HEADS, 1)>(x=single_head.y);
+    frame = floor_divide(a=rows.y, b=GH * GW);
+    frame_base = mul(a=GH * GW, b=frame.y);
+    residue = sub(a=rows.y, b=frame_base.y);
+    row = floor_divide(a=residue.y, b=GW);
+    row_base = mul(a=GW, b=row.y);
+    column = sub(a=residue.y, b=row_base.y);
+    time_float = to_float(x=frame.y, y=time);
+    height_float = to_float(x=row.y);
+    width_float = to_float(x=column.y);
+    scale_h = mul(a=height_float.y, b=BASE - 1);
+    scale_w = mul(a=width_float.y, b=BASE - 1);
+    normalized_h = div(a=scale_h.y, b=ROW_SPAN, y=height);
+    normalized_w = div(a=scale_w.y, b=COLUMN_SPAN, y=width);
+}
+
+module vjepa21_rotate_axis<B, H, N, D>(in x[B, H, N, D], in position[B, H, N], out y[B, H, N, D]) {
+    static PAIRS = exact_div(D, 2);
+    positions = arange_interval<START=0, N=PAIRS, STEP=1>();
+    exponent = div(a=positions.y, b=PAIRS);
+    denominator = pow(a=10000, b=exponent.y);
+    frequencies = div(a=1, b=denominator.y);
+    angles = rotary_angles(positions=position, frequencies=frequencies.y);
+    sin_value = sin(x=angles.y);
+    cos_value = cos(x=angles.y);
+    sin_pairs = repeat_interleave<AXIS=3, REPEATS=2>(x=sin_value.y);
+    cos_pairs = repeat_interleave<AXIS=3, REPEATS=2>(x=cos_value.y);
+    sine = to_float(x=sin_pairs.y);
+    cosine = to_float(x=cos_pairs.y);
+    pairs = unflatten<AXIS=3, FACTOR=exact_div(D, 2)>(x=x);
+    even = select<AXIS=4, INDEX=0>(x=pairs.y);
+    odd = select<AXIS=4, INDEX=1>(x=pairs.y);
+    reflected = neg(x=odd.y);
+    stacked = stack_rotary_pair(first=reflected.y, second=even.y);
+    rotated = flatten<AXIS=3>(x=stacked.y);
+    in_phase = mul(a=x, b=cosine.y);
+    quadrature = mul(a=rotated.y, b=sine.y);
+    combined = add(a=in_phase.y, b=quadrature.y, y=y);
+}
+
+module vjepa21_rotate<B, H, N, HD, R>(in x[B, H, N, HD], in time[B, H, N], in height[B, H, N],
+    in width[B, H, N], out y[B, H, N, HD]) {
+    depth_slice = slice<AXIS=3, START=0, STOP=R, STEP=1>(x=x);
+    row_slice = slice<AXIS=3, START=R, STOP=2 * R, STEP=1>(x=x);
+    column_slice = slice<AXIS=3, START=2 * R, STOP=3 * R, STEP=1>(x=x);
+    tail = slice<AXIS=3, START=3 * R, STOP=HD, STEP=1>(x=x);
+    depth_rope = vjepa21_rotate_axis(x=depth_slice.y, position=time);
+    row_rope = vjepa21_rotate_axis(x=row_slice.y, position=height);
+    column_rope = vjepa21_rotate_axis(x=column_slice.y, position=width);
+    first = cat<AXIS=3>(a=depth_rope.y, b=row_rope.y);
+    second = cat<AXIS=3>(a=first.y, b=column_rope.y);
+    combined = cat<AXIS=3>(a=second.y, b=tail.y, y=y);
+}
+
+module vjepa21_attention<B, N, D, HEADS, HD, R, GH, GW, BASE>(in x[B, N, D], in token_ids[B, N], out y[B, N, D]) {
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    q_split = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    k_split = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    v_split = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_split.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_split.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_split.y);
+    positions = vjepa21_positions<HEADS=HEADS, GH=GH, GW=GW, BASE=BASE>(token_ids=token_ids);
+    q_rope = vjepa21_rotate<R=R>(x=q.y, time=positions.time, height=positions.height, width=positions.width);
+    k_rope = vjepa21_rotate<R=R>(x=k.y, time=positions.time, height=positions.height, width=positions.width);
+    transpose_k = swap_axis<AXIS0=2, AXIS1=3>(x=k_rope.y);
+    scores = matmul(a=q_rope.y, b=transpose_k.y);
+    scaled = mul(a=scores.y, b=scale);
+    wide_scores = to_float(x=scaled.y);
+    weights = softmax<AXIS=3>(x=wide_scores.y);
+    narrow_weights = to_float(x=weights.y);
+    weighted = matmul(a=narrow_weights.y, b=v.y);
+    channel_order = swap_axis<AXIS0=1, AXIS1=2>(x=weighted.y);
+    dense = contiguous(x=channel_order.y);
+    merged = flatten<AXIS=2>(x=dense.y);
+    projected = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module vjepa21_block<B, N, D, HEADS, HD, FFN, R, GH, GW, BASE>(in x[B, N, D], in token_ids[B, N], out y[B, N, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = vjepa21_attention<HEADS=HEADS, HD=HD, R=R, GH=GH, GW=GW, BASE=BASE>(x=attention_norm.y, token_ids=token_ids);
+    first = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=first.y);
+    feed_forward = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=mlp_norm.y);
+    second = add(a=first.y, b=feed_forward.y, y=y);
+}

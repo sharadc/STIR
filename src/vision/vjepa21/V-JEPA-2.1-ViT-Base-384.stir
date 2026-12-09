@@ -1,0 +1,20 @@
+from vjepa21_encoder import video_patches, vjepa21_features, vjepa21_encode, vjepa21_encode_context;
+from vjepa21_predictor import vjepa21_predictor;
+
+module vjepa21_vit_base_384<B, T, H, W>(in pixels[B, 3, T, H, W],
+    out features: vjepa21_features<B, video_patches(T, H, W, 16), 768>) {
+    encoder = vjepa21_encode<PATCH=16, D=768, HEADS=12, HD=64, FFN=3072, BASE=16, R=20>(pixels=pixels, features=features);
+}
+
+module vjepa21_vit_base_384_context<B, T, H, W, K>(in pixels[B, 3, T, H, W], in context_ids[B, K],
+    out features: vjepa21_features<B, K, 768>) {
+    encoder = vjepa21_encode_context<PATCH=16, D=768, HEADS=12, HD=64, FFN=3072, BASE=16, R=20>(
+        pixels=pixels, context_ids=context_ids, features=features);
+}
+
+module vjepa21_vit_base_384_predict<B, K, Q, static IMAGE, static MASK_INDEX>(in context[B, K, 768],
+    in context_ids[B, K], in target_ids[B, Q], out target_features[B, Q, 1664], out context_features[B, K, 1664]) {
+    predictor = vjepa21_predictor<D=384, H=12, HD=32, FFN=1536, R=10, GRID=24, BASE=16, TEACHER=1664, MASKS=8,
+        IMAGE=IMAGE, MASK_INDEX=MASK_INDEX>(context=context, context_ids=context_ids, target_ids=target_ids,
+        target_features=target_features, context_features=context_features);
+}
