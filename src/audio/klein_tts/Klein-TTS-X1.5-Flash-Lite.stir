@@ -1,0 +1,16 @@
+from klein_prepare import klein_prepare;
+from klein_synthesize import klein_synthesize;
+
+module klein_x15_flash_lite_prepare<B, N, V>(in tokens[B, N], in valid[B, N], in voice_ids[B, V],
+    in voice_weights[B, V], in speed[B], out encoded[B, N, 48], out durations[B, N],
+    out frame_lengths[B], out decoder_style[B, 32], out prosody_style[B, 32]) {
+    preparation = klein_prepare<D=48, H=4, HD=12, FFN=128, VOCAB=178, VOICES=3, S=32, PASSES=4, BLOCKS=1>(
+        tokens=tokens, valid=valid, voice_ids=voice_ids, voice_weights=voice_weights, speed=speed,
+        encoded=encoded, durations=durations, frame_lengths=frame_lengths, decoder_style=decoder_style, prosody_style=prosody_style);
+}
+
+module klein_x15_flash_lite_waveform<B, N, F>(in encoded[B, N, 48], in durations[B, N], in decoder_style[B, 32],
+    in prosody_style[B, 32], in normal_noise[B, 9, 300 * F], out waveform[B, 300 * F], out frame_mask[B, F]) {
+    generator = klein_synthesize<C=56>(encoded=encoded, durations=durations, decoder_style=decoder_style,
+        prosody_style=prosody_style, normal_noise=normal_noise, waveform=waveform, frame_mask=frame_mask);
+}

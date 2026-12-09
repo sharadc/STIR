@@ -1,0 +1,132 @@
+from audio.aurora_asr.aurora_attention import aurora_rotate, aurora_temporal_rope;
+from torch.audio_primitives import group_norm;
+from torch.audio_sequence_ops import key_masked_sdpa, to_float;
+from torch.binary_ops import add, mul, pow;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import conv1d, embedding, linear;
+from torch.reduction_ops import mean;
+from torch.shape_ops import chunk, flatten, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu, rsqrt, silu;
+
+bundle klein_attention_weights<D> {
+    query[D, D];
+    key[D, D];
+    value[D, D];
+    output[D, D];
+}
+
+bundle klein_mlp_weights<D, FFN> {
+    gate[FFN, D];
+    up[FFN, D];
+    down[D, FFN];
+}
+
+module klein_rms<B, N, D>(in x[B, N, D], in weight[D], in epsilon[], out y[B, N, D]) {
+    wider = to_float(x=x);
+    square = pow(a=wider.y, b=2);
+    moment = mean<AXIS=2, KEEPDIM=1>(x=square.y);
+    regular = add(a=moment.y, b=epsilon);
+    inverse = rsqrt(x=regular.y);
+    unweighted = mul(a=wider.y, b=inverse.y);
+    narrow = to_float(x=unweighted.y);
+    weighted = mul(a=narrow.y, b=weight, y=y);
+}
+
+module klein_adaptive_rms<B, N, D, S>(in x[B, N, D], in style[B, S], out y[B, N, D]) {
+    const norm_weight[D];
+    const epsilon[];
+    const style_weight[2 * D, S];
+    const style_bias[2 * D];
+    modulation = linear(x=style, weight=style_weight, bias=style_bias);
+    repeated = unsqueeze<AXIS=1>(x=modulation.y);
+    parts = chunk<AXIS=2>(x=repeated.y);
+    normalized = klein_rms(x=x, weight=norm_weight, epsilon=epsilon);
+    scale = add(a=parts.left, b=1);
+    shifted = mul(a=normalized.y, b=scale.y);
+    result = add(a=shifted.y, b=parts.right, y=y);
+}
+
+module klein_attention<B, N, D, H, HD>(in x[B, N, D], in cosine[1, 1, N, HD], in sine[1, 1, N, HD],
+    in key_mask[B, 1, 1, N], in weights: klein_attention_weights<D>, out y[B, N, D]) {
+    query = linear(x=x, weight=weights.query);
+    key = linear(x=x, weight=weights.key);
+    value = linear(x=x, weight=weights.value);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    query_rows = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    key_rows = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    value_rows = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    queries = aurora_rotate(x=query_rows.y, cosine=cosine, sine=sine);
+    keys = aurora_rotate(x=key_rows.y, cosine=cosine, sine=sine);
+    attended = key_masked_sdpa(query=queries.y, key=keys.y, value=value_rows.y, key_mask=key_mask);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    dense = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=dense.y);
+    output = linear(x=merged.y, weight=weights.output, y=y);
+}
+
+module klein_mlp<B, N, D, FFN>(in x[B, N, D], in weights: klein_mlp_weights<D, FFN>, out y[B, N, D]) {
+    gate = linear(x=x, weight=weights.gate);
+    activated = silu(x=gate.y);
+    up = linear(x=x, weight=weights.up);
+    selected = mul(a=activated.y, b=up.y);
+    down = linear(x=selected.y, weight=weights.down, y=y);
+}
+
+module klein_text_conv<B, D, N>(in x[B, D, N], out y[B, D, N]) {
+    const weight[D, D, 5];
+    const bias[D];
+    const norm_weight[D];
+    const norm_bias[D];
+    const epsilon[];
+    projected = conv1d<STRIDE=1, PADDING=2, DILATION=1, GROUPS=1>(x=x, weight=weight, bias=bias);
+    normalized = group_norm<GROUPS=1>(x=projected.y, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+    active = gelu<APPROXIMATE=0>(x=normalized.y);
+    update = add(a=x, b=active.y, y=y);
+}
+
+module klein_text_encoder<B, N, D, H, HD, FFN, PASSES, VOCAB>(in tokens[B, N], in valid[B, N],
+    in key_mask[B, 1, 1, N], out y[B, N, D]) {
+    const token_embedding[VOCAB, D];
+    const attention_weights: klein_attention_weights<D>;
+    const mlp_weights: klein_mlp_weights<D, FFN>;
+    const norm1[D];
+    const epsilon1[];
+    const norm2[D];
+    const epsilon2[];
+    encoded = embedding(indices=tokens, weight=token_embedding);
+    rotary = aurora_temporal_rope<T=N, HD=HD>();
+    cosine = to_float(x=rotary.cosine);
+    sine = to_float(x=rotary.sine);
+    FOR passes[i in 0:PASSES] {
+        previous = i == 0 ? encoded.y : passes[i - 1].update.y;
+        attention_norm = klein_rms(x=previous, weight=norm1, epsilon=epsilon1);
+        attention = klein_attention<H=H, HD=HD>(x=attention_norm.y, cosine=cosine.y, sine=sine.y,
+            weights=attention_weights, key_mask=key_mask);
+        refined = add(a=previous, b=attention.y);
+        mlp_norm = klein_rms(x=refined.y, weight=norm2, epsilon=epsilon2);
+        mlp = klein_mlp(x=mlp_norm.y, weights=mlp_weights);
+        update = add(a=refined.y, b=mlp.y);
+    }
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=passes[PASSES - 1].update.y);
+    first = klein_text_conv(x=channels.y);
+    second = klein_text_conv(x=first.y);
+    third = klein_text_conv(x=second.y);
+    tokens_out = swap_axis<AXIS0=1, AXIS1=2>(x=third.y);
+    mask = unsqueeze<AXIS=2>(x=valid);
+    padded = mul(a=tokens_out.y, b=mask.y, y=y);
+}
+
+module klein_duration_block<B, N, D, S, H, HD, FFN>(in x[B, N, D], in style[B, S],
+    in cosine[1, 1, N, HD], in sine[1, 1, N, HD], in key_mask[B, 1, 1, N], out y[B, N, D]) {
+    const attention_weights: klein_attention_weights<D>;
+    const mlp_weights: klein_mlp_weights<D, FFN>;
+    attention_norm = klein_adaptive_rms(x=x, style=style);
+    attention = klein_attention<H=H, HD=HD>(x=attention_norm.y, cosine=cosine, sine=sine,
+        weights=attention_weights, key_mask=key_mask);
+    attended = add(a=x, b=attention.y);
+    mlp_norm = klein_adaptive_rms(x=attended.y, style=style);
+    mlp = klein_mlp(x=mlp_norm.y, weights=mlp_weights);
+    updated = add(a=attended.y, b=mlp.y, y=y);
+}

@@ -1,0 +1,13 @@
+from torch.dimensions import bcast;
+
+primitive module nearest1d<B, C, T, OUT, static USE_SCALE>(in x[B, C, T], out y[B, C, OUT]);
+
+primitive module periodic_hann_window<N>(out y[N]);
+
+primitive module centered_stft<B, T, FFT, HOP>(in x[B, T], in window[FFT],
+    out spectrum[B, floor_div(FFT, 2) + 1, floor_div(T, HOP) + 1]);
+
+primitive module centered_istft<B, S, T, FFT, HOP>(in spectrum[B, floor_div(FFT, 2) + 1, S],
+    in window[FFT], out waveform[B, T]);
+
+generic primitive module complex_from_parts(in real&, in imaginary&, out y&bcast(real.dim, imaginary.dim));

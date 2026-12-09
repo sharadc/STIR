@@ -1,0 +1,50 @@
+---
+title: Klein-TTS X1.5
+description: Prepare phoneme durations and generate a waveform for Klein-TTS X1.5.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Klein-TTS takes phoneme IDs and voice settings and generates 24 kHz mono audio. First run the preparation entry to predict how many frames each phoneme occupies. Then use the largest returned frame count to elaborate the waveform entry for that batch.
+
+| Checkpoint | Preparation module | Waveform module | Hidden width `D` | Style width `S` | Voice IDs |
+| --- | --- | --- | ---: | ---: | --- |
+| Flash Lite | `klein_x15_flash_lite_prepare` | `klein_x15_flash_lite_waveform` | 48 | 32 | `0–2` |
+| Flash | `klein_x15_flash_prepare` | `klein_x15_flash_waveform` | 128 | 64 | `0–4` |
+| Pro | `klein_x15_pro_prepare` | `klein_x15_pro_waveform` | 256 | 128 | `0–16` |
+
+## Prepare phonemes and durations
+
+Elaborate with `B ≥ 1` batch items, `N ≥ 3` token slots per item, and `V ≥ 1` voice slots per item. The publisher's frontend creates chunks of at most 510 token slots including one boundary token at each end. Each chunk needs at least one phoneme. Use the checkpoint's vocabulary and speaker list to map phonemes and voices to IDs. Put token `0` at both boundaries and use `0` to fill trailing padding.
+
+| Port | Direction | Shape and dtype in the BF16 binding | Caller convention |
+| --- | --- | --- | --- |
+| `tokens` | In | `[B, N]` INT64 | Token IDs from the 178-entry embedding |
+| `valid` | In | `[B, N]` Bool | `true` for real phonemes and both boundaries, `false` for padding |
+| `voice_ids` | In | `[B, V]` INT64 | Indices into the selected checkpoint's voice list |
+| `voice_weights` | In | `[B, V]` FP32 | `1.0` for one voice. A two-voice blend uses `(1 - mix, mix)` with `0 ≤ mix ≤ 1` and both voices from the same language. |
+| `speed` | In | `[B]` FP32 | Positive duration divisor per sequence. Use `1.0` for the default speed. |
+| `encoded` | Out | `[B, N, D]` BF16 | Token features for the waveform call |
+| `durations` | Out | `[B, N]` INT64 | Frame count per token. Padding gets zero frames. |
+| `frame_lengths` | Out | `[B]` INT64 | Total frame count per sequence |
+| `decoder_style` | Out | `[B, S]` FP32 | Voice conditioning for the waveform decoder |
+| `prosody_style` | Out | `[B, S]` FP32 | Voice conditioning for frame-level prosody |
+
+<EntryInterfaces usage="prepare-phonemes-and-durations" />
+
+## Synthesize a waveform
+
+Use the same `B` and `N` and set `F` to `max(frame_lengths)` from preparation. This is a size parameter. The native generator uses 300 waveform samples per frame and takes one normal noise draw of shape `[B, 9, 300 * F]`. Provide independent FP32 standard-normal samples for `normal_noise`. Use a reproducible seed when you need repeatable output.
+
+| Port | Direction | Shape and dtype in the BF16 binding | Caller convention |
+| --- | --- | --- | --- |
+| `encoded` | In | `[B, N, D]` BF16 | Carry forward from preparation |
+| `durations` | In | `[B, N]` INT64 | Carry forward from preparation |
+| `decoder_style`, `prosody_style` | In | `[B, S]` FP32 each | Carry both forward from preparation |
+| `normal_noise` | In | `[B, 9, 300 * F]` FP32 | One noise channel per harmonic, with the sample axis last |
+| `waveform` | Out | `[B, 300 * F]` FP32 | Mono samples at 24 kHz, crop each row to its own sample count |
+| `frame_mask` | Out | `[B, F]` Bool | `true` for valid frames. Sum each row to recover the sequence's valid frame count. |
+
+For example, prepare a batch with `B=2`, `N=16`, `V=1`. If `frame_lengths=[82, 58]`, elaborate the waveform entry with `B=2`, `N=16`, `F=82`. Pass the four named preparation tensors and noise of shape `[2, 9, 24600]`. Keep the first 24,600 samples of row 0 and the first 17,400 samples of row 1. Start each text chunk with a new preparation call.
+
+<EntryInterfaces usage="synthesize-a-waveform" />

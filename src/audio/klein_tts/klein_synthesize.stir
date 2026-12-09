@@ -1,0 +1,14 @@
+from klein_generator import klein_decoder;
+from klein_prosody import klein_expand_frames, klein_frame_prosody;
+from torch.audio_sequence_ops import to_float;
+from torch.shape_ops import unsqueeze;
+
+module klein_synthesize<B, N, F, D, C, S>(in encoded[B, N, D], in durations[B, N], in decoder_style[B, S],
+    in prosody_style[B, S], in normal_noise[B, 9, 300 * F], out waveform[B, 300 * F], out frame_mask[B, F]) {
+    expanded = klein_expand_frames<F=F>(encoded=encoded, durations=durations, frames=features, frame_mask=frame_mask);
+    channels = unsqueeze<AXIS=1>(x=frame_mask);
+    mask = to_float(x=channels.y);
+    refiner = klein_frame_prosody(x=features, style=prosody_style, mask=mask.y);
+    decoder = klein_decoder<C=C>(aligned=refiner.aligned, prosody=refiner.prosody, style=decoder_style,
+        mask=mask.y, normal_noise=normal_noise, waveform=waveform);
+}

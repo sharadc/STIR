@@ -1,0 +1,136 @@
+from klein_prosody import klein_adain_residual;
+from torch.audio_sequence_ops import to_float;
+from torch.audio_waveform_ops import centered_istft, centered_stft, complex_from_parts, nearest1d, periodic_hann_window;
+from torch.binary_ops import add, div, gt, mul, sub;
+from torch.clipping import clamp_max;
+from torch.codec_primitives import conv_transpose1d, leaky_relu;
+from torch.nn_ops import conv1d, linear;
+from torch.reduction_ops import cumsum;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import cat, select, slice, squeeze, swap_axis, unsqueeze, view_as_real;
+from torch.unary_ops import cos, exp, relu, sin, tanh;
+
+module klein_harmonic_source<B, F>(in f0[B, F], in normal_noise[B, 9, F * 300],
+    in window[20], out spectrum[B, 22, 60 * F]) {
+    const harmonic_weight[1, 9];
+    const harmonic_bias[1];
+    const two_pi[];
+    const amplitude[];
+    const voiced_noise[];
+    numeric_f0 = to_float(x=f0);
+    pitch = unsqueeze<AXIS=1>(x=numeric_f0.y);
+    wave_pitch = nearest1d<OUT=F * 300, USE_SCALE=1>(x=pitch.y);
+    harmonics = arange_interval<START=1, N=9, STEP=1>();
+    harmonic_batch = unsqueeze<AXIS=0>(x=harmonics.y);
+    harmonic_samples = unsqueeze<AXIS=2>(x=harmonic_batch.y);
+    subfrequency = mul(a=wave_pitch.y, b=harmonic_samples.y);
+    normalized = div(a=subfrequency.y, b=24000);
+    phase = cumsum<AXIS=2>(x=normalized.y);
+    radians = mul(a=phase.y, b=two_pi);
+    sine = sin(x=radians.y);
+    harmonics_scaled = mul(a=sine.y, b=amplitude);
+    voiced = gt(a=wave_pitch.y, b=30);
+    voicing = to_float(x=voiced.y);
+    voiced_std = mul(a=voicing.y, b=voiced_noise);
+    unvoiced = sub(a=1, b=voicing.y);
+    unvoiced_scale = mul(a=unvoiced.y, b=amplitude);
+    unvoiced_std = div(a=unvoiced_scale.y, b=3);
+    noise_std = add(a=voiced_std.y, b=unvoiced_std.y);
+    noise = mul(a=normal_noise, b=noise_std.y);
+    voiced_wave = mul(a=harmonics_scaled.y, b=voicing.y);
+    combined = add(a=voiced_wave.y, b=noise.y);
+    by_sample = swap_axis<AXIS0=1, AXIS1=2>(x=combined.y);
+    mixed = linear(x=by_sample.y, weight=harmonic_weight, bias=harmonic_bias);
+    activated = tanh(x=mixed.y);
+    one_channel = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y);
+    mono = squeeze<AXIS=1>(x=one_channel.y);
+    transform = centered_stft<HOP=5>(x=mono.y, window=window);
+    parts = view_as_real(x=transform.spectrum);
+    real_plane = select<AXIS=3, INDEX=0>(x=parts.y);
+    imag_plane = select<AXIS=3, INDEX=1>(x=parts.y);
+    stacked = cat<AXIS=1>(a=real_plane.y, b=imag_plane.y);
+    cropped = slice<AXIS=2, START=0, STOP=60 * F, STEP=1>(x=stacked.y, y=spectrum);
+}
+
+module klein_generator_stage<B, CI, C, T, F, S, RATE, NOISE_STRIDE, NOISE_KERNEL, NOISE_PAD, RESIDUAL_KERNEL>(
+    in x[B, CI, T], in style[B, S], in mask[B, 1, F], in harmonic[B, 22, 60 * F],
+    out y[B, C, T * RATE]) {
+    const up_weight[CI, C, 2 * RATE];
+    const up_bias[C];
+    const noise_weight[C, 22, NOISE_KERNEL];
+    const noise_bias[C];
+    const slope[];
+    active = leaky_relu(x=x, slope=slope);
+    upsampled = conv_transpose1d<STRIDE=RATE, PADDING=floor_div(RATE, 2), DILATION=1, OUTPUT_PADDING=0, GROUPS=1>(
+        x=active.y, weight=up_weight, bias=up_bias);
+    spectrum = to_float(x=harmonic);
+    filtered = conv1d<STRIDE=NOISE_STRIDE, PADDING=NOISE_PAD, DILATION=1, GROUPS=1>(
+        x=spectrum.y, weight=noise_weight, bias=noise_bias);
+    generated = klein_adain_residual<K=RESIDUAL_KERNEL, DILATION=1>(x=filtered.y, style=style, mask=mask);
+    mixed = add(a=upsampled.y, b=generated.y);
+    short = klein_adain_residual<K=3, DILATION=1>(x=mixed.y, style=style, mask=mask);
+    medium = klein_adain_residual<K=7, DILATION=3>(x=mixed.y, style=style, mask=mask);
+    long = klein_adain_residual<K=11, DILATION=5>(x=mixed.y, style=style, mask=mask);
+    first = add(a=short.y, b=0);
+    partial = add(a=first.y, b=medium.y);
+    total = add(a=partial.y, b=long.y);
+    averaged = div(a=total.y, b=3, y=y);
+}
+
+module klein_generator<B, F, C, S>(in x[B, C, F], in style[B, S], in mask[B, 1, F],
+    in f0_hz[B, F], in normal_noise[B, 9, F * 300], out waveform[B, F * 300]) {
+    const pre_weight[C, C, 7];
+    const pre_bias[C];
+    const output_weight[22, exact_div(C, 4), 7];
+    const output_bias[22];
+    const output_slope[];
+    window = periodic_hann_window<N=20>();
+    excitation = klein_harmonic_source(f0=f0_hz, normal_noise=normal_noise, window=window.y);
+    pre = conv1d<STRIDE=1, PADDING=3, DILATION=1, GROUPS=1>(x=x, weight=pre_weight, bias=pre_bias);
+    first = klein_generator_stage<C=exact_div(C, 2), RATE=10, NOISE_STRIDE=6, NOISE_KERNEL=12, NOISE_PAD=3,
+        RESIDUAL_KERNEL=7>(x=pre.y, style=style, mask=mask, harmonic=excitation.spectrum);
+    second = klein_generator_stage<C=exact_div(C, 4), RATE=6, NOISE_STRIDE=1, NOISE_KERNEL=1, NOISE_PAD=0,
+        RESIDUAL_KERNEL=11>(x=first.y, style=style, mask=mask, harmonic=excitation.spectrum);
+    active = leaky_relu(x=second.y, slope=output_slope);
+    projected = conv1d<STRIDE=1, PADDING=3, DILATION=1, GROUPS=1>(x=active.y, weight=output_weight, bias=output_bias);
+    wide = to_float(x=projected.y);
+    magnitude_input = slice<AXIS=1, START=0, STOP=11, STEP=1>(x=wide.y);
+    phase_input = slice<AXIS=1, START=11, STOP=22, STEP=1>(x=wide.y);
+    energy = exp(x=magnitude_input.y);
+    magnitude = clamp_max(x=energy.y, maximum=100);
+    phase = sin(x=phase_input.y);
+    cosine = cos(x=phase.y);
+    sine = sin(x=phase.y);
+    real = mul(a=magnitude.y, b=cosine.y);
+    imaginary = mul(a=magnitude.y, b=sine.y);
+    complex = complex_from_parts(real=real.y, imaginary=imaginary.y);
+    inverse = centered_istft<T=F * 300, HOP=5>(spectrum=complex.y, window=window.y, waveform=waveform);
+}
+
+module klein_decoder<B, F, D, C, S>(in aligned[B, F, D], in prosody[B, F, 2], in style[B, S],
+    in mask[B, 1, F], in normal_noise[B, 9, F * 300], out waveform[B, F * 300]) {
+    const condition_weight[64, 2, 3];
+    const condition_bias[64];
+    const input_weight[C, D + 64, 3];
+    const input_bias[C];
+    content = swap_axis<AXIS0=1, AXIS1=2>(x=aligned);
+    condition_channels = swap_axis<AXIS0=1, AXIS1=2>(x=prosody);
+    condition = conv1d<STRIDE=1, PADDING=1, DILATION=1, GROUPS=1>(x=condition_channels.y,
+        weight=condition_weight, bias=condition_bias);
+    wide_condition = to_float(x=condition.y);
+    combined = cat<AXIS=1>(a=content.y, b=wide_condition.y);
+    pre = conv1d<STRIDE=1, PADDING=1, DILATION=1, GROUPS=1>(x=combined.y, weight=input_weight, bias=input_bias);
+    input = mul(a=pre.y, b=mask);
+    first = klein_adain_residual<K=3, DILATION=1>(x=input.y, style=style, mask=mask);
+    first_mask = mul(a=first.y, b=mask);
+    second = klein_adain_residual<K=3, DILATION=1>(x=first_mask.y, style=style, mask=mask);
+    second_mask = mul(a=second.y, b=mask);
+    third = klein_adain_residual<K=3, DILATION=1>(x=second_mask.y, style=style, mask=mask);
+    third_mask = mul(a=third.y, b=mask);
+    pitch = select<AXIS=2, INDEX=0>(x=prosody);
+    nonnegative = relu(x=pitch.y);
+    bounded = clamp_max(x=nonnegative.y, maximum=6);
+    hz = mul(a=bounded.y, b=100);
+    synthesis = klein_generator(x=third_mask.y, style=style, mask=mask, f0_hz=hz.y, normal_noise=normal_noise,
+        waveform=waveform);
+}

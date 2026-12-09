@@ -1,0 +1,51 @@
+from audio.aurora_asr.aurora_attention import aurora_temporal_rope;
+from klein_language import klein_duration_block, klein_text_encoder;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, div, mul;
+from torch.nn_ops import embedding, linear;
+from torch.reduction_ops import sum;
+from torch.rounding_ops import round;
+from torch.shape_ops import slice, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import clamp_min, sigmoid;
+
+module klein_prepare<B, N, V, D, H, HD, FFN, VOCAB, VOICES, S, PASSES, BLOCKS>(
+    in tokens[B, N], in valid[B, N], in voice_ids[B, V], in voice_weights[B, V], in speed[B],
+    out encoded[B, N, D], out durations[B, N], out frame_lengths[B],
+    out decoder_style[B, S], out prosody_style[B, S]) {
+    const voice_embedding[VOICES, 2 * S];
+    const duration_weight[50, D];
+    const duration_bias[50];
+    voices = embedding(indices=voice_ids, weight=voice_embedding);
+    mix = unsqueeze<AXIS=2>(x=voice_weights);
+    scaled = mul(a=voices.y, b=mix.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=scaled.y);
+    decoder = slice<AXIS=1, START=0, STOP=S, STEP=1>(x=combined.y, y=decoder_style);
+    prosody = slice<AXIS=1, START=S, STOP=2 * S, STEP=1>(x=combined.y, y=prosody_style);
+
+    mask_heads = unsqueeze<AXIS=1>(x=valid);
+    key_mask = unsqueeze<AXIS=2>(x=mask_heads.y);
+    text = klein_text_encoder<D=D, H=H, HD=HD, FFN=FFN, PASSES=PASSES, VOCAB=VOCAB>(
+        tokens=tokens, valid=valid, key_mask=key_mask.y);
+    rotary = aurora_temporal_rope<T=N, HD=HD>();
+    cosine = to_float(x=rotary.cosine);
+    sine = to_float(x=rotary.sine);
+    FOR blocks[i in 0:BLOCKS] {
+        previous = i == 0 ? text.y : blocks[i - 1].block.y;
+        block = klein_duration_block<H=H, HD=HD, FFN=FFN>(x=previous, style=prosody_style,
+            key_mask=key_mask.y, cosine=cosine.y, sine=sine.y);
+    }
+    duration_features = blocks[BLOCKS - 1].block.y;
+    gates = linear(x=duration_features, weight=duration_weight, bias=duration_bias);
+    open = sigmoid(x=gates.y);
+    raw_duration = sum<AXIS=2, KEEPDIM=0>(x=open.y);
+    playback_rate = unsqueeze<AXIS=1>(x=speed);
+    adjusted = div(a=raw_duration.y, b=playback_rate.y);
+    rounded = round(x=adjusted.y);
+    minimum_duration = clamp_min(x=rounded.y, minimum=1);
+    masked = mul(a=minimum_duration.y, b=valid);
+    integral = to_index(x=masked.y);
+    expanded_duration = mul(a=integral.y, b=2, y=durations);
+    lengths = sum<AXIS=1, KEEPDIM=0>(x=durations, y=frame_lengths);
+    combined_features = add(a=text.y, b=duration_features, y=encoded);
+}

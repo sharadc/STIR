@@ -1,0 +1,105 @@
+from torch.audio_sequence_ops import to_float;
+from torch.audio_waveform_ops import nearest1d;
+from torch.binary_ops import add, div, ge, lt, mul, pow, sub;
+from torch.clipping import clamp_max;
+from torch.codec_primitives import leaky_relu;
+from torch.creation_ops import arange;
+from torch.nn_ops import conv1d, linear;
+from torch.reduction_ops import cumsum, sum;
+from torch.selection_ops import gather;
+from torch.shape_ops import cat, chunk, expand, slice, swap_axis, unsqueeze;
+from torch.unary_ops import clamp_min, rsqrt;
+
+module klein_expand_frames<B, N, F, D>(in encoded[B, N, D], in durations[B, N],
+    out frames[B, F, D], out frame_mask[B, F]) {
+    ends = cumsum<AXIS=1>(x=durations);
+    positions = arange<N=F>();
+    batch_positions = unsqueeze<AXIS=0>(x=positions.y);
+    frame_positions = unsqueeze<AXIS=1>(x=batch_positions.y);
+    thresholds = unsqueeze<AXIS=2>(x=ends.y);
+    passed = ge(a=frame_positions.y, b=thresholds.y);
+    token_index = sum<AXIS=1, KEEPDIM=0>(x=passed.y);
+    bounded = clamp_max(x=token_index.y, maximum=N - 1);
+    per_token = unsqueeze<AXIS=2>(x=bounded.y);
+    index = expand<AXIS=2, SIZE=D>(x=per_token.y);
+    selected = gather<AXIS=1>(x=encoded, indices=index.y);
+    last = slice<AXIS=1, START=N - 1, STOP=N, STEP=1>(x=ends.y);
+    valid = lt(a=batch_positions.y, b=last.y, y=frame_mask);
+    valid_channels = unsqueeze<AXIS=2>(x=frame_mask);
+    real_frames = mul(a=selected.y, b=valid_channels.y, y=frames);
+}
+
+module klein_adain<B, C, T, F, S>(in x[B, C, T], in style[B, S], in mask[B, 1, F], out y[B, C, T]) {
+    const modulation_weight[2 * C, S];
+    const modulation_bias[2 * C];
+    const epsilon[];
+    IF (T != F) {
+        resized = nearest1d<OUT=T, USE_SCALE=0>(x=mask);
+        valid = resized.y;
+    }
+    else {
+        valid = mask;
+    }
+    wider = to_float(x=x);
+    population = sum<AXIS=2, KEEPDIM=1>(x=valid);
+    count = clamp_min(x=population.y, minimum=1);
+    masked = mul(a=wider.y, b=valid);
+    total = sum<AXIS=2, KEEPDIM=1>(x=masked.y);
+    mean = div(a=total.y, b=count.y);
+    centered = sub(a=wider.y, b=mean.y);
+    valid_center = mul(a=centered.y, b=valid);
+    squared = pow(a=valid_center.y, b=2);
+    squares = sum<AXIS=2, KEEPDIM=1>(x=squared.y);
+    variance = div(a=squares.y, b=count.y);
+    regular = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=regular.y);
+    normalized = mul(a=centered.y, b=inverse.y);
+    modulation = linear(x=style, weight=modulation_weight, bias=modulation_bias);
+    time = unsqueeze<AXIS=2>(x=modulation.y);
+    parts = chunk<AXIS=1>(x=time.y);
+    scale = add(a=parts.left, b=1);
+    scaled = mul(a=scale.y, b=normalized.y);
+    shifted = add(a=scaled.y, b=parts.right);
+    narrow = to_float(x=shifted.y, y=y);
+}
+
+module klein_adain_residual<B, C, T, F, S, K, DILATION>(in x[B, C, T], in style[B, S],
+    in mask[B, 1, F], out y[B, C, T]) {
+    const first_weight[C, C, K];
+    const first_bias[C];
+    const second_weight[C, C, K];
+    const second_bias[C];
+    const slope[];
+    first_norm = klein_adain(x=x, style=style, mask=mask);
+    first_active = leaky_relu(x=first_norm.y, slope=slope);
+    first = conv1d<STRIDE=1, PADDING=DILATION * floor_div(K - 1, 2), DILATION=DILATION, GROUPS=1>(
+        x=first_active.y, weight=first_weight, bias=first_bias);
+    second_norm = klein_adain(x=first.y, style=style, mask=mask);
+    second_active = leaky_relu(x=second_norm.y, slope=slope);
+    second = conv1d<STRIDE=1, PADDING=floor_div(K - 1, 2), DILATION=1, GROUPS=1>(
+        x=second_active.y, weight=second_weight, bias=second_bias);
+    residual = add(a=x, b=second.y, y=y);
+}
+
+module klein_frame_prosody<B, F, D, S>(in x[B, F, D], in style[B, S], in mask[B, 1, F],
+    out aligned[B, F, D], out prosody[B, F, 2]) {
+    const inp_weight[D, D, 3];
+    const inp_bias[D];
+    const f0_weight[1, D, 1];
+    const f0_bias[1];
+    const energy_weight[1, D, 1];
+    const energy_bias[1];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    input_conv = conv1d<STRIDE=1, PADDING=1, DILATION=1, GROUPS=1>(x=channels.y, weight=inp_weight, bias=inp_bias);
+    input_mask = mul(a=input_conv.y, b=mask);
+    first = klein_adain_residual<K=3, DILATION=1>(x=input_mask.y, style=style, mask=mask);
+    first_mask = mul(a=first.y, b=mask);
+    second = klein_adain_residual<K=3, DILATION=1>(x=first_mask.y, style=style, mask=mask);
+    second_mask = mul(a=second.y, b=mask);
+    f0 = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=second_mask.y, weight=f0_weight, bias=f0_bias);
+    energy = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=second_mask.y, weight=energy_weight, bias=energy_bias);
+    readings = cat<AXIS=1>(a=f0.y, b=energy.y);
+    valid = mul(a=readings.y, b=mask);
+    pitch_energy = swap_axis<AXIS0=1, AXIS1=2>(x=valid.y, y=prosody);
+    token_order = swap_axis<AXIS0=1, AXIS1=2>(x=second_mask.y, y=aligned);
+}
