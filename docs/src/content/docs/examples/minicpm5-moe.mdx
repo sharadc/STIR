@@ -3,14 +3,24 @@ title: MiniCPM5-15B-A2.5B
 description: Prefill and continue text with MiniCPM5's gated attention and routed experts.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/minicpm/MiniCPM5-15B-A2.5B.stir?raw';
+
+## Usage
 
 MiniCPM5-15B-A2.5B has one dense feed-forward block followed by 27
 routed blocks. Each routed block selects 16 of 160 experts and also
 runs one shared expert. The attention projection packs each query
 head beside its sigmoid gate, which scales the attended output before
 the output projection.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Prefill and continue
 

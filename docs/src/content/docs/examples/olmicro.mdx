@@ -3,8 +3,12 @@ title: Ai2 Olmicro
 description: Run the Olmicro base models on unpadded prefixes with Gated DeltaNet and full attention.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/olmo/olmicro/Olmicro-275M-Base.stir?raw';
+
+## Usage
 
 Each entry accepts `<B, Q, DECODE, CACHED>` for a batch of `B` unpadded
 sequences and `Q` new tokens per row. Supply batch-major token IDs as
@@ -24,6 +28,18 @@ Olmicro scales and normalizes token embeddings and applies RMS normalization
 before and after its mixing and feed-forward blocks. The full-attention
 blocks use learned query and key norms and an output gate. The embedding and
 output projection have separate weights.
+
+Set `B` to the batch size and `Q` to the number of new IDs per sequence. Use integer token IDs and a per-sequence prefix length in `past`.
+
+| Call | Elaboration selectors | Cache input |
+| --- | --- | --- |
+| Prefill | `DECODE=0, CACHED=0` | Empty cache and zero `past` |
+| One new token | `DECODE=1, CACHED=1, Q=1` | Committed state and its prefix lengths |
+| Cached chunk | `DECODE=0, CACHED=1` | Committed state and its prefix lengths |
+
+For a five-token prompt, prefill with `B=1, Q=5, past=[0]`. Then use `Q=1, past=[5]` and carry the next state in the matching resources listed below. Read the new logits and retain the updated state.
+
+<EntryInterfaces />
 
 ## Prefill and continuation
 

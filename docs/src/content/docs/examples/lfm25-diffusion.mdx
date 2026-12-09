@@ -3,6 +3,12 @@ title: LFM2.5 Encoder 350M Diffusion
 description: Predict masked answer tokens with the shared bidirectional LFM2.5 encoder.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 Use `lfm25_encoder_350m` to get vocabulary logits at each position in a prompt and answer buffer. Append mask tokens where the answer should appear. Supply token IDs, a validity mask, and positions with shape `[B, Q]`. Mark the answer placeholders as valid and reserve zero in the validity mask for padding.
 
 For each denoising step, read the logits at masked positions. Exclude unused vocabulary entries and special tokens other than the end-of-sequence token. Select the most confident allowed prediction across the masked positions, write that token into the buffer, and call the encoder again. Continue until the answer has no remaining mask tokens. The encoder sees the entire buffer at every step and keeps no state between calls. [Publisher example](https://huggingface.co/LiquidAI/LFM2.5-Encoder-350M-Diffusion#usage)
+
+<EntryInterfaces />

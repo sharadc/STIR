@@ -3,14 +3,24 @@ title: North Micro Vision text decoder
 description: Run the text path with alternating windowed rotary and global attention.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/cohere/compass/North-Micro-Vision-Text.stir?raw';
+
+## Usage
 
 Call `north_micro_vision_text<B, Q>` with `B * Q` text token IDs in
 flattened batch order and the committed prefix length `past[B]`. The
 decoder returns vocabulary logits and updated keys and values. The
 2,048-wide text backbone ties the token table to the output projection.
 [Cohere model card](https://huggingface.co/CohereLabs/North-Micro-Vision-Instruct)
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Attention schedule
 

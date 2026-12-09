@@ -3,6 +3,10 @@ title: EfficientNet image classifiers
 description: EfficientNet B0 through B7 inference in STIR.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The entry points take preprocessed pixels in `[B, 3, H, W]` order and
 return 1,000 class logits per image. They also expose the final block
 features before the top convolution.
@@ -21,3 +25,7 @@ features before the top convolution.
 The models share mobile inverted bottleneck blocks with explicit
 padding, depthwise convolution, and squeeze and excitation. Their
 configurations scale channel widths and block repetitions.
+
+Set `B`, `H`, and `W` to the batch size and the input height and width. Supply the checkpoint processor’s RGB tensor as `[batch, channel, height, width]`. Use the checkpoint’s image resize and normalization. Each call processes the supplied image batch independently.
+
+<EntryInterfaces />

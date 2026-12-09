@@ -3,8 +3,30 @@ title: Qwen-Image 2.1 Prompt Rewriters
 description: Generate detailed text prompts for image creation and editing.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The T2I release rewrites a text request for the downstream image generator. Format the request with the publisher's system prompt and chat template. Call `qwen35_9b_continue` with `CACHED=0`, a zero `past` extent, and a zero `rope_delta` for the prompt. Use the returned state with `CACHED=1` to generate further tokens. [T2I publisher example](https://huggingface.co/Qwen/Qwen-Image-2.1-PE-T2I#usage-with-transformers)
 
 The I2I release accepts one or more reference images with the editing instruction. Prepare the image tensors and multimodal positions with the release processor, call `qwen35_9b_image_prefill`, and carry its state and `rope_delta` into `qwen35_9b_continue` as you generate tokens. [I2I publisher example](https://huggingface.co/Qwen/Qwen-Image-2.1-PE-I2I#usage-with-transformers)
 
 Decode the generated text and parse the answer separately from any thinking text. The rewritten prompt and requested aspect ratio are inputs to the downstream image pipeline.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
+
+## Continue generation
+
+<EntryInterfaces usage="continue-generation" />
+
+## Prefill mixed media
+
+<EntryInterfaces usage="prefill-mixed-media" />
+
+## Prefill video
+
+<EntryInterfaces usage="prefill-video" />

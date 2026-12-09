@@ -3,10 +3,16 @@ title: Sarvam-105B-1711-BF16 decoder
 description: Run Sarvam's text decoder with YaRN attention, grouped experts, and expanded BF16 cache.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/sarvam/Sarvam-105B-1711-BF16.stir?raw';
 
+## Usage
+
 The decoder accepts unpadded token IDs, the cached token count `past`, position IDs, and a BF16 additive bias of shape `[B, 1, Q, past + Q]`. Use positions `past` through `past + Q - 1` and add the BF16 minimum where a query cannot attend to a later token. The vocabulary projection returns 262,144 FP32 logit values per query. Set `LAST_ONLY=1` for the final query row. [Pinned Sarvam release](https://huggingface.co/sarvamai/sarvam-105b-1711-bf16/tree/a57c9d7a039433d097809c065ab6e71890950fd5)
+
+<EntryInterfaces />
 
 ## Attention and expert routing
 

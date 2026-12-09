@@ -3,9 +3,13 @@ title: RegNet image classifiers
 description: RegNet X, RegNet Y, and SEER IN1K image classification in STIR.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import x from '../../../../../src/vision/regnet/RegNet-X-002.stir?raw';
 import seer from '../../../../../src/vision/regnet/RegNet-Y-640-SEER-IN1K.stir?raw';
+
+## Usage
 
 The entry points take preprocessed pixels in `[B, 3, H, W]` order and return
 `logits[B, 1000]` and the final spatial feature map. The feature map is
@@ -15,6 +19,10 @@ The classifiers share grouped convolutions, inference batch normalization,
 residual shortcuts, and a pooled projection head. RegNet Y also applies
 squeeze and excitation in each block, with the squeezed width derived from
 the block's input channels.
+
+Set `B`, `H`, and `W` to the batch size and the input height and width. Supply the checkpoint processor’s RGB tensor as `[batch, channel, height, width]`. Use the checkpoint’s image resize and normalization. Each call processes the supplied image batch independently.
+
+<EntryInterfaces />
 
 ## RegNet X and Y
 

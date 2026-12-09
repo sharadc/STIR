@@ -3,6 +3,10 @@ title: Instella MoE 16B A3B
 description: Ordinary BF16 text inference and compressed cache handoff for Instella MoE.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The ordinary entry takes unpadded token IDs shaped `[B, Q]` and one `past` extent for the batch. It returns logits shaped `[B, Q, 128896]` and two compressed cache tensors per decoder layer.
 
 | Release | STIR entry | Context | RoPE base |
@@ -13,6 +17,8 @@ The ordinary entry takes unpadded token IDs shaped `[B, Q]` and one `past` exten
 | Midtrain | `instella_moe_16b_a3b_pretrain` | 4,096 | 10,000 |
 
 The decoder has one dense layer followed by 26 layers with six selected experts from a bank of 64. Each sparse layer also runs two shared experts. FarSkip feeds the residual without the routed contribution into the next layer's attention. The full residual feeds the feed-forward branch before attention is added. The final normalization reads the full residual. [AMD's Instella MoE release documentation](https://github.com/AMD-AGI/Instella-MoE)
+
+<EntryInterfaces />
 
 ## Cache handoff
 

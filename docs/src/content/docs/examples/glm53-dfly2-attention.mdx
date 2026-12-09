@@ -3,16 +3,22 @@ title: GLM-5.3 Flash DFly2 attention
 description: Apply sparse attention, anchor fusion, and hidden correction to six-slot DFly2 draft blocks.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/glm/drafts/GLM-5.3-Flash-DFly2-B6-attention.stir?raw';
 import fusion from '../../../../../src/llm/glm/drafts/GLM-5.3-Flash-DFly2-B6-anchor-fusion.stir?raw';
 import correction from '../../../../../src/llm/glm/drafts/GLM-5.3-Flash-DFly2-B6-correction.stir?raw';
+
+## Usage
 
 `glm53_flash_dfly2_attention<B, C, K>` is the sparse attention layer used
 at each of the three DFly2 draft layers. Their zero-based target layer
 pairs are 35, 39, and 43. Bind the attention parameters for the draft
 layer and pass the cached latents and index selections for its paired
 target layer. [Pinned DFly2 release](https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6/tree/d714f8ede02e9a2952b6a39ec7daee2db5949a94)
+
+<EntryInterfaces />
 
 ## Prepare a draft block
 
@@ -63,3 +69,11 @@ The attentive correction matched the pinned AngelSpec CPU implementation bit for
 <Code code={fusion} lang="stir" title="GLM-5.3-Flash-DFly2-B6-anchor-fusion.stir" />
 
 <Code code={correction} lang="stir" title="GLM-5.3-Flash-DFly2-B6-correction.stir" />
+
+## Call `glm53_flash_dfly2_anchor_fusion`
+
+<EntryInterfaces usage="call-glm53_flash_dfly2_anchor_fusion" />
+
+## Call `glm53_flash_dfly2_b6_correction`
+
+<EntryInterfaces usage="call-glm53_flash_dfly2_b6_correction" />

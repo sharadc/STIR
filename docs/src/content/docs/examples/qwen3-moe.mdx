@@ -3,8 +3,12 @@ title: Qwen3 mixture of experts
 description: Run Qwen3 and Qwen3-Coder routed text decoders with persistent attention caches.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/qwen3_moe/Qwen3-30B-A3B.stir?raw';
+
+## Usage
 
 Each entry sets the decoder geometry. The models reuse the
 [Qwen3 attention and cache](../qwen3/) and replaces the feed-forward
@@ -16,6 +20,12 @@ expert count and routing count.
 Each token selects eight of 128 experts. The router normalizes the
 selected probabilities. The selected experts apply their own SwiGLU
 weights, and the block sums their outputs using those routing weights.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Model geometry
 
@@ -29,3 +39,5 @@ The Coder entry uses a rotary base of 10,000,000, compared with
 1,000,000 for the two general-purpose entries. The 235B and Coder
 checks independently cover source-size resources and reduced BF16
 prefill, decode, cached chunks, and six continuous cache handoffs.
+
+<EntryInterfaces usage="model-geometry" />

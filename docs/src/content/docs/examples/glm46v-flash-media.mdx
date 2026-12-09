@@ -3,11 +3,17 @@ title: GLM-4.6V-Flash image and video prompts
 description: Merge encoder features into image-only or video-only prompts and continue with BF16 text decoding.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { base } from 'astro:config/client';
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/multimodal/glm4v/GLM-4.6V-Flash-media.stir?raw';
 
+## Usage
+
 The media prefill entry runs the vision encoder and text decoder on a batch of unpadded image-only or video-only prompts. It replaces the placeholder token embeddings with 4,096-wide encoder features and returns vocabulary logits, BF16 key/value state and the integer `rope_delta` for each example.
+
+<EntryInterfaces />
 
 ## Media prefill
 
@@ -28,3 +34,17 @@ The offline BF16 comparison passes the returned state through a three-token cont
 The media interface supports one modality per prefill. In the pinned Transformers implementation, both image and video insertion select the same input token ID. [Pinned model implementation](https://github.com/huggingface/transformers/blob/18329f1065382e54db698e242cf98bd3f3e5a766/src/transformers/models/glm4v/modeling_glm4v.py)
 
 <Code code={source} lang="stir" title="GLM-4.6V-Flash-media.stir" />
+
+<EntryInterfaces usage="text-continuation" />
+
+## Call `glm46v_flash_vision`
+
+<EntryInterfaces usage="call-glm46v_flash_vision" />
+
+## Call `glm46v_flash_text`
+
+<EntryInterfaces usage="call-glm46v_flash_text" />
+
+## Call `glm46v_flash_prepared_vision`
+
+<EntryInterfaces usage="call-glm46v_flash_prepared_vision" />

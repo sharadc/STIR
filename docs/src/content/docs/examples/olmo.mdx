@@ -3,13 +3,19 @@ title: OLMo text decoders
 description: Use the OLMo 2, OLMo 3, and OLMo Hybrid decoders with explicit attention and recurrent states.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import hybrid from '../../../../../src/llm/olmo/Olmo-Hybrid-7B.stir?raw';
+
+## Usage
 
 The OLMo entries take a batch of new token IDs and the prior token count
 per sequence. At elaboration, `B` fixes the batch size and `Q` fixes the
 number of new tokens. The entries return one vocabulary logit row per
 token and update each layer's state through `next()`.
+
+<EntryInterfaces />
 
 ## OLMo 2 full attention
 
@@ -25,6 +31,8 @@ its attention and feed-forward outputs before adding them to the residual.
 Pass flattened token IDs in batch-major order and start with `past[B]` set to
 zero. Each entry returns `logits[B * Q, 100352]`. Carry the updated key and
 value states into the next call and advance `past` by the number of new tokens.
+
+<EntryInterfaces usage="olmo-2-full-attention" />
 
 ## OLMo 3 sliding and full attention
 
@@ -50,6 +58,8 @@ The EleutherAI SDF 7B entry uses the same layer schedule. The pinned
 Transformers runtime resolves its rotary configuration to default RoPE
 for both sliding and full attention. Use the SDF source listed in the
 public model catalog for that checkpoint.
+
+<EntryInterfaces usage="olmo-3-sliding-and-full-attention" />
 
 ## OLMo Hybrid 7B
 

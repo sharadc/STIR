@@ -3,8 +3,12 @@ title: MiniCPM5 dense decoders
 description: Read the native Llama attention geometry used in MiniCPM5.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/minicpm/MiniCPM5-1B.stir?raw';
+
+## Usage
 
 The MiniCPM5 text forward uses full grouped-query attention and sequential
 pre-normalized SwiGLU blocks. Each wrapper sets the residual width,
@@ -26,3 +30,9 @@ The 1B Base and SFT checkpoints share the 1B wrapper. The 2B Base has
 a configured context capacity of 524,288 tokens and uses its own wrapper.
 
 Find each model entry and source in the [public model catalog](../../models/).
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

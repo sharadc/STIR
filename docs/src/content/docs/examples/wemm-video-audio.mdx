@@ -1,0 +1,19 @@
+---
+title: WeMM Video audio encoder
+description: Convert prepared log-Mel audio into the embeddings used at audio placeholders.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+Choose `B` as the positive number of prepared audio segments in the batch.
+Pass BF16 log-Mel `features[B, 128, 3000]` with Mel bins before time.
+Use the checkpoint's audio processor to prepare each fixed-length segment.
+
+The module returns `embeddings[B, 300, D]` with 300 feature rows per
+segment, in segment order. Use these rows for the corresponding audio
+placeholders in the calling model. `D` is fixed by the model in the
+table below. Each audio segment is encoded independently.
+
+<EntryInterfaces />

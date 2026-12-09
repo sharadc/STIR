@@ -3,6 +3,8 @@ title: FLUNG 8B denoising decode
 description: Evaluate the FLUNG denoising stack with optional reference time and a read-only prefix cache.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import decode from '../../../../../src/llm/flung/FLUNG-8B-Denoise-Decode.stir?raw';
 import block from '../../../../../src/llm/flung/FLUNG-8B-Denoiser-Block.stir?raw';
@@ -21,8 +23,13 @@ token on time and can attend to a cached prefix while refining the current block
 timesteps, and position IDs. It applies the learned input projection, time
 embeddings, rotary position matrices, all 34 denoiser layers, and the vocabulary
 and flow-velocity heads. Supply zero self-conditioning vectors to omit the hint.
-Set `REF` to enable the reference-time embedding and `MASKED` to supply a
-restricted prefix mask.
+Set `B`, `Q`, and `P` to the batch size, the current block length, and the
+prefix length. Use empty prefix tensors when `P=0`.
+
+| Selector | Value 0 | Value 1 |
+| --- | --- | --- |
+| `REF` | Condition on `timestep` | Also embed `target` for moving tokens |
+| `MASKED` | Use the full supplied prefix | Apply `prefix_mask[B, P]` with true for visible prefix keys |
 
 The entry returns logits, flow velocity, and keys and values for the current
 block. Prefix keys and values are read-only. The sampler manages prefix commits
@@ -33,6 +40,8 @@ restricted prefix mask, and single-token refinement. Source-size checks match
 the released checkpoint tensors used by decode.
 
 <Code code={decode} lang="stir" title="FLUNG-8B-Denoise-Decode.stir" />
+
+<EntryInterfaces usage="denoising-decode" />
 
 ## Prepare clean latent states
 
@@ -47,6 +56,8 @@ including zero embedding rows and masked vocabulary entries.
 
 <Code code={embedding} lang="stir" title="FLUNG-8B-Embedding-State.stir" />
 
+<EntryInterfaces usage="prepare-clean-latent-states" />
+
 ## Select tokens and estimate the clean state
 
 `flung_8b_sample_readout` takes vocabulary logits and returns their greedy
@@ -57,6 +68,8 @@ distribution. The BF16 review checks both settings, including tied logits
 and rows that keep different numbers of tokens.
 
 <Code code={readout} lang="stir" title="FLUNG-8B-Sample-Readout.stir" />
+
+<EntryInterfaces usage="select-tokens-and-estimate-the-clean-state" />
 
 ## Prepare the next noise level
 
@@ -71,6 +84,8 @@ Both transitions matched the publisher across every time pair in the default
 64-step schedule. The caller supplies the draws and handles early stopping.
 
 <Code code={noise} lang="stir" title="FLUNG-8B-Noise-Steps.stir" />
+
+<EntryInterfaces usage="prepare-the-next-noise-level" />
 
 ## Refine a block
 
@@ -90,6 +105,8 @@ and the order of the independent noise draws at each iteration.
 
 <Code code={sample} lang="stir" title="FLUNG-8B-Sampling-Step.stir" />
 
+<EntryInterfaces usage="refine-a-block" />
+
 ## Commit clean tokens to the cache
 
 `flung_8b_clean_cache_commit` takes token IDs, their positions, and any saved
@@ -99,6 +116,8 @@ the resulting keys and values. BF16 checks cover an empty prefix and a warm
 append, including continuation from independently produced caches.
 
 <Code code={commit} lang="stir" title="FLUNG-8B-Clean-Cache-Commit.stir" />
+
+<EntryInterfaces usage="commit-clean-tokens-to-the-cache" />
 
 ## Run a token-ID request
 
@@ -119,3 +138,13 @@ conditioning, rotary matrices, and an optional attention mask. Its separate
 review covers cold and warm invocations, including a restricted prefix.
 
 <Code code={block} lang="stir" title="FLUNG-8B-Denoiser-Block.stir" />
+
+<EntryInterfaces usage="standalone-denoiser-block" />
+
+## Call `flung_8b_flow_heads`
+
+<EntryInterfaces usage="call-flung_8b_flow_heads" />
+
+## Call `flung_8b_input_conditioning`
+
+<EntryInterfaces usage="call-flung_8b_input_conditioning" />

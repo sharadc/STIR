@@ -3,14 +3,24 @@ title: Ergo BF16
 description: Start text generation from a prompt and continue with Ergo's local and global attention caches.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/ergo/Ergo-BF16.stir?raw';
+
+## Usage
 
 Ergo BF16 uses 64 decoder layers. Every fourth layer attends over the full
 history with unrotated queries and keys. The other layers use a 512-token
 sliding window with rotary positions. The first feed-forward layer is dense. Each later
 layer selects eight of 256 routed experts and also runs a shared expert.
 [Amazon Ergo model card](https://huggingface.co/Amazon-FMR/Ergo-bf16/tree/173c7520f36aca27fd694aeb5835c42b1a182827)
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Prefill a text prompt
 

@@ -1,7 +1,10 @@
-import models from './public-models.json';
+import modelData from './public-models.json';
 import quantizedModels from './quantized-models.json';
 
-type PublicModel = (typeof models)[number];
+type EntryLink = { entry: string; source?: string; usage?: string };
+export type ModelEntries = EntryLink & { guide: string; secondaryEntries?: EntryLink[] };
+type PublicModel = (typeof modelData)[number] & ModelEntries & { source: string };
+export const models: PublicModel[] = modelData;
 
 function groupSections<T>(entries: T[], labelOf: (entry: T) => string) {
   const usedSlugs = new Set<string>();
@@ -36,7 +39,7 @@ export const publicModelGroups = groupSections(models, (model) => developerLabel
   }));
 
 type QuantizedRelease = { id: string; base: string; format: string; formats?: string[]; component?: string };
-type HuggingFaceMapping = Pick<PublicModel, 'id' | 'entry' | 'source' | 'family'> & {
+type HuggingFaceMapping = Pick<PublicModel, 'id' | 'source' | 'family'> & ModelEntries & {
   kind: 'direct' | 'alias' | 'quantized';
   provider: string;
   repoType?: 'dataset';
@@ -46,9 +49,10 @@ type HuggingFaceMapping = Pick<PublicModel, 'id' | 'entry' | 'source' | 'family'
 const publisher = (id: string) => id.split('/')[0];
 const providerLabels = new Map(models.map(({ id, developer }) => [publisher(id), developerLabel(developer)]));
 const providerOf = (id: string) => providerLabels.get(publisher(id)) ?? publisher(id);
-const directAndAliased = models.flatMap(({ id, aliases, entry, source, family, repoType }) =>
+const directAndAliased = models.flatMap(
+  ({ id, aliases, entry, source, family, repoType, guide, usage, secondaryEntries }) =>
   [id, ...(aliases ?? [])].map((modelId): HuggingFaceMapping => ({
-    id: modelId, entry, source, family,
+    id: modelId, entry, source, family, guide, usage, secondaryEntries,
     kind: modelId === id ? 'direct' : 'alias',
     provider: providerOf(modelId),
     repoType: modelId === id && repoType === 'dataset' ? repoType : undefined,
@@ -63,8 +67,9 @@ const quantized = (quantizedModels as QuantizedRelease[]).map(({ id, base, forma
     throw new Error(`Invalid quantized model mapping for ${id} to ${base}`);
   }
   seen.add(id);
-  const { entry, source } = mapping;
-  return { id, entry, source, family: upstream.family, kind: 'quantized', provider: providerOf(id),
+  const { entry, source, guide, usage, secondaryEntries } = mapping;
+  return { id, entry, source, guide, usage, secondaryEntries, family: upstream.family,
+    kind: 'quantized', provider: providerOf(id),
     quantization: { base, format, formats, component } };
 });
 const mappings = [...directAndAliased, ...quantized];

@@ -3,11 +3,17 @@ title: LeWAM Cube
 description: Plan five-coordinate actions and predict visual latents for the OGBench Cube task.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The LeWAM v1 Cube checkpoint uses a four-block transformer with separate
 state and action projections. Each Cube action has five coordinates.
 Use the action statistics from the Cube checkpoint when converting
 between environment actions and normalized model inputs.
 [Publisher checkpoint and configuration](https://huggingface.co/LeWAM/lewam-cube)
+
+<EntryInterfaces />
 
 ## Encode observations and goals
 
@@ -40,3 +46,15 @@ It consumes the first five action rows and zero-pads shorter sequences.
 Use the returned `next_latent[B,1,192]` as the newest state in the next
 history window. The caller searches and scores plans, then denormalizes
 the selected actions for execution. [Publisher action and dynamics methods](https://github.com/MinghaoFu/lewam/blob/85f014f2c7b503dedd2cb2cd195ce573b1c7737a/lewam/models/lewam.py)
+
+## Call `lewam_cube_action_velocity`
+
+<EntryInterfaces usage="call-lewam_cube_action_velocity" />
+
+## Call `lewam_cube_dynamics`
+
+<EntryInterfaces usage="call-lewam_cube_dynamics" />
+
+## Call `lewam_cube_encode`
+
+<EntryInterfaces usage="call-lewam_cube_encode" />

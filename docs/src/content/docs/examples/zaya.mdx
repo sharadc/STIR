@@ -3,8 +3,12 @@ title: ZAYA1 text decoders
 description: Grouped-query attention, learned scaling, and routed experts in ZAYA1.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import example from '../../../../../src/llm/zaya/ZAYA1-8B.stir?raw';
+
+## Usage
 
 Pass token IDs in batch-major order and the current cache lengths to the
 entry listed for your checkpoint. Start with an empty cache for prefill.
@@ -16,6 +20,8 @@ for each input position.
 
 The input affine transform and learned residual scale belong to the decoder. The attention blocks retain rotary keys and projected values. The expert paths preserve the configured routing in the first block and later blocks.
 
+<EntryInterfaces />
+
 ## ZAYA1 74B Preview
 
 Call `zaya1_74b_preview` with `token_ids[B, Q]` and `past[B]`. Use `CACHED=0`
@@ -26,3 +32,5 @@ Its 60 layers alternate sliding and full attention, starting with a sliding
 layer. Each sliding layer retains up to 4,096 cached positions for the next
 call. Full-attention layers retain the prefix. Advance `past` by the number of
 tokens consumed so both rotary schedules use the correct absolute positions.
+
+<EntryInterfaces usage="zaya1-74b-preview" />

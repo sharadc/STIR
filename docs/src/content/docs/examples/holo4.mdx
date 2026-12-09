@@ -3,6 +3,10 @@ title: Holo4 multimodal inference
 description: Run Holo4 27B or 35B-A3B with packed media and continue from the hybrid cache.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The Holo4 checkpoints use Qwen3.5's vision and language interface. Select
 an entry prefix based on the checkpoint. Append `_image_prefill`,
 `_video_prefill`, `_mixed_prefill`, or `_continue` for the input you are passing.
@@ -27,3 +31,21 @@ histories, and recurrent matrices to `_continue` with `CACHED=1`. See the
 Each exact mirrored Holo4 config has an independent BF16 review with synthetic
 weights. The checks cover text, image, video, mixed media, and reuse of the
 produced cache through one-token and chunk continuation.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
+
+## Continue generation
+
+<EntryInterfaces usage="continue-generation" />
+
+## Prefill mixed media
+
+<EntryInterfaces usage="prefill-mixed-media" />
+
+## Prefill video
+
+<EntryInterfaces usage="prefill-video" />

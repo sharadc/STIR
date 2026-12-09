@@ -3,10 +3,16 @@ title: OLMo-7B decoder
 description: Run the original Ai2 OLMo-7B text decoder with raw BF16 key and value continuation.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/olmo/OLMo-7B.stir?raw';
 
+## Usage
+
 The original OLMo-7B entry accepts unpadded token IDs, a cached token count `past`, and a BF16 additive causal bias with shape `[B, 1, Q, past + Q]`. Set the bias to zero for visible keys and the minimum finite BF16 value for future keys. Set `LAST_ONLY=0` for all `Q` rows of logits or `LAST_ONLY=1` for the final row. The vocabulary projection returns 50,304 learned logit rows for a tokenizer with 50,280 entries. [Pinned Ai2 release](https://huggingface.co/allenai/OLMo-7B/tree/0f605aa2bf7f9585bcedfa9b419326f15b453ddd)
+
+<EntryInterfaces />
 
 ## Decoder
 

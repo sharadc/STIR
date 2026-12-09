@@ -3,6 +3,10 @@ title: Qwen3 MoE with dense and routed layers
 description: Text generation with a published dense and routed feed-forward layer schedule.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The entry uses a Qwen3 attention and KV cache in every layer. Its fixed
 layer plan selects a dense gated feed-forward network or a routed mixture
 of experts. For Prime Intellect’s `qwen3-moe-tiny`, layer zero is dense and
@@ -15,3 +19,9 @@ cache in `[B, length, KV_HEADS, HEAD_DIM]` order.
 
 BF16 verification compares the native layer schedule and carries each
 implementation’s own cache from prefill through chunked and one-token decode.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

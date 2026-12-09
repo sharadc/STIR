@@ -3,6 +3,10 @@ title: VisionPsy2
 description: Run text, image, and video prefill with the VisionPsy2 checkpoints.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 VisionPsy2 uses the Qwen3.5 text decoder and vision tower. Choose the
 entry point for your checkpoint and prepared input.
 
@@ -19,6 +23,12 @@ The 490M model has 16 text layers, a 1,828-wide feed-forward layer, and
 layers and 248,320 vocabulary entries. It shares the Qwen3.5-0.8B
 inference entry geometry and uses its own checkpoint resources.
 
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
+
 ## Prepare and continue a prompt
 
 Use the checkpoint's processor to build token IDs, packed media tensors,
@@ -32,3 +42,15 @@ and select `CACHED=0` on the continuation entry. After media prefill,
 pass the returned `rope_delta` and cache snapshots to the continuation
 entry with `CACHED=1`. Each token or chunk call returns snapshots for
 the next call.
+
+## Continue generation
+
+<EntryInterfaces usage="continue-generation" />
+
+## Prefill mixed media
+
+<EntryInterfaces usage="prefill-mixed-media" />
+
+## Prefill video
+
+<EntryInterfaces usage="prefill-video" />

@@ -3,8 +3,12 @@ title: Hy-Memory text decoder
 description: The STIR inference entry for Tencent Hy-Memory 30B-A3B.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import example from '../../../../../src/llm/hunyuan/Hy-Memory-30B-A3B.stir?raw';
+
+## Usage
 
 `hy_memory_30b_a3b` takes `B * Q` token IDs in batch-major order and one
 past length per sequence. Start prefill with zero past lengths. For each
@@ -23,3 +27,9 @@ for the expert sum and the bias-free vocabulary projection.
 Supply tokenization, prompt formatting, and sampling in the caller.
 
 [Tencent model card](https://huggingface.co/tencent/Hy-Memory-30B-A3B)
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

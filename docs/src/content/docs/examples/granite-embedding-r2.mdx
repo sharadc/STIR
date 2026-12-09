@@ -3,6 +3,10 @@ title: Granite Embedding R2
 description: Encode tokenized text with Granite's ModernBERT models.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The entry points accept token IDs, a validity mask, and position IDs, each with shape `[B, Q]`. Set `valid` to `1` for tokens and `0` for padding. Use right padding so the CLS token remains at position zero. Each entry point returns one embedding per row.
 
 | Model | Embedding width | Maximum positions | L2 normalization |
@@ -13,3 +17,5 @@ The entry points accept token IDs, a validity mask, and position IDs, each with 
 | Granite Embedding Small English R2 | 384 | 8,192 | Caller option |
 
 The encoder alternates full bidirectional attention with a local window that includes tokens up to 64 positions away in either direction. The release configuration fixes the layer schedule, rotary bases, and gated activation. For the multilingual models, callers can slice the final embedding to a smaller width for Matryoshka retrieval.
+
+<EntryInterfaces />

@@ -1,0 +1,25 @@
+---
+title: Arcee Trinity text decoders
+description: Prefill and continue Trinity text generation with full and sliding-window cache layers.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+Elaborate `B` as the positive batch size and `Q` as the positive query
+length per sequence. Pass integer `token_ids[B * Q]` in batch-major order
+and integer `past[B]` with the absolute prefix length of each sequence.
+The decoder returns one row of 200,192 vocabulary logits per input token.
+
+| Call | Query and prefix | State |
+| --- | --- | --- |
+| Prefill | For a five-token prompt, use `B=1, Q=5, past=[0]` | Start with empty `cache.keys` and `cache.values` at each layer |
+| Continue | For the next token, use `B=1, Q=1, past=[5]` | Bind the first call's next keys and values at their matching layers |
+
+Continue the same way for a multi-token chunk by increasing `Q`.
+The BF16 binding uses BF16 keys and values. Advance `past` by the new
+token count even when a sliding-window layer retains a shorter history.
+Keep `past[b] + Q` within the checkpoint's capacity.
+
+<EntryInterfaces />

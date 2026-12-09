@@ -1,0 +1,21 @@
+---
+import type { ModelEntries } from '../data/public-model-groups';
+
+interface Props {
+  model: ModelEntries;
+}
+
+const { model } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const entries = [model, ...(model.secondaryEntries ?? [])];
+---
+
+{entries.map(({ entry, usage }) => (
+  <div><a class="entry-link" href={`${base}/${model.guide}/#${encodeURIComponent(usage ?? 'usage')}`}><code>{entry}</code></a></div>
+))}
+
+<style>
+  .entry-link {
+    overflow-wrap: anywhere;
+  }
+</style>

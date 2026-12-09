@@ -3,8 +3,12 @@ title: Command R and Command A text decoders
 description: Run the dense Cohere decoders with shared embeddings and explicit cache state.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/cohere_dense/c4ai-command-r-08-2024.stir?raw';
+
+## Usage
 
 `c4ai_command_r_08_2024` has 40 layers, 64 query heads, and eight KV heads.
 Every layer uses full causal attention with interleaved rotary positions.
@@ -23,6 +27,12 @@ tests used synthetic weights for prefill, token decode, cached chunks, and
 cache handoff. The release stores its checkpoint weights in FP16.
 
 <Code code={source} lang="stir" title="c4ai-command-r-08-2024.stir" />
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Command A
 

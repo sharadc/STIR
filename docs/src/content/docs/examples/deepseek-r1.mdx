@@ -3,13 +3,19 @@ title: DeepSeek V3 and R1 text decoder
 description: Run DeepSeek V3, V3.1, and R1 text prefill and absorbed-MLA continuation.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/deepseek/DeepSeek-R1.stir?raw';
+
+## Usage
 
 `deepseek_r1` takes `B × Q` token IDs in batch order and a committed prefix
 length for each batch row. It returns one 129,280-element logit row per input
 token. The first three of its 61 layers use dense feed-forward blocks. The
 remaining layers select eight routed experts and apply one shared expert.
+
+<EntryInterfaces />
 
 ## Prefill, decode, and cached chunks
 
@@ -30,6 +36,8 @@ and feed-forward schedule. The model map points all three checkpoints
 to `deepseek_r1`. V3 and V3.1 were independently checked against their
 own mirrored configurations. R1 0528 inherits the R1 verification
 through an exact configuration match.
+
+<EntryInterfaces usage="checkpoint-entries" />
 
 ## Verification scope
 

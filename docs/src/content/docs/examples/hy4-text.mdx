@@ -3,8 +3,12 @@ title: Hy4 ordinary text decoder
 description: Run the tuned Hy4 text path with compressed BF16 caches and FP32 vocabulary logits.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/hunyuan/base/Hy4-base-text.stir?raw';
+
+## Usage
 
 `tencent/Hy4` uses the shared `hy4_base_text<B, Q, LAST_ONLY>` entry for ordinary
 text generation. Bind the tuned checkpoint, and prepare the prompt with
@@ -31,3 +35,27 @@ a prepared prompt with image or video placeholders. [Hy4 multimodal prefill](../
 [Pinned Hy4 release](https://huggingface.co/tencent/Hy4/tree/d5189e504c89ca3bcf58a2d1b58e5a9f2ecdbe3d), [Pinned Hy4 Base release](https://huggingface.co/tencent/Hy4-base/tree/675c0473ce606f8f8f1e9c079de1caa79eb1db40), [Pinned Transformers text implementation](https://github.com/huggingface/transformers/blob/100a003cfc8854ef2d743c259304ae05d4b97b1e/src/transformers/models/hy_v4_vl/modeling_hy_v4_vl.py)
 
 <Code code={source} lang="stir" title="Hy4-base-text.stir" />
+
+<EntryInterfaces />
+
+## Call `hy4_prepared_media`
+
+Elaborate `B` and `Q` as the batch size and number of prompt tokens per
+row. Use `IMAGE_GRID` and `VIDEO_GRID` for the prepared patch grids.
+`IMAGE_FRAMES` and `VIDEO_FRAMES` hold the cumulative patch stop for
+each frame. Use empty lists and zero-row pixel tensors for a missing
+modality. Set `LAST=0` for all prompt logits or `LAST=1` for the last
+position per row. Carry the returned `rope_delta` and decoder state.
+[Media preparation and continuation](../hy4-prepared-media/)
+
+<EntryInterfaces usage="call-hy4_prepared_media" />
+
+## Call `hy4_vision_encode`
+
+Elaborate `GRID` from the packed patch grids and `FRAMES` from their
+cumulative frame boundaries. Supply one row of 768 values per packed
+RGB patch in the same order. The module returns packed visual features
+for the model's media placeholders.
+[Packed Hy4 media input](../hy4-prepared-media/)
+
+<EntryInterfaces usage="call-hy4_vision_encode" />

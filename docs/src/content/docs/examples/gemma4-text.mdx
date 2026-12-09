@@ -3,13 +3,23 @@ title: Gemma 4 text decoders
 description: Run Gemma 4 E2B, E4B, and 26B-A4B text inference with persistent local and global KV state.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import e2b from '../../../../../src/llm/gemma4/Gemma-4-E2B-it.stir?raw';
 import e4b from '../../../../../src/llm/gemma4/Gemma-4-E4B-it.stir?raw';
 import a4b from '../../../../../src/llm/gemma4/Gemma-4-26B-A4B-it.stir?raw';
 
+## Usage
+
 Pass `B × Q` flattened text token IDs and the committed prefix length
 `past[B]`. Each decoder returns one logit row per input token.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Select a text decoder
 
@@ -23,6 +33,8 @@ The E2B and E4B decoders feed the last producing layer's local or global
 K/V into subsequent layers of the same type. The 26B-A4B decoder uses
 separate key and value projections in local layers and a shared projection
 with separate normalization in global layers.
+
+<EntryInterfaces usage="select-a-text-decoder" />
 
 ## Carry the cache
 

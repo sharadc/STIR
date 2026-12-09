@@ -6,26 +6,57 @@ description: Follow gated DeltaNet layers, full attention and cache updates in Q
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/qwen3_5/Qwen3.5-2B-no-robots-sft.stir?raw';
 
-The Qwen3.5 text decoder alternates three gated DeltaNet blocks with one
-full-attention block. Each entry declares the sequence of mixers in
-`DECODER_PLAN`. The model returns a vocabulary logit row for each input
-token.
+## Usage
+
+Elaborate your checkpoint's module with `B`, the positive batch size, and
+`Q`, the positive number of new tokens **per sequence**. `DECODE` and
+`CACHED` are execution selectors. Use the pairs in the table below.
+
+| Port | Caller contract |
+| --- | --- |
+| `past[B]` | Integer extent. Each element is the number of tokens already cached for that sequence. |
+| `token_ids[B * Q]` | Integer IDs from the checkpoint tokenizer, flattened in batch-major order. Each batch row supplies exactly `Q` tokens. |
+| `logits[B * Q, V]` | One vocabulary row per input token, in the same order. `V` is fixed by the checkpoint. |
+
+| Call | Elaboration settings | Entry state | Result |
+| --- | --- | --- | --- |
+| Prefill | `DECODE=0, CACHED=0`, `Q >= 1` | Zero `past`, empty keys and values, zero DeltaNet states | Logits for the prompt and initialized cache |
+| Single-token continuation | `DECODE=1, CACHED=1, Q=1` | Last committed cache and its per-sequence lengths | One logit row per sequence and updated cache |
+| Chunked continuation | `DECODE=0, CACHED=1`, `Q > 1` | Last committed cache and its per-sequence lengths | Chunk logits and updated cache |
+
+For example, prefill one five-token prompt with `B=1, Q=5, past=[0]`.
+Save the next `cache.keys` and `cache.values` from every full-attention
+layer and the next `conv_cache` and `recurrent_cache` from every
+DeltaNet layer. Elaborate the continuation with `B=1, Q=1, DECODE=1,
+CACHED=1`, pass `past=[5]` and the new token, and bind the same states
+at the corresponding layers. The next call starts from `past=[6]`.
+For a batched call, advance each element by `Q`. The verified binding
+uses BF16 attention and convolution caches and FP32 recurrent matrices.
+
+The attention caches are logically `[B, KV_HEADS, jagged(past), HEAD_DIM]`.
+DeltaNet keeps a four-position convolution window and a recurrent matrix
+per value head. Each checkpoint fixes those channel and head dimensions.
+The 64-token DeltaNet chunk size is internal. A prefill can cross that
+boundary within one invocation.
+
+### Checkpoint differences
+
+| Checkpoint | STIR entry | Vocabulary rows | Maximum cached tokens per sequence |
+| --- | --- | ---: | ---: |
+| 2B-no-robots-sft | `qwen3_5_2b_no_robots_sft` | 248,320 | 262,144 |
+| NVIDIA 0.8B draft | `qwen3_5_0_8b_qwen38_27b_draft` | 248,320 | 262,144 |
+| NVIDIA 4B draft | `qwen3_5_4b_qwen38_27b_draft` | 248,320 | 262,144 |
+| SenseNova 6.8 Code2Video text | `qwen3_5_sensenova_code2video_text` | 248,320 | 262,144 |
+| Bielik-One-4B-r1 | `qwen3_5_bielik_one_4b_r1` | 248,836 | 262,144 |
+| LAR-27B | `qwen3_5_lar_27b` | 248,320 | 262,144 |
+| LAR-9B | `qwen3_5_lar_9b` | 248,320 | 262,144 |
+| Zoro-1 | `qwen3_5_zoro_1` | 248,078 | 262,144 |
+| tmax-27b, Darwin-27B-ZTC-v5, and Darwin-28B-REASON | `qwen3_5_27b_text` | 248,320 | 262,144 |
+| Darwin-9B-NEG | `qwen3_5_9b_text` | 248,320 | 262,144 |
+| Quasar-1-0.8B | `qwen3_5_quasar_1_0_8b` | 248,320 | 262,144 |
+
+The draft-named entries are standalone text decoders. Give each its
+own weights and cache. For all checkpoints, keep `past[b] + Q` within
+the stated capacity.
 
 <Code code={source} lang="stir" title="Qwen3.5-2B-no-robots-sft.stir" />
-
-## Cache and execution phases
-
-DeltaNet stores a convolution window and a recurrent state. Attention
-stores keys and values. The `past[B]` extent gives each sequence's
-cached length. The blocks publish their next cache values through
-`next()`.
-
-A single token with an existing cache uses the recurrent DeltaNet
-update. A prompt or a cached multi-token chunk uses the chunked path.
-The cache also carries across a prefill longer than the 64-token chunk
-size.
-
-The draft-named entries expose the same standalone text CausalLM
-interface. Each entry uses its own decoder geometry and cache.
-
-Find each wrapper and model entry in the [public model catalog](../../models/).

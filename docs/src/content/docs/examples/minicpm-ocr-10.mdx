@@ -3,10 +3,14 @@ title: MiniCPM-OCR-1.0
 description: Prefill a prepared image prompt and continue OCR generation from the hybrid cache.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/multimodal/minicpm_ocr/MiniCPM-OCR-1.0.stir?raw';
 
-## Prepare an image prompt
+<span id="prepare-an-image-prompt"></span>
+
+## Usage
 
 Use `minicpm_ocr_10_image_prefill<Q, GH, GW>` for the default 4× mode with
 one unpadded image. Supply normalized 14×14 RGB patches packed along the
@@ -18,6 +22,8 @@ For a 4×6 grid, pass `pixels[1, 3, 14, 336]` and 24 vision position IDs.
 The 27-layer vision tower merges each 2×2 region into one of six image
 features. Put six image placeholder tokens in the prompt so those features
 can replace their token embeddings before the 24-layer text decoder runs.
+
+<EntryInterfaces />
 
 ## Continue from the returned state
 
@@ -35,3 +41,22 @@ Use the separate DSpark readout for speculative proposals from prepared
 draft hidden rows. [DSpark draft readout](../minicpm-ocr-10-dspark/)
 
 <Code code={source} lang="stir" title="MiniCPM-OCR-1.0.stir" />
+
+<EntryInterfaces usage="continue-from-the-returned-state" />
+
+## Encode MiniCPM-V-4.7 images
+
+Call `minicpm_v47_1b_vision` or `minicpm_v47_35b_a3b_vision` with the
+positive patch-grid height `GH` and width `GW`. Pack the processor's
+normalized BF16 patches into `pixels[1, 3, 14, GH * GW * 14]` and pass
+the integer learned-position IDs in the same patch order.
+
+| Mode | Elaboration | `window_index` and output rows |
+| --- | --- | --- |
+| 4× | `WINDOWED=0`, grid axes divisible by 2 | Supply the declared index tensor. This mode does not read it. Returns `GH * GW / 4` feature rows. |
+| 16× | `WINDOWED=1`, grid axes divisible by 4 | Pass the processor's integer window permutation. Returns `GH * GW / 16` feature rows. |
+
+Each output row is 1,024 values for 1B and 2,048 for 35B-A3B. Use the
+matching vision features as input to the model's media conditioning path.
+
+<EntryInterfaces usage="encode-minicpm-v-47-images" />

@@ -3,8 +3,14 @@ title: LFM2.5 Encoder 350M Prompt Router
 description: Score a prompt against text descriptions of candidate routes.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 Use `lfm25_encoder_350m_prompt_router` to score `R` route descriptions for each prompt. Format the input with a `Categories:` heading, one bulleted route description per line, and a blank line before the `Text:` heading and prompt. Tokenize the entire sequence and keep the token offsets. [Publisher example](https://huggingface.co/LiquidAI/LFM2.5-Encoder-350M-Prompt-Router#usage)
 
 Pass token IDs and a validity mask of shape `[B, Q]`, using `1` for valid tokens and `0` for padding. Set `text_pool[B, 1, Q]` to average the prompt tokens and `category_pool[B, R, Q]` to average the tokens that overlap each route description. Use zero weights outside each span.
 
 The entry returns `logits[B, R]`. Apply softmax along the route axis per prompt to get relative scores, then rank the routes or filter by a score threshold. The encoder processes all valid tokens together and keeps no state between calls.
+
+<EntryInterfaces />

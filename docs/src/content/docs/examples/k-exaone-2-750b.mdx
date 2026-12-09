@@ -3,10 +3,20 @@ title: K-EXAONE 2.0 750B A37B
 description: Text logits with per-layer KV windows and capped SwiGLU experts.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/exaone/K-EXAONE-2.0-750B-A37B.stir?raw';
 
+## Usage
+
 `k_exaone_2_750b<B, Q>` takes `Q` unpadded token IDs per sequence and the absolute past lengths for the `B` sequences. It returns `[B * Q, 153600]` vocabulary logits and updates 156 key and value state tensors. Carry the updated states and advance each past length by the query length before continuing. [Pinned K-EXAONE 2.0 BF16 release](https://huggingface.co/LGAI-EXAONE/K-EXAONE-2.0-750B-A37B/tree/fec0c8dd25fdd20ffd09869d5af5277966d5523d)
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Attention state
 
@@ -35,3 +45,7 @@ The checkpoint separately provides a one-layer MTP predictor with 15 learned ten
 
 Use the [multi-token predictor guide](../k-exaone-2-750b-mtp/) for the verified
 predictor call and its independent cache.
+
+## Call `k_exaone_2_750b_mtp`
+
+<EntryInterfaces usage="call-k_exaone_2_750b_mtp" />

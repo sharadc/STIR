@@ -3,8 +3,12 @@ title: Ai2 DR-Tulu2 4B
 description: Use the DR-Tulu2 model with packed media and explicit language-model state.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/multimodal/qwen3_5/Qwen3.5-4B.stir?raw';
+
+## Usage
 
 DR-Tulu2 4B uses the Qwen3.5 4B vision and text layout. The STIR entry
 accepts packed image and video patches, grid and interpolation data, and
@@ -13,6 +17,12 @@ at the designated image and video token positions.
 [Ai2 model card](https://huggingface.co/allenai/DR-Tulu2-4B)
 
 <Code code={source} lang="stir" title="Shared Qwen3.5 4B STIR definition" />
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Continue after a media prompt
 
@@ -25,3 +35,13 @@ computed from the original prompt.
 The BF16 review exercises packed image, video, combined media, and text.
 It passes the state produced by prefill through one-token and chunked
 continuations. A caller supplies the research tools and prompt formatting.
+
+<EntryInterfaces usage="continue-after-a-media-prompt" />
+
+## Prefill mixed media
+
+<EntryInterfaces usage="prefill-mixed-media" />
+
+## Prefill video
+
+<EntryInterfaces usage="prefill-video" />

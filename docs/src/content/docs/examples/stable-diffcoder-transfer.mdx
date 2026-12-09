@@ -3,10 +3,25 @@ title: Stable-DiffCoder denoising transfer
 description: Deterministic low-confidence denoising transfer with a fixed token count.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The entry takes BF16 logits, current token IDs and a mask of eligible positions.
 It proposes the greedy token within each eligible position and returns a Boolean mask for
 the highest-confidence positions. A static selector chooses whether to shift proposals and
 their logits by one row. Confidence uses the publisher’s FP64 softmax.
 
+Set `N` to the row's token count and `K` to the number of positions to
+transfer in this step. Choose `K` at most the number of eligible
+positions. The mask uses true for a position that can be transferred.
+
+| Setting | Proposal alignment |
+| --- | --- |
+| `SHIFT=0` | Use the logit row at the current token position |
+| `SHIFT=1` | Use the previous logit row and keep the current first token |
+
 Verification checks both shifted and unshifted single-batch profiles against the exact
 pinned transfer method using a fixed transfer count and zero temperature.
+
+<EntryInterfaces />

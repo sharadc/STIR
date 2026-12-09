@@ -3,6 +3,10 @@ title: TD-MPC2 MT80 1M
 description: Encode continuous-control observations and roll out latent states and reward logits.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The TD-MPC2 MT80 1M checkpoint supports 80 tasks with a shared dynamics
 model. Its STIR entries cover state encoding, action-conditioned latent
 prediction, and reward logits.
@@ -16,8 +20,10 @@ Use the release's task order to look up the task embedding, with its
 published maximum norm of 1. Pad observations and actions to the MT80
 dimensions with zeros, as the publisher's multitask wrapper does.
 
-Call the encoder for the initial observation. Then call the predictor for
-each candidate action and feed its next latent state into the following call.
+Set `B` to the positive batch size. Call the encoder for the initial
+observation and use its `latent` for the first prediction. For the
+second prediction, pass `next_latent` from the first call as `latent`,
+along with the next action and the same task embedding.
 The logits specify the reward distribution over 101 bins spaced evenly in
 symmetric-log space from −10 to 10. The publisher's decoder converts them
 to a scalar reward. The caller runs the policy and planning loop.
@@ -28,3 +34,12 @@ Reduced BF16 checks compare both outputs with the native model through a
 three-step rollout using synthetic weights.
 
 [Publisher world-model implementation](https://github.com/nicklashansen/tdmpc2/blob/332f19e4aba4bffe2dc736f45ea7f7bdc585903a/tdmpc2/common/world_model.py)
+
+<EntryInterfaces />
+
+## Call `tdmpc2_mt80_1m_encode`
+
+Use one zero-padded observation and one task embedding per batch row.
+Feed the returned `latent` to the [predictor](#usage).
+
+<EntryInterfaces usage="call-tdmpc2_mt80_1m_encode" />

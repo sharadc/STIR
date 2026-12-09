@@ -3,8 +3,12 @@ title: ResNet classifiers
 description: Follow the ResNet entry points from channel-first images to class logits.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import resnet from '../../../../../src/vision/resnet/ResNet-18.stir?raw';
+
+## Usage
 
 The `resnet_18` entry point accepts preprocessed channel-first images of shape
 `[B, 3, H, W]` and returns logits of shape `[B, 1000]`. Supply the batch size
@@ -12,6 +16,10 @@ and image dimensions at elaboration. For a single 224-by-224 image, use
 `B=1, H=224, W=224` to produce `[1, 1000]` logits.
 
 <Code code={resnet} lang="stir" title="ResNet-18.stir" />
+
+Set `B`, `H`, and `W` to the batch size and the input height and width. Supply the checkpoint processor’s RGB tensor as `[batch, channel, height, width]`. Use the checkpoint’s image resize and normalization. Each call processes the supplied image batch independently.
+
+<EntryInterfaces />
 
 ## Follow the image through the model
 

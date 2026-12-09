@@ -3,6 +3,16 @@ title: Gemma text decoders
 description: Causal text inference for first-generation Gemma with a per-layer KV cache.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 Gemma entries accept token IDs shaped `[B, Q]` and a `past` length for each sequence. They return logits shaped `[B, Q, VOCAB]`. Each key and value state uses head-first layout `[B, KV, T, HD]`, with the current query appended along the sequence axis. Pass those states into the next call to continue a prompt or decode a token.
 
 The decoder applies rotary position embeddings to queries and keys and uses Gemma's offset RMS normalization and gated GELU MLP. Grouped-query variants share key and value heads. Tied configurations use the token embedding weight for the output projection.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

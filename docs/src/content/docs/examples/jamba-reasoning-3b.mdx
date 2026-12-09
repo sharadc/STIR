@@ -3,8 +3,14 @@ title: Jamba Reasoning 3B
 description: Run the hybrid attention and state-space text decoder with BF16 bindings.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 Jamba Reasoning 3B has 28 decoder layers. Layers 7 and 21 use grouped-query attention, using zero-based indices. The other layers use Mamba mixers. The output projection shares the token embedding matrix.
 
 Pass unpadded `token_ids[B, Q]` and each sequence's previous length in `past[B]`. The context limit is 262,144 tokens. Use `CACHED=0` for an empty cache and `CACHED=1` with the previous call's state. Set `LAST_ONLY=1` to return the final token's logits, which is the release's generation setting.
 
 The attention layers carry growing key and value caches. Each Mamba layer carries a four-token convolution window and a fixed-size recurrent state. In the Transformers CPU reference, cached single-token decode carries both Mamba states forward. Cached multi-token calls retain the convolution window and start a new selective scan for the incoming segment.
+
+<EntryInterfaces />

@@ -3,8 +3,12 @@ title: Youtu-LLM-2B
 description: Read the low-rank attention and persistent latent state in Youtu-LLM-2B.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/youtu/Youtu-LLM-2B.stir?raw';
+
+## Usage
 
 Youtu-LLM-2B has 32 dense blocks with multi-head latent attention. The
 query projection uses a low-rank intermediate. The key-value projection
@@ -21,3 +25,9 @@ The vocabulary head shares the token embedding parameter. The decoder
 returns one vocabulary logit row for each token in `token_ids[B * Q]`.
 
 Find the entry point in the [public model catalog](../../models/).
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

@@ -3,16 +3,24 @@ title: Shieldstral safety scoring
 description: Score prepared text and images against a safety policy with Shieldstral.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/multimodal/mistral3/Shieldstral-1.0-3B.stir?raw';
 
+## Usage
+
 Use `shieldstral_1_0_3b_text` for prepared, unpadded prompts. Supply token IDs in `ids[B, Q]` and a scalar decision threshold. The publisher's prompt format puts the safety policy and the content in the same prompt. [Shieldstral model card](https://huggingface.co/mistralai/Shieldstral-1.0-3B/blob/003ec7e2b0bab5f0e6307edbaf186fa5822b76f5/README.md)
+
+<EntryInterfaces />
 
 ## Prepared images
 
 Use `shieldstral_1_0_3b_image` for prompts containing images. The Pixtral tower takes a batch of pixel tensors padded to a common grid of 14-pixel patches. `packed_indices[N]` selects the real patches in flattened image, row, and column order. `positions[N, 2]` supplies their row and column coordinates. `image_ids[N]` keeps each image's vision attention within that image.
 
 Each row of `merge_indices[N / 4, 4]` lists one 2-by-2 neighborhood in the packed patch order. Put one image placeholder token with ID `10` in the prompt for each merged row. The classifier inserts the projected rows in placeholder order.
+
+<EntryInterfaces usage="prepared-images" />
 
 ## Decision outputs
 
@@ -21,3 +29,5 @@ Both entries return `score[B]`, `flagged[B]`, and `valid[B]`. The readout finds 
 `shieldstral_1_0_3b_readout` accepts final-position BF16 vocabulary logits for callers that already run the decoder. The BF16 review covers text decisions, packed image decisions, and the standalone tokenizer readout.
 
 <Code code={source} lang="stir" title="Shieldstral-1.0-3B.stir" />
+
+<EntryInterfaces usage="decision-outputs" />

@@ -3,10 +3,16 @@ title: Thinking Machines TML-d24 variable-depth text decoder
 description: Choose one through five passes and continue text with cache state at that depth.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/inkling2/TML-d24-varloop-research-text.stir?raw';
 
+## Usage
+
 The `tml_d24_varloop_text<B, Q, CACHED, PASSES>` entry accepts unpadded text token IDs `[B, Q]` and absolute prefix lengths `past[B]`. It returns 200,058 FP32 logits per input token after the output projection and logit softcap. Choose a structural `PASSES` value from 1 through 5 before prefill. The checkpoint defaults to 3. [Thinking Machines model card](https://thinkingmachines.ai/model-card/tml-d24-varloop-research/)
+
+<EntryInterfaces />
 
 ## Choose a depth
 
@@ -17,6 +23,10 @@ The chosen depth creates `12 + 12 × PASSES` visits and fixes the cache layout. 
 ## Continue text
 
 Start with `CACHED=0`, empty key and value snapshots, zero convolution histories, and zero prefix lengths. Continue with `CACHED=1` and the state from the previous call at the same depth. Add the number of processed tokens to `past` each time. To change depth, prefill the prefix again with the new specialization.
+
+For example, prefill with `B=1, Q=5, CACHED=0, PASSES=3, past=[0]`.
+Continue with `Q=1, CACHED=1, PASSES=3, past=[5]) and carry the keys,
+values, and convolution histories from all 48 visits.
 
 The comparison covers ordinary text and separate per-visit caches with the pinned Transformers eager path. It uses synthetic BF16 parameters and preserves the model’s FP32 computations. The published expert checkpoint includes NVFP4 and MXFP8 tensors. [Released checkpoint](https://huggingface.co/thinkingmachines/TML-d24-varloop-research/tree/422ff4f8301c1e26ffbc3ec999a16f4bb450e78c)
 

@@ -3,6 +3,8 @@ title: Unlimited-SVG
 description: Generate SVG token logits from unpadded text or a prepared visual prompt.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/unlimited_svg/Unlimited-SVG-text.stir?raw';
 import sam from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-SAM-Encoder.stir?raw';
@@ -10,9 +12,13 @@ import image from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-Pre
 import composed from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-Prepared-Vision-Text.stir?raw';
 import pixels from '../../../../../src/multimodal/unlimited_svg/Unlimited-SVG-Normalized-Pixels.stir?raw';
 
+## Usage
+
 `unlimited_svg<B, Q>` returns FP32 logits of shape `[B, Q, 129280]` from
 `Q` new token IDs per batch row. Use the visual prompt entries below to
 start decoding from prepared compressed SAM grids. [Pinned Unlimited-SVG release](https://huggingface.co/baidu/Unlimited-SVG/tree/b639846504cd82058351bd2db65da17c4a848b6c)
+
+<EntryInterfaces />
 
 ## Prepare a prompt or continuation
 
@@ -88,6 +94,8 @@ and single-token continuation.
 
 <Code code={composed} lang="stir" title="Unlimited-SVG-Prepared-Vision-Text.stir" />
 
+<EntryInterfaces usage="run-visual-prefill-and-continue-decoding" />
+
 ## Start from normalized pixels
 
 Use `unlimited_svg_normalized_pixels` to run SAM, CLIP, visual placement,
@@ -100,3 +108,13 @@ and all 24 cache tensors bitwise. An independently prepared three-token
 chunk and one-token continuation also matched using that cache.
 
 <Code code={pixels} lang="stir" title="Unlimited-SVG-Normalized-Pixels.stir" />
+
+<EntryInterfaces usage="start-from-normalized-pixels" />
+
+## Call `unlimited_svg_prepared_vision`
+
+<EntryInterfaces usage="call-unlimited_svg_prepared_vision" />
+
+## Call `unlimited_svg_sam_encoder`
+
+<EntryInterfaces usage="call-unlimited_svg_sam_encoder" />

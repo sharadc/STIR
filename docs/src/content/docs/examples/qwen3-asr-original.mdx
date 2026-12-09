@@ -3,14 +3,30 @@ title: Original Qwen3 ASR and ForcedAligner
 description: Prepared BF16 speech recognition and timestamp classes for Qwen's original checkpoint layout.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The original Qwen3-ASR 0.6B and 1.7B releases use the publisher's original model layout. Each entry accepts one prepared log-mel clip and an unpadded decoder prompt. The encoder runs the three learned convolution stages, adds the sinusoidal positions, encodes the clip's valid acoustic rows, and projects them into decoder embeddings. The Torch eager reference attends bidirectionally over the full clip. [Original publisher model source](https://github.com/QwenLM/Qwen3-ASR/blob/c17a131fe028b2e428b6e80a33d30bb4fa57b8df/qwen_asr/core/transformers_backend/modeling_qwen3_asr.py)
 
 For a clip of length `M`, make consecutive 100-frame slices and right-pad the last slice to `min(100, M)` with zeros. Pass `chunks[C, 128, FRAMES]` with that width. Pass the indices of valid CNN rows in `valid_rows[N]`. A full slice yields 13 rows, and a partial slice yields `ceil(valid_frames / 8)` rows. Use `windows[] = 1` and `boundaries[2] = [0, N]` for this eager path. The prompt uses token ID 151676 for the corresponding `N` audio rows, in order.
 
 The two transcription entries return projected audio rows, all prompt vocabulary logits, and one BF16 key and value snapshot per decoder layer. The text-only companion entries ending in `_text` consume those 56 snapshots and the updated token position count for each continuation. Start a new clip with `past[1] = [0]` and empty histories.
 
+<EntryInterfaces />
+
 ## Forced alignment
 
 The separate `qwen3_forcedaligner_0_6b` entry uses the original 24-layer audio tower and a 28-layer causal decoder. Its independent output projection returns `logits[1, Q, 5000]` for timestamp classes. The input embedding contains 152,064 entries. The host inserts timestamp token 151705 at transcript boundaries, selects the predicted classes at those positions, and converts each class to a timestamp in 80 ms units. The publisher performs timestamp repair and word-span decoding in its processor. [Publisher forced alignment](https://github.com/QwenLM/Qwen3-ASR/blob/c17a131fe028b2e428b6e80a33d30bb4fa57b8df/qwen_asr/inference/qwen3_forced_aligner.py)
 
 The tensor scope covers unpadded, prepared eager prompts. Waveform preprocessing, FlashAttention execution, tokenizer and serving logic, and timestamp postprocessing remain separate application scopes.
+
+<EntryInterfaces usage="forced-alignment" />
+
+## Call `qwen3_asr_0_6b_text`
+
+<EntryInterfaces usage="call-qwen3_asr_0_6b_text" />
+
+## Call `qwen3_asr_1_7b_text`
+
+<EntryInterfaces usage="call-qwen3_asr_1_7b_text" />

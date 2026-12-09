@@ -3,6 +3,8 @@ title: GPT-NeoX and Pythia
 description: Run GPT-NeoX and Pythia decoders with partial RoPE and BF16 caches.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import neox from '../../../../../src/llm/gpt_neox/GPT-NeoX-20B.stir?raw';
 import pythia from '../../../../../src/llm/gpt_neox/Pythia-12B.stir?raw';
@@ -20,7 +22,9 @@ vocabulary projection have separate weights.
 | Pythia-31M | `pythia_31m` | 6 | 8 | 32 | GELU | 50,304 |
 | Pythia-12B | `pythia_12b` | 36 | 40 | 128 | GELU | 50,688 |
 
-## Prefill and continuation
+<span id="prefill-and-continuation"></span>
+
+## Usage
 
 Start with `past=0` and empty BF16 keys and values. Pass `token_ids[B, Q]`
 for an unpadded batch with a shared prefix length. Then pass the returned
@@ -42,3 +46,5 @@ logits and state handoff across repeated calls.
 <Code code={pythia31m} lang="stir" title="Pythia-31M.stir" />
 
 <Code code={pythia} lang="stir" title="Pythia-12B.stir" />
+
+<EntryInterfaces />

@@ -3,8 +3,22 @@ title: mLateOn Unsupervised
 description: Encode multilingual queries and documents into token vectors and compute MaxSim scores.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 `mlateon_unsupervised_query` and `mlateon_unsupervised_document` accept token IDs, validity flags, and position IDs. The tokenizer supplies the `[Q]` or `[D]` prefix. Both entry points return one 128-wide unit vector per token and a scoring mask. Queries score every valid token. For documents, `skipped_tokens` marks the publisher's punctuation tokens and the scoring mask excludes them.
 
 `mlateon_unsupervised_maxsim` takes two batches of vectors and their masks. It multiplies masked similarities by zero, takes the maximum across each document's tokens, and sums those maxima across the query. This preserves PyLate's zero-padding behavior for negative similarities.
 
 The encoder uses ModernBERT with full and 64-position local attention layers. Two residual projections and a final linear projection produce the token features before normalization.
+
+<EntryInterfaces />
+
+## Call `mlateon_unsupervised_document`
+
+<EntryInterfaces usage="call-mlateon_unsupervised_document" />
+
+## Call `mlateon_unsupervised_maxsim`
+
+<EntryInterfaces usage="call-mlateon_unsupervised_maxsim" />

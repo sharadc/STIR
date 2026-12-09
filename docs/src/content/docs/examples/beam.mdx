@@ -3,6 +3,8 @@ title: Reflection AI Beam 1.0
 description: Use the Beam text decoder with grouped expert selection and mixed attention.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import beam from '../../../../../src/llm/beam/Beam-1.0-501B-A23B.stir?raw';
 import draft from '../../../../../src/llm/beam/drafts/Beam-1.0-501B-A23B-DFlash2-body.stir?raw';
@@ -10,11 +12,15 @@ import cache from '../../../../../src/llm/beam/drafts/Beam-1.0-501B-A23B-DFlash2
 import preparedScores from '../../../../../src/llm/beam/drafts/Beam-1.0-501B-A23B-DFlash2-Prepared-Scores.stir?raw';
 import scores from '../../../../../src/llm/beam/drafts/Beam-1.0-501B-A23B-DFlash2.stir?raw';
 
+## Usage
+
 Beam 1.0 has 52 decoder blocks. The first three use dense feed-forward layers,
 and later blocks select eight of 256 experts across four of eight expert
 groups. Group selection uses corrected sigmoid scores. Expert weighting
 uses the selected experts' original scores.
 [Beam model card](https://huggingface.co/reflection/Beam-1.0-501B-A23B)
+
+<EntryInterfaces />
 
 ## Continue a prompt
 
@@ -29,6 +35,8 @@ The final block always uses full attention. The vocabulary projection applies
 a logit softcap and returns FP32 logits under the BF16 binding.
 
 <Code code={beam} lang="stir" title="Beam-1.0-501B-A23B.stir" />
+
+<EntryInterfaces usage="continue-a-prompt" />
 
 ## Prepare a DFlash2 block
 
@@ -60,6 +68,8 @@ in a 4,099-row input with the 4,096-token window.
 
 <Code code={cache} lang="stir" title="Beam-1.0-501B-A23B-DFlash2-Cache.stir" />
 
+<EntryInterfaces usage="reuse-accepted-context" />
+
 ## Produce seven predictions from the cache
 
 Use `beam_1_0_dflash2_prepared_scores` with the accepted K/V, eight query
@@ -75,6 +85,8 @@ sampling and proposal acceptance. [Pinned vLLM worker](https://github.com/vllm-p
 
 <Code code={preparedScores} lang="stir" title="Beam-1.0-501B-A23B-DFlash2-Prepared-Scores.stir" />
 
+<EntryInterfaces usage="produce-seven-predictions-from-the-cache" />
+
 ## Score DFlash2 draft candidates
 
 Use `beam_1_0_dflash2_scores<B, L>` with the target's complete-vocabulary
@@ -89,3 +101,7 @@ rows and consumes the scores for proposal selection and acceptance.
 [Beam DFlash2 source](https://github.com/vllm-project/vllm/blob/b0d61e5d26561f865bf89688eb0aea5000133a42/vllm/models/beam/nvidia/dflash2.py)
 
 <Code code={scores} lang="stir" title="Beam-1.0-501B-A23B-DFlash2.stir" />
+
+## Call `beam_1_0_dflash2_body`
+
+<EntryInterfaces usage="call-beam_1_0_dflash2_body" />

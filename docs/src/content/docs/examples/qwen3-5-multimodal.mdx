@@ -7,6 +7,25 @@ import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/multimodal/qwen3_5/Qwen3.5-0.8B.stir?raw';
 import internDecision from '../../../../../src/multimodal/qwen3_5/Intern-Decision-2B.stir?raw';
 import zoro from '../../../../../src/llm/qwen3_5/Zoro.stir?raw';
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+The Intern-S2-397B and Qwen-AgentWorld text entries use flattened IDs
+and the shared [hybrid decoder phase and cache protocol](../qwen3-5-text/#usage).
+Use the vocabulary and capacity of the selected checkpoint.
+
+The AutoTrust text classifiers take complete tokenized prompts, integer
+`kind[B]` and `choice_count[B]`. Read the first `active_count[b]`
+probabilities for row `b` and use `choice_index[b]` as the chosen option.
+
+For the Joey question entry, first run
+[the shared prefix](#call-joey_1_prefix). For example, carry a
+four-token prefix into the question call with `past=[4]`.
+Set `Q` to the padded question width and `lengths[B]` to the actual
+right-padded suffix lengths. Pass the number of answer slots per row.
+
+<EntryInterfaces />
 
 ## Choose an entry
 
@@ -31,17 +50,66 @@ The 35B-A3B checkpoint uses the same media inputs with a sparse decoder.
 | Video prompts | `qwen35_08b_video_prefill` |
 | Prompts with both images and video | `qwen35_08b_mixed_prefill` |
 
-Feed batch-major token IDs of shape `[B, Q]`. These entries take unpadded token batches. At prefill, set each value in `past[B]` to zero and start with empty attention history and zero convolution and recurrent state. For a text prompt, use `CACHED=0` and pass a zero `rope_delta[B, 1]`.
+Elaborate `B` and `Q` as the positive batch size and query length per
+sequence. Pass unpadded integer IDs `ids[B, Q]` in batch-major order.
+For prefill, set the integer extent `past[B]` to zero for each sequence.
+Start with empty keys and values and zero convolution and recurrent state.
 
 ## Prepare media
 
 Use the checkpoint processor to produce token IDs with image or video placeholders. Supply the flattened patches, spatial rotary coordinates, and interpolation indices and weights for each modality. The span boundaries start at zero and end at the packed patch count. Pass one span per image or video frame group, in processor order. For a video with two groups of 16 patches, pass two spans and boundaries `[0, 16, 32]`.
 
-The three position planes describe the temporal, row, and column coordinates of every prompt token. The vision tower merges each spatial patch group, and the prefill entry inserts the features at the corresponding placeholder tokens. Image and video use the same vision weights.
+Pass `positions[3, B, Q]` as integer temporal, row, and column
+coordinates for every prompt token. Use integer spatial coordinates,
+span boundaries, and interpolation indices. The pixel rows and
+interpolation weights are floating point. The vision tower merges each
+spatial patch group and inserts the features at the corresponding
+placeholder tokens. Image and video use the same vision weights.
+
+## Prefill images
+
+Set `N` to the positive number of packed image patch rows. Supply the
+image stream in the [shared media format](#prepare-media). The module
+returns prompt logits, a `rope_delta[B, 1]` position offset, and initialized
+cache snapshots for [continuation](#continue-generation).
+
+<EntryInterfaces usage="prefill-images" />
+
+## Prefill video
+
+Set `NV` to the positive number of packed video patch rows. Supply one
+span per frame group using the matching `video_` ports. Prompt logits,
+`rope_delta[B, 1]`, and the caches go to the
+[same continuation entry](#continue-generation).
+
+<EntryInterfaces usage="prefill-video" />
+
+## Prefill mixed media
+
+Set `NI` and `NV` to the number of rows in the packed image and video
+streams. Keep the spans and interpolation data separate by modality.
+The call returns logits, `rope_delta[B, 1]`, and one shared set of
+text cache snapshots.
+
+<EntryInterfaces usage="prefill-mixed-media" />
 
 ## Continue generation
 
-Use `qwen35_08b_continue` with `CACHED=1`. Pass the previous convolution history, recurrent matrices, attention keys and values, and the returned `rope_delta`. Advance `past` by the actual number of tokens consumed, including media placeholders. The position offset accounts for the difference between that count and the multimodal rotary positions. Keep returning the updated snapshots to the next call.
+| Call | Selector and inputs | Returns |
+| --- | --- | --- |
+| Text-only prefill | `CACHED=0`, prompt IDs, zero `past` and zero `rope_delta[B, 1]` | Prompt logits and initialized cache |
+| Cached continuation | `CACHED=1`, new IDs, the latest `past`, `rope_delta` and cache | Logits and updated cache |
+
+For example, after image prefill with `B=1, Q=15, past=[0]`, call the
+checkpoint's continuation with `CACHED=1, Q=1, past=[15]`. Bind the
+prefill's next `cache.keys`, `cache.values`, `conv_cache`, and
+`recurrent_cache` at their corresponding layers and pass the returned
+`rope_delta`. Keep the same offset for later text calls and advance
+`past` by the number of tokens consumed, including media placeholders.
+The verified binding uses BF16 keys, values and convolution buffers and
+FP32 DeltaNet recurrent matrices.
+
+<EntryInterfaces usage="continue-generation" />
 
 Each entry returns one vocabulary-logit row per input token. The model uses
 three Gated DeltaNet blocks before each full-attention block. The 4B and 9B
@@ -89,6 +157,8 @@ field.
 
 <Code code={internDecision} lang="stir" title="Intern-Decision-2B.stir" />
 
+<EntryInterfaces usage="intern-decision" />
+
 ## AutoTrust Decider Pro Vision 27B
 
 Use `autotrust_decider_pro_vision_27b_system1_text` or
@@ -103,12 +173,16 @@ for text prefill or cached continuation. Send `CACHED=0` and zero `past` and
 `rope_delta` for text prefill. After image prefill, carry the returned
 `rope_delta` and the attention and DeltaNet states into each continuation.
 
+<EntryInterfaces usage="autotrust-decider-pro-vision-27b" />
+
 ## OpenJEV
 
 Use `openjev_text` for a text prompt or `openjev_image` for a prompt with a
 single screenshot. Set `option_count` to the number of lettered choices in
 each prompt. The entry returns the option probabilities, the highest-scoring
 option index, and a separately calibrated probability for the yes/no readout.
+
+<EntryInterfaces usage="openjev" />
 
 ## SingGuard NSFA
 
@@ -121,6 +195,8 @@ Use `singguard_nsfa_generate` to produce causal text logits. Start prefill
 with `CACHED=0` and zero `past`, then pass the attention and DeltaNet states
 back into the `CACHED=1` call. Advance `past` by the number of tokens consumed.
 
+<EntryInterfaces usage="singguard-nsfa" />
+
 ## Zoro autoregressive text
 
 Use `qwen3_5_zoro` to prefill a text prompt and continue autoregressively.
@@ -131,3 +207,78 @@ convolution, and recurrent states to each subsequent call and advance `past`
 by the number of tokens consumed. Each token returns 248,078 vocabulary logits.
 
 <Code code={zoro} lang="stir" title="Zoro.stir" />
+
+<EntryInterfaces usage="zoro-autoregressive-text" />
+
+## Call `autotrust_decider_pro_35b_image`
+
+Pass the AutoTrust classification inputs together with the
+[packed image data](#prepare-media) and set `N` to the patch count.
+The readout gives probabilities, the chosen index, and the active count.
+
+<EntryInterfaces usage="call-autotrust_decider_pro_35b_image" />
+
+## Call `autotrust_decider_pro_27b_peft`
+
+Use the same fields as the 27B text classifier with the release's
+offline PEFT binding. This readout returns 16 positions per row.
+
+<EntryInterfaces usage="call-autotrust_decider_pro_27b_peft" />
+
+## Call `autotrust_decider_pro_27b_system2`
+
+Supply the token IDs, prefix lengths, and decoder state for ordinary
+generation. Follow the [hybrid text decoder phases](../qwen3-5-text/#usage)
+for prefill and continuation and carry the returned cache snapshots.
+
+<EntryInterfaces usage="call-autotrust_decider_pro_27b_system2" />
+
+## Call `joey_1_image`
+
+Set `B`, `Q`, and `N` to the batch size, token width, and packed
+patch count. Supply the [packed image data](#prepare-media), the
+valid row lengths, and the shared-prefix boundary in each media-expanded
+prompt. Use the returned probability rows and slot mass for the readout.
+
+<EntryInterfaces usage="call-joey_1_image" />
+
+## Call `joey_1_prefix`
+
+Set `Q` to the length of the single shared prefix and pass its integer
+IDs. Keep its decoder snapshots for the following `joey_1_questions`
+call, where each `past[b]` names the length of this prefix.
+
+<EntryInterfaces usage="call-joey_1_prefix" />
+
+## Score Intern-Decision image fields
+
+Pass the field-marker addresses and candidate counts from
+[the text call](#intern-decision), together with the
+[packed image inputs](#prepare-media). Each image field receives
+its own probability row.
+
+<EntryInterfaces usage="score-intern-decision-image-fields" />
+
+## Score decisions with AutoTrust Decider Pro Vision
+
+Use the classifier's `kind` and `choice_count` with the
+[prepared image prompt](#prepare-media). Use `active_count` to select
+the populated portion of each probability row.
+
+<EntryInterfaces usage="score-decisions-with-autotrust-decider-pro-vision" />
+
+## Score image choices with OpenJEV
+
+Pass one screenshot per prepared prompt and set `option_count` to the
+number of lettered options. Use the [same readout fields](#openjev)
+as the text entry.
+
+<EntryInterfaces usage="score-image-choices-with-openjev" />
+
+## Generate text with SingGuard NSFA
+
+Start with `CACHED=0` and zero `past` when prefilling the text prompt.
+For example, after a five-token prompt, use `CACHED=1, Q=1, past=[5]`
+and pass the attention and DeltaNet snapshots from prefill.
+
+<EntryInterfaces usage="generate-text-with-singguard-nsfa" />

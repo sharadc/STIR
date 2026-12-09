@@ -3,8 +3,12 @@ title: Nanbeige 4.2 3B
 description: Run both decoder passes with shared weights and separate KV caches.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/nanbeige/Nanbeige-4.2-3B.stir?raw';
+
+## Usage
 
 Call `nanbeige_4_2_3b<B, Q>` once per prompt or continuation chunk. Each
 call runs the same 22 physical decoder layers twice. Both passes share the
@@ -12,6 +16,8 @@ layer weights. A shared RMSNorm ends each pass, and the normalized output
 of the second pass feeds the vocabulary projection.
 
 <Code code={model} lang="stir" title="Nanbeige-4.2-3B.stir" />
+
+<EntryInterfaces />
 
 ## Cache handoff
 
@@ -33,3 +39,13 @@ single-token call uses `Q=1` and `past=8`.
 The `nanbeige_4_2_3b_loop_attention` component runs one layer’s grouped-query
 attention for a selected pass. Its BF16 checks cover first-pass prefill,
 second-pass continuation, and the publisher’s cache slot selection.
+
+Set `B` to the batch size, `P` to the supplied prefix length, and `Q`
+to the number of queries. `LOOP=0` reads slot 0 and `LOOP=1` reads slot
+1 for this layer. For a prefill with `P=0, Q=5, LOOP=0`, save the
+returned `keys` and `values` in slot 0. On a later first-pass call
+with `P=5, Q=1, LOOP=0`, use those tensors in slot 0 and supply the
+current rotary rows and additive `bias[B, 1, 1, 6]`. Carry the second
+pass's cache separately in slot 1.
+
+<EntryInterfaces usage="standalone-attention-component" />

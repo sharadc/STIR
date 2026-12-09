@@ -3,6 +3,22 @@ title: Ai2 Olmo Hybrid Instruct
 description: Dense attention and recurrent Gated DeltaNet in the 32K Olmo Hybrid Instruct decoder.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The SFT and DPO checkpoints both use the `olmo_hybrid_7b` entry in `Olmo-Hybrid-7B-32K.stir`. A group of three recurrent Gated DeltaNet layers precedes each full-attention layer. The configured capacity is 32,768 tokens.
 
 Pass token IDs in batch-major order and give one cache length per batch element. Keep the convolution history, recurrent state, and attention keys and values produced by the previous call. Use `DECODE=1` for single-token decode and `CACHED=1` when supplying state from an earlier call. [Ai2 model documentation](https://docs.allenai.org/models/olmo_hybrid)
+
+Set `B` to the batch size and `Q` to the number of new IDs per sequence. Use integer token IDs and a per-sequence prefix length in `past`.
+
+| Call | Elaboration selectors | Cache input |
+| --- | --- | --- |
+| Prefill | `DECODE=0, CACHED=0` | Empty cache and zero `past` |
+| One new token | `DECODE=1, CACHED=1, Q=1` | Committed state and its prefix lengths |
+| Cached chunk | `DECODE=0, CACHED=1` | Committed state and its prefix lengths |
+
+For a five-token prompt, prefill with `B=1, Q=5, past=[0]`. Then use `Q=1, past=[5]` and carry the next state in the matching resources listed below. Read the new logits and retain the updated state.
+
+<EntryInterfaces />

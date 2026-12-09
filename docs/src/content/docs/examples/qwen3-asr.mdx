@@ -3,7 +3,17 @@ title: Qwen3 ASR
 description: Prepared log-mel inputs, acoustic token replacement, and BF16 transcription logits.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The native Qwen3-ASR 0.6B and 1.7B entries run the acoustic encoder, projector, and causal text decoder. Each token ID `151676` marks a row to replace with a projected acoustic embedding. The entries return the projected rows and per-token logits over 151,936 tokens. The input embedding and output projection share one checkpoint tensor.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Prepare an audio prompt
 
@@ -15,3 +25,11 @@ The native Qwen3-ASR 0.6B and 1.7B entries run the acoustic encoder, projector, 
 Pass `past[B]` with the number of completed text-decoder positions per batch row. Use zero and empty caches on the first call. For ordinary text prefill or continuation, call the sibling entry ending in `_text`. Carry each returned key and value tensor into the next call and advance `past` by the preceding query length. The 28 decoder layers each hold BF16 key and value arrays with shape `[B, T, 8, 128]`. The acoustic tower runs during prompt encoding and has no cache.
 
 The application supplies waveform handling, log-mel preparation, prompt formatting, token sampling, and transcription parsing. Consult the publisher's processor and checkpoint documentation for examples. [Qwen3 ASR native release](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/blob/7f1569a48a89f3e3f4dc3a5c9d28bddd903bc76c/README.md)
+
+## Call `qwen3_asr_0_6b_hf_text`
+
+<EntryInterfaces usage="call-qwen3_asr_0_6b_hf_text" />
+
+## Call `qwen3_asr_1_7b_hf_text`
+
+<EntryInterfaces usage="call-qwen3_asr_1_7b_hf_text" />

@@ -3,6 +3,8 @@ title: Xing4.1-Preview
 description: Run ordinary BF16 text inference with sparse latent attention and routed experts.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import attention from '../../../../../src/llm/deepseek/v32/Xing4.1-Preview-Sparse-MLA.stir?raw';
 import decoder from '../../../../../src/llm/deepseek/v32/Xing4.1-Preview.stir?raw';
@@ -21,11 +23,15 @@ prediction head is outside the ordinary text decoder.
 
 <Code code={decoder} lang="stir" title="Xing4.1-Preview.stir" />
 
+<EntryInterfaces usage="text-decoder" />
+
 ## DSA indexer
 
 `xing_4_1_preview_dsa_indexer` implements the logical DeepSeek V3.2 sparse indexer used by Xing4.1-Preview. It takes hidden states and each row's past length, then emits the selected token indices. The retained BF16 index keys carry forward between invocations.
 
 The released entry uses 64 index heads of width 128, applies half-split YaRN to the leading 64 channels, and selects up to 2,048 indices. The projections use BF16, and the key-normalization parameters and index scores use FP32.
+
+<EntryInterfaces usage="dsa-indexer" />
 
 ## Sparse MLA layer
 
@@ -34,3 +40,5 @@ The released entry uses 64 index heads of width 128, applies half-split YaRN to 
 <Code code={attention} lang="stir" title="Xing4.1-Preview-Sparse-MLA.stir" />
 
 [Publisher model card](https://huggingface.co/XingChen-AGI/Xing4.1-Preview/blob/0b056837dd19d4348e8d71395b340e7af0236382/README.md)
+
+<EntryInterfaces usage="sparse-mla-layer" />

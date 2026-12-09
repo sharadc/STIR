@@ -3,19 +3,29 @@ title: LemonDecider 4B Preview
 description: Score decision options from a complete text prompt with the BF16 LemonDecider classifier.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/lemondecider/LemonDecider-4B-preview.stir?raw';
+
+## Usage
 
 `lemon_decider_4b_preview<B, Q, PADDED>` takes `B` complete text prompts of up
 to 8,192 tokens. It returns one vector of 255 FP32 option logits for each
 prompt. The checkpoint's dedicated readout scores the options directly from
 the selected hidden state. [Pinned LemonDecider release](https://huggingface.co/inclusionAI/LemonDecider-4B-preview/tree/bf2848bcf69eb63ff9eaa482434f476073f1b553)
 
-## Prepare a decision batch
+<EntryInterfaces />
 
-Pass token IDs as `ids[B, Q]`. Set `PADDED=1` for left-padded batches and put
-the number of leading padding tokens for each row in `padding[B]`. Use
-`PADDED=0` and zero padding extents for an unpadded batch.
+### Prepare a decision batch
+
+Pass integer token IDs as `ids[B, Q]`. Choose the padding selector at
+elaboration.
+
+| Layout | Setting | `padding[B]` |
+| --- | --- | --- |
+| Unpadded | `PADDED=0` | All zeros |
+| Left-padded | `PADDED=1` | Number of leading padding tokens in each row |
 
 `readout_index[B]` gives one zero-based valid column per row. Set it to `Q - 1`
 to use the release's default final position. For each row, pass an option

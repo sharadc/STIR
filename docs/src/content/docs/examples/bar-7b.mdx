@@ -3,8 +3,12 @@ title: BAR-7B text inference
 description: Run Ai2 BAR-7B with dense OLMo2 blocks and full-context attention.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/bar/BAR-7B.stir?raw';
+
+## Usage
 
 BAR-7B uses 32 dense, post-normalized OLMo2 layers. Each layer has 32
 query heads and 32 key-value heads. Every layer attends to the full
@@ -21,3 +25,9 @@ cache opt-in, and independent cache handoffs through single-token and
 multi-token continuation.
 
 <Code code={source} lang="stir" title="BAR-7B.stir" />
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

@@ -3,12 +3,22 @@ title: Kimi K2.6 text decoder
 description: Run the Kimi K2.6 language decoder with expanded MLA and compressed KV state.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/kimi/Kimi-K2.6.stir?raw';
+
+## Usage
 
 `kimi_k2_6` takes `B × Q` text token IDs in batch order and the committed
 prefix lengths `past[B]`. It returns a 163,840-element logit row for each
 input token.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Attention and experts
 

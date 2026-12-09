@@ -3,6 +3,10 @@ title: Qwen3-VL retrieval
 description: Use Qwen3-VL embeddings and reranking with text, packed image or video patches, and projected media features.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 | Release | Entry prefix |
 | --- | --- |
 | Qwen3-VL-Embedding-2B | `qwen3_vl_embedding_2b` |
@@ -25,6 +29,8 @@ the `no` vocabulary weight row from the `yes` row in BF16. The entry projects
 the final token with that weight and applies sigmoid, returning one score
 per prompt from Qwen's standalone reranker.
 
+<EntryInterfaces />
+
 ## Supply packed pixels
 
 Pass the processor's normalized patches as `pixels[N, 1536]` and the
@@ -42,9 +48,13 @@ placeholders across the batch. The entry applies the shared vision tower,
 aligns the projected rows with the placeholders, and transfers all three
 DeepStack taps to the text model.
 
+<EntryInterfaces usage="supply-packed-pixels" />
+
 ## Supply projected media features
 
 Pass the processor's three-axis token positions as `positions[3, B, Q]`.
 Supply the projected image or video rows as `features[M, D]` with the three
 DeepStack outputs in `deep[3, M, D]`. Pack all four tensors in the order of
 their corresponding image and video placeholders across the prompts.
+
+<EntryInterfaces usage="supply-projected-media-features" />

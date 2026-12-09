@@ -3,16 +3,22 @@ title: Solar-Open2-250B prepared decoder components
 description: Run Solar-Open2's gated full attention, KDA recurrence, and routed feed-forward block.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import gqa from '../../../../../src/llm/solar/open2/Solar-Open2-250B-Gated-Attention.stir?raw';
 import kda from '../../../../../src/llm/solar/open2/Solar-Open2-250B-KDA-CPU.stir?raw';
 import moe from '../../../../../src/llm/solar/open2/Solar-Open2-250B-MoE.stir?raw';
 import layer from '../../../../../src/llm/solar/open2/Solar-Open2-250B-Layer-0.stir?raw';
 
+## Usage
+
 Solar-Open2-250B places gated full attention at layers 0, 4, 8, and every
 fourth layer through 44. The other layers use Kimi Delta Attention (KDA).
 Both STIR attention entries take prepared BF16 hidden rows.
 [Pinned Solar-Open2-250B release](https://huggingface.co/upstage/Solar-Open2-250B/tree/9190fbe63a2ad8e17fc766ccceb36de7c66f004b)
+
+<EntryInterfaces />
 
 ## Run the complete first layer
 
@@ -64,3 +70,15 @@ of the shared expert. The BF16 comparison checks the FFN output, router
 logits, expert IDs, and mixture weights bitwise.
 
 <Code code={moe} lang="stir" title="Solar-Open2-250B-MoE.stir" />
+
+## Call `solar_open2_250b_gated_attention`
+
+<EntryInterfaces usage="call-solar_open2_250b_gated_attention" />
+
+## Call `solar_open2_250b_kda_cpu`
+
+<EntryInterfaces usage="call-solar_open2_250b_kda_cpu" />
+
+## Call `solar_open2_250b_moe`
+
+<EntryInterfaces usage="call-solar_open2_250b_moe" />

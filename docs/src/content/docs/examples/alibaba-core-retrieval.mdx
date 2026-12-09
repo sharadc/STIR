@@ -3,6 +3,10 @@ title: Alibaba CORE retrieval
 description: Use CORE embeddings and Swift reranking scores with text and prepared images.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 | Release | Text entry | Prepared-image entry | Output |
 | --- | --- | --- | --- |
 | CORE-Embed-2B | `core_embed_2b` | `core_embed_2b_image` | `[B, 2048]` BF16 embedding |
@@ -10,6 +14,8 @@ description: Use CORE embeddings and Swift reranking scores with text and prepar
 | CORE-Reranker-8B | `core_reranker_8b` | `core_reranker_8b_image` | `[B, 1]` FP32 relevance score |
 
 Supply token IDs and an attention mask, both shaped `[B, Q]`. Set the mask to `1` for attended tokens and `0` for padding. All entries process a complete prompt in one call.
+
+<EntryInterfaces />
 
 ## Embed queries and candidates
 
@@ -22,3 +28,15 @@ Supply one formatted query–candidate pair per prompt. The readout applies the 
 ## Supply prepared images
 
 Pass three-axis token positions as `positions[3, B, Q]`. Supply the vision tower's projected rows as `features[M, D]` and its three corresponding DeepStack outputs as `deep[3, M, D]`. Here `M` is the number of image placeholders across the batch, and `D` is 2,048 for the 2B releases or 4,096 for the 8B release. Order both inputs by their image placeholders across the prompts.
+
+## Call `core_embed_2b_image`
+
+<EntryInterfaces usage="call-core_embed_2b_image" />
+
+## Call `core_reranker_2b_image`
+
+<EntryInterfaces usage="call-core_reranker_2b_image" />
+
+## Call `core_reranker_8b_image`
+
+<EntryInterfaces usage="call-core_reranker_8b_image" />

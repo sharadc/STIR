@@ -3,6 +3,12 @@ title: Phi text decoders
 description: Unpadded causal inference with partial rotary embeddings and per-layer KV state.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 Phi entries accept token IDs shaped `[B, Q]` and a scalar `past` extent. They return logits shaped `[B, Q, VOCAB]`. For each continuation, pass the updated key and value states with the new length. Each state is shaped `[B, KV, T, HD]`.
 
 Each block normalizes the input once and passes it to attention and the GELU feed-forward network in parallel. Rotary embeddings cover the first `RD` channels of each query and key head. The decoder stores keys after applying those rotations, and grouped-query variants share each cached head across its query group.
+
+<EntryInterfaces />

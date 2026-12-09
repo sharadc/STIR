@@ -3,8 +3,12 @@ title: Flint and Flint 1.1
 description: Run Flint text generation with local and global attention caches.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/flint/Flint-1.1.stir?raw';
+
+## Usage
 
 Flint and Flint 1.1 share the `flint_1_1<B, Q>` entry. Both releases
 use 49 decoder layers. The 35 local-attention layers apply rotary
@@ -16,6 +20,12 @@ A learned sink per query head contributes to the attention softmax
 denominator. The first two feed-forward blocks are dense. Each later
 block selects six of 256 routed experts using normalized sigmoid scores
 and adds the shared expert's full output.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Advance the cache
 

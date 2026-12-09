@@ -3,12 +3,16 @@ title: LFM2.5 retrieval
 description: Run the Liquid AI dense encoder and ColBERT query and document encoders.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 ## Dense embeddings
 
 Use `lfm25_embedding_350m` with right-padded token IDs and an integer
 attention mask shaped `[B, Q]`. The entry returns the first-token hidden
 state as a `[B, 1024]` embedding. Apply L2 normalization when your index
 uses cosine similarity. [Publisher pooling configuration](https://huggingface.co/LiquidAI/LFM2.5-Embedding-350M/blob/f35ae2c91d687658dbf1f2b449382f0b019b9808/1_Pooling/config.json)
+
+<EntryInterfaces usage="dense-embeddings" />
 
 ## ColBERT token embeddings
 
@@ -27,3 +31,5 @@ the checkpoint's punctuation skip list using its tokenizer and supply
 Use the scoring masks when computing MaxSim. For each retained query
 vector, take its highest dot product with a retained document vector.
 Sum those maxima for the query-document score.
+
+<EntryInterfaces usage="colbert-token-embeddings" />

@@ -1,0 +1,145 @@
+---
+import { models } from '../data/public-model-groups';
+import data from '../data/entry-interfaces.json';
+
+interface Props {
+  usage?: string;
+}
+
+type Limits = { vocabulary?: number; capacity?: number; window?: number };
+type Signature = (typeof data.signatures)[number];
+type Checkpoint = { name: string; entry: string; source: string; limits: Limits; signature: Signature };
+const { usage = 'usage' } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const guide = Astro.url.pathname.slice(base.length).replace(/^\/|\/$/g, '');
+const entries = data.entries as Record<string, Record<string, [number, Limits]>>;
+const groups = new Map<string, Checkpoint[]>();
+
+for (const model of models.filter((candidate) => candidate.guide === guide)) {
+  for (const call of [model, ...(model.secondaryEntries ?? [])]) {
+    if ((call.usage ?? 'usage') !== usage) continue;
+    const source = call.source ?? model.source;
+    const contract = entries[source]?.[call.entry];
+    if (!contract) throw new Error(`Missing guide interface for ${source} · ${call.entry}. Refresh entry-interfaces.json.`);
+    const [id, limits] = contract;
+    const signature = data.signatures[id];
+    const { sizes, selectors, ports, states } = signature;
+    const group = JSON.stringify([sizes, selectors, ports.map(([direction, name]) => [direction, name]), states]);
+    const checkpoints = groups.get(group) ?? [];
+    checkpoints.push({ name: model.name, entry: call.entry, source, limits, signature });
+    groups.set(group, checkpoints);
+  }
+}
+
+if (groups.size === 0) throw new Error(`No public entries for ${guide}#${usage}`);
+
+const sourceURL = (source: string) =>
+  `https://github.com/sharadc/STIR/blob/main/src/${source.split('/').map(encodeURIComponent).join('/')}`;
+const quantity = (value: number | undefined) => value?.toLocaleString('en-US') ?? '—';
+const modeSettings: Record<string, string> = {
+  CACHED: 'Use 0 for a fresh call or 1 to use the existing cache.',
+  DECODE: 'Use 1 for the single-token decode phase and 0 for the prefill phase, including chunks where supported.',
+  LAST_ONLY: 'Use 0 for all query positions or 1 to read out only the last position.',
+  MASK_GDN: 'Use 1 to mask padding in the Gated DeltaNet update and 0 when every position is valid.',
+};
+const limits = [
+  ['vocabulary', 'Vocabulary rows'],
+  ['capacity', 'Cache capacity'],
+  ['window', 'Attention window'],
+] as const;
+---
+
+{[...groups.values()].map((checkpoints) => {
+  const first = checkpoints[0];
+  const { sizes, selectors, ports, states } = first.signature;
+  const names = new Map(checkpoints.map((checkpoint) =>
+    [`${checkpoint.source}:${checkpoint.entry}`, checkpoint]));
+  const columns = limits.filter(([key]) => checkpoints.some((checkpoint) => checkpoint.limits[key] !== undefined));
+  const variants = ports.flatMap(([, name], index) => {
+    const shapes = new Set(checkpoints.map(({ signature }) => signature.ports[index][2]));
+    return shapes.size > 1 ? [{ index, name }] : [];
+  });
+  const variablePorts = new Set(variants.map(({ index }) => index));
+  const inputs = new Set(ports.filter(([direction]) => direction === 'in').map(([, name]) => name));
+  const updates = ports.flatMap(([direction, name]) => {
+    const input = name.replace(/^next_/, '');
+    return direction === 'out' && input !== name && inputs.has(input) ? [{ input, output: name }] : [];
+  });
+  return (
+    <div class="entry-interface">
+      {names.size === 1 && <p>STIR module <a href={sourceURL(first.source)}><code>{first.entry}</code></a></p>}
+      {sizes.length > 0 && <p>Set {sizes.map((name) => <code>{name}</code>)} at elaboration to match the port dimensions.</p>}
+      {selectors.length > 0 && (
+        <ul>
+          {selectors.map((name) => (
+            <li><code>{name}</code>{modeSettings[name] ? ` · ${modeSettings[name]}` : ' is a separate elaboration setting.'}</li>
+          ))}
+        </ul>
+      )}
+      <table>
+        <thead>
+          <tr><th scope="col">Port</th><th scope="col">Direction</th><th scope="col">Shape</th></tr>
+        </thead>
+        <tbody>
+          {ports.map(([direction, name, shape], index) => (
+            <tr>
+              <th scope="row"><code>{name}</code></th>
+              <td>{direction === 'extent' ? 'Input extent (integer)' : direction === 'in' ? 'Input' : 'Output'}</td>
+              <td>{variablePorts.has(index) ? 'See checkpoint dimensions' : shape ? <code>{shape}</code> : 'Inferred by STIR'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {(states.length > 0 || updates.length > 0) && (
+        <details>
+          <summary>State between calls</summary>
+          <ol>
+            <li>
+              Run the first call with the entry state for the current phase.
+              {states.length > 0 && <> Keep the next snapshots of {states.map((name) => <code>{name}</code>)}.</>}
+              {updates.length > 0 && <> Save {updates.map(({ output }) => <code>{output}</code>)}.</>}
+            </li>
+            <li>
+              For the second call, match any prefix extents to the retained state.
+              {states.length > 0 && ' Bind each saved snapshot to the corresponding state resource.'}
+              {updates.map(({ input, output }) => <> Pass <code>{output}</code> as <code>{input}</code>.</>)}
+            </li>
+          </ol>
+        </details>
+      )}
+      {(names.size > 1 || columns.length > 0 || variants.length > 0) && (
+        <details open={checkpoints.length <= 8}>
+          <summary>Checkpoint entries and dimensions</summary>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Checkpoint</th>
+                <th scope="col">STIR module</th>
+                {columns.map(([, label]) => <th scope="col">{label}</th>)}
+                {variants.map(({ name }) => <th scope="col"><code>{name}</code></th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {checkpoints.map(({ name, entry, source, limits, signature }) => (
+                <tr>
+                  <th scope="row">{name}</th>
+                  <td><a href={sourceURL(source)}><code>{entry}</code></a></td>
+                  {columns.map(([key]) => <td>{quantity(limits[key])}</td>)}
+                  {variants.map(({ index }) => (
+                    <td>{signature.ports[index][2] ? <code>{signature.ports[index][2]}</code> : 'Inferred by STIR'}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
+      )}
+    </div>
+  );
+})}
+
+<style>
+  .entry-interface code + code {
+    margin-inline-start: 0.35em;
+  }
+</style>

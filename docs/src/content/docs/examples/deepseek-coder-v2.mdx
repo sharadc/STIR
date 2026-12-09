@@ -3,13 +3,23 @@ title: DeepSeek Coder V2 Instruct
 description: Run the 60-layer decoder with low-rank queries and grouped expert routing.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/deepseek/DeepSeek-Coder-V2-Instruct.stir?raw';
+
+## Usage
 
 `deepseek_coder_v2<B, Q>` accepts `B * Q` flattened token IDs and
 one cached prefix length per sequence in `past[B]`. It returns
 `logits[B * Q, 102400]` and advances the attention cache in each of
 the 60 layers.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Attention and cache
 

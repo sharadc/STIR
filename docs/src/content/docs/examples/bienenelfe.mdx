@@ -3,8 +3,12 @@ title: Aleph Alpha Bienenelfe 1
 description: Run the BF16 Bienenelfe decoder with a repeating local and global attention plan.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/kolibri/Kolibri-1-BF16.stir?raw';
+
+## Usage
 
 The `kolibri1_bf16` entry describes Bienenelfe-1-BF16. The original
 `Aleph-Alpha/Kolibri-1-BF16` Hugging Face ID redirects to the renamed repository.
@@ -24,3 +28,9 @@ prefix. The entry returns 128,000 logits per token and updates the
 100 key and value snapshots.
 
 <Code code={model} lang="stir" title="Kolibri-1-BF16.stir" />
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

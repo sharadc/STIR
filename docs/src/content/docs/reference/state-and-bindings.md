@@ -91,3 +91,28 @@ Set `B=2`, `Q=2`, `D=4`, and `MAX_T=8`. Each call appends two entries per row. C
 | 1 | `[0, 3]` | `[2, 5]` | Both rows fit. |
 | 2 | `[2, 5]` | `[4, 7]` | Both rows fit. |
 | 3 | `[4, 7]` | Would be `[6, 9]` | Rejected because the second row would grow to 9, above its capacity of 8. |
+
+## Call a cached text decoder
+
+For entries with `B`, `Q`, and `past[B]`, set `B` to the positive
+batch size and `Q` to the positive query length per sequence. Pass integer
+token IDs from the checkpoint tokenizer. A `[B * Q]` input is the
+batch-major flattening of a `[B, Q]` input. Each `past[b]` is the
+absolute number of earlier tokens consumed for sequence `b`.
+
+| Call | Inputs | State after the call |
+| --- | --- | --- |
+| Prefill | New prompt, zero `past`, empty key/value history | First cache snapshot |
+| Single-token continuation | `Q=1`, one new ID per sequence, current `past` and saved cache | Cache advanced by one per sequence |
+| Chunked continuation | `Q>1`, new token chunk, current `past` and saved cache | Cache advanced by `Q` per sequence |
+
+For example, prefill one five-token prompt with `B=1, Q=5, past=[0]`.
+For the next call, use `B=1, Q=1, past=[5]` and carry the first call's
+next cache snapshot. Each next snapshot goes back to its corresponding
+layer. Use the binding's datatypes and logical state layout. A windowed
+entry may retain only the recent part of the key/value history. Its
+`past[b]` still counts the full prefix.
+
+Some entries expose `CACHED`, `DECODE`, or `LAST_ONLY`. These are
+elaboration selectors. Follow the family guide's phase settings and
+carry any additional state named there.

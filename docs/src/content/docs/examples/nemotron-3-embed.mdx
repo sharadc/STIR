@@ -3,6 +3,10 @@ title: Nemotron 3 Embed
 description: Text embeddings from NVIDIA's bidirectional Ministral 3 releases.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 Nemotron 3 Embed encodes tokenized queries and passages with bidirectional attention. The entry averages the hidden states at visible tokens, L2-normalizes each vector in BF16, and returns FP32 embeddings. Use the publisher's `query: ` and `passage: ` prompts when preparing the inputs. [1B model card](https://huggingface.co/nvidia/Nemotron-3-Embed-1B-BF16) · [8B model card](https://huggingface.co/nvidia/Nemotron-3-Embed-8B-BF16)
 
 | Checkpoint | Entry | Output width |
@@ -13,3 +17,5 @@ Nemotron 3 Embed encodes tokenized queries and passages with bidirectional atten
 Pass token IDs, a visibility mask, and position IDs with shape `[B, Q]`. Use `1` for each visible token and `0` for padding. Each sequence needs at least one visible token. Preserve the tokenizer's positions and use the published 32,768-token limit when preparing text.
 
 The BF16 checks cover left and right padding and a position range that crosses the long-context scaling threshold. The native and STIR outputs are compared with synthetic weights.
+
+<EntryInterfaces />

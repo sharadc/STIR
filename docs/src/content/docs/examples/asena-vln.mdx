@@ -3,6 +3,8 @@ title: ASENA-VLN 4B
 description: Run NVIDIA's Qwen3-VL-based image and text model with explicit KV snapshots.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/multimodal/qwen3_vl/ASENA-VLN-4B.stir?raw';
 
@@ -15,6 +17,8 @@ adds to Qwen3-VL. The embedding and logits projection share a learned table.
 
 ## Prefill an image prompt
 
+Set `B` to the batch size and `Q` to the new tokens per row. Supply the same cached length in the scalar `past` for the whole batch. For example, use `Q=5, past=0` with empty history, then pass `Q=1, past=5` and carry the next state into the same resources.
+
 Call `asena_vln_4b_prefill` with token IDs, the three planes of rotary position
 IDs, and the additive causal bias. At the start of a prompt, set `past` to zero
 and provide empty keys and values for each decoder layer.
@@ -24,7 +28,11 @@ and interpolation indices and weights. The model inserts the merged image
 features at the image token positions. It also injects three intermediate
 vision features into the first three text blocks through DeepStack.
 
+<EntryInterfaces usage="prefill-an-image-prompt" />
+
 ## Continue with cached text
+
+Set `B` to the batch size and `Q` to the new tokens per row. Supply the same cached length in the scalar `past` for the whole batch. For example, use `Q=5, past=0` with empty history, then pass `Q=1, past=5` and carry the next state into the same resources.
 
 Call `asena_vln_4b_continue` for text-only prefill, one-token decode, or a
 multi-token chunk. Pass the previous KV snapshots and increment `past` by the
@@ -34,3 +42,5 @@ prompt's rotary offset. The causal bias has shape `[B, 1, Q, past + Q]`.
 Each entry returns vocabulary logits and advances the 72 KV state tensors.
 The BF16 review covers packed image prefill, text prefill, decode, and cached
 chunks and passes the image-produced snapshots through both continuation steps.
+
+<EntryInterfaces usage="continue-with-cached-text" />

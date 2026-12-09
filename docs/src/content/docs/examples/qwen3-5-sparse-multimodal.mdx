@@ -5,6 +5,7 @@ description: Run image, video, and text prompts with the 35B-A3B hybrid decoder 
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/multimodal/qwen3_5/Qwen3.5-35B-A3B.stir?raw';
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 Qwen3.5-35B-A3B and WeMM-Ecom-35B-A3B share this generation entry. Their
 40-layer language decoder repeats three Gated DeltaNet layers and one
@@ -19,11 +20,45 @@ vocabulary projection weights. [Qwen model card](https://huggingface.co/Qwen/Qwe
 | Image and video | `qwen35_35b_a3b_mixed_prefill` |
 | Text or cached continuation | `qwen35_35b_a3b_continue` |
 
-Use the checkpoint processor’s packed patches, patch spans, interpolation
-weights, and rotary coordinates for media prefill. Images and video use one
-27-layer vision tower. Pass the returned `rope_delta` and all 80 cache
-tensors to the continuation entry. Use `CACHED=0` and a zero `rope_delta`
-for a text-only prefill. Use `CACHED=1` for subsequent tokens and chunks.
+Set the positive sizes `B` and `Q` to the batch size and number of
+unpadded input tokens per sequence. Follow the shared conventions for
+packed patches, attention spans, interpolation and position planes.
+Images and video use one 27-layer vision tower.
+[Prepare media](../qwen3-5-multimodal/#prepare-media)
+
+## Prefill images
+
+Set `N` to the packed image patch count. Supply zero `past[B]` and
+initialize the text cache. The entry returns prompt logits, `rope_delta`,
+and the cache for [continuation](#continue-generation).
+
+<EntryInterfaces usage="prefill-images" />
+
+## Prefill video
+
+Set `NV` to the packed video patch count. Supply the `video_` stream in
+processor order with one span per frame group. Use the same cache
+initialization and follow-up call as for image prefill.
+
+<EntryInterfaces usage="prefill-video" />
+
+## Prefill mixed media
+
+Set `NI` and `NV` to the image and video patch counts. Supply both
+streams with their own spans and interpolation data. The entry
+returns one vocabulary row per input token, `rope_delta`, and one set
+of language-model states.
+
+<EntryInterfaces usage="prefill-mixed-media" />
+
+## Continue generation
+
+Use the shared [phase table and two-call handoff](../qwen3-5-multimodal/#continue-generation).
+For the 40 decoder layers, carry all 80 cache tensors, including the
+attention keys and values and the DeltaNet convolution and recurrent
+state, along with the returned `rope_delta`.
+
+<EntryInterfaces usage="continue-generation" />
 
 Each checkpoint passed its own BF16 review with synthetic weights. The
 review covers the language and vision forward paths and cache continuation.

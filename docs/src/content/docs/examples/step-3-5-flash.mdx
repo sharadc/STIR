@@ -3,6 +3,10 @@ title: Step 3.5 Flash
 description: Ordinary BF16 text generation for Step 3.5 Flash and its base releases.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The ordinary decoder accepts unpadded token IDs shaped `[B, Q]` and the number of tokens already processed by each sequence in `past[B]`. It returns logits shaped `[B, Q, vocabulary]` and a key and value snapshot for each of its 45 layers.
 
 | Release | STIR entry | Vocabulary | Context |
@@ -12,6 +16,12 @@ The ordinary decoder accepts unpadded token IDs shaped `[B, Q]` and the number o
 | Step 3.5 Flash Base Midtrain | `step_3_5_flash_base_midtrain` | 128,896 | 131,072 |
 
 The first three layers use dense feed-forward networks. The remaining 42 layers combine eight selected experts from a bank of 288 with a shared expert. The routed SwiGLU at layers 43 and 44 clamps the activated gate at 7 and the up projection to the interval from −7 to 7. Layer 44 also clamps the shared expert at 16. Layer numbers start at zero.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Cache handoff
 

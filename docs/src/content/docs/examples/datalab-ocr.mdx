@@ -3,6 +3,10 @@ title: Datalab Lift and Surya OCR 2
 description: Prepared page logits and cached text continuation for Datalab's document models.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 Lift generates document extraction responses from page images. Its ordinary graph uses `qwen35_9b_image_prefill` and `qwen35_9b_continue` from [Qwen3.5-9B.stir](https://github.com/sharadc/STIR/blob/main/src/multimodal/qwen3_5/Qwen3.5-9B.stir), with 248,320 logits and image placeholder 248056. The Lift application handles PDF rendering, schema-guided token selection, and JSON extraction. [Published Lift checkpoint](https://huggingface.co/datalab-to/lift/tree/35886a9336015e4323e3bd979c6bda8b34cdb965).
 
 Surya OCR 2 uses `surya_ocr_2_image_prefill` and `surya_ocr_2_continue` from [Surya-OCR-2.stir](https://github.com/sharadc/STIR/blob/main/src/multimodal/qwen3_5/Surya-OCR-2.stir). It retains the release’s 65,425 logits and image placeholder 11. Its application handles the layout, OCR, and table prompts and response parsing. The independent line detector is a separate model. [Published Surya OCR 2 checkpoint](https://huggingface.co/datalab-to/surya-ocr-2/tree/6dc85db71f348b0c6186cdef9155b3e68ba7ab44).
@@ -10,3 +14,13 @@ Surya OCR 2 uses `surya_ocr_2_image_prefill` and `surya_ocr_2_continue` from [Su
 Prefill accepts prepared BF16 page patches, vision coordinates and interpolation metadata, prompt IDs, and their multimodal positions. Each continuation takes new text IDs, the original `rope_delta`, consumed token count, and the last call’s decoder state. It updates the key/value caches, convolution history, and FP32 recurrent state.
 
 The BF16 verification scope covers ordinary page-image logits and cached continuation, including an ordered two-page prompt for Lift. Both releases store separate multi-token prediction tensors for draft decoding.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
+
+## Continue generation
+
+<EntryInterfaces usage="continue-generation" />

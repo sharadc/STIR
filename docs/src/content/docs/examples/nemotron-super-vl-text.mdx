@@ -3,14 +3,20 @@ title: Nemotron 3.5 Super VL text decoder
 description: Run the Super VL language decoder with Mamba, latent experts, and attention state.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/nemotron/NVIDIA-Nemotron-3.5-Super-VL.stir?raw';
+
+## Usage
 
 `nemotron3_5_super_vl_text` takes unpadded text token IDs in batch order.
 It returns one 131,072-element logit row for each token. The 88-layer
 schedule has 40 Mamba mixers, 40 latent mixture-of-experts layers,
 and eight attention layers. Each routed layer selects 22 of 512
 experts and adds its shared expert output.
+
+<EntryInterfaces />
 
 ## Carry the attention and recurrent states
 
@@ -30,3 +36,7 @@ patches into language embeddings. Audio, video, and speculative prediction have
 separate interfaces.
 
 <Code code={source} lang="stir" title="NVIDIA-Nemotron-3.5-Super-VL.stir" />
+
+## Call `nemotron3_5_super_vl_image_features`
+
+<EntryInterfaces usage="call-nemotron3_5_super_vl_image_features" />

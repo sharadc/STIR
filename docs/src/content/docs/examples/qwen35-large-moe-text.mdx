@@ -10,22 +10,23 @@ The Qwen3.5 122B A10B and 397B A17B text decoders run three Gated
 DeltaNet layers per full-attention layer. Each layer also has a shared
 expert and a bank of routed experts. [122B configuration](https://huggingface.co/Qwen/Qwen3.5-122B-A10B/blob/dc4d348443bc740c68e2d77492492c11606384d5/config.json), [397B configuration](https://huggingface.co/Qwen/Qwen3.5-397B-A17B/blob/8472618112abcbd45acbcdc58436aff4233c23f7/config.json)
 
-| Release | Decoder layers | Full-attention layers | Routed experts | Experts per token | STIR entry |
-| --- | ---: | ---: | ---: | ---: | --- |
-| Qwen3.5 122B A10B | 48 | 12 | 256 | 8 | `qwen3_5_122b_a10b` |
-| Qwen3.5 397B A17B | 60 | 15 | 512 | 10 | `qwen3_5_397b_a17b` |
+## Usage
 
-## Continue a prompt
+These modules share the Qwen3.5 hybrid decoder's parameters, ports,
+phase settings, and cache handoff. Each returns `logits[B * Q, 248320]`
+and supports up to 262,144 cached tokens per sequence.
+[Call the hybrid text decoder](../qwen3-5-text/#usage)
 
-Pass unpadded row-major token IDs and each row's prefix length in
-`past[B]`. Use `DECODE=0, CACHED=0` for the initial prompt. Carry the
-returned state into later calls and advance `past` by the query length.
-Use `DECODE=1, CACHED=1` for a single-token continuation or
-`DECODE=0, CACHED=1` for a multi-token continuation.
-
-For one five-token prompt, call with `Q=5, past=[0]`. The next token
-uses `Q=1, past=[5]`. DeltaNet keeps BF16 convolution buffers and FP32
-recurrent state. The attention layers keep BF16 keys and values.
+| Release | STIR entry | Decoder layers | Full-attention layers | Routed experts | Experts per token |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.5 122B A10B | `qwen3_5_122b_a10b` | 48 | 12 | 256 | 8 |
+| Qwen3.5 397B A17B | `qwen3_5_397b_a17b` | 60 | 15 | 512 | 10 |
+| Ourbox-35B-JGOS | `qwen3_5_ourbox_35b_jgos` | 40 | 10 | 256 | 8 |
+| Ornith-1.0-397B | `qwen3_5_ornith_1_0_397b` | 60 | 15 | 512 | 10 |
+| Ornith-1.5-397B | `qwen3_5_ornith_1_5_397b` | 60 | 15 | 512 | 10 |
+| Darwin-36B-Opus | `qwen3_5_darwin_36b_opus` | 40 | 10 | 256 | 8 |
+| Hunmin-397B-A17B-CUA | `qwen3_5_hunmin_397b_a17b_cua` | 60 | 15 | 512 | 10 |
+| Nex-N2-Pro | `qwen3_5_nex_n2_pro` | 60 | 15 | 512 | 10 |
 
 ## BF16 verification
 

@@ -3,6 +3,10 @@ title: Tencent WeMM Ecom
 description: Run the WeMM Ecom vision and text checkpoints with their shared Qwen3.5 inference entries.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 Tencent's WeMM Ecom models use the Qwen3.5 vision tower and the corresponding
 text-decoder geometry. Choose the entry prefix that matches your checkpoint.
 
@@ -26,3 +30,21 @@ The 35B-A3B checkpoint routes tokens through sparse experts.
 
 The BF16 review exercises each checkpoint's main vision and text forward
 using its own mirrored configuration.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
+
+## Continue generation
+
+<EntryInterfaces usage="continue-generation" />
+
+## Prefill mixed media
+
+<EntryInterfaces usage="prefill-mixed-media" />
+
+## Prefill video
+
+<EntryInterfaces usage="prefill-video" />

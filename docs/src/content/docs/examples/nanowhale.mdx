@@ -3,9 +3,15 @@ title: NanoWhale 100M
 description: The publisher's stateless causal forward with a synthetic BF16 verification scope.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The `nanowhale_100m` entry accepts unpadded token IDs `[B, Q]` and one position row `[Q]` shared by the batch. Use positions zero through `Q - 1` for the default prompt. The entry returns per-token logits shaped `[B, Q, 129280]`. It uses eight decoder blocks, four residual streams, four routed experts with top-two selection, and one shared expert per block.
 
 The released Torch forward builds a full causal mask and shares one key/value projection across all attention heads. It runs without a persistent cache. The attention projection uses the publisher's half-split rotary convention and grouped output. The published forward skips the stored attention-sink values. [Pinned publisher model code](https://huggingface.co/HuggingFaceTB/nanowhale-100m/blob/6a3bed5ff8f3ffa23238e146caa003191e6f3c0a/modeling_deepseek_v4.py)
+
+<EntryInterfaces />
 
 ## Precision scope
 

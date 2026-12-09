@@ -3,8 +3,12 @@ title: Strands Decider 31B
 description: Run the Strands shared-prefix decision graph over text and projected image embeddings.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/gemma4/Strands-decider-31B-gemma4-v2-2611.stir?raw';
+
+## Usage
 
 Pass one rendered state and one or more rendered questions. The state attends to all of its own tokens. Each question attends to the same state and to its own valid tokens, in both directions. Its positions restart at the state length.
 
@@ -20,3 +24,13 @@ For images, pass exactly one row of `image_embeddings[N, 5376]` per image placeh
 The learned BF16 readout uses the final valid token of each question. The binding computes the cap, temperature and option-masked softmax in FP32. The BF16 review covers a single question, several questions over a shared state, and projected vision rows. The raw prepared-patch entry has its own pending strict FX check. [Model revision](https://huggingface.co/StrandsAgents/strands-decider-31B-gemma4-v2-2611/tree/ddaf9e068f5277e17a3e1d7ae7ffdecbd67fbebb) · [Publisher runtime](https://github.com/strands-labs/strands-decider/tree/d4915c9b11f61bb01ed293f4dc4c770a0a51792b)
 
 <Code code={source} lang="stir" title="Strands-decider-31B-gemma4-v2-2611.stir" />
+
+<EntryInterfaces />
+
+## Call `strands_decider_31b_image`
+
+<EntryInterfaces usage="call-strands_decider_31b_image" />
+
+## Call `strands_decider_31b_image_embeddings`
+
+<EntryInterfaces usage="call-strands_decider_31b_image_embeddings" />

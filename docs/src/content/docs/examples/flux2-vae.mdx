@@ -3,8 +3,12 @@ title: FLUX.2 Small Decoder VAE
 description: Encode pixels, expose the Gaussian posterior, and reconstruct from its mode.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/vision/flux2/FLUX.2-Small-Decoder.stir?raw';
+
+## Usage
 
 Pass `pixels[B, 3, H, W]` to `flux2_small_vae`. The encoder compresses the
 image through four convolutional stages and a middle attention block.
@@ -17,3 +21,7 @@ its own stage widths.
 The reduced cases cover rectangular and odd image geometry, repeated
 residual blocks, and structural choices for attention and the latent
 projections.
+
+Set `B`, `H`, and `W` to the batch size and the input height and width. Supply the checkpoint processor’s RGB tensor as `[batch, channel, height, width]`. Use the checkpoint’s image resize and normalization. Each call processes the supplied image batch independently.
+
+<EntryInterfaces />

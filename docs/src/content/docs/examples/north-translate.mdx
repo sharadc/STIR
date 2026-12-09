@@ -3,8 +3,12 @@ title: Cohere North Small Translate
 description: Use North Small Translate 1.0 with local and global attention and explicit KV state.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/cohere/North-Small-Translate-1.0.stir?raw';
+
+## Usage
 
 The `north_small_translate_1_0` entry takes batch-major token IDs and
 the number of tokens already processed in each row. Use the model's prompt
@@ -24,3 +28,9 @@ by the number of tokens consumed. Local layers retain a windowed tail,
 while global layers retain the full prefix.
 
 <Code code={model} lang="stir" title="North-Small-Translate-1.0.stir" />
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

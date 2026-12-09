@@ -3,6 +3,10 @@ title: MolmoWeb2
 description: Run Ai2's MolmoWeb2 inference through the Qwen3.5 text and vision entry points.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 MolmoWeb2 uses the Qwen3.5 text and vision specialization for its model size.
 Use the entry prefix for your checkpoint and supply the corresponding learned
 parameters. [Ai2 release](https://huggingface.co/blog/allenai/molmoweb2)
@@ -32,3 +36,21 @@ The 9B and 27B checkpoints use separate weights for those two resources. The
 The catalog lists the earlier training checkpoints with their corresponding
 specializations. Find the Hugging Face IDs and source in the
 [model catalog](../../models/#allenai/molmoweb2_4B).
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
+
+## Continue generation
+
+<EntryInterfaces usage="continue-generation" />
+
+## Prefill mixed media
+
+<EntryInterfaces usage="prefill-mixed-media" />
+
+## Prefill video
+
+<EntryInterfaces usage="prefill-video" />

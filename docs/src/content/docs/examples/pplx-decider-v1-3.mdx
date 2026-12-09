@@ -3,6 +3,8 @@ title: PPLX Decider v1.3
 description: Prepare separate or isolated questions, read the decision markers, and calibrate each question's valid options.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import large from '../../../../../src/llm/perplexity/pplx_decider_27b_text.stir?raw';
 import small from '../../../../../src/llm/perplexity/pplx_decider_flash_v1_2_text.stir?raw';
@@ -44,6 +46,8 @@ bitwise equal.
 
 <Code code={large} lang="stir" title="pplx_decider_27b_text.stir" />
 
+<EntryInterfaces usage="separate-questions" />
+
 ## Isolated questions
 
 Both isolated entries take one prepared sequence per request. Pass the
@@ -51,6 +55,9 @@ validity mask, isolated attention mask,
 three rotary position planes, and the prepared GDN replay indices, lengths,
 validity mask, and destinations for one publisher convolution replay batch.
 Supply the batch row and token column of every marker to score.
+Elaborate `LENGTHS` as the ordered list of valid question suffix lengths,
+one length for each row of `replay_indices`. Keep the row order the same
+in `replay_valid` and the prepared replay plan.
 
 A question attends to its own tokens and the shared state. Shared-state
 queries can attend to all questions, which lets changes pass between
@@ -92,6 +99,8 @@ one unpadded prepared request, its isolation mask and rotary positions,
 the GDN replay arrays for one native replay batch, and the token addresses
 for the document and labels. Each entry applies its released Locate
 marker vector and rank-64 LoRA updates throughout the decoder.
+Set `LENGTHS` to the suffix length of each later label replay row in
+the order supplied by the Locate processor.
 
 The BF16 review matched the publisher’s vectors, calibrated span
 probabilities, token spans, and character offsets across all 32 Flash
@@ -101,3 +110,27 @@ accepted spans back to the original document.
 <Code code={locateFlash} lang="stir" title="pplx_decider_flash_v1_3_locate_text.stir" />
 
 <Code code={locateLarge} lang="stir" title="pplx_decider_27b_v1_3_locate_text.stir" />
+
+<EntryInterfaces usage="locate-token-spans" />
+
+## Call `pplx_decider_flash_v13_isolated_text`
+
+Use the [isolated question inputs](#isolated-questions) with the Flash
+checkpoint and its prepared replay rows.
+
+<EntryInterfaces usage="call-pplx_decider_flash_v13_isolated_text" />
+
+## Call `pplx_decider_flash_v13_locate_proposals`
+
+<EntryInterfaces usage="call-pplx_decider_flash_v13_locate_proposals" />
+
+## Call `pplx_decider_27b_v13_isolated_text`
+
+Use the same [isolated question inputs](#isolated-questions) with the
+27B checkpoint. The resulting hidden rows have width 5,120.
+
+<EntryInterfaces usage="call-pplx_decider_27b_v13_isolated_text" />
+
+## Call `pplx_decider_27b_v13_locate_proposals`
+
+<EntryInterfaces usage="call-pplx_decider_27b_v13_locate_proposals" />

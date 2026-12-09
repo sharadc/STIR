@@ -3,8 +3,12 @@ title: Mistral Clipstral text embeddings
 description: Pool the first end-of-sequence token and project it into the shared embedding space.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/multimodal/clipstral/Mistral-Multimodal-Embed-1B.stir?raw';
+
+## Usage
 
 The `mistral_multimodal_embed_1b_text<B, Q, NORMALIZE>` entry embeds a batch
 of unpadded token rows with shape `[B, Q]`. Its 14 causal transformer layers
@@ -12,18 +16,24 @@ use rotary embeddings, RMS normalization, and SwiGLU feed-forward blocks.
 The text tower returns one 1,024-dimensional vector per row.
 [Mistral release](https://mistral.ai/news/mistral-multimodal-embed/)
 
-## Pool the first EOS
+<EntryInterfaces />
+
+### Pool the first EOS
 
 Include at least one end-of-sequence token with ID `2` in each row. For
 `[9, 17, 2, 21, 2]`, the model pools position 2. Causal attention keeps
 the suffix from affecting that vector. Each call encodes a complete
 sequence and uses no persistent cache.
 
-## Choose the output mode
+### Choose the output mode
 
-Set `NORMALIZE=1` for FP32 unit vectors used in retrieval. Set `NORMALIZE=0`
-for raw BF16 projections. The publisher's classification workflow can
-average raw projections across prompts before normalizing the result.
+| Setting | Output |
+| --- | --- |
+| `NORMALIZE=1` | FP32 unit vectors for retrieval |
+| `NORMALIZE=0` | Raw BF16 projections |
+
+The publisher's classification workflow can average raw projections across
+prompts before normalizing the result.
 
 The BF16 comparisons cover both modes, multiple EOS positions in a batch,
 and suffix changes after the first EOS. The padded text, image, and video

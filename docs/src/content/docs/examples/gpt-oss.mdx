@@ -3,10 +3,14 @@ title: GPT-OSS text decoder
 description: Run GPT-OSS text prefill and continuation with alternating local and full attention.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/gpt_oss/GPT-OSS-120B.stir?raw';
 import small from '../../../../../src/llm/gpt_oss/GPT-OSS-20B.stir?raw';
 import reap from '../../../../../src/llm/gpt_oss/GPT-OSS-120B-BF16-REAP-50.stir?raw';
+
+## Usage
 
 Each entry takes `B × Q` text token IDs in batch order and the
 committed prefix lengths `past[B]`. It returns one 201,088-element logit
@@ -19,6 +23,12 @@ uses the model's clipped gated activation with its learned biases.
 | GPT-OSS 20B | 24 | 32 | `gpt_oss_20b` |
 | GPT-OSS 120B | 36 | 128 | `gpt_oss_120b` |
 | AMD GPT-OSS 120B BF16 REAP-50 | 36 | 64 | `gpt_oss_120b_bf16_reap_50` |
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Advance the cache
 

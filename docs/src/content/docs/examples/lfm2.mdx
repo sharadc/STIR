@@ -3,8 +3,12 @@ title: LFM2 and LFM2.5 decoders
 description: Explore the layer schedule and cache interface in Liquid AI's LFM2 and LFM2.5 models.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/lfm2/LFM2.5-1.2B-Instruct.stir?raw';
+
+## Usage
 
 The LFM2 and LFM2.5 decoders interleave short causal convolutions and grouped-query attention.
 The entry point declares the layer schedule and exposes the batch size,
@@ -26,6 +30,18 @@ in `token_ids[B * Q]`.
 
 A cached single-token step uses incremental convolution. Prompt prefill
 and cached chunks use sequence convolution.
+
+Set `B` to the batch size and `Q` to the number of new IDs per sequence. Use integer token IDs and a per-sequence prefix length in `past`.
+
+| Call | Elaboration selectors | Cache input |
+| --- | --- | --- |
+| Prefill | `DECODE=0, CACHED=0` | Empty cache and zero `past` |
+| One new token | `DECODE=1, CACHED=1, Q=1` | Committed state and its prefix lengths |
+| Cached chunk | `DECODE=0, CACHED=1` | Committed state and its prefix lengths |
+
+For a five-token prompt, prefill with `B=1, Q=5, past=[0]`. Then use `Q=1, past=[5]` and carry the next state in the matching resources listed below. Read the new logits and retain the updated state.
+
+<EntryInterfaces />
 
 ## Dense variants
 

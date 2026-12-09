@@ -3,6 +3,8 @@ title: Llama decoder family
 description: Read the Llama 3.1 entry point and browse the Llama 2, 3, and 4 sources.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import llama from '../../../../../src/llm/llama/Llama-3.1-8B.stir?raw';
 
@@ -10,7 +12,13 @@ The Llama 3.1 8B entry point supplies architecture parameters to a shared decode
 
 <Code code={llama} lang="stir" title="Llama-3.1-8B.stir" />
 
-## Read the entry point
+<span id="read-the-entry-point"></span>
+
+## Usage
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
 
 - `past[B]` supplies the cached token count for each sequence. The decoder uses these extents to describe jagged key and value caches bounded by `MAX_T`.
 - `token_ids[B * Q]` contains the new token IDs. The decoder computes one row of 128,256 vocabulary logits per token. For `B=1, Q=1`, the output shape is `[1, 128256]`.
@@ -21,6 +29,8 @@ A backend supplies the weights, datatypes, and primitive implementations. The so
 The Llama 3.1 8B entry point was checked against the native model with reduced,
 synthetic inputs and weights in BF16. The cases used BF16 cache and covered
 prefill, decode, chunked decode, and cache handoff.
+
+<EntryInterfaces />
 
 ## Llama 2 text variants
 
@@ -85,6 +95,8 @@ of 8,192 tokens, with a capacity of 131,072. The cache remains valid through
 the threshold. The Base and Instruct decoders return 128,256 logits per row.
 The two Math Reasoning Preview decoders return 128,384.
 
+<EntryInterfaces usage="llama-poro-2-long" />
+
 ## Llama 4 Maverick text
 
 `llama4_maverick` has 48 layers and returns 202,048 vocabulary logits per
@@ -97,3 +109,5 @@ The text decoder accepts flattened token IDs and the cached prefix length
 per sequence. Reduced BF16 checks cover prefill, token decode, cached chunks,
 and state handoff between them. The vision tower and image preparation use
 separate interfaces.
+
+<EntryInterfaces usage="llama-4-maverick-text" />

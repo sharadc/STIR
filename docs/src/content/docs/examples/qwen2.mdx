@@ -3,6 +3,8 @@ title: Qwen1.5, Qwen2, and Qwen2.5 text decoders
 description: Run full-attention text prefill and cached generation with the shared Qwen decoder.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import example from '../../../../../src/llm/qwen2/Qwen2-0.5B.stir?raw';
 
@@ -14,7 +16,13 @@ and set `past` to the number of cached tokens.
 
 <Code code={example} lang="stir" title="Qwen2-0.5B.stir" />
 
-## Attention and cache layout
+<span id="attention-and-cache-layout"></span>
+
+## Usage
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
 
 Each layer applies learned biases to the query, key, and value projections.
 Default rotary positions apply to the query and key after projection.
@@ -29,3 +37,5 @@ The models use native BF16 learned resources and BF16 cache for verification.
 The Qwen1.5 Base and Chat entries also use this composition. Select the
 checkpoint's entry to get its head geometry, vocabulary width, and context
 capacity. Feed already-tokenized input to the decoder in all cases.
+
+<EntryInterfaces />

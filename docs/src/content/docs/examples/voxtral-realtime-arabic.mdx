@@ -3,9 +3,15 @@ title: Voxtral Mini 4B Realtime Arabic
 description: BF16 streaming inference from aligned log-mel features to Arabic transcription logits.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The streaming entry `voxtral_mini_4b_realtime_arabic` accepts unpadded token IDs shaped `[B, Q]` and aligned log-mel features shaped `[B, 128, 8Q]`. Each group of eight mel frames yields four encoder rows and one projected audio embedding. The decoder adds that embedding to the corresponding token embedding, then returns logits shaped `[B, Q, 131072]`. The embedding and output head share one learned tensor. [Mistral's Voxtral Arabic release](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-Arabic/blob/7c60cf2acb1ceb823efe937ddbc88e5e7b6e7dc2/README.md)
 
 The `delay[1]` input is the BF16 token delay used by the audio processor. Six delay tokens correspond to the release's default of 480 milliseconds. A sinusoidal embedding supplies that delay to each decoder layer's learned conditioning.
+
+<EntryInterfaces />
 
 ## Streaming state
 
@@ -23,6 +29,8 @@ Start with zero-filled convolution arrays and empty attention histories. On cont
 ## Component entries
 
 `voxtral_mini_4b_realtime_arabic_audio` runs the encoder and projector from aligned mel features and returns `[B, Q, 3072]` projected audio embeddings. `voxtral_mini_4b_realtime_arabic_decoder` takes those prepared embeddings with the token IDs and delay, and returns logits with decoder cache snapshots.
+
+<EntryInterfaces usage="component-entries" />
 
 ## Verification scope
 

@@ -10,35 +10,64 @@ reads sixteen pooled visual tokens. [Publisher model](https://huggingface.co/aas
 
 ## Prepare conditioning
 
-The model takes `observation[B,6,H,W]` with the agent RGB channels first
-and the wrist RGB channels second. Scale both views to `[-1,1]`. The
-released camera resolution is 256 × 256. The STIR spatial extents `H` and
-`W` must be multiples of 16. [Publisher preprocessing](https://huggingface.co/aasivas/Parvulus/blob/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a/infer.py)
+For the camera entries, elaborate `B` as the batch size and `H`, `W` as
+the image height and width. All are positive. `H` and `W` must be
+multiples of 16. The released camera resolution is 256 × 256.
 
-Use `parvulus_encode_text<B,T>` to turn T5-small encoder states
-`hidden[B,T,512]` and a 0/1 `valid[B,T]` mask into `text[B,256]`. The
-entry averages the valid token states and applies the Parvulus text
-projection. [Publisher text encoder](https://huggingface.co/aasivas/Parvulus/blob/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a/text_encoder.py)
-
-## Sample frames and actions
-
-| Entry point | Extra input | Output |
-| --- | --- | --- |
-| `parvulus_predict_frame<B,H,W>` | Standard-normal `noise[B,6,H,W]` | Next agent and wrist RGB views in `[-1,1]` |
-| `parvulus_predict_actions<B,H,W>` | Standard-normal `noise[B,8,7]` | Eight normalized seven-coordinate actions |
-
-Both samplers take the observation and text conditioning and run ten Euler
-steps. The action sampler computes the visual keys and values once per
-invocation and reuses them at each step. Use the action scales from your
-checkpoint to convert the normalized output into controller coordinates.
-[Publisher inference](https://huggingface.co/aasivas/Parvulus/blob/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a/infer.py)
+Pass FP32 `observation[B, 6, H, W]` in channel-first layout. Place the
+agent RGB channels first and the wrist RGB channels second. Scale each view
+to `[-1, 1]`. Pass the BF16 text conditioning as `text[B, 256]`.
+[Publisher preprocessing](https://huggingface.co/aasivas/Parvulus/blob/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a/infer.py)
 
 ## Evaluate individual fields
 
-`parvulus<B,H,W>` evaluates all four learned heads from the same observation.
-Supply `noisy_action[B,8,7]`, `action_time[B]`, and `video_time[B]` to read
-the action and video flow fields. It also returns a six-channel
-reconstruction and a two-channel change map.
+Call `parvulus<B, H, W>` with the [shared conditioning](#prepare-conditioning)
+and three extra FP32 inputs. Supply the current noisy chunk as
+`noisy_action[B, 8, 7]`, and one solver time in `[0, 1]` per batch item
+in each of `action_time[B]` and `video_time[B]`.
+
+| Output | Meaning |
+| --- | --- |
+| `action_flow[B, 8, 7]` | Action velocity for each coordinate of each step |
+| `video_flow[B, 6, H, W]` | Frame velocity in agent-then-wrist channel order |
+| `reconstruction[B, 6, H, W]` | Reconstructed agent and wrist views |
+| `change[B, 2, H, W]` | One change-map channel per view |
+
+The call has no phase selector or state handoff. A scheduler can use the
+returned velocities to advance its own state.
+
+## Predict actions
+
+Call `parvulus_predict_actions<B, H, W>` with the
+[shared conditioning](#prepare-conditioning) and FP32 standard-normal
+`noise[B, 8, 7]`. It runs ten Euler steps and returns
+`actions[B, 8, 7]` in normalized coordinates. Apply the scales paired
+with your checkpoint before sending actions to a controller.
+
+The visual keys and values are created once and reused internally across
+the ten steps. For another action chunk, supply the updated observation
+and fresh noise. [Publisher inference](https://huggingface.co/aasivas/Parvulus/blob/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a/infer.py)
+
+## Predict the next frame
+
+Call `parvulus_predict_frame<B, H, W>` with the
+[shared conditioning](#prepare-conditioning) and FP32 standard-normal
+`noise[B, 6, H, W]`. It runs ten Euler steps and returns
+`frame[B, 6, H, W]`, clipped to `[-1, 1]) in agent-then-wrist channel
+order. To roll forward one more frame, pass `frame` as the next
+`observation` and supply new noise.
+
+## Encode text
+
+Elaborate `parvulus_encode_text<B, T>` with the positive batch size
+and number of T5-small encoder positions per row. Supply BF16
+`hidden[B, T, 512]` and an integer `valid[B, T]` mask. Use 1 for a valid
+position and 0 for padding. The entry averages the valid states and
+returns the learned BF16 projection `text[B, 256]`. Use it as `text` in
+any camera entry and reuse it while the prompt stays the same.
+[Publisher text encoder](https://huggingface.co/aasivas/Parvulus/blob/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a/text_encoder.py)
+
+## Checkpoints
 
 The base and `parvulus-post/` releases share this invocation interface.
 Choose the full checkpoint, or pair the policy weights with the matching

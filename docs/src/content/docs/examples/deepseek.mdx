@@ -3,8 +3,12 @@ title: DeepSeek-V2-Lite latent attention
 description: Read the latent cache and sparse feed-forward layer plan in DeepSeek-V2-Lite.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/deepseek/DeepSeek-V2-Lite.stir?raw';
+
+## Usage
 
 DeepSeek-V2-Lite uses multi-head latent attention and a static plan of
 dense and sparse feed-forward layers. `B` and `Q` give the batch size
@@ -24,3 +28,9 @@ experts per token and adds the shared feed-forward output to their
 weighted result.
 
 Find the source and entry point in the [public model catalog](../../models/).
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

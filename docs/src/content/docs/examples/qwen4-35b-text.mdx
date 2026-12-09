@@ -3,6 +3,8 @@ title: Qwen4-35B-A3B text and vision
 description: Run Qwen4's BF16 text decoder, packed vision tower, or media embedding insertion.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/qwen4/Qwen4-35B-A3B.stir?raw';
 import vision from '../../../../../src/multimodal/qwen4/Qwen4-35B-A3B-Vision.stir?raw';
@@ -10,12 +12,16 @@ import media from '../../../../../src/multimodal/qwen4/Qwen4-35B-A3B-Media.stir?
 import generation from '../../../../../src/multimodal/qwen4/Qwen4-35B-A3B-Generation.stir?raw';
 import mtpInput from '../../../../../src/llm/qwen4/Qwen4-35B-A3B-MTP-Input.stir?raw';
 
+## Usage
+
 The `qwen4_35b_a3b_text` entry takes `B` as a structural parameter and
 `queries` and `past` as runtime extents. Supply `B × queries` token IDs
 in row-major order with one committed prefix length shared by the batch.
 Each batch row represents an unpadded text stream. The entry returns
 248,320 logits per token. A call can address up to 1,048,576 positions
 including the prefix. [Qwen4 release](https://huggingface.co/blog/qwen4)
+
+<EntryInterfaces />
 
 ## Sparse attention and routing
 
@@ -71,6 +77,8 @@ bitwise unchanged.
 
 <Code code={vision} lang="stir" title="Qwen4-35B-A3B-Vision.stir" />
 
+<EntryInterfaces usage="encode-images-and-video" />
+
 ## Replace media placeholders
 
 `qwen4_35b_a3b_media<B, Q, NI, NV>` accepts token IDs `ids[B, Q]` and
@@ -100,7 +108,9 @@ vision parameters. The native reference rejects mismatched counts.
 
 <Code code={media} lang="stir" title="Qwen4-35B-A3B-Media.stir" />
 
-## Continue generation after media prefill
+<EntryInterfaces usage="replace-media-placeholders" />
+
+## Prefill a media prompt
 
 `qwen4_35b_a3b_media_prefill<B, Q, NI, NV>` takes token IDs, prepared image
 and video patch streams, and prompt position IDs `[3, B, Q]` in temporal,
@@ -112,17 +122,26 @@ The entry encodes the patches, replaces the matching placeholders, and runs
 all 40 decoder layers. The hashed-trigram layer reads the original token IDs.
 The entry returns vocabulary logits and the state needed to continue generation.
 
+<EntryInterfaces usage="prefill-a-media-prompt" />
+
+## Continue generation after media prefill
+
 Pass the saved state and next-token IDs to `qwen4_35b_a3b_media_continue<B, Q, P>`.
 Set `P` and `past` to the length of the committed sequence, including media
 placeholders. Use `Q=1` for a single token or a larger `Q` for a chunk. Carry
 the position history and each row's RoPE delta along with the attention,
 convolution, trigram, and DeltaNet states.
 
+For a 15-token media prompt, prefill with `past=0, Q=15`.
+Continue with `past=15, P=15, Q=1` using the state described above.
+
 BF16 checks cover image-only, video-only, and mixed-media prefill, followed by
 cached chunks and single-token continuation. The caller prepares the patches,
 computes prompt positions, and chooses tokens from the returned logits.
 
 <Code code={generation} lang="stir" title="Qwen4-35B-A3B-Generation.stir" />
+
+<EntryInterfaces usage="continue-generation-after-media-prefill" />
 
 ## Prepare multi-token predictor inputs
 
@@ -143,3 +162,5 @@ audit matched all four checkpoint tensors used by this projection.
 [Pinned vLLM predictor](https://github.com/vllm-project/vllm/blob/c1c04896c1aa7db80c5c6d6872fdcedfa1b3a7f2/vllm/models/qwen4_exp/nvidia/mtp.py), [Pinned RMS kernel](https://github.com/vllm-project/vllm/blob/c1c04896c1aa7db80c5c6d6872fdcedfa1b3a7f2/vllm/kernels/triton/fused_pre_fc_norms.py)
 
 <Code code={mtpInput} lang="stir" title="Qwen4-35B-A3B-MTP-Input.stir" />
+
+<EntryInterfaces usage="prepare-multi-token-predictor-inputs" />

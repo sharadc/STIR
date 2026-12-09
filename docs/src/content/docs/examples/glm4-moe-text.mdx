@@ -3,8 +3,12 @@ title: GLM-4.5 and GLM-4.7 text decoders
 description: Run the GLM-4 MoE decoder with grouped-query attention and a BF16 KV cache.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/glm4_moe/GLM-4.7.stir?raw';
+
+## Usage
 
 Both entries run 92 causal decoder blocks. The first three blocks have
 dense feed-forward layers. Each later block routes a token to eight of
@@ -17,6 +21,8 @@ query heads and eight key/value heads. The front 64 channels of each
 | --- | --- | ---: |
 | GLM-4.5 | `glm_4_5` | 131,072 |
 | GLM-4.7 | `glm_4_7` | 202,752 |
+
+<EntryInterfaces />
 
 ## Prefill and continue
 
@@ -32,3 +38,11 @@ length plus `Q`. The optional multi-token prediction head has a separate
 source boundary.
 
 <Code code={source} lang="stir" title="GLM-4.7.stir" />
+
+## Call `glm_4_5_mtp`
+
+<EntryInterfaces usage="call-glm_4_5_mtp" />
+
+## Call `glm_4_7_mtp`
+
+<EntryInterfaces usage="call-glm_4_7_mtp" />

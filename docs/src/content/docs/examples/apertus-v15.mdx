@@ -3,9 +3,13 @@ title: Apertus v1.5 text
 description: Run token prefill and cached continuation with the Apertus v1.5 8B and 70B text decoders.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/apertus/Apertus-v1.5-8B-base.stir?raw';
 import model70b from '../../../../../src/llm/apertus/Apertus-v1.5-70B-Text.stir?raw';
+
+## Usage
 
 Apertus v1.5 uses grouped-query attention, query and key RMS normalization,
 Llama 3 rotary frequencies, and learned xIELU feed-forward activations.
@@ -14,6 +18,12 @@ Llama 3 rotary frequencies, and learned xIELU feed-forward activations.
 | --- | --- | ---: | ---: |
 | Apertus v1.5 8B and 8B Base | `apertus_v1_5_8b_base_text` | 32 | 4 |
 | Apertus v1.5 70B and 70B Base | `apertus_v1_5_70b_text` | 80 | 8 |
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Prefill
 

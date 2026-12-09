@@ -3,15 +3,22 @@ title: DIAMOND Breakout
 description: Predict RGB frames, rewards, and termination with the DIAMOND Atari world model.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The DIAMOND Breakout world model predicts a 64 × 64 RGB frame from four
 recent observations and their discrete actions. Its denoiser uses a
 four-resolution U-Net with two self-attention blocks at the bottleneck.
 A separate LSTM head predicts reward and termination from consecutive
 frames. [Publisher release](https://huggingface.co/eloialonso/diamond/commit/7ecb82ebfb083967ff644ca305888a6308236933)
 
-## Advance one transition
+<EntryInterfaces />
 
-Call `diamond_breakout<B>` with the four frames and actions in chronological
+### Advance one transition
+
+Set `B` to the positive batch size and call `diamond_breakout<B>` with
+four frames and actions in chronological
 order. The fourth action is the one that takes the latest observed frame to
 the predicted frame.
 
@@ -42,3 +49,29 @@ manages any episode reset or truncation. [Publisher transition implementation](h
 The BF16 binding keeps the image preconditioning and Euler arithmetic in
 FP32. Each denoiser call converts its clamped estimate through unsigned
 eight-bit pixels before returning it to the sampler. [Publisher preconditioning and pixel conversion](https://github.com/eloialonso/diamond/blob/5bcd1599755b4f2fae8e5e079e02f0728e174965/src/models/diffusion/denoiser.py)
+
+## Call `diamond_breakout_denoise`
+
+Use the same batch size, history, and actions as in the transition.
+Pass the FP32 noisy frame and its positive scalar noise level `sigma`.
+The result is one denoised frame per batch item.
+
+<EntryInterfaces usage="call-diamond_breakout_denoise" />
+
+## Call `diamond_breakout_predict_frame`
+
+Use `B` for the batch and provide the same history and actions.
+Supply fresh FP32 standard-normal noise. The sampler returns the
+predicted frame after its three Euler steps.
+
+<EntryInterfaces usage="call-diamond_breakout_predict_frame" />
+
+## Call `diamond_breakout_reward_end`
+
+Set `T` to the number of ordered frame pairs per batch item and use one
+action per pair. Start a fresh sequence with zero `hidden` and `cell`.
+For a second call, pass the first call's `next_hidden` and `next_cell`
+as `hidden` and `cell` for the next frame pairs. Read one reward-logit
+row and one termination-logit row per pair.
+
+<EntryInterfaces usage="call-diamond_breakout_reward_end" />

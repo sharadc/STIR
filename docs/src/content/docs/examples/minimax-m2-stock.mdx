@@ -3,6 +3,16 @@ title: MiniMax M2 text
 description: Causal decoding with projection-wide query and key normalization and sparse experts.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 `primeintellect_minimax_m2_tiny` takes a batch of flattened token rows and a `past` extent for each sequence. It returns one vocabulary projection per input token and advances the key and value cache for each of its 12 layers.
 
 The decoder normalizes each complete query and key projection before reshaping it into attention heads. It applies rotary position encoding to the first half of each head. The router selects four of the eight experts using sigmoid scores and normalizes the selected weights before combining their outputs.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

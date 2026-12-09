@@ -3,8 +3,12 @@ title: NVIDIA Nemotron Labs Sigma
 description: Build a clean prefix and sample one 32-token block with the distilled continuous diffusion model.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/nemotron/sigma/Nemotron-Labs-Sigma-distill-3B-nfe4.stir?raw';
+
+## Usage
 
 Nemotron Labs Sigma 3B nfe4 uses a shared 26-layer Transformer for causal
 clean-token encoding and continuous block denoising. The denoiser reads
@@ -40,6 +44,7 @@ The fused `nemotron_labs_sigma_nfe4<B, COMMIT>` entry supports a caller that
 selects the cache update before sampling.
 
 <Code code={model} lang="stir" title="Nemotron-Labs-Sigma-distill-3B-nfe4.stir" />
+
 
 ## Fixed-step release entries
 
@@ -88,3 +93,86 @@ Reserve room for all 32 provisional positions within the 4,096-position
 context before each verifier call. The BF16 reviews cover zero, partial
 and full acceptance, token-budget truncation and the persistent cache.
 [NVIDIA self-speculative releases](https://huggingface.co/collections/nvidia/nemotron-labs-sigma)
+
+## Prefill the clean prefix
+
+Set `B` to the batch size and `Q` to the number of unpadded token IDs
+per row. Pass the shared scalar prefix length `past` and
+`token_ids[B, Q]`. Start a prompt with `past=0` and empty cache.
+Keep each layer’s next keys and values and advance `past` by `Q`.
+For a seven-token prompt this produces the state for a sampler call
+with `past=7`. The readout `hidden[B, Q, D]` uses the checkpoint width.
+
+<EntryInterfaces usage="prefill-the-clean-prefix" />
+
+## Sample and commit
+
+Select the checkpoint and its fixed number of diffusion transitions.
+Supply scalar `past`, `initial_noise[B, 32, 16]`, and
+`transition_noise[NFE, B, 32, 16]` in FP64. It returns greedy
+`token_ids[B, 32]` and FP32 `final_logits[B, 32, 131072]`.
+
+For example, sample with `past=7` and the prefill’s keys and values.
+Carry the sampler’s next keys and values into a second sampler call
+with `past=39` and fresh noise.
+
+<EntryInterfaces usage="sample-and-commit" />
+
+## Sample a final block
+
+Use the same noises and prefix lengths as for [sample and commit](#sample-and-commit).
+This phase reads the prefix cache and returns the sampled tokens and
+logits. If the caller decides to continue, encode those tokens with the
+[prefill entry](#prefill-the-clean-prefix) before sampling another block.
+
+<EntryInterfaces usage="sample-a-final-block" />
+
+## Choose when to commit
+
+The fused nfe4 entry elaborates the commit choice with `COMMIT`. It
+uses the same noise inputs and readout as the other nfe4 sampler.
+
+| Setting | Prefix behavior |
+| --- | --- |
+| `COMMIT=0` | Read the prefix while sampling the block |
+| `COMMIT=1` | Sample and append the block's keys and values |
+
+<EntryInterfaces usage="choose-when-to-commit" />
+
+## Prefill for speculation
+
+Set `Q` to the number of unpadded tokens in the single prompt row.
+Pass the scalar prefix length and integer IDs. Save the next cache
+and the returned `next_ar[1, 1]` for verification. Start with `past=0`.
+To commit a previously verified bonus token, use `Q=1` with the trimmed
+cache and its retained prefix length.
+
+<EntryInterfaces usage="prefill-for-speculation" />
+
+## Draft a block
+
+With the committed prefix cache, pass scalar `past` and FP64
+`initial_noise[1, 32, 16]`. The result includes `draft[1, 32]`
+and the vocabulary logits for each proposed ID. Pass `draft` and
+the previous `next_ar` to [verification](#verify-draft-tokens).
+
+<EntryInterfaces usage="draft-a-block" />
+
+## Verify draft tokens
+
+Use the same committed prefix and `past` as the draft call.
+Pass the draft IDs and the saved first-token prediction `next_ar`.
+The call returns the accepted length, bonus token, autoregressive
+predictions, and provisional cache updates. Carry the provisional
+cache to [trim](#trim-the-provisional-cache).
+
+<EntryInterfaces usage="verify-draft-tokens" />
+
+## Trim the provisional cache
+
+Supply scalar `verified` for the provisional total length and
+scalar `kept` for the retained total length. For a seven-token prefix
+with two accepted draft tokens, use `verified=39` and `kept=9`.
+Bind the trimmed cache with `past=9` on the next prefill or draft call.
+
+<EntryInterfaces usage="trim-the-provisional-cache" />

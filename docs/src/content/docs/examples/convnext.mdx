@@ -3,8 +3,12 @@ title: ConvNeXt image classifiers
 description: ConvNeXt and ConvNeXt V2 image classification in STIR.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import base from '../../../../../src/vision/convnext/ConvNeXt-Base.stir?raw';
+
+## Usage
 
 The entry points take preprocessed pixels in `[B, 3, H, W]` order. They return
 `logits` with one row per image and one column per class. ConvNeXt V2 also
@@ -14,6 +18,10 @@ The models share a patch stem, depthwise convolution, channel normalization,
 and a projection head. ConvNeXt V1 applies a learned channel scale in each
 residual block. ConvNeXt V2 uses global response normalization across the
 spatial axes.
+
+Set `B`, `H`, and `W` to the batch size and the input height and width. Supply the checkpoint processor’s RGB tensor as `[batch, channel, height, width]`. Use the checkpoint’s image resize and normalization. Each call processes the supplied image batch independently.
+
+<EntryInterfaces />
 
 ## ConvNeXt V1 variants
 

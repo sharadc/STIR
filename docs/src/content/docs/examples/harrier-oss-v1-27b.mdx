@@ -3,8 +3,14 @@ title: Microsoft Harrier 27B
 description: Embed tokenized text with the last valid token of a Gemma 3 backbone.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 `harrier_oss_v1_27b` takes token IDs, an attention mask, and position IDs of shape `[B, Q]`. Give each row at least one valid token. Use `1` for a valid token and `0` for padding. The entry point selects the last valid token after the final layer and returns an L2-normalized vector of width 5,376 for each row.
 
 The 62-layer backbone uses five sliding attention layers before each full attention layer. Sliding layers attend to a causal window of 1,024 tokens, including the current token. The encoder processes each batch as a complete prompt.
 
 Apply query instructions and tokenization before calling the entry point. The publisher's embedding pipeline uses a limit of 32,768 tokens per input.
+
+<EntryInterfaces />

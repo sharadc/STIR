@@ -3,8 +3,18 @@ title: Sakana SparseLM
 description: ReLU-gated SparseLM text generation and cache reuse.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
 The SparseLM decoder uses Llama attention and a ReLU-gated feed-forward network. Embeddings and the vocabulary projection share one bound parameter. The decoder takes tokens and current cache lengths, returns logits, and appends keys and values to the cache.
 
 BF16 verification checks the 0.5B, 1B, 1.5B, and 2B checkpoint layouts and compares prefill, chunked decode, and single-token continuation against the publisher’s PyTorch inference path.
 
 [Sakana AI reference source](https://github.com/SakanaAI/sparser-faster-llms)
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />

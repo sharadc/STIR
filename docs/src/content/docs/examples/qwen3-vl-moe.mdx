@@ -3,6 +3,8 @@ title: Holo2 sparse multimodal inference
 description: Run Holo2 with packed images and video, routed experts, and cached text continuation.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/multimodal/qwen3_vl/Holo2-235B-A22B.stir?raw';
 
@@ -11,6 +13,8 @@ text and media tokens to eight of its 128 experts. The 27-layer vision tower
 supplies DeepStack features from layers 8, 16, and 24.
 
 ## Prefill
+
+Set `B` to the batch size and `Q` to the new tokens per row. Supply the same cached length in the scalar `past` for the whole batch. For example, use `Q=5, past=0` with empty history, then pass `Q=1, past=5` and carry the next state into the same resources.
 
 Use `holo2_235b_a22b_prefill` for image-only or video-only media. Bind the
 placeholder token ID for that modality. Use `holo2_235b_a22b_mixed_prefill`
@@ -22,7 +26,11 @@ Start prefill with `past=0` and empty attention state. Supply a causal bias
 for the unpadded prompt. Each entry returns one vocabulary-logit row per
 input token.
 
+<EntryInterfaces usage="prefill" />
+
 ## Text and continuation
+
+Set `B` to the batch size and `Q` to the new tokens per row. Supply the same cached length in the scalar `past` for the whole batch. For example, use `Q=5, past=0` with empty history, then pass `Q=1, past=5` and carry the next state into the same resources.
 
 Use `holo2_235b_a22b_continue` for a text-only prefill or cached text. Carry
 all 188 key and value state tensors, advance `past` by the consumed token
@@ -33,3 +41,5 @@ implementation. It exercises text, image, video, and mixed prefill, plus
 single-token and chunk continuation.
 
 <Code code={model} lang="stir" title="Holo2-235B-A22B.stir" />
+
+<EntryInterfaces usage="text-and-continuation" />

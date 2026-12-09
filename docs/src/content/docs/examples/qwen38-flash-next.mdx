@@ -3,6 +3,8 @@ title: Qwen3.8 Flash-Next
 description: Run text and packed media prompts and continue from Flash-Next's retained position and cache state.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/multimodal/qwen4/Qwen3.8-Flash-Next.stir?raw';
 
@@ -39,13 +41,17 @@ have boundaries `[0,16,32]`. The mixed entry accepts separate image and
 video tensors and uses one set of vision weights. Keep the processor's
 original placeholder IDs and rotary position planes.
 
+<EntryInterfaces usage="pass-packed-media-from-the-processor" />
+
 ## Continue with retained state
 
 Carry the decoder snapshots forward with the full indexed position history
-and the returned rotary offset. For a 21-token mixed prompt, pass
-`past=21` and `Q=1` for the first continuation. The retained position
-history grows to 22 entries. Then pass `past=22` and `Q=3` for a chunk.
-The history grows to 25 entries. Continue to use the original media offset.
+and the returned rotary offset. Elaborate `P` as the length of that
+history and `Q` as the number of new tokens per row. Supply the same
+values in the scalar extents `past` and `queries`. For a 21-token mixed
+prompt, use `P=21, past=21, Q=1, queries=1`. The position history grows
+to 22 entries. Then use `P=22, past=22, Q=3, queries=3` for a chunk.
+Continue to use the original media offset.
 
 Gated DeltaNet states include convolution history and a recurrent matrix.
 Indexed layers carry keys, values and raw index keys. The lexical path
@@ -53,3 +59,5 @@ carries token and convolution history. The position history is needed
 to compute rotary phases when the indexer pools earlier key blocks.
 
 <Code code={model} lang="stir" title="Qwen3.8-Flash-Next.stir" />
+
+<EntryInterfaces usage="continue-with-retained-state" />

@@ -1,5 +1,6 @@
 ---
 import type { HuggingFaceMapping } from '../data/public-model-groups';
+import ModelEntryLinks from './ModelEntryLinks.astro';
 
 interface Props {
   mappings: HuggingFaceMapping[];
@@ -18,17 +19,20 @@ const encodePath = (path: string) => path.split('/').map(encodeURIComponent).joi
     </tr>
   </thead>
   <tbody>
-    {mappings.map(({ id, entry, source, repoType, quantization }) => (
-      <tr id={id}>
-        <th scope="row"><a href={`https://huggingface.co/${repoType === 'dataset' ? 'datasets/' : ''}${encodePath(id)}`}><code>{id}</code></a></th>
-        <td><code>{entry}</code></td>
-        <td><a href={`https://github.com/sharadc/STIR/blob/main/src/${encodePath(source)}`}><code>src/{source}</code></a></td>
-        <td>{quantization ? (
-          <>{quantization.format}{quantization.formats && ` · ${quantization.formats.join(', ')}`}
-            <br />Base <a href={`https://huggingface.co/${encodePath(quantization.base)}`}><code>{quantization.base}</code></a>
-          </>
-        ) : '—'}</td>
-      </tr>
-    ))}
+    {mappings.map((mapping) => {
+      const { id, source, repoType, quantization } = mapping;
+      return (
+        <tr id={id}>
+          <th scope="row"><a href={`https://huggingface.co/${repoType === 'dataset' ? 'datasets/' : ''}${encodePath(id)}`}><code>{id}</code></a></th>
+          <td><ModelEntryLinks model={mapping} /></td>
+          <td><a href={`https://github.com/sharadc/STIR/blob/main/src/${encodePath(source)}`}><code>src/{source}</code></a></td>
+          <td>{quantization ? (
+            <>{quantization.format}{quantization.formats && ` · ${quantization.formats.join(', ')}`}
+              <br />Base <a href={`https://huggingface.co/${encodePath(quantization.base)}`}><code>{quantization.base}</code></a>
+            </>
+          ) : '—'}</td>
+        </tr>
+      );
+    })}
   </tbody>
 </table>

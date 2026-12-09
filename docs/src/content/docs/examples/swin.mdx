@@ -3,8 +3,12 @@ title: Swin image classifiers
 description: Shifted-window image classification with Microsoft Swin.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import base from '../../../../../src/vision/swin/Swin-Base-Window12-384.stir?raw';
+
+## Usage
 
 The entry points take preprocessed pixels in `[B, 3, H, W]` order and return
 `logits` with one row per image. All variants use 4 × 4 patches and four
@@ -30,3 +34,7 @@ Set `H` and `W` to the preprocessed image dimensions. For parity with native
 inference, each axis of the last stage must contain at least one full window.
 
 <Code code={base} lang="stir" title="Swin-Base-Window12-384.stir" />
+
+Set `B`, `H`, and `W` to the batch size and the input height and width. Supply the checkpoint processor’s RGB tensor as `[batch, channel, height, width]`. Use the checkpoint’s image resize and normalization. Each call processes the supplied image batch independently.
+
+<EntryInterfaces />

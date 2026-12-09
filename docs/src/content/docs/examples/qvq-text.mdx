@@ -3,12 +3,22 @@ title: QVQ-72B-Preview text decoder
 description: Run the Qwen2-VL text path with absolute token positions and a cumulative KV cache.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/qwen2/QVQ-72B-Preview-text.stir?raw';
+
+## Usage
 
 `qvq_72b_preview_text` accepts unpadded text token IDs in batch-major order
 as `token_ids[B * Q]`. Supply each row's committed prefix length in
 `past[B]`. Each query token returns 152,064 vocabulary logits.
+
+Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+
+Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+<EntryInterfaces />
 
 ## Positions and attention
 

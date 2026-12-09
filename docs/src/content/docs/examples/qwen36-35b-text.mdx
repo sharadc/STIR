@@ -3,12 +3,28 @@ title: Qwen3.6-35B-A3B text decoder
 description: Run Qwen3.6’s hybrid mixture-of-experts text decoder through prefill and cached continuation.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/qwen3_5/Qwen3.6-35B-A3B.stir?raw';
+
+## Usage
 
 `qwen3_6_35b_a3b` takes unpadded token IDs in batch order and reads
 the committed prefix length of each sequence from `past[B]`. It returns
 one row of 248,320 vocabulary logits per input token.
+
+Set `B` to the batch size and `Q` to the number of new IDs per sequence. Use integer token IDs and a per-sequence prefix length in `past`.
+
+| Call | Elaboration selectors | Cache input |
+| --- | --- | --- |
+| Prefill | `DECODE=0, CACHED=0` | Empty cache and zero `past` |
+| One new token | `DECODE=1, CACHED=1, Q=1` | Committed state and its prefix lengths |
+| Cached chunk | `DECODE=0, CACHED=1` | Committed state and its prefix lengths |
+
+For a five-token prompt, prefill with `B=1, Q=5, past=[0]`. Then use `Q=1, past=[5]` and carry the next state in the matching resources listed below. Read the new logits and retain the updated state.
+
+<EntryInterfaces />
 
 ## Layer schedule
 
