@@ -1,0 +1,103 @@
+from wav2vec2_ops import waveform_encoder_block, waveform_positions;
+from wav2vec2_padding import waveform_padded_block, waveform_padding;
+from audio.hubert.hubert_classifier import hubert_waveform_projection, hubert_weighted_layers;
+from torch.audio_primitives import flip, index_put2d;
+from torch.binary_ops import add, div, floor_divide, sub;
+from torch.creation_ops import arange, full_like;
+from torch.reduction_ops import cumsum, mean, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, repeat, select, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import bitwise_not;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+static BASE_FEATURES = [{width:512, kernel:10, stride:5, norm:1},
+    {width:512, kernel:3, stride:2, norm:0}, {width:512, kernel:3, stride:2, norm:0},
+    {width:512, kernel:3, stride:2, norm:0}, {width:512, kernel:3, stride:2, norm:0},
+    {width:512, kernel:2, stride:2, norm:0}, {width:512, kernel:2, stride:2, norm:0}];
+
+module wav2vec2_valid_pool<B, T, F, D, static PLAN>(in mask[B, T], in x[B, F, D], out y[B, D]) {
+    const zero[];
+    cumulative = cumsum<AXIS=1>(x=mask);
+    input_lengths = select<AXIS=1, INDEX=T - 1>(x=cumulative.y);
+    FOR lengths[i in 0:len(PLAN)] {
+        remaining = sub(a=i == 0 ? input_lengths.y : lengths[i - 1].advanced.y, b=PLAN[i].kernel);
+        windows = floor_divide(a=remaining.y, b=PLAN[i].stride);
+        advanced = add(a=windows.y, b=1);
+    }
+    final_indices = sub(a=lengths[len(PLAN) - 1].advanced.y, b=1);
+    batches = arange<N=B>();
+    positions = arange<N=F>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    rectangle = expand<AXIS=0, SIZE=B>(x=row.y);
+    zeros = full_like(x=rectangle.y, value=0);
+    ends = index_put2d(x=zeros.y, rows=batches.y, columns=final_indices.y, value=1);
+    reverse = flip<AXIS=1>(x=ends.y);
+    accumulated = cumsum<AXIS=1>(x=reverse.y);
+    prefix = flip<AXIS=1>(x=accumulated.y);
+    valid = to_mask(x=prefix.y);
+    channel = unsqueeze<AXIS=2>(x=valid.y);
+    channel_mask = repeat<REPEATS=(1, 1, D)>(x=channel.y);
+    missing = bitwise_not(x=channel_mask.y);
+    masked = where(condition=missing.y, a=zero, b=x);
+    total = sum<AXIS=1, KEEPDIM=0>(x=masked.y);
+    counts = sum<AXIS=1, KEEPDIM=0>(x=valid.y);
+    rows = unsqueeze<AXIS=1>(x=counts.y);
+    average = div(a=total.y, b=rows.y, y=y);
+}
+
+module wav2vec2_sequence_classifier<B, T, D, FFN, H, L, PROJECTOR, LABELS,
+    POSITION_KERNEL, GROUPS, static WEIGHTED>(in waveform[B, T], out logits[B, LABELS]) {
+    features = hubert_waveform_projection<F=1 + floor_div(T - 400, 320), D=D, FEATURE_NORM=1, PLAN=BASE_FEATURES>(waveform=waveform);
+    positions = waveform_positions<KERNEL=POSITION_KERNEL, GROUPS=GROUPS>(x=features.y);
+    positioned = add(a=features.y, b=positions.y);
+    encoder_norm = vision_norm(x=positioned.y);
+    IF (WEIGHTED) {
+        first = unsqueeze<AXIS=1>(x=encoder_norm.y);
+    }
+    FOR layers[i in 0:L] {
+        block = waveform_encoder_block<FFN=FFN, H=H>(x=i == 0 ? encoder_norm.y : layers[i - 1].block.y);
+        IF (WEIGHTED) {
+            layer = unsqueeze<AXIS=1>(x=block.y);
+            sequence = cat<AXIS=1>(a=i == 0 ? first.y : layers[i - 1].sequence.y, b=layer.y);
+        }
+    }
+    IF (WEIGHTED) {
+        mixed = hubert_weighted_layers(x=layers[L - 1].sequence.y, y=encoded);
+    }
+    else {
+        encoded = layers[L - 1].block.y;
+    }
+    head_projection = biased_fc<OUTPUT=PROJECTOR>(x=encoded);
+    pooled = mean<AXIS=1, KEEPDIM=0>(x=head_projection.y);
+    classifier = biased_fc<OUTPUT=LABELS>(x=pooled.y, y=logits);
+}
+
+module wav2vec2_padded_sequence_classifier<B, T, D, FFN, H, L, PROJECTOR, LABELS,
+    POSITION_KERNEL, GROUPS, static WEIGHTED>(in waveform[B, T], in mask[B, T], out logits[B, LABELS]) {
+    features = hubert_waveform_projection<F=1 + floor_div(T - 400, 320), D=D, FEATURE_NORM=1, PLAN=BASE_FEATURES>(waveform=waveform);
+    padding = waveform_padding<PLAN=BASE_FEATURES>(mask=mask, x=features.y);
+    positions = waveform_positions<KERNEL=POSITION_KERNEL, GROUPS=GROUPS>(x=padding.y);
+    positioned = add(a=padding.y, b=positions.y);
+    encoder_norm = vision_norm(x=positioned.y);
+    IF (WEIGHTED) {
+        first = unsqueeze<AXIS=1>(x=encoder_norm.y);
+    }
+    FOR layers[i in 0:L] {
+        block = waveform_padded_block<FFN=FFN, H=H>(
+            x=i == 0 ? encoder_norm.y : layers[i - 1].block.y, bias=padding.bias, all_valid=padding.all_valid);
+        IF (WEIGHTED) {
+            layer = unsqueeze<AXIS=1>(x=block.y);
+            sequence = cat<AXIS=1>(a=i == 0 ? first.y : layers[i - 1].sequence.y, b=layer.y);
+        }
+    }
+    IF (WEIGHTED) {
+        mixed = hubert_weighted_layers(x=layers[L - 1].sequence.y, y=encoded);
+    }
+    else {
+        encoded = layers[L - 1].block.y;
+    }
+    head_projection = biased_fc<OUTPUT=PROJECTOR>(x=encoded);
+    pooled = wav2vec2_valid_pool<PLAN=BASE_FEATURES>(mask=mask, x=head_projection.y);
+    classifier = biased_fc<OUTPUT=LABELS>(x=pooled.y, y=logits);
+}

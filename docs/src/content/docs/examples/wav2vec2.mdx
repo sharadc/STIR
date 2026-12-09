@@ -1,6 +1,6 @@
 ---
 title: Wav2Vec2
-description: Call Wav2Vec2 checkpoints for waveform inference and CTC logits.
+description: Call Wav2Vec2 checkpoints for waveform classification and CTC logits.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -45,3 +45,49 @@ The encoder uses bidirectional attention over each recording. Calls are
 independent and have no state handoff. This entry covers the checkpoint's
 stock phone head. The separate pronunciation scorer uses an auxiliary
 hidden-state projection supplied by the publisher. [Release scope](https://huggingface.co/OpenPronounce/wav2vec2-base-phones-en)
+
+## Classify audio
+
+Each classifier takes mono 16 kHz audio and returns one BF16
+`logits[B, C]` row per recording. `C` is fixed by the checkpoint, and
+its label map gives the class order. Elaborate the entry with `B > 0`
+and a common sample extent `T`. Pass BF16 `waveform[B, T]` with at least
+400 valid samples in every row. Use the waveform as supplied by the
+checkpoint's processor. For checkpoints that enable normalization,
+apply zero-mean, unit-variance normalization to each valid recording
+before padding.
+
+| Checkpoint | Classes (`C`) | Processor supplies sample mask | Normalizes waveform |
+| --- | ---: | --- | --- |
+| `hg7515sm/audio_cls_v3` | 14 | No | Yes |
+| `heado/audio_cls_1016` | 14 | Yes | Yes |
+| `diegomponte/wav2vec2-base-speech-commands-35` | 35 | No | Yes |
+| `Daemori/audio_kws_1019` | 63 | Yes | Yes |
+| `kouikaya/audio_kws_1019` | 7 | Yes | Yes |
+| `Aryan1245678/decodeX-audio-detection-V2` | 2 | No | Yes |
+| `firstoff/animalmind-audio-classifier` | 6 | No | Yes |
+| `nahuic72/audioclasificacion` | 8 | Yes | Yes |
+| `VasilisAsim/w2v-speech-emotion-recognition-custom` | 8 | Yes | No |
+| `dipeshbindlish/emotion-audio-wav2vec2-ravdess` | 8 | No | Yes |
+
+### Call without a sample mask
+
+Use the unmasked entry when every recording fills its row and the
+processor supplies the waveform by itself. The classifier averages
+all projected feature frames. Both inputs and outputs belong to the
+current call.
+
+<EntryInterfaces usage="call-without-a-sample-mask" />
+
+### Call with a sample mask
+
+Right-pad shorter waveforms with zeros. Pass int64 `mask[B, T]` with a
+prefix of ones for each recording's valid samples and zeros for its
+trailing padding. Pass all ones for a full-length row when the selected
+processor supplies masks. The classifier converts each sample prefix
+into a feature prefix and averages over its valid projected frames.
+For example, with `B=2` and `T=1600`, a row with 1600 valid samples and
+a row with 1040 valid samples contribute four and three feature frames,
+respectively. The output still has one row per recording.
+
+<EntryInterfaces usage="call-with-a-sample-mask" />
