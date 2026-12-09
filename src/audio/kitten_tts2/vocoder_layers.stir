@@ -1,0 +1,124 @@
+from torch.audio_primitives import weight_norm;
+from torch.audio_synthesis import instance_norm1d, nearest_upsample1d;
+from torch.binary_ops import add, div, mul, pow;
+from torch.codec_primitives import conv_transpose1d, leaky_relu;
+from torch.nn_ops import conv1d;
+from torch.shape_ops import slice, unsqueeze;
+from torch.unary_ops import rsqrt, sin;
+from vision.common.transformer_ops import biased_fc, normalization_parameters;
+
+module kitten_plain_conv<B, CI, T, CO, K, STRIDE, PADDING>(in x[B, CI, T],
+    out y[B, CO, 1 + floor_div(T + 2 * PADDING - K, STRIDE)]) {
+    const weight[CO, CI, K];
+    const bias[CO];
+    convolution = conv1d<STRIDE=STRIDE, PADDING=PADDING, DILATION=1, GROUPS=1>(
+        x=x, weight=weight, bias=bias, y=y);
+}
+
+module kitten_conv<B, CI, T, CO, K, STRIDE, PADDING, DILATION, BIASED>(in x[B, CI, T],
+    out y[B, CO, 1 + floor_div(T + 2 * PADDING - DILATION * (K - 1) - 1, STRIDE)]) {
+    const direction[CO, CI, K];
+    const magnitude[CO, 1, 1];
+    weight = weight_norm<AXIS=0>(v=direction, g=magnitude);
+    IF (BIASED) {
+        const bias[CO];
+        convolution = conv1d<STRIDE=STRIDE, PADDING=PADDING, DILATION=DILATION, GROUPS=1>(
+            x=x, weight=weight.y, bias=bias, y=y);
+    }
+    else {
+        convolution = conv1d<STRIDE=STRIDE, PADDING=PADDING, DILATION=DILATION, GROUPS=1>(
+            x=x, weight=weight.y, y=y);
+    }
+}
+
+module kitten_deconv<B, CI, T, CO, K, STRIDE, PADDING, EXTRA, GROUPS>(
+    in x[B, CI, T], out y[B, CO, (T - 1) * STRIDE - 2 * PADDING + K + EXTRA]) {
+    const direction[CI, exact_div(CO, GROUPS), K];
+    const magnitude[CI, 1, 1];
+    const bias[CO];
+    weight = weight_norm<AXIS=0>(v=direction, g=magnitude);
+    convolution = conv_transpose1d<STRIDE=STRIDE, PADDING=PADDING, DILATION=1, OUTPUT_PADDING=EXTRA, GROUPS=GROUPS>(
+        x=x, weight=weight.y, bias=bias, y=y);
+}
+
+module kitten_adain<B, C, T, S, AFFINE>(in x[B, C, T], in style[B, S], out y[B, C, T]) {
+    const epsilon[];
+    IF (AFFINE) {
+        const parameters: normalization_parameters<C>;
+        normalized = instance_norm1d(x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon,
+            y=normalized_features);
+    }
+    else {
+        normalized = instance_norm1d(x=x, epsilon=epsilon, y=normalized_features);
+    }
+    affine = biased_fc<OUTPUT=2 * C>(x=style);
+    scale = slice<AXIS=1, START=0, STOP=C, STEP=1>(x=affine.y);
+    bias = slice<AXIS=1, START=C, STOP=2 * C, STEP=1>(x=affine.y);
+    scale_rows = unsqueeze<AXIS=2>(x=scale.y);
+    bias_rows = unsqueeze<AXIS=2>(x=bias.y);
+    identity_scale = add(a=scale_rows.y, b=1);
+    styled = mul(a=identity_scale.y, b=normalized_features);
+    shifted = add(a=styled.y, b=bias_rows.y, y=y);
+}
+
+module kitten_adain_residual<B, C, T, S, OUTPUT, UPSAMPLE, AFFINE>(in x[B, C, T], in style[B, S],
+    out y[B, OUTPUT, T * (UPSAMPLE ? 2 : 1)]) {
+    const slope[];
+    norm1 = kitten_adain<AFFINE=AFFINE>(x=x, style=style);
+    activate1 = leaky_relu(x=norm1.y, slope=slope);
+    IF (UPSAMPLE) {
+        pool = kitten_deconv<CO=C, K=3, STRIDE=2, PADDING=1, EXTRA=1, GROUPS=C>(x=activate1.y, y=residual_input);
+        upsampled = nearest_upsample1d<SCALE=2>(x=x, y=shortcut_input);
+    }
+    else {
+        residual_input = activate1.y;
+        shortcut_input = x;
+    }
+    conv1 = kitten_conv<CO=OUTPUT, K=3, STRIDE=1, PADDING=1, DILATION=1, BIASED=1>(x=residual_input);
+    norm2 = kitten_adain<AFFINE=AFFINE>(x=conv1.y, style=style);
+    activate2 = leaky_relu(x=norm2.y, slope=slope);
+    conv2 = kitten_conv<CO=OUTPUT, K=3, STRIDE=1, PADDING=1, DILATION=1, BIASED=1>(x=activate2.y);
+    IF (C == OUTPUT) {
+        bypass = shortcut_input;
+    }
+    else {
+        shortcut = kitten_conv<CO=OUTPUT, K=1, STRIDE=1, PADDING=0, DILATION=1, BIASED=0>(
+            x=shortcut_input, y=bypass);
+    }
+    added = add(a=conv2.y, b=bypass);
+    IF (AFFINE) {
+        const residual_power[];
+        gain = rsqrt(x=residual_power);
+        scaled = mul(a=added.y, b=gain.y, y=y);
+    }
+    else {
+        const residual_divisor[];
+        scale_by_divisor = div(a=added.y, b=residual_divisor, y=y);
+    }
+}
+
+module kitten_snake<B, C, T>(in x[B, C, T], out y[B, C, T]) {
+    const alpha[1, C, 1];
+    wave = mul(a=alpha, b=x);
+    periodic = sin(x=wave.y);
+    squared = pow(a=periodic.y, b=2);
+    inverse = div(a=1, b=alpha);
+    residual = mul(a=inverse.y, b=squared.y);
+    output = add(a=x, b=residual.y, y=y);
+}
+
+module kitten_snake_residual<B, C, T, S, K, static DILATIONS>(
+    in x[B, C, T], in style[B, S], out y[B, C, T]) {
+    FOR steps[i in 0:len(DILATIONS)] {
+        input = i == 0 ? x : steps[i - 1].residual.y;
+        norm1 = kitten_adain<AFFINE=1>(x=input, style=style);
+        snake1 = kitten_snake(x=norm1.y);
+        conv1 = kitten_conv<CO=C, K=K, STRIDE=1, PADDING=exact_div(DILATIONS[i].rate * (K - 1), 2),
+            DILATION=DILATIONS[i].rate, BIASED=1>(x=snake1.y);
+        norm2 = kitten_adain<AFFINE=1>(x=conv1.y, style=style);
+        snake2 = kitten_snake(x=norm2.y);
+        conv2 = kitten_conv<CO=C, K=K, STRIDE=1, PADDING=exact_div(K - 1, 2), DILATION=1, BIASED=1>(x=snake2.y);
+        residual = add(a=conv2.y, b=input);
+    }
+    y = steps[len(DILATIONS) - 1].residual.y;
+}

@@ -1,0 +1,52 @@
+---
+title: Kitten TTS 2 Pico
+description: Turn phoneme tokens and a voice style into 24 kHz speech in two calls.
+---
+
+Pico has eight language checkpoints with the same calling convention.
+Choose the language's checkpoint and phoneme vocabulary before running
+either entry. A voice style contains 256 values. The first 128 condition
+the waveform decoder and the last 128 condition duration and prosody.
+[Publisher inference notes](https://github.com/KittenML/KittenTTS/blob/c9b069436628a030165135e2d2570c210e3c74aa/docs/kitten-tts-2-tiny.md)
+
+## Prepare phoneme features and durations
+
+Call `kitten_tts2_pico_prepare<T>`. Each call handles one unpadded
+sequence. Set `T` to its token count, including the start and end
+tokens, within the 512-position table. The publisher's text front end
+phonemizes and splits long text before this call.
+
+| Input | Layout and meaning |
+| --- | --- |
+| `token_ids[1, T]` INT64 | Phoneme IDs in the release vocabulary, in speaking order |
+| `style[1, 256]` FP32 | The selected voice's style row for this token count |
+| `speed[]` FP32 | A positive speed multiplier. Use 1 for the release's normal rate |
+
+Carry `phone_features[1, 192, T]` and `prosody_features[1, 320, T]`
+forward as FP32 tensors. Each value in INT64 `durations[1, T]` counts
+how many synthesis frames belong to that token, with a minimum of one.
+Higher speed reduces these counts before rounding.
+
+## Synthesize a waveform
+
+Call `kitten_tts2_pico_synthesize<T, F>` with the same `T` and the
+sum of the predicted durations as `F`. Supply the two feature tensors
+and the same `style[1, 256]` from preparation. The vocoder needs at
+least two aligned frames.
+
+| Additional FP32 input | Layout and meaning |
+| --- | --- |
+| `alignment[T, F]` | One-hot token assignment for each frame. Give token `i` the next `durations[0, i]` consecutive columns |
+| `phase_uniform[1, 8]` | Independent uniform values in `[0, 1)` for the initial phases of the eight overtones |
+| `excitation_normal[1, 600*F, 9]` | Independent standard-normal samples for the fundamental and eight overtones at every waveform sample |
+
+The entry returns FP32 `waveform[1, 600*F]` in time order at
+24,000 samples per second. Reuse the draws to reproduce the same
+output for the same features and checkpoint.
+
+| Call | What the caller carries forward |
+| --- | --- |
+| Prepare `[T]` | Both feature tensors, durations, and the voice style |
+| Synthesize `[T, F]` | Audio samples. Prepare a new token sequence for the next chunk |
+
+[Released language checkpoints and vocabulary](https://huggingface.co/KittenML/kitten-tts-2-pico/tree/a5632deac7d92f6178db814d933eba746a97f2dc)

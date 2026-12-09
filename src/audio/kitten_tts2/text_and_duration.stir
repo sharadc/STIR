@@ -1,0 +1,110 @@
+from plbert import kitten_plbert;
+from torch.audio_primitives import weight_norm;
+from torch.bidirectional_lstm import bidirectional_lstm;
+from torch.binary_ops import add, div, mul;
+from torch.codec_primitives import leaky_relu;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import conv1d, embedding, layer_norm;
+from torch.reduction_ops import sum;
+from torch.rounding_ops import round;
+from torch.shape_ops import cat, expand, slice, swap_axis, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import clamp_min, sigmoid;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+bundle lstm_weights<INPUT, H> {
+    input_weight[4 * H, INPUT];
+    hidden_weight[4 * H, H];
+    input_bias[4 * H];
+    hidden_bias[4 * H];
+}
+
+module kitten_blstm<B, T, INPUT, H, PACKED>(in x[B, T, INPUT], out y[B, T, 2 * H]) {
+    const forward: lstm_weights<INPUT, H>;
+    const reverse: lstm_weights<INPUT, H>;
+    recurrent = bidirectional_lstm<PACKED=PACKED>(
+        x=x,
+        forward_input_weight=forward.input_weight, forward_hidden_weight=forward.hidden_weight,
+        forward_input_bias=forward.input_bias, forward_hidden_bias=forward.hidden_bias,
+        reverse_input_weight=reverse.input_weight, reverse_hidden_weight=reverse.hidden_weight,
+        reverse_input_bias=reverse.input_bias, reverse_hidden_bias=reverse.hidden_bias,
+        y=y);
+}
+
+module kitten_phone_conv<B, D, T, K>(in x[B, D, T], out y[B, D, T]) {
+    const direction[D, D, K];
+    const magnitude[D, 1, 1];
+    const bias[D];
+    const slope[];
+    weights = weight_norm<AXIS=0>(v=direction, g=magnitude);
+    convolution = conv1d<STRIDE=1, PADDING=exact_div(K - 1, 2), DILATION=1, GROUPS=1>(
+        x=x, weight=weights.y, bias=bias);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=convolution.y);
+    normalized = vision_norm(x=sequence.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y);
+    activated = leaky_relu(x=channels.y, slope=slope, y=y);
+}
+
+module kitten_phone_encoder<B, T, VOCAB, D, K, DEPTH>(
+    in token_ids[B, T], out phone_features[B, D, T]) {
+    const text_embedding[VOCAB, D];
+    text = embedding(indices=token_ids, weight=text_embedding);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=text.y);
+    FOR convolutions[layer in 0:DEPTH] {
+        block = kitten_phone_conv<K=K>(x=layer == 0 ? channels.y : convolutions[layer - 1].block.y);
+    }
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=convolutions[DEPTH - 1].block.y);
+    encoded = kitten_blstm<H=exact_div(D, 2), PACKED=1>(x=sequence.y);
+    features = swap_axis<AXIS0=1, AXIS1=2>(x=encoded.y);
+    packed_features = contiguous(x=features.y, y=phone_features);
+}
+
+module kitten_style_norm<B, T, D, S>(in x[B, T, D], in style[B, S], out y[B, T, D]) {
+    const epsilon[];
+    affine = biased_fc<OUTPUT=2 * D>(x=style);
+    scale = slice<AXIS=1, START=0, STOP=D, STEP=1>(x=affine.y);
+    bias = slice<AXIS=1, START=D, STOP=2 * D, STEP=1>(x=affine.y);
+    scale_rows = unsqueeze<AXIS=1>(x=scale.y);
+    bias_rows = unsqueeze<AXIS=1>(x=bias.y);
+    identity_scale = add(a=scale_rows.y, b=1);
+    normalized = layer_norm(x=x, epsilon=epsilon);
+    styled = mul(a=identity_scale.y, b=normalized.y);
+    shifted = add(a=styled.y, b=bias_rows.y, y=y);
+}
+
+module kitten_duration_encoder<B, T, D, S, DEPTH>(in x[B, T, D], in style[B, S],
+    out hidden[B, T, D + S]) {
+    style_row = unsqueeze<AXIS=1>(x=style);
+    styles = expand<AXIS=1, SIZE=T>(x=style_row.y);
+    style_channels = swap_axis<AXIS0=1, AXIS1=2>(x=styles.y);
+    conditioned = cat<AXIS=2>(a=x, b=styles.y);
+    FOR stages[layer in 0:DEPTH] {
+        recurrent = kitten_blstm<H=exact_div(D, 2), PACKED=1>(
+            x=layer == 0 ? conditioned.y : stages[layer - 1].next.y);
+        normalized = kitten_style_norm(x=recurrent.y, style=style);
+        normalized_channels = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y);
+        joined = cat<AXIS=1>(a=normalized_channels.y, b=style_channels.y);
+        next = swap_axis<AXIS0=1, AXIS1=2>(x=joined.y);
+    }
+    hidden = stages[DEPTH - 1].next.y;
+}
+
+module kitten_prepare<B, T, VOCAB, POSITIONS, TYPES, EMBED, D, HEADS, FFN, LAYERS, TEXT, K, DEPTH, S, DUR>(
+    in token_ids[B, T], in style[B, 2 * S], in speed[],
+    out phone_features[B, TEXT, T], out prosody_features[B, TEXT + S, T], out durations[B, T]) {
+    prosody_style = slice<AXIS=1, START=S, STOP=2 * S, STEP=1>(x=style);
+    phones = kitten_phone_encoder<VOCAB=VOCAB, D=TEXT, K=K, DEPTH=DEPTH>(token_ids=token_ids, phone_features=phone_features);
+    plbert = kitten_plbert<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, EMBED=EMBED,
+        D=D, HEADS=HEADS, FFN=FFN, LAYERS=LAYERS>(token_ids=token_ids);
+    projected = biased_fc<OUTPUT=TEXT>(x=plbert.encoded);
+    prosody = kitten_duration_encoder<DEPTH=DEPTH>(x=projected.y, style=prosody_style.y);
+    duration_hidden = kitten_blstm<H=exact_div(TEXT, 2), PACKED=0>(x=prosody.hidden);
+    bins = biased_fc<OUTPUT=DUR>(x=duration_hidden.y);
+    bin_probs = sigmoid(x=bins.y);
+    duration_mass = sum<AXIS=2, KEEPDIM=0>(x=bin_probs.y);
+    scaled_duration = div(a=duration_mass.y, b=speed);
+    rounded = round(x=scaled_duration.y);
+    nonempty = clamp_min(x=rounded.y, minimum=1);
+    indexed = to_index(x=nonempty.y, y=durations);
+    handed_off = swap_axis<AXIS0=1, AXIS1=2>(x=prosody.hidden, y=prosody_features);
+}

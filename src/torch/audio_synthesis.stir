@@ -1,0 +1,18 @@
+primitive module nearest_upsample1d<static SCALE, B, C, T>(in x[B, C, T], out y[B, C, T * SCALE]);
+primitive module linear_resample1d<static NUM, static DEN, B, C, T>(
+    in x[B, C, T], out y[B, C, floor_div(T * NUM, DEN)]);
+
+primitive module instance_norm1d<B, C, T>(in x[B, C, T], in epsilon[], out y[B, C, T]);
+primitive module instance_norm1d<B, C, T>(
+    in x[B, C, T], in weight[C], in bias[C], in epsilon[], out y[B, C, T]);
+
+// Centered, one-sided short-time Fourier transform with reflected boundary samples.
+primitive module stft_polar<static HOP, B, T, FFT>(
+    in x[B, T], in window[FFT],
+    out magnitude[B, exact_div(FFT, 2) + 1, floor_div(T, HOP) + 1],
+    out phase[B, exact_div(FFT, 2) + 1, floor_div(T, HOP) + 1]);
+
+// Inverse of a centered short-time Fourier transform with matching window and hop.
+primitive module istft_polar<static HOP, B, F, FFT>(
+    in magnitude[B, exact_div(FFT, 2) + 1, F], in phase[B, exact_div(FFT, 2) + 1, F],
+    in window[FFT], out y[B, 1, (F - 1) * HOP]);

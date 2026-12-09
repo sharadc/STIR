@@ -1,0 +1,9 @@
+// A batch-first bidirectional LSTM with zero state and i, f, g, o gate order.
+// PACKED selects the native packed-sequence kernel for a single complete row.
+primitive module bidirectional_lstm<B, T, INPUT, H, static PACKED>(
+    in x[B, T, INPUT],
+    in forward_input_weight[4 * H, INPUT], in forward_hidden_weight[4 * H, H],
+    in forward_input_bias[4 * H], in forward_hidden_bias[4 * H],
+    in reverse_input_weight[4 * H, INPUT], in reverse_hidden_weight[4 * H, H],
+    in reverse_input_bias[4 * H], in reverse_hidden_bias[4 * H],
+    out y[B, T, 2 * H]);

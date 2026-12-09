@@ -1,0 +1,49 @@
+from llm.bert.bert_ops import bert_embeddings;
+from torch.binary_ops import add, mul, pow;
+from torch.selection_ops import gather;
+from torch.shape_ops import expand, slice;
+from torch.unary_ops import tanh;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.dinov2.dino_ops import dino_attention;
+
+module albert_gelu<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const cubic_scale[];
+    const tanh_scale[];
+    const half_scale[];
+    cubed = pow(a=x, b=3);
+    cubic = mul(a=cubed.y, b=cubic_scale);
+    higher_order = add(a=x, b=cubic.y);
+    scaled = mul(a=higher_order.y, b=tanh_scale);
+    curved = tanh(x=scaled.y);
+    gate = add(a=curved.y, b=1);
+    half = mul(a=x, b=half_scale);
+    activated = mul(a=half.y, b=gate.y, y=y);
+}
+
+module kitten_albert_layer<B, T, D, FFN, HEADS>(in x[B, T, D], out y[B, T, D]) {
+    attention = dino_attention<HEADS=HEADS>(x=x);
+    attention_residual = add(a=x, b=attention.y);
+    attention_norm = vision_norm(x=attention_residual.y);
+    up = biased_fc<OUTPUT=FFN>(x=attention_norm.y);
+    activation = albert_gelu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y);
+    ffn_residual = add(a=down.y, b=attention_norm.y);
+    output_norm = vision_norm(x=ffn_residual.y, y=y);
+}
+
+module kitten_plbert<B, T, VOCAB, POSITIONS, TYPES, EMBED, D, HEADS, FFN, LAYERS>(
+    in token_ids[B, T], out encoded[B, T, D]) {
+    const position_ids[1, POSITIONS];
+    const token_type_ids[1, POSITIONS];
+    indices = slice<AXIS=1, START=0, STOP=T, STEP=1>(x=position_ids);
+    types = gather<AXIS=1>(x=token_type_ids, indices=indices.y);
+    batch_positions = expand<AXIS=0, SIZE=B>(x=indices.y);
+    batch_types = expand<AXIS=0, SIZE=B>(x=types.y);
+    embedded = bert_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=EMBED>(
+        ids=token_ids, positions=batch_positions.y, types=batch_types.y);
+    projected = biased_fc<OUTPUT=D>(x=embedded.y);
+    FOR layers[layer in 0:LAYERS] {
+        block = kitten_albert_layer<HEADS=HEADS, FFN=FFN>(x=layer == 0 ? projected.y : layers[layer - 1].block.y);
+    }
+    encoded = layers[LAYERS - 1].block.y;
+}

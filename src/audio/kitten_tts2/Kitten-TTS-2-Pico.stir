@@ -1,0 +1,18 @@
+from text_and_duration import kitten_prepare;
+from vocoder import kitten_pico_synthesize;
+
+module kitten_tts2_pico_prepare<T>(in token_ids[1, T], in style[1, 256], in speed[],
+    out phone_features[1, 192, T], out prosody_features[1, 320, T], out durations[1, T]) {
+    prepare = kitten_prepare<VOCAB=178, POSITIONS=512, TYPES=2, EMBED=128, D=384, HEADS=6,
+        FFN=1024, LAYERS=12, TEXT=192, K=5, DEPTH=2, S=128, DUR=50>(
+        token_ids=token_ids, style=style, speed=speed,
+        phone_features=phone_features, prosody_features=prosody_features, durations=durations);
+}
+
+module kitten_tts2_pico_synthesize<T, F>(
+    in phone_features[1, 192, T], in prosody_features[1, 320, T], in alignment[T, F], in style[1, 256],
+    in phase_uniform[1, 8], in excitation_normal[1, 600 * F, 9], out waveform[1, 600 * F]) {
+    synthesize = kitten_pico_synthesize(phone_features=phone_features, prosody_features=prosody_features,
+        alignment=alignment, style=style, phase_uniform=phase_uniform, excitation_normal=excitation_normal,
+        waveform=waveform);
+}
