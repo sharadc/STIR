@@ -1,0 +1,40 @@
+from torch.binary_ops import add;
+from torch.nn_ops import conv1d;
+from torch.shape_ops import select, select_scatter, slice, swap_axis;
+from torch.unary_ops import silu;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from world.lewm.lewm import lewm_block, lewm_prediction_projection;
+
+module intact_action_embedding<B, T, A, D>(in actions[B, T, A], out y[B, T, D]) {
+    const weight[A, A, 1];
+    const bias[A];
+    channels_first = swap_axis<AXIS0=1, AXIS1=2>(x=actions);
+    smooth = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+        x=channels_first.y, weight=weight, bias=bias);
+    time_first = swap_axis<AXIS0=1, AXIS1=2>(x=smooth.y);
+    up = biased_fc<OUTPUT=4 * D>(x=time_first.y);
+    active = silu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=active.y, y=y);
+}
+
+module intact_predictor<B, T, A, D, HISTORY, LAYERS, HEADS, HD, FFN, P>(
+    in embeddings[B, T, D], in actions[B, T, A], out predictions[B, T, D]) {
+    const positions[1, HISTORY, D];
+    action_embedding = intact_action_embedding<D=D>(actions=actions);
+    prefix = slice<AXIS=1, START=0, STOP=T, STEP=1>(x=positions);
+    embedded = add(a=embeddings, b=prefix.y);
+    FOR layers[i in 0:LAYERS] {
+        block = lewm_block<HEADS=HEADS, HD=HD, FFN=FFN>(
+            x=i == 0 ? embedded.y : layers[i - 1].block.y, actions=action_embedding.y);
+    }
+    normalized = vision_norm(x=layers[LAYERS - 1].block.y);
+    project = lewm_prediction_projection<P=P>(x=normalized.y, y=predictions);
+}
+
+module intact_rollout_step<B, T, A, D, HISTORY, LAYERS, HEADS, HD, FFN, P>(
+    in embeddings[B, T, D], in actions[B, T, A], in action[B, A], out next[B, D]) {
+    update = select_scatter<AXIS=1, INDEX=T - 1>(x=actions, src=action);
+    forecast = intact_predictor<HISTORY=HISTORY, LAYERS=LAYERS, HEADS=HEADS, HD=HD, FFN=FFN, P=P>(
+        embeddings=embeddings, actions=update.y);
+    latest = select<AXIS=1, INDEX=T - 1>(x=forecast.predictions, y=next);
+}

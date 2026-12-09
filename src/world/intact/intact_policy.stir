@@ -1,0 +1,49 @@
+from intact_dynamics import intact_action_embedding;
+from torch.binary_ops import mul, sub;
+from torch.nn_ops import layer_norm;
+from torch.shape_ops import cat, chunk, select, unsqueeze;
+from torch.unary_ops import clamp, gelu;
+from vision.common.transformer_ops import biased_fc;
+
+module intact_goal_features<B, D>(in current[B, D], in goal[B, D], out features[B, 3 * D]) {
+    displacement = sub(a=goal, b=current);
+    interaction = mul(a=current, b=displacement.y);
+    state_intent = cat<AXIS=1>(a=current, b=displacement.y);
+    joined = cat<AXIS=1>(a=state_intent.y, b=interaction.y, y=features);
+}
+
+module intact_actor_layer<B, D, H>(in x[B, D], out y[B, H]) {
+    const norm_weight[H];
+    const norm_bias[H];
+    const epsilon[];
+    project = biased_fc<OUTPUT=H>(x=x);
+    normalized = layer_norm(x=project.y, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+    active = gelu<APPROXIMATE=0>(x=normalized.y, y=y);
+}
+
+module intact_actor<B, F, A, H, LAYERS>(in features[B, F], out mean[B, A], out log_std[B, A]) {
+    const minimum[];
+    const maximum[];
+    FOR layers[i in 0:LAYERS] {
+        layer = intact_actor_layer<H=H>(x=i == 0 ? features : layers[i - 1].layer.y);
+    }
+    project = biased_fc<OUTPUT=2 * A>(x=layers[LAYERS - 1].layer.y);
+    parameters = chunk<AXIS=1>(x=project.y, left=mean);
+    bounded = clamp(x=parameters.right, minimum=minimum, maximum=maximum, y=log_std);
+}
+
+module intact_goal_with_history<B, A, D, H, LAYERS>(
+    in current[B, D], in goal[B, D], in previous_action[B, A], out mean[B, A], out log_std[B, A]) {
+    goal_features = intact_goal_features(current=current, goal=goal);
+    previous_row = unsqueeze<AXIS=1>(x=previous_action);
+    history_embedding = intact_action_embedding<D=D>(actions=previous_row.y);
+    history = select<AXIS=1, INDEX=0>(x=history_embedding.y);
+    features = cat<AXIS=1>(a=goal_features.features, b=history.y);
+    law = intact_actor<A=A, H=H, LAYERS=LAYERS>(features=features.y, mean=mean, log_std=log_std);
+}
+
+module intact_goal_without_history<B, A, D, H, LAYERS>(
+    in current[B, D], in goal[B, D], out mean[B, A], out log_std[B, A]) {
+    goal_features = intact_goal_features(current=current, goal=goal);
+    law = intact_actor<A=A, H=H, LAYERS=LAYERS>(features=goal_features.features, mean=mean, log_std=log_std);
+}

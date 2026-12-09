@@ -1,0 +1,22 @@
+from intact_dynamics import intact_rollout_step;
+from intact_policy import intact_goal_with_history, intact_goal_without_history;
+from torch.shape_ops import select;
+
+module intact_control_step<B, T, A, D, H, ACTOR_LAYERS, HISTORY, LAYERS, HEADS, HD, FFN, P>(
+    in embeddings[B, T, D], in actions[B, T, A], in goal[B, D], out action[B, A], out next[B, D]) {
+    current = select<AXIS=1, INDEX=T - 1>(x=embeddings);
+    previous = select<AXIS=1, INDEX=T - 1>(x=actions);
+    policy = intact_goal_with_history<H=H, LAYERS=ACTOR_LAYERS>(
+        current=current.y, goal=goal, previous_action=previous.y, mean=action);
+    rollout = intact_rollout_step<HISTORY=HISTORY, LAYERS=LAYERS, HEADS=HEADS, HD=HD, FFN=FFN, P=P>(
+        embeddings=embeddings, actions=actions, action=action, next=next);
+}
+
+module intact_history_free_control_step<B, T, A, D, H, ACTOR_LAYERS, HISTORY, LAYERS, HEADS, HD, FFN, P>(
+    in embeddings[B, T, D], in actions[B, T, A], in goal[B, D], out action[B, A], out next[B, D]) {
+    current = select<AXIS=1, INDEX=T - 1>(x=embeddings);
+    policy = intact_goal_without_history<A=A, H=H, LAYERS=ACTOR_LAYERS>(
+        current=current.y, goal=goal, mean=action);
+    rollout = intact_rollout_step<HISTORY=HISTORY, LAYERS=LAYERS, HEADS=HEADS, HD=HD, FFN=FFN, P=P>(
+        embeddings=embeddings, actions=actions, action=action, next=next);
+}

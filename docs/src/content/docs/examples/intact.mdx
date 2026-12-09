@@ -1,0 +1,49 @@
+---
+title: INTACT goal-conditioned control
+description: Predict a latent state or choose a goal-directed action from prepared INTACT observation embeddings.
+---
+
+INTACT learns both action-conditioned latent dynamics and a goal-directed action
+distribution. Direct inference takes the mean of that distribution and applies
+it to the learned dynamics to predict the next latent state.
+
+## Choose the action width
+
+Every latent has width 192. Each action block contains five normalized
+environment actions in time order. Select weights from the matching task and
+checkpoint variant.
+
+| Task | Action width `A` |
+| --- | ---: |
+| PushT, Reacher, TwoRoom | 10 |
+| Cube | 25 |
+
+## Predict or take a Direct step
+
+| Entry point | Inputs | Outputs | Primitive operations |
+| --- | --- | --- | ---: |
+| `intact_predict<B,T,A>` | `embeddings[B,T,192]`, `actions[B,T,A]` | `predictions[B,T,192]` | 207 |
+| `intact_direct_step<B,T,A>` | `embeddings[B,T,192]`, `actions[B,T,A]`, `goal[B,192]` | `action[B,A]`, `next[B,192]` | 236 |
+| `intact_history_free_direct_step<B,T,A>` | Same inputs as `intact_direct_step` | `action[B,A]`, `next[B,192]` | 226 |
+
+Pass one to three aligned context frames in chronological order. The standard
+actor uses the last latent, its displacement to the goal, and the last action
+block. The history-free actor computes its action from the current and goal
+latents. In both Direct entries, the predictor replaces the final action slot
+with the chosen action and returns the last prediction as `next`.
+
+The caller prepares observation and goal latents, normalizes action blocks, and
+advances the rolling context between steps. The Direct entries implement one
+iteration of the published controller.
+
+## Query the action distribution
+
+`intact_goal_policy<B,A>` takes `current[B,192]`, `goal[B,192]`, and
+`previous_action[B,A]`. `intact_history_free_goal10<B>` and
+`intact_history_free_goal25<B>` take `current` and `goal`. All three return
+`mean[B,A]` and `log_std[B,A]`. The actor clamps `log_std` to `[-5, 2]`.
+The standard actor elaborates to 25 primitive operations, and each history-free
+actor elaborates to 16.
+
+[Published task checkpoints](https://huggingface.co/INTACT-JEPA/INTACT/tree/d22b694881fcf8bab1a9146c76e6ab31155f1344) ·
+[Publisher implementation](https://github.com/zju3dv/INTACT-JEPA/tree/235b6a3a92db4d0f1b3a40597ab1f407db4fd15b)

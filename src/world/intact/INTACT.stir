@@ -1,0 +1,40 @@
+from intact_control import intact_control_step, intact_history_free_control_step;
+from intact_dynamics import intact_predictor;
+from intact_policy import intact_goal_with_history, intact_goal_without_history;
+
+// T is the length of the available latent context, up to three frames.
+module intact_predict<B, T, A>(
+    in embeddings[B, T, 192], in actions[B, T, A], out predictions[B, T, 192]) {
+    model = intact_predictor<HISTORY=3, LAYERS=6, HEADS=16, HD=64, FFN=2048, P=2048>(
+        embeddings=embeddings, actions=actions, predictions=predictions);
+}
+
+module intact_goal_policy<B, A>(
+    in current[B, 192], in goal[B, 192], in previous_action[B, A], out mean[B, A], out log_std[B, A]) {
+    model = intact_goal_with_history<H=1024, LAYERS=3>(
+        current=current, goal=goal, previous_action=previous_action, mean=mean, log_std=log_std);
+}
+
+// PushT, Reacher, and TwoRoom emit a block of five two-dimensional actions.
+module intact_history_free_goal10<B>(in current[B, 192], in goal[B, 192], out mean[B, 10], out log_std[B, 10]) {
+    model = intact_goal_without_history<A=10, H=1024, LAYERS=3>(
+        current=current, goal=goal, mean=mean, log_std=log_std);
+}
+
+// Cube emits a block of five five-dimensional actions.
+module intact_history_free_goal25<B>(in current[B, 192], in goal[B, 192], out mean[B, 25], out log_std[B, 25]) {
+    model = intact_goal_without_history<A=25, H=1024, LAYERS=3>(
+        current=current, goal=goal, mean=mean, log_std=log_std);
+}
+
+module intact_direct_step<B, T, A>(
+    in embeddings[B, T, 192], in actions[B, T, A], in goal[B, 192], out action[B, A], out next[B, 192]) {
+    model = intact_control_step<H=1024, ACTOR_LAYERS=3, HISTORY=3, LAYERS=6, HEADS=16, HD=64, FFN=2048, P=2048>(
+        embeddings=embeddings, actions=actions, goal=goal, action=action, next=next);
+}
+
+module intact_history_free_direct_step<B, T, A>(
+    in embeddings[B, T, 192], in actions[B, T, A], in goal[B, 192], out action[B, A], out next[B, 192]) {
+    model = intact_history_free_control_step<H=1024, ACTOR_LAYERS=3, HISTORY=3, LAYERS=6,
+        HEADS=16, HD=64, FFN=2048, P=2048>(embeddings=embeddings, actions=actions, goal=goal, action=action, next=next);
+}
