@@ -1,0 +1,65 @@
+from vocoder import kitten_generator_stage, kitten_harmonic_source, kitten_pitch_noise;
+from vocoder_layers import kitten_adain_residual, kitten_conv;
+from torch.audio_synthesis import istft_polar, stft_polar;
+from torch.codec_primitives import leaky_relu;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import cat, select, slice, unsqueeze;
+from torch.unary_ops import exp, sin;
+
+module kitten_mini2_generator<B, T, S, C>(in x[B, C, T], in pitch[B, T], in style[B, S],
+    in phase_uniform[B, 8], in excitation_normal[B, T * 300, 9], out waveform[B, T * 300]) {
+    const window[20];
+    const final_slope[];
+    source = kitten_harmonic_source<SCALE=300, H=9>(
+        pitch=pitch, phase_uniform=phase_uniform, excitation_normal=excitation_normal);
+    spectrum = stft_polar<HOP=5>(x=source.excitation, window=window);
+    harmonic_inputs = cat<AXIS=1>(a=spectrum.magnitude, b=spectrum.phase);
+    first = kitten_generator_stage<CO=exact_div(C, 2), FACTOR=10, K=20, FINAL=0,
+        NOISE_K=12, NOISE_S=6, NOISE_PAD=3, NOISE_RES=7>(
+        x=x, harmonics=harmonic_inputs.y, style=style);
+    second = kitten_generator_stage<CO=exact_div(C, 4), FACTOR=6, K=12, FINAL=1,
+        NOISE_K=1, NOISE_S=1, NOISE_PAD=0, NOISE_RES=11>(
+        x=first.y, harmonics=harmonic_inputs.y, style=style);
+    activated = leaky_relu(x=second.y, slope=final_slope);
+    projected = kitten_conv<CO=22, K=7, STRIDE=1, PADDING=3, DILATION=1, BIASED=1>(x=activated.y);
+    magnitude = slice<AXIS=1, START=0, STOP=11, STEP=1>(x=projected.y);
+    angles = slice<AXIS=1, START=11, STOP=22, STEP=1>(x=projected.y);
+    energy = exp(x=magnitude.y);
+    phase = sin(x=angles.y);
+    reconstructed = istft_polar<HOP=5>(magnitude=energy.y, phase=phase.y, window=window);
+    mono = select<AXIS=1, INDEX=0>(x=reconstructed.y, y=waveform);
+}
+
+module kitten_mini2_decode<B, T, TEXT, WIDTH>(in phone[B, TEXT, T], in pitch[B, 2 * T], in noise[B, 2 * T],
+    in style[B, 128], in phase_uniform[B, 8], in excitation_normal[B, 600 * T, 9], out waveform[B, 600 * T]) {
+    pitch_channel = unsqueeze<AXIS=1>(x=pitch);
+    down_pitch = kitten_conv<CO=1, K=3, STRIDE=2, PADDING=1, DILATION=1, BIASED=1>(x=pitch_channel.y);
+    noise_channel = unsqueeze<AXIS=1>(x=noise);
+    down_noise = kitten_conv<CO=1, K=3, STRIDE=2, PADDING=1, DILATION=1, BIASED=1>(x=noise_channel.y);
+    with_pitch = cat<AXIS=1>(a=phone, b=down_pitch.y);
+    conditioned = cat<AXIS=1>(a=with_pitch.y, b=down_noise.y);
+    encoded = kitten_adain_residual<OUTPUT=WIDTH, UPSAMPLE=0, AFFINE=1>(x=conditioned.y, style=style);
+    skip = kitten_conv<CO=64, K=1, STRIDE=1, PADDING=0, DILATION=1, BIASED=1>(x=phone);
+    FOR decoder[layer in 0:4] {
+        x = layer == 0 ? encoded.y : decoder[layer - 1].block.y;
+        concatenated = cat<AXIS=1>(a=x, b=skip.y);
+        pitched = cat<AXIS=1>(a=concatenated.y, b=down_pitch.y);
+        noisy = cat<AXIS=1>(a=pitched.y, b=down_noise.y);
+        block = kitten_adain_residual<OUTPUT=WIDTH, UPSAMPLE=(layer == 3), AFFINE=1>(x=noisy.y, style=style);
+    }
+    generated = kitten_mini2_generator(x=decoder[3].block.y, pitch=pitch, style=style,
+        phase_uniform=phase_uniform, excitation_normal=excitation_normal, waveform=waveform);
+}
+
+module kitten_mini2_synthesize<B, T, F, TEXT, WIDTH>(
+    in phone_features[B, TEXT, T], in prosody_features[B, TEXT + 128, T], in alignment[T, F], in style[B, 256],
+    in phase_uniform[B, 8], in excitation_normal[B, 600 * F, 9], out waveform[B, 600 * F]) {
+    timbre = slice<AXIS=1, START=0, STOP=128, STEP=1>(x=style);
+    prosody_style = slice<AXIS=1, START=128, STOP=256, STEP=1>(x=style);
+    matrix = unsqueeze<AXIS=0>(x=alignment);
+    phone = matmul(a=phone_features, b=matrix.y);
+    prosody = matmul(a=prosody_features, b=matrix.y);
+    curves = kitten_pitch_noise<D=TEXT>(x=prosody.y, style=prosody_style.y);
+    decoded = kitten_mini2_decode<WIDTH=WIDTH>(phone=phone.y, pitch=curves.pitch, noise=curves.noise, style=timbre.y,
+        phase_uniform=phase_uniform, excitation_normal=excitation_normal, waveform=waveform);
+}

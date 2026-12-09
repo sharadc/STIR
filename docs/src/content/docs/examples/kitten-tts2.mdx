@@ -1,19 +1,25 @@
 ---
-title: Kitten TTS 2 Pico
+title: Kitten TTS 2
 description: Turn phoneme tokens and a voice style into 24 kHz speech in two calls.
 ---
 
-Pico has eight language checkpoints with the same calling convention.
-Choose the language's checkpoint and phoneme vocabulary before running
-either entry. A voice style contains 256 values. The first 128 condition
+Pico and Nano each have eight language checkpoints. Choose the
+language's checkpoint and phoneme vocabulary before running either
+entry. A voice style contains 256 values. The first 128 condition
 the waveform decoder and the last 128 condition duration and prosody.
+
+| Checkpoint | Phone channels | Prosody channels |
+| --- | ---: | ---: |
+| Pico | 192 | 320 |
+| Nano | 256 | 384 |
+
 [Publisher inference notes](https://github.com/KittenML/KittenTTS/blob/c9b069436628a030165135e2d2570c210e3c74aa/docs/kitten-tts-2-tiny.md)
 
 ## Prepare phoneme features and durations
 
-Call `kitten_tts2_pico_prepare<T>`. Each call handles one unpadded
-sequence. Set `T` to its token count, including the start and end
-tokens, within the 512-position table. The publisher's text front end
+Elaborate `kitten_tts2_pico_prepare<T>` or `kitten_tts2_nano_prepare<T>`
+for one unpadded sequence. Set `T` to its token count, including
+the start and end tokens, within the 512-position table. The publisher's text front end
 phonemizes and splits long text before this call.
 
 | Input | Layout and meaning |
@@ -22,15 +28,16 @@ phonemizes and splits long text before this call.
 | `style[1, 256]` FP32 | The selected voice's style row for this token count |
 | `speed[]` FP32 | A positive speed multiplier. Use 1 for the release's normal rate |
 
-Carry `phone_features[1, 192, T]` and `prosody_features[1, 320, T]`
-forward as FP32 tensors. Each value in INT64 `durations[1, T]` counts
+Carry `phone_features` and `prosody_features` forward as FP32
+tensors with layout `[1, channels, T]` and the channel counts from
+the table. Each value in INT64 `durations[1, T]` counts
 how many synthesis frames belong to that token, with a minimum of one.
 Higher speed reduces these counts before rounding.
 
 ## Synthesize a waveform
 
-Call `kitten_tts2_pico_synthesize<T, F>` with the same `T` and the
-sum of the predicted durations as `F`. Supply the two feature tensors
+Elaborate `kitten_tts2_pico_synthesize<T, F>` or `kitten_tts2_nano_synthesize<T, F>`
+with the same `T` and the sum of predicted durations as `F`. Supply the two feature tensors
 and the same `style[1, 256]` from preparation. The vocoder needs at
 least two aligned frames.
 
@@ -49,4 +56,5 @@ output for the same features and checkpoint.
 | Prepare `[T]` | Both feature tensors, durations, and the voice style |
 | Synthesize `[T, F]` | Audio samples. Prepare a new token sequence for the next chunk |
 
-[Released language checkpoints and vocabulary](https://huggingface.co/KittenML/kitten-tts-2-pico/tree/a5632deac7d92f6178db814d933eba746a97f2dc)
+[Pico language checkpoints and vocabulary](https://huggingface.co/KittenML/kitten-tts-2-pico/tree/a5632deac7d92f6178db814d933eba746a97f2dc)
+[Nano language checkpoints and vocabulary](https://huggingface.co/KittenML/kitten-tts-2-nano/tree/0843ae614780b04e4260c91b601e374c4b81250d)

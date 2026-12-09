@@ -1,0 +1,20 @@
+from text_and_duration import kitten_prepare;
+from mini2_vocoder import kitten_mini2_synthesize;
+
+module kitten_tts2_nano_prepare<T>(in token_ids[1, T], in style[1, 256], in speed[],
+    out phone_features[1, 256, T], out prosody_features[1, 384, T], out durations[1, T]) {
+    prepare = kitten_prepare<VOCAB=178, POSITIONS=512,
+        TYPES=2, EMBED=128, D=768,
+        HEADS=12, FFN=2048, LAYERS=12,
+        TEXT=256, K=5, DEPTH=3, S=128, DUR=50>(
+        token_ids=token_ids, style=style, speed=speed,
+        phone_features=phone_features, prosody_features=prosody_features, durations=durations);
+}
+
+module kitten_tts2_nano_synthesize<T, F>(
+    in phone_features[1, 256, T], in prosody_features[1, 384, T], in alignment[T, F], in style[1, 256],
+    in phase_uniform[1, 8], in excitation_normal[1, 600 * F, 9], out waveform[1, 600 * F]) {
+    synthesize = kitten_mini2_synthesize<WIDTH=192>(phone_features=phone_features, prosody_features=prosody_features,
+        alignment=alignment, style=style, phase_uniform=phase_uniform, excitation_normal=excitation_normal,
+        waveform=waveform);
+}
