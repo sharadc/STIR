@@ -1,0 +1,144 @@
+from audio.wav2vec2.wav2vec2_ops import waveform_feature_layer, waveform_positions, waveform_encoder_block;
+from audio.wav2vec2.wav2vec2_padding import waveform_padded_block;
+from llm.bert.bert_ops import padding_keys;
+from torch.audio_primitives import flip, index_put2d;
+from torch.binary_ops import add, bitwise_and, div, floor_divide, mul, sub;
+from torch.creation_ops import arange, full_like;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import all, cumsum, mean, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, repeat, swap_axis, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import bitwise_not;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+static DISTIL_FEATURES = [{width:512, kernel:10, stride:5, norm:1},
+    {width:512, kernel:3, stride:2, norm:0}, {width:512, kernel:3, stride:2, norm:0},
+    {width:512, kernel:3, stride:2, norm:0}, {width:512, kernel:3, stride:2, norm:0},
+    {width:512, kernel:2, stride:2, norm:0}, {width:512, kernel:2, stride:2, norm:0}];
+
+module hubert_waveform_projection<B, T, F, D, FEATURE_NORM, static PLAN>(in waveform[B, T], out y[B, F, D]) {
+    channels = unsqueeze<AXIS=1>(x=waveform);
+    FOR features[i in 0:len(PLAN)] {
+        layer = waveform_feature_layer<OUTPUT=PLAN[i].width, KERNEL=PLAN[i].kernel,
+            STRIDE=PLAN[i].stride, NORM=PLAN[i].norm>(x=i == 0 ? channels.y : features[i - 1].layer.y);
+    }
+    extracted = swap_axis<AXIS0=1, AXIS1=2>(x=features[len(PLAN) - 1].layer.y);
+    IF (FEATURE_NORM) {
+        feature_norm = vision_norm(x=extracted.y, y=normalized);
+    }
+    else {
+        normalized = extracted.y;
+    }
+    projection = biased_fc<OUTPUT=D>(x=normalized, y=y);
+}
+
+module hubert_valid_features<B, T, F, static PLAN>(in mask[B, T], out valid[B, F]) {
+    input_lengths = sum<AXIS=1, KEEPDIM=0>(x=mask);
+    FOR lengths[i in 0:len(PLAN)] {
+        remaining = sub(a=i == 0 ? input_lengths.y : lengths[i - 1].advanced.y, b=PLAN[i].kernel);
+        windows = floor_divide(a=remaining.y, b=PLAN[i].stride);
+        advanced = add(a=windows.y, b=1);
+    }
+    final_indices = sub(a=lengths[len(PLAN) - 1].advanced.y, b=1);
+    batches = arange<N=B>();
+    positions = arange<N=F>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    rectangle = expand<AXIS=0, SIZE=B>(x=row.y);
+    zeros = full_like(x=rectangle.y, value=0);
+    ends = index_put2d(x=zeros.y, rows=batches.y, columns=final_indices.y, value=1);
+    reverse = flip<AXIS=1>(x=ends.y);
+    accumulated = cumsum<AXIS=1>(x=reverse.y);
+    prefix = flip<AXIS=1>(x=accumulated.y);
+    feature_mask = to_mask(x=prefix.y, y=valid);
+}
+
+module hubert_padding<B, T, F, D, static PLAN>(in mask[B, T], in x[B, F, D],
+    out y[B, F, D], out bias[B, 1, F, F], out all_valid[]) {
+    const zero[];
+    const negative[];
+    features = hubert_valid_features<F=F, PLAN=PLAN>(mask=mask);
+    flat_mask = flatten<AXIS=0>(x=features.valid);
+    complete = all<AXIS=0, KEEPDIM=0>(x=flat_mask.y, y=all_valid);
+    channel = unsqueeze<AXIS=2>(x=features.valid);
+    channel_mask = repeat<REPEATS=(1, 1, D)>(x=channel.y);
+    missing = bitwise_not(x=channel_mask.y);
+    zeroed = where(condition=missing.y, a=zero, b=x, y=y);
+    padding = padding_keys(mask=features.valid);
+    query = arange<N=F>();
+    query_row = unsqueeze<AXIS=0>(x=query.y);
+    query_head = unsqueeze<AXIS=0>(x=query_row.y);
+    query_column = unsqueeze<AXIS=3>(x=query_head.y);
+    full = full_like(x=query_column.y, value=1);
+    allowed = bitwise_and(a=full.y, b=padding.y);
+    additive = where(condition=allowed.y, a=zero, b=negative, y=bias);
+}
+
+module hubert_masked_pool<B, T, F, D, static PLAN>(in mask[B, T], in x[B, F, D], out y[B, D]) {
+    const zero[];
+    features = hubert_valid_features<F=F, PLAN=PLAN>(mask=mask);
+    one_channel = unsqueeze<AXIS=2>(x=features.valid);
+    channel_mask = repeat<REPEATS=(1, 1, D)>(x=one_channel.y);
+    missing = bitwise_not(x=channel_mask.y);
+    masked = where(condition=missing.y, a=zero, b=x);
+    summed = sum<AXIS=1, KEEPDIM=0>(x=masked.y);
+    counts = sum<AXIS=1, KEEPDIM=0>(x=features.valid);
+    rows = unsqueeze<AXIS=1>(x=counts.y);
+    average = div(a=summed.y, b=rows.y, y=y);
+}
+
+module hubert_weighted_layers<B, N, F, D>(in x[B, N, F, D], out y[B, F, D]) {
+    const weights[N];
+    normalized = softmax(x=weights);
+    row = unsqueeze<AXIS=1>(x=normalized.y);
+    channels = unsqueeze<AXIS=2>(x=row.y);
+    weighted = mul(a=x, b=channels.y);
+    reduced = sum<AXIS=1, KEEPDIM=0>(x=weighted.y, y=y);
+}
+
+module hubert_unmasked_classifier<B, T, D, FFN, H, L, PROJECTOR, LABELS,
+    POSITION_KERNEL, GROUPS, FEATURE_NORM, static PLAN>(
+    in waveform[B, T], out logits[B, LABELS]) {
+    features = hubert_waveform_projection<F=1 + floor_div(T - 400, 320), D=D,
+        FEATURE_NORM=FEATURE_NORM, PLAN=PLAN>(waveform=waveform);
+    positions = waveform_positions<KERNEL=POSITION_KERNEL, GROUPS=GROUPS>(x=features.y);
+    positioned = add(a=features.y, b=positions.y);
+    encoder_norm = vision_norm(x=positioned.y);
+    FOR layers[i in 0:L] {
+        block = waveform_encoder_block<FFN=FFN, H=H>(x=i == 0 ? encoder_norm.y : layers[i - 1].block.y);
+    }
+    head_projection = biased_fc<OUTPUT=PROJECTOR>(x=layers[L - 1].block.y);
+    pooled = mean<AXIS=1, KEEPDIM=0>(x=head_projection.y);
+    classifier = biased_fc<OUTPUT=LABELS>(x=pooled.y, y=logits);
+}
+
+module hubert_padded_classifier<B, T, D, FFN, H, L, PROJECTOR, LABELS,
+    POSITION_KERNEL, GROUPS, FEATURE_NORM, WEIGHTED, static PLAN>(
+    in waveform[B, T], in mask[B, T], out logits[B, LABELS]) {
+    features = hubert_waveform_projection<F=1 + floor_div(T - 400, 320), D=D,
+        FEATURE_NORM=FEATURE_NORM, PLAN=PLAN>(waveform=waveform);
+    padding = hubert_padding<PLAN=PLAN>(mask=mask, x=features.y);
+    positions = waveform_positions<KERNEL=POSITION_KERNEL, GROUPS=GROUPS>(x=padding.y);
+    positioned = add(a=padding.y, b=positions.y);
+    encoder_norm = vision_norm(x=positioned.y);
+    IF (WEIGHTED) {
+        first = unsqueeze<AXIS=1>(x=encoder_norm.y);
+    }
+    FOR layers[i in 0:L] {
+        block = waveform_padded_block<FFN=FFN, H=H>(
+            x=i == 0 ? encoder_norm.y : layers[i - 1].block.y, bias=padding.bias, all_valid=padding.all_valid);
+        IF (WEIGHTED) {
+            layer = unsqueeze<AXIS=1>(x=block.y);
+            sequence = cat<AXIS=1>(a=i == 0 ? first.y : layers[i - 1].sequence.y, b=layer.y);
+        }
+    }
+    IF (WEIGHTED) {
+        mixed = hubert_weighted_layers(x=layers[L - 1].sequence.y, y=encoded);
+    }
+    else {
+        encoded = layers[L - 1].block.y;
+    }
+    head_projection = biased_fc<OUTPUT=PROJECTOR>(x=encoded);
+    pooled = hubert_masked_pool<PLAN=PLAN>(mask=mask, x=head_projection.y);
+    classifier = biased_fc<OUTPUT=LABELS>(x=pooled.y, y=logits);
+}

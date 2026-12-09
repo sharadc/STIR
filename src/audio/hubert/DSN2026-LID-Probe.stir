@@ -1,0 +1,11 @@
+from hubert_classifier import hubert_unmasked_classifier;
+
+module dsn2026_lid_probe<B, T>(in waveform[B, T], out logits[B, 13]) {
+    model = hubert_unmasked_classifier<D=32, FFN=64, H=2, L=1, PROJECTOR=32, LABELS=13,
+        POSITION_KERNEL=16, GROUPS=2, FEATURE_NORM=1,
+        PLAN=[{width:32, kernel:10, stride:5, norm:1},
+            {width:32, kernel:3, stride:2, norm:0}, {width:32, kernel:3, stride:2, norm:0},
+            {width:32, kernel:3, stride:2, norm:0}, {width:32, kernel:3, stride:2, norm:0},
+            {width:32, kernel:2, stride:2, norm:0}, {width:32, kernel:2, stride:2, norm:0}]>(
+        waveform=waveform, logits=logits);
+}

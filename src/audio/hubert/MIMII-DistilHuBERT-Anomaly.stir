@@ -1,0 +1,7 @@
+from hubert_classifier import hubert_padded_classifier, DISTIL_FEATURES;
+
+module mimii_distilhubert_anomaly<B, T>(in waveform[B, T], in mask[B, T], out logits[B, 2]) {
+    model = hubert_padded_classifier<D=768, FFN=3072, H=12, L=2, PROJECTOR=256, LABELS=2,
+        POSITION_KERNEL=128, GROUPS=16, FEATURE_NORM=0, WEIGHTED=0, PLAN=DISTIL_FEATURES>(
+        waveform=waveform, mask=mask, logits=logits);
+}

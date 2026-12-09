@@ -1,0 +1,46 @@
+---
+title: HuBERT
+description: Run compact HuBERT classifiers on 16 kHz audio.
+---
+
+All entries on this page consume mono 16 kHz waveforms and return
+BF16 logits for the whole clip. Set `B` to the number of clips and
+`T` to the number of samples per row. Each clip needs at least 400
+valid samples for the first encoder frame. The convolutional
+encoder adds one frame for every additional 320 samples.
+Each clip is independent of previous calls.
+
+## Classify equal-length clips
+
+Pass BF16 `waveform[B, T]` in sample order. Give each row a complete
+clip with `T` valid samples.
+
+| Checkpoint | STIR module | Waveform preparation | Output |
+| --- | --- | --- | --- |
+| DSN 2026 LID Probe | `dsn2026_lid_probe<B, T>` | Normalize each clip with its own mean and variance | `logits[B, 13]`, language scores |
+| AudioDeepFake Detecter Laogao | `audiodeepfake_detecter_laogao<B, T>` | Use 1-second windows with no mean or variance normalization | `logits[B, 2]`, fake then real |
+
+The DSN 2026 output order is `yor`, `ibo`, `hau`, `ego`, `anw`,
+`efi`, `ibb`, `idu`, `igl`, `nup`, `tiv`, `urh`, and `other`.
+[DSN 2026 config](https://huggingface.co/godzilla1215/dsn2026-lid-probe/blob/d9b055dd020e17f4c7254138e2cfb57d9339c529/config.json)
+[Laogao model card](https://huggingface.co/lightk/audiodeepfake-detecter-laogao)
+
+## Classify padded clips
+
+Set `T` to the padded length shared by the batch. Subtract the mean
+and divide by `sqrt(variance + 1e-7)` over the valid samples in each
+clip, then pad on the right with zeros. Pass BF16 `waveform[B, T]`
+and INT64 `mask[B, T]` with 1 for each valid sample and 0 for padding.
+The valid prefix length is set separately for each row. For a full
+row, fill its mask with ones.
+
+| Checkpoint | STIR module | Output |
+| --- | --- | --- |
+| MIMII DistilHuBERT Anomaly | `mimii_distilhubert_anomaly<B, T>` | `logits[B, 2]`, abnormal then normal |
+| Voice Deepfake Guard Tiny EN | `voice_deepfake_guard_tiny_en<B, T>` | `logits[B, 2]`, fake then real |
+
+Apply softmax across the label axis if you need probabilities. For
+the Tamarillo release's calibrated probabilities, divide the logits
+by the temperature from its `calibration.json` before softmax.
+[Tamarillo calibration](https://huggingface.co/Tamarillo/voice-deepfake-guard-tiny-en/blob/a7ef4c1f2947137f9a35382ebbd706eacd954b4f/calibration.json)
+[MIMII config](https://huggingface.co/ManasKumar28/mimii-distilhubert-anomaly/blob/68b6b27b477cea5d3f79f60fa904064fcd993a7a/config.json)
