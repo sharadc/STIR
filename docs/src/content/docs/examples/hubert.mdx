@@ -19,11 +19,20 @@ clip with `T` valid samples.
 | --- | --- | --- | --- |
 | DSN 2026 LID Probe | `dsn2026_lid_probe<B, T>` | Normalize each clip with its own mean and variance | `logits[B, 13]`, language scores |
 | AudioDeepFake Detecter Laogao | `audiodeepfake_detecter_laogao<B, T>` | Use 1-second windows with no mean or variance normalization | `logits[B, 2]`, fake then real |
+| HuBERT Base TESS | `hubert_base_tess<B, T>` | Normalize each clip with its own mean and variance | `logits[B, 14]`, numeric TESS labels |
+| HuBERT Base CASIA | `hubert_base_casia<B, T>` | Normalize each clip with its own mean and variance | `logits[B, 6]`, numeric CASIA labels |
+| HuBERT Base Ostrich Audio Mood | `hubert_base_ostrich_audio_mood<B, T>` | Normalize each clip with its own mean and variance | `logits[B, 31]`, audio mood scores |
 
 The DSN 2026 output order is `yor`, `ibo`, `hau`, `ego`, `anw`,
 `efi`, `ibb`, `idu`, `igl`, `nup`, `tiv`, `urh`, and `other`.
 [DSN 2026 config](https://huggingface.co/godzilla1215/dsn2026-lid-probe/blob/d9b055dd020e17f4c7254138e2cfb57d9339c529/config.json)
 [Laogao model card](https://huggingface.co/lightk/audiodeepfake-detecter-laogao)
+
+For the three HuBERT Base classifiers, subtract each clip’s mean and
+divide by `sqrt(variance + 1e-7)` before converting to BF16. Give each
+batch row its full clip and pass the waveform without a sample mask.
+Read the scores in `id2label` index order. TESS and CASIA supply
+numeric labels. Ostrich supplies 31 named mood labels.
 
 ## Classify padded clips
 

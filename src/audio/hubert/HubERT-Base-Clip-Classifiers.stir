@@ -1,0 +1,31 @@
+from hubert_classifier import hubert_unmasked_classifier;
+
+module hubert_base_tess<B, T>(in waveform[B, T], out logits[B, 14]) {
+    model = hubert_unmasked_classifier<D=768, FFN=3072, H=12, L=12, PROJECTOR=256, LABELS=14,
+        POSITION_KERNEL=128, GROUPS=16, FEATURE_NORM=1,
+        PLAN=[{width: 512, kernel: 10, stride: 5, norm: 1},
+            {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0},
+            {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0},
+            {width: 512, kernel: 2, stride: 2, norm: 0}, {width: 512, kernel: 2, stride: 2, norm: 0}]>(
+        waveform=waveform, logits=logits);
+}
+
+module hubert_base_casia<B, T>(in waveform[B, T], out logits[B, 6]) {
+    model = hubert_unmasked_classifier<D=768, FFN=3072, H=12, L=12, PROJECTOR=256, LABELS=6,
+        POSITION_KERNEL=128, GROUPS=16, FEATURE_NORM=1,
+        PLAN=[{width: 512, kernel: 10, stride: 5, norm: 1},
+            {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0},
+            {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0},
+            {width: 512, kernel: 2, stride: 2, norm: 0}, {width: 512, kernel: 2, stride: 2, norm: 0}]>(
+        waveform=waveform, logits=logits);
+}
+
+module hubert_base_ostrich_audio_mood<B, T>(in waveform[B, T], out logits[B, 31]) {
+    model = hubert_unmasked_classifier<D=768, FFN=3072, H=12, L=12, PROJECTOR=256, LABELS=31,
+        POSITION_KERNEL=128, GROUPS=16, FEATURE_NORM=1,
+        PLAN=[{width: 512, kernel: 10, stride: 5, norm: 1},
+            {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0},
+            {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0},
+            {width: 512, kernel: 2, stride: 2, norm: 0}, {width: 512, kernel: 2, stride: 2, norm: 0}]>(
+        waveform=waveform, logits=logits);
+}
