@@ -1,0 +1,36 @@
+from hjepa_encoder import hjepa_image_encoder, hjepa_level2_encoder;
+from hjepa_hierarchy import hjepa_promote;
+from hjepa_macro_actions import hjepa_macro_actions;
+from hjepa_predictor import hjepa_predict;
+
+module hjepa_pusht<B, T>(in history[B, T, 192], in actions[B, T, 10], out predictions[B, T, 192]) {
+    model = hjepa_predict<HISTORY=3, HEADS=8, HD=64, FFN=1024, LAYERS=4, PROJ=2048, SMOOTH=1>(
+        history=history, actions=actions, predictions=predictions);
+}
+
+module hjepa_pusht_level2<B, T>(in history[B, T, 192], in actions[B, T, 4], out predictions[B, T, 192]) {
+    model = hjepa_predict<HISTORY=3, HEADS=16, HD=64, FFN=2048, LAYERS=6, PROJ=2048, SMOOTH=0>(
+        history=history, actions=actions, predictions=predictions);
+}
+
+module hjepa_pusht_encode<B, T>(in pixels[B, T, 3, 224, 224], out embeddings[B, T, 192]) {
+    model = hjepa_image_encoder<PATCH=14, D=192, HEADS=3, FFN=768, LAYERS=12, PROJ=2048, Z=192>(
+        pixels=pixels, embeddings=embeddings);
+}
+
+module hjepa_pusht_level2_encode<B, T>(in embeddings[B, T, 192], out upper[B, T, 192]) {
+    model = hjepa_level2_encoder<HIDDEN=384, O=192>(embeddings=embeddings, upper=upper);
+}
+
+module hjepa_pusht_macro_actions<B, T, L>(
+    in chunks[B, T, L, 192], in padding[B, T, L], out actions[B, T, 4]) {
+    model = hjepa_macro_actions<O=4, D=64, HEADS=2, FFN=128, LAYERS=1, CAPACITY=3>(
+        chunks=chunks, padding=padding, actions=actions);
+}
+
+module hjepa_pusht_promote<B, T>(
+    in history[B, T, 192], in actions[B, T, 10],
+    out upper[B, floor_div(T - 1, 2) + 1, 192], out macro_actions[B, floor_div(T - 1, 2) + 1, 4]) {
+    model = hjepa_promote<HIDDEN=384, O=192, STRIDE=2, MACRO=4, WIDTH=64, HEADS=2,
+        FFN=128, LAYERS=1, CAPACITY=3>(history=history, actions=actions, upper=upper, macro_actions=macro_actions);
+}

@@ -1,0 +1,30 @@
+from torch.binary_ops import add;
+from torch.shape_ops import slice;
+from torch.unary_ops import silu;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from world.lewm.lewm import lewm_action_embedding, lewm_block, lewm_prediction_projection;
+
+module hjepa_action_embedding<B, T, A, D, SMOOTH>(in actions[B, T, A], out condition[B, T, D]) {
+    IF (SMOOTH > 0) {
+        embed = lewm_action_embedding<D=D>(actions=actions, y=condition);
+    }
+    else {
+        up = biased_fc<OUTPUT=4 * D>(x=actions);
+        active = silu(x=up.y);
+        down = biased_fc<OUTPUT=D>(x=active.y, y=condition);
+    }
+}
+
+module hjepa_predict<B, T, A, D, HISTORY, HEADS, HD, FFN, LAYERS, PROJ, SMOOTH>(
+    in history[B, T, D], in actions[B, T, A], out predictions[B, T, D]) {
+    const positions[1, HISTORY, D];
+    positional = slice<AXIS=1, START=0, STOP=T, STEP=1>(x=positions);
+    input_rows = add(a=history, b=positional.y);
+    action_rows = hjepa_action_embedding<D=D, SMOOTH=SMOOTH>(actions=actions);
+    FOR layers[i in 0:LAYERS] {
+        block = lewm_block<HEADS=HEADS, HD=HD, FFN=FFN>(
+            x=i == 0 ? input_rows.y : layers[i - 1].block.y, actions=action_rows.condition);
+    }
+    normalized = vision_norm(x=layers[LAYERS - 1].block.y);
+    projected = lewm_prediction_projection<P=PROJ>(x=normalized.y, y=predictions);
+}

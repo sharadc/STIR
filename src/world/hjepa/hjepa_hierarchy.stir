@@ -1,0 +1,43 @@
+from hjepa_encoder import hjepa_level2_encoder;
+from hjepa_macro_actions import hjepa_macro_actions;
+from hjepa_predictor import hjepa_action_embedding;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.scalar_creation import arange_interval;
+from torch.selection_ops import index_select;
+from torch.shape_ops import expand, flatten, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not;
+
+primitive module hjepa_window_in_bounds<R, S, static LIMIT>(in x[R, S], out valid[R, S]);
+primitive module hjepa_clamp_window<R, S, static LAST>(in x[R, S], out indices[R, S]);
+
+module hjepa_action_windows<B, T, D, STRIDE, U>(
+    in actions[B, T, D], in starts[U], out chunks[B, U, STRIDE, D], out padding[B, U, STRIDE]) {
+    offsets = arange<N=STRIDE>();
+    rows = unsqueeze<AXIS=1>(x=starts);
+    offsets_row = unsqueeze<AXIS=0>(x=offsets.y);
+    indices = add(a=rows.y, b=offsets_row.y);
+    valid = hjepa_window_in_bounds<LIMIT=T>(x=indices.y);
+    clipped = hjepa_clamp_window<LAST=T - 1>(x=indices.y);
+    gathered_indices = flatten<AXIS=0>(x=clipped.indices);
+    gathered = index_select<AXIS=1>(x=actions, indices=gathered_indices.y);
+    windows = unflatten<AXIS=1, FACTOR=U>(x=gathered.y);
+    valid_batch = unsqueeze<AXIS=0>(x=valid.valid);
+    valid_features = unsqueeze<AXIS=3>(x=valid_batch.y);
+    zero_padded = mul(a=windows.y, b=valid_features.y, y=chunks);
+    invalid = bitwise_not(x=valid_batch.y);
+    all_rows = expand<AXIS=0, SIZE=B>(x=invalid.y, y=padding);
+}
+
+module hjepa_promote<B, T, A, D, HIDDEN, O, STRIDE, MACRO, WIDTH, HEADS, FFN, LAYERS, CAPACITY>(
+    in history[B, T, D], in actions[B, T, A],
+    out upper[B, floor_div(T - 1, STRIDE) + 1, O], out macro_actions[B, floor_div(T - 1, STRIDE) + 1, MACRO]) {
+    static GROUPS = floor_div(T - 1, STRIDE) + 1;
+    starts = arange_interval<START=0, N=GROUPS, STEP=STRIDE>();
+    subsampled = index_select<AXIS=1>(x=history, indices=starts.y);
+    lift = hjepa_level2_encoder<O=O, HIDDEN=HIDDEN>(embeddings=subsampled.y, upper=upper);
+    embedded = hjepa_action_embedding<D=D, SMOOTH=1>(actions=actions);
+    windows = hjepa_action_windows<STRIDE=STRIDE>(actions=embedded.condition, starts=starts.y);
+    macro = hjepa_macro_actions<O=MACRO, D=WIDTH, HEADS=HEADS, FFN=FFN, LAYERS=LAYERS, CAPACITY=CAPACITY>(
+        chunks=windows.chunks, padding=windows.padding, actions=macro_actions);
+}

@@ -1,0 +1,84 @@
+from torch.binary_ops import add;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import layer_norm;
+from torch.series_primitives import batch_norm;
+from torch.shape_ops import cat, expand, flatten, select, swap_axis, unflatten;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from multimodal.siglip.vision_ops import patch_embedding;
+
+primitive module hjepa_vit_sdpa<B, HEADS, N, HD>(in query[B, HEADS, N, HD],
+    in key[B, HEADS, N, HD], in value[B, HEADS, N, HD], in scale[], out y[B, HEADS, N, HD]);
+
+module hjepa_norm_rows<B, D>(in x[B, D], out y[B, D]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    normalized = layer_norm(x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module hjepa_projection<B, D, O, PROJ>(in x[B, D], out y[B, O]) {
+    const weight[PROJ];
+    const bias[PROJ];
+    const mean[PROJ];
+    const variance[PROJ];
+    const epsilon[];
+    up = biased_fc<OUTPUT=PROJ>(x=x);
+    normalized = batch_norm(x=up.y, weight=weight, bias=bias, running_mean=mean, running_var=variance, epsilon=epsilon);
+    active = gelu<APPROXIMATE=0>(x=normalized.y);
+    down = biased_fc<OUTPUT=O>(x=active.y, y=y);
+}
+
+module hjepa_vit_attention<B, N, D, HEADS>(in x[B, N, D], out y[B, N, D]) {
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    attention = hjepa_vit_sdpa(query=q.y, key=k.y, value=v.y, scale=scale);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    aligned = contiguous(x=merged.y);
+    projection = biased_fc<OUTPUT=D>(x=aligned.y, y=y);
+}
+
+module hjepa_vit_layer<B, N, D, HEADS, FFN>(in x[B, N, D], out y[B, N, D]) {
+    attention_input = vision_norm(x=x);
+    attention = hjepa_vit_attention<HEADS=HEADS>(x=attention_input.y);
+    residual = add(a=x, b=attention.y);
+    mlp_input = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=mlp_input.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module hjepa_image_encoder<B, T, C, H, W, PATCH, D, HEADS, FFN, LAYERS, PROJ, Z>(
+    in pixels[B, T, C, H, W], out embeddings[B, T, Z]) {
+    const class_token[1, 1, D];
+    const positions[1, 1 + exact_div(H, PATCH) * exact_div(W, PATCH), D];
+    frames = flatten<AXIS=0>(x=pixels);
+    patches = patch_embedding<D=D, PATCH=PATCH>(x=frames.y);
+    cls_rows = expand<AXIS=0, SIZE=B * T>(x=class_token);
+    tokens = cat<AXIS=1>(a=cls_rows.y, b=patches.y);
+    embedded = add(a=tokens.y, b=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = hjepa_vit_layer<HEADS=HEADS, FFN=FFN>(x=i == 0 ? embedded.y : layers[i - 1].block.y);
+    }
+    normalized = vision_norm(x=layers[LAYERS - 1].block.y);
+    pooled = select<AXIS=1, INDEX=0>(x=normalized.y);
+    projected = hjepa_projection<O=Z, PROJ=PROJ>(x=pooled.y);
+    restore = unflatten<AXIS=0, FACTOR=B>(x=projected.y, y=embeddings);
+}
+
+module hjepa_level2_encoder<B, T, D, HIDDEN, O>(in embeddings[B, T, D], out upper[B, T, O]) {
+    rows = flatten<AXIS=0>(x=embeddings);
+    normalized = hjepa_norm_rows(x=rows.y);
+    up = biased_fc<OUTPUT=HIDDEN>(x=normalized.y);
+    active = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=O>(x=active.y);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=down.y, y=upper);
+}

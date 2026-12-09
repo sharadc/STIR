@@ -1,0 +1,82 @@
+from hjepa_encoder import hjepa_norm_rows;
+from torch.binary_ops import add;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import cat, expand, flatten, permute, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu, relu;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+primitive module hjepa_padding_bias<B, L, D>(in pad[B, L], in like[B, L, D], out bias[B, L]);
+
+primitive module hjepa_sequence_sdpa<B, HEADS, L, HD>(
+    in query[B, HEADS, L, HD], in key[B, HEADS, L, HD], in value[B, HEADS, L, HD],
+    in bias[B, HEADS, 1, L], out y[B, HEADS, L, HD]);
+
+module hjepa_sequence_attention<B, L, D, HEADS>(
+    in x[B, L, D], in bias[B, L], out y[B, L, D]) {
+    frames = swap_axis<AXIS0=0, AXIS1=1>(x=x);
+    packed = biased_fc<OUTPUT=3 * D>(x=frames.y);
+    triplet = unflatten<AXIS=2, FACTOR=3>(x=packed.y);
+    ordered = permute<ORDER=(2, 0, 1, 3)>(x=triplet.y);
+    aligned = contiguous(x=ordered.y);
+    query = select<AXIS=0, INDEX=0>(x=aligned.y);
+    key = select<AXIS=0, INDEX=1>(x=aligned.y);
+    value = select<AXIS=0, INDEX=2>(x=aligned.y);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = permute<ORDER=(1, 2, 0, 3)>(x=q_heads.y);
+    k = permute<ORDER=(1, 2, 0, 3)>(x=k_heads.y);
+    v = permute<ORDER=(1, 2, 0, 3)>(x=v_heads.y);
+    bias_head = unsqueeze<AXIS=1>(x=bias);
+    bias_query = unsqueeze<AXIS=2>(x=bias_head.y);
+    expanded_bias = expand<AXIS=1, SIZE=HEADS>(x=bias_query.y);
+    attended = hjepa_sequence_sdpa(query=q.y, key=k.y, value=v.y, bias=expanded_bias.y);
+    attended_frames = permute<ORDER=(2, 0, 1, 3)>(x=attended.y);
+    contiguous_frames = contiguous(x=attended_frames.y);
+    merged = flatten<AXIS=2>(x=contiguous_frames.y);
+    projected = biased_fc<OUTPUT=D>(x=merged.y);
+    restored = swap_axis<AXIS0=0, AXIS1=1>(x=projected.y, y=y);
+}
+
+module hjepa_sequence_layer<B, L, D, HEADS, FFN>(in x[B, L, D], in bias[B, L], out y[B, L, D]) {
+    attention_input = vision_norm(x=x);
+    attention = hjepa_sequence_attention<HEADS=HEADS>(x=attention_input.y, bias=bias);
+    residual = add(a=x, b=attention.y);
+    mlp_input = vision_norm(x=residual.y);
+    up = biased_fc<OUTPUT=FFN>(x=mlp_input.y);
+    active = relu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=active.y);
+    output = add(a=residual.y, b=down.y, y=y);
+}
+
+module hjepa_macro_actions<B, T, L, INPUT, O, D, HEADS, FFN, LAYERS, CAPACITY>(
+    in chunks[B, T, L, INPUT], in padding[B, T, L], out actions[B, T, O]) {
+    const positions[CAPACITY + 1, D];
+    const false_value[];
+    groups = flatten<AXIS=0>(x=chunks);
+    padded_groups = flatten<AXIS=0>(x=padding);
+    input_projection = biased_fc<OUTPUT=D>(x=groups.y);
+    patch_positions = slice<AXIS=0, START=1, STOP=L + 1, STEP=1>(x=positions);
+    position_rows = unsqueeze<AXIS=0>(x=patch_positions.y);
+    tokens = add(a=input_projection.y, b=position_rows.y);
+    cls = slice<AXIS=0, START=0, STOP=1, STEP=1>(x=positions);
+    cls_row = unsqueeze<AXIS=0>(x=cls.y);
+    cls_tokens = expand<AXIS=0, SIZE=B * T>(x=cls_row.y);
+    combined = cat<AXIS=1>(a=cls_tokens.y, b=tokens.y);
+    first = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=padded_groups.y);
+    cls_pad = full_like(x=first.y, value=false_value);
+    padded = cat<AXIS=1>(a=cls_pad.y, b=padded_groups.y);
+    bias = hjepa_padding_bias(pad=padded.y, like=combined.y);
+    FOR layers[i in 0:LAYERS] {
+        block = hjepa_sequence_layer<HEADS=HEADS, FFN=FFN>(
+            x=i == 0 ? combined.y : layers[i - 1].block.y, bias=bias.bias);
+    }
+    readout = select<AXIS=1, INDEX=0>(x=layers[LAYERS - 1].block.y);
+    head_up = biased_fc<OUTPUT=D>(x=readout.y);
+    head_active = gelu<APPROXIMATE=0>(x=head_up.y);
+    head_norm = hjepa_norm_rows(x=head_active.y);
+    head_down = biased_fc<OUTPUT=O>(x=head_norm.y);
+    post_norm = hjepa_norm_rows(x=head_down.y);
+    reshape = unflatten<AXIS=0, FACTOR=B>(x=post_norm.y, y=actions);
+}
