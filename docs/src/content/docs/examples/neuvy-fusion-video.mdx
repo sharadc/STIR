@@ -1,0 +1,44 @@
+---
+title: NEUVY Fusion Video
+description: Predict latent velocity for a NEUVY Fusion Video NFV1 denoising step.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Predict latent velocity
+
+Call `neuvy_fusion_video_nfv1<B, T, H, W, S, CLIP, MM, A>` with the
+four-layer NFV1 release. Set `B` to the positive batch size and `T`,
+`H`, and `W` to the latent grid dimensions. `H` and `W` must be positive
+multiples of two for the `(1, 2, 2)` patching. The checkpoint's configured
+latent grid is `32 × 44 × 80`. Set `S` to the positive text token count.
+`CLIP`, `MM`, and `A` are the counts of CLIP tokens, multimodal tokens,
+and character anchors. A zero count omits that conditioning path.
+
+| Port | Shape and dtype | What to pass or read |
+| --- | --- | --- |
+| `latents` | BF16 `[B, 16, T, H, W]` | Current latent volume in batch, channel, time, height, width order |
+| `timestep` | FP32 `[B]` | One solver time per sample. The publisher's schedule descends from 1 to 0. |
+| `text_embeddings` | BF16 `[B, S, 1024]` | Text features in token order |
+| `clip_embeddings` | BF16 `[B, CLIP, 512]` | Optional CLIP features appended after text |
+| `camera_params` | BF16 `[B, 6]` | One camera vector per sample. Use zeros for the default. |
+| `character_anchors` | BF16 `[B, A, 256]` | Optional identity features for anchor attention |
+| `multimodal_tokens` | BF16 `[B, MM, 1024]` | Optional context features appended after text and any CLIP tokens |
+| `velocity` | BF16 `[B, 16, T, H, W]` | Predicted velocity in the input latent layout |
+
+| Call | Elaborate with | Required conditioning |
+| --- | --- | --- |
+| Text only | `CLIP=0, MM=0, A=0` | Text features and a camera vector. Pass empty tensors of the indicated shapes for the other ports. |
+| Guided | Set a positive count for each supplied modality | Text features, a camera vector, and the selected features. Pass an empty tensor for each omitted modality. |
+
+For an Euler step, call with `timestep=[1.0]` and a starting latent volume.
+Use the returned `velocity` to compute `latents_next = latents - dt * velocity`.
+For example, with `dt = 0.25`, call again at `timestep=[0.75]` with
+`latents_next` and the same conditioning. The caller carries the current
+latents and solver time forward. Decode the final latents using the video
+VAE outside this entry.
+
+<EntryInterfaces usage="predict-latent-velocity" />
+
+[NFV1 checkpoint configuration](https://huggingface.co/neurarank/NEUVY-FUSION-VIDEO-NFV1/blob/152f177b621c255dc3acb0db65f20cead275340f/config.json)
+[Publisher's Euler step](https://huggingface.co/neurarank/NEUVY-FUSION-VIDEO-NFV1/blob/152f177b621c255dc3acb0db65f20cead275340f/pipeline_neuvy_fusion_video.py)

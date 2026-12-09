@@ -1,0 +1,163 @@
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, div, mul;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.multihead_attention import multihead_attention;
+from torch.nn_ops import layer_norm, softmax;
+from torch.shape_ops import cat, flatten, permute, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, exp, silu, sin, tanh;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+
+module neuvy_patchify<B, T, H, W>(in x[B, 16, T, H, W], out y[B, T * exact_div(H, 2) * exact_div(W, 2), 64]) {
+    rows = unflatten<AXIS=3, FACTOR=exact_div(H, 2)>(x=x);
+    cols = unflatten<AXIS=5, FACTOR=exact_div(W, 2)>(x=rows.y);
+    patch_order = permute<ORDER=(0, 2, 3, 5, 1, 4, 6)>(x=cols.y);
+    packed = contiguous(x=patch_order.y);
+    frame_rows = flatten<AXIS=1>(x=packed.y);
+    tokens = flatten<AXIS=1>(x=frame_rows.y);
+    pairs = flatten<AXIS=3>(x=tokens.y);
+    channels = flatten<AXIS=2>(x=pairs.y, y=y);
+}
+
+module neuvy_unpatchify<B, T, H, W>(in x[B, T * exact_div(H, 2) * exact_div(W, 2), 64],
+    out y[B, 16, T, H, W]) {
+    frames = unflatten<AXIS=1, FACTOR=T>(x=x);
+    patch_rows = unflatten<AXIS=2, FACTOR=exact_div(H, 2)>(x=frames.y);
+    channels = unflatten<AXIS=4, FACTOR=16>(x=patch_rows.y);
+    pairs = unflatten<AXIS=5, FACTOR=2>(x=channels.y);
+    pixel_order = permute<ORDER=(0, 4, 1, 2, 5, 3, 6)>(x=pairs.y);
+    packed = contiguous(x=pixel_order.y);
+    rows = flatten<AXIS=3>(x=packed.y);
+    cols = flatten<AXIS=4>(x=rows.y, y=y);
+}
+
+module neuvy_timestep<B>(in timestep[B], out y[B, 512]) {
+    const negative_log_base[];
+    frequencies = arange<N=128>();
+    float_frequencies = to_float(x=frequencies.y);
+    scaled = mul(a=negative_log_base, b=float_frequencies.y);
+    normalized = div(a=scaled.y, b=128);
+    decay = exp(x=normalized.y);
+    frequency_row = unsqueeze<AXIS=0>(x=decay.y);
+    time_column = unsqueeze<AXIS=1>(x=timestep);
+    angles = mul(a=time_column.y, b=frequency_row.y);
+    sine = sin(x=angles.y);
+    cosine = cos(x=angles.y);
+    time_features = cat<AXIS=1>(a=sine.y, b=cosine.y);
+    time_in = biased_fc<OUTPUT=256>(x=time_features.y);
+    activated = silu(x=time_in.y);
+    time_out = biased_fc<OUTPUT=512>(x=activated.y, y=y);
+}
+
+module neuvy_mha<B, N, S>(in query[B, N, 512], in context[B, S, 512], out y[B, N, 512]) {
+    const input_weight[1536, 512];
+    const input_bias[1536];
+    const output_weight[512, 512];
+    const output_bias[512];
+    projected = multihead_attention<HEADS=8, NEED_WEIGHTS=1>(query=query, key=context, value=context,
+        input_weight=input_weight, input_bias=input_bias, output_weight=output_weight, output_bias=output_bias, y=y);
+}
+
+module neuvy_anchor_attention<B, N, A>(in x[B, N, 512], in anchors[B, A, 256], out y[B, N, 512]) {
+    const gate[1];
+    const scale[];
+    query = biased_fc<OUTPUT=512>(x=x);
+    key = biased_fc<OUTPUT=512>(x=anchors);
+    value = biased_fc<OUTPUT=512>(x=anchors);
+    query_heads = unflatten<AXIS=2, FACTOR=8>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=8>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=8>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    scores = matmul(a=q.y, b=kt.y);
+    scaled = mul(a=scores.y, b=scale);
+    logits = softmax<AXIS=3>(x=scaled.y);
+    read = matmul(a=logits.y, b=v.y);
+    token_rows = swap_axis<AXIS0=1, AXIS1=2>(x=read.y);
+    combined = flatten<AXIS=2>(x=token_rows.y);
+    projected = biased_fc<OUTPUT=512>(x=combined.y);
+    retained = tanh(x=gate);
+    delta = mul(a=retained.y, b=projected.y);
+    result = add(a=x, b=delta.y, y=y);
+}
+
+module neuvy_block<B, N, S, A>(in x[B, N, 512], in conditioning[B, 512],
+    in text[B, S, 512], in anchors[B, A, 256], out y[B, N, 512]) {
+    const norm_one_epsilon[];
+    const norm_two_epsilon[];
+    const norm_three_epsilon[];
+    modulation = unsqueeze<AXIS=1>(x=conditioning);
+    gain = add(a=1, b=modulation.y);
+    first_norm = layer_norm(x=x, epsilon=norm_one_epsilon);
+    first_input = mul(a=first_norm.y, b=gain.y);
+    spatial = neuvy_mha(query=first_input.y, context=first_input.y);
+    spatial_residual = add(a=x, b=spatial.y);
+    temporal = neuvy_mha(query=spatial_residual.y, context=spatial_residual.y);
+    temporal_residual = add(a=spatial_residual.y, b=temporal.y);
+    second_norm = layer_norm(x=temporal_residual.y, epsilon=norm_two_epsilon);
+    cross = neuvy_mha(query=second_norm.y, context=text);
+    text_residual = add(a=temporal_residual.y, b=cross.y);
+    IF (A > 0) {
+        anchor_attention = neuvy_anchor_attention(x=text_residual.y, anchors=anchors, y=anchored);
+    }
+    else {
+        anchored = text_residual.y;
+    }
+    third_norm = layer_norm(x=anchored, epsilon=norm_three_epsilon);
+    third_input = mul(a=third_norm.y, b=gain.y);
+    feed_forward = vision_mlp<FFN=2048, APPROXIMATE=1>(x=third_input.y);
+    residual = add(a=anchored, b=feed_forward.y, y=y);
+}
+
+module neuvy_velocity<B, T, H, W, S, CLIP, MM, A>(
+    in latents[B, 16, T, H, W], in timestep[B], in text_embeddings[B, S, 1024],
+    in clip_embeddings[B, CLIP, 512], in camera_params[B, 6], in character_anchors[B, A, 256],
+    in multimodal_tokens[B, MM, 1024], out velocity[B, 16, T, H, W]) {
+    patches = neuvy_patchify(x=latents);
+    patch_features = biased_fc<OUTPUT=512>(x=patches.y);
+    time_features = neuvy_timestep(timestep=timestep);
+    camera_input = biased_fc<OUTPUT=128>(x=camera_params);
+    camera_activation = silu(x=camera_input.y);
+    camera_output = biased_fc<OUTPUT=512>(x=camera_activation.y);
+    conditioning = add(a=time_features.y, b=camera_output.y);
+    text = biased_fc<OUTPUT=512>(x=text_embeddings);
+    IF (CLIP > 0) {
+        clip = biased_fc<OUTPUT=512>(x=clip_embeddings);
+        with_clip = cat<AXIS=1>(a=text.y, b=clip.y, y=image_text);
+    }
+    else {
+        image_text = text.y;
+    }
+    IF (MM > 0) {
+        other = biased_fc<OUTPUT=512>(x=multimodal_tokens);
+        with_multimodal = cat<AXIS=1>(a=image_text, b=other.y, y=context);
+    }
+    else {
+        context = image_text;
+    }
+    IF (A > 0) {
+        character_projection = biased_fc<OUTPUT=256>(x=character_anchors, y=anchors);
+    }
+    else {
+        anchors = character_anchors;
+    }
+    FOR blocks[i in 0:4] {
+        block = neuvy_block(x=i == 0 ? patch_features.y : blocks[i - 1].block.y,
+            conditioning=conditioning.y, text=context, anchors=anchors);
+    }
+    normalized = vision_norm(x=blocks[3].block.y);
+    projected = biased_fc<OUTPUT=64>(x=normalized.y);
+    unpacked = neuvy_unpatchify<T=T, H=H, W=W>(x=projected.y, y=velocity);
+}
+
+module neuvy_fusion_video_nfv1<B, T, H, W, S, CLIP, MM, A>(
+    in latents[B, 16, T, H, W], in timestep[B], in text_embeddings[B, S, 1024],
+    in clip_embeddings[B, CLIP, 512], in camera_params[B, 6], in character_anchors[B, A, 256],
+    in multimodal_tokens[B, MM, 1024], out velocity[B, 16, T, H, W]) {
+    model = neuvy_velocity(latents=latents, timestep=timestep, text_embeddings=text_embeddings,
+        clip_embeddings=clip_embeddings, camera_params=camera_params, character_anchors=character_anchors,
+        multimodal_tokens=multimodal_tokens, velocity=velocity);
+}
