@@ -1,0 +1,84 @@
+from audio.moonshine.moonshine_streaming_decoder import moonshine_heads;
+from audio.moonshine.moonshine_streaming_encoder import moonshine_compress, moonshine_frame_normalization,
+    moonshine_scaled_normalization;
+from torch.binary_ops import add, bitwise_and, bitwise_or, ge, le, lt, sub;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.masked_attention import masked_sdpa;
+from torch.nn_ops import conv1d, linear;
+from torch.shape_ops import flatten, pad, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import neg, silu;
+from vision.common.transformer_ops import vision_mlp;
+
+module earlybird_embed<B, T, D>(in waveform[B, T], out features[B, 4 + floor_div(exact_div(T, 80) - 1, 4), D]) {
+    static N = exact_div(T, 80);
+    static FIRST = 1 + floor_div(N + 3, 2);
+    static SECOND = 1 + floor_div(FIRST + 3, 2);
+    static RIGHT1 = 2 * (FIRST - 1) + 1 - N;
+    static RIGHT2 = 2 * (SECOND - 1) + 1 - FIRST;
+    const projection[D, 80];
+    const weight1[2 * D, D, 5];
+    const bias1[2 * D];
+    const weight2[D, 2 * D, 5];
+    const bias2[D];
+    const zero[];
+
+    frames = unflatten<AXIS=1, FACTOR=N>(x=waveform);
+    normalized = moonshine_frame_normalization(waveform=frames.y);
+    compressed = moonshine_compress(x=normalized.y);
+    projected = linear(x=compressed.y, weight=projection);
+    activated = silu(x=projected.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y);
+    padded = pad<AXIS=2, LEFT=4, RIGHT=RIGHT1>(x=channels.y, value=zero);
+    first = conv1d<STRIDE=2, PADDING=0, DILATION=1, GROUPS=1>(x=padded.y, weight=weight1, bias=bias1);
+    enabled = silu(x=first.y);
+    padded_first = pad<AXIS=2, LEFT=4, RIGHT=RIGHT2>(x=enabled.y, value=zero);
+    second = conv1d<STRIDE=2, PADDING=0, DILATION=1, GROUPS=1>(x=padded_first.y, weight=weight2, bias=bias2);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=second.y, y=features);
+}
+
+module earlybird_window_mask<N, BACK, AHEAD>(out mask[N, N]) {
+    positions = arange<N=N>();
+    queries = unsqueeze<AXIS=1>(x=positions.y);
+    keys = unsqueeze<AXIS=0>(x=positions.y);
+    distance = sub(a=queries.y, b=keys.y);
+    at_or_before = ge(a=distance.y, b=0);
+    recent = lt(a=distance.y, b=BACK);
+    history = bitwise_and(a=at_or_before.y, b=recent.y);
+    future = lt(a=distance.y, b=0);
+    future_distance = neg(x=distance.y);
+    near = le(a=future_distance.y, b=AHEAD);
+    lookahead = bitwise_and(a=future.y, b=near.y);
+    window = bitwise_or(a=history.y, b=lookahead.y, y=mask);
+}
+
+module earlybird_encoder_block<B, N, D, H, HD, FFN>(
+    in x[B, N, D], in mask[N, N], out y[B, N, D]) {
+    const output_weight[D, H * HD];
+    before = moonshine_scaled_normalization(x=x);
+    query_rows = slice<AXIS=1, START=0, STOP=N, STEP=1>(x=before.y);
+    query = moonshine_heads<H=H, HD=HD>(x=query_rows.y);
+    key = moonshine_heads<H=H, HD=HD>(x=before.y);
+    value = moonshine_heads<H=H, HD=HD>(x=before.y);
+    attended = masked_sdpa(query=query.y, key=key.y, value=value.y, mask=mask);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    dense_rows = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=dense_rows.y);
+    projected = linear(x=merged.y, weight=output_weight);
+    with_attention = add(a=x, b=projected.y);
+    after = moonshine_scaled_normalization(x=with_attention.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=after.y);
+    residual = add(a=with_attention.y, b=mlp.y, y=y);
+}
+
+module earlybird_encoder<B, T, D, H, HD, FFN, static WINDOW_PLAN>(
+    in waveform[B, T], out audio[B, 4 + floor_div(exact_div(T, 80) - 1, 4), D]) {
+    static N = 4 + floor_div(exact_div(T, 80) - 1, 4);
+    embed = earlybird_embed<D=D>(waveform=waveform);
+    FOR layers[i in 0:len(WINDOW_PLAN)] {
+        mask = earlybird_window_mask<N=N, BACK=WINDOW_PLAN[i].back, AHEAD=WINDOW_PLAN[i].ahead>();
+        block = earlybird_encoder_block<H=H, HD=HD, FFN=FFN>(
+            x=i == 0 ? embed.features : layers[i - 1].block.y, mask=mask.mask);
+    }
+    audio = layers[len(WINDOW_PLAN) - 1].block.y;
+}

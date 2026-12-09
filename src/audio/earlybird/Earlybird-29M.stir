@@ -1,0 +1,21 @@
+from audio.moonshine.moonshine_streaming_decoder import moonshine_kv;
+from earlybird_encoder import earlybird_encoder;
+from earlybird_services import earlybird_decoder, earlybird_prepare_audio;
+
+module earlybird_29m_encode<T>(in waveform[1, T], out audio[1, 4 + floor_div(exact_div(T, 80) - 1, 4), 320]) {
+    encoder = earlybird_encoder<D=320, H=8, HD=40, FFN=1280,
+        WINDOW_PLAN=[{back:16, ahead:3}, {back:16, ahead:3}, {back:16, ahead:0},
+            {back:16, ahead:0}, {back:16, ahead:3}, {back:16, ahead:3}]>(waveform=waveform, audio=audio);
+}
+
+module earlybird_29m_prepare<F>(in extent start[], in audio[1, F, 320],
+    out cross: moonshine_kv<6, 1, 8, F, 40>) {
+    prepare = earlybird_prepare_audio<D=320, H=8, HD=40, L=6, POSITIONS=4096>(start=start, audio=audio, cross=cross);
+}
+
+module earlybird_29m_decode<Q, F>(in extent past[], in token_ids[1, Q],
+    in previous: moonshine_kv<6, 1, 8, past, 40>, in cross: moonshine_kv<6, 1, 8, F, 40>,
+    out logits[1, Q, 19007], out next_tokens: moonshine_kv<6, 1, 8, past + Q, 40>) {
+    decoder = earlybird_decoder<D=320, H=8, HD=40, FFN=1280, L=6, ROTARY=32, VOCAB=19007>(
+        past=past, token_ids=token_ids, previous=previous, cross=cross, logits=logits, next_tokens=next_tokens);
+}

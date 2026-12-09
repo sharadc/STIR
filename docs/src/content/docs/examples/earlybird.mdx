@@ -1,0 +1,68 @@
+---
+title: Earlybird
+description: Transcribe a growing waveform prefix with Earlybird 29M and reuse decoder state within each audio window.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode a waveform prefix
+
+Elaborate with `<T>`. Set `T` to the number of samples in the
+available audio prefix, rounded down to a positive multiple of 80.
+Pass `waveform[1, T]` as FP32 mono PCM in time order at 16 kHz,
+scaled to `[-1, 1]`. The module normalizes each five-millisecond
+input frame.
+
+The module returns FP32 `audio[1, F, 320]`, where
+`F = ceil(T / 320) + 3`. The final three frames are the provisional
+convolution frames that the publisher produces with silence padding.
+Keep these frames when preparing the audio cache. When more audio
+arrives, call this entry with the longer waveform prefix to refresh
+both the observed frames and the provisional tail.
+
+<EntryInterfaces usage="encode-a-waveform-prefix" />
+
+## Prepare audio for decoding
+
+Elaborate with `<F>`, the positive number of frames supplied in
+FP32 `audio[1, F, 320]`. Pass the runtime INT64 extent `start[]`,
+the absolute position of the first supplied frame. Use `start=0`
+for the entire encoder output. A segment can start later as long
+as `start + F` is at most 4,096.
+
+The entry returns `cross.keys[6, 1, 8, F, 40]` and
+`cross.values[6, 1, 8, F, 40]` in BF16, in layer, batch, head,
+frame, and channel order. Retain both tensors for token calls
+against this audio prefix.
+
+<EntryInterfaces usage="prepare-audio-for-decoding" />
+
+## Decode tokens
+
+Elaborate with `<Q, F>`. Use the number of current tokens for
+`Q` and the frame count of the prepared cross cache for `F`.
+Both are positive. Pass `past[]` as an INT64 runtime extent.
+It counts the decoder positions already cached.
+
+| Port | Layout and meaning |
+| --- | --- |
+| `token_ids[1, Q]` INT64 input | Current tokens in order. Start a fresh transcription with token ID 1. |
+| `cross.keys` and `cross.values` BF16 inputs | The prepared audio cache for this prefix. Every supplied frame is visible. |
+| `previous.keys[6, 1, 8, past, 40]` FP32 input | Rotated self-attention keys in layer, batch, head, token, and channel order. |
+| `previous.values[6, 1, 8, past, 40]` BF16 input | Cached self-attention values in the same layout. |
+| `logits[1, Q, 19007]` BF16 output | Scores for each current token position. End of transcript is token ID 2. |
+| `next_tokens.keys` FP32 and `next_tokens.values` BF16 outputs | Updated self-attention state, each shaped `[6, 1, 8, past + Q, 40]`. |
+
+| Call | What to set and pass | What to carry forward |
+| --- | --- | --- |
+| Prefill | Set `past=0` and pass empty `previous` tensors along the token axis. | Save both `next_tokens` tensors and select a token from the final logit row. |
+| Continue | Pass the newly selected token with `Q=1` and the returned cache as `previous`. Use the previous cache length as `past`. | Save both updated tensors. Reuse the same audio cache. |
+| More audio | Prepare the new waveform prefix and start with an empty token cache. The previous transcript can follow the start token to score it against the new audio. | Keep the new audio and token caches for subsequent calls against that prefix. |
+
+A three-token prefill returns three cache positions. The next call
+uses `Q=1`, `past=3`, and both returned tensors and produces four
+cache positions.
+
+<EntryInterfaces usage="decode-tokens" />
+
+[Publisher configuration](https://huggingface.co/sahilmahendrakar/Earlybird-29M/blob/b24d6bd6b92ab2a0ef31e438b775662d495c0860/config.json) · [Publisher streaming reference](https://huggingface.co/sahilmahendrakar/Earlybird-29M/blob/b24d6bd6b92ab2a0ef31e438b775662d495c0860/earlybird.py)

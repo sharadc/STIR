@@ -1,0 +1,124 @@
+from audio.moonshine.moonshine_streaming_decoder import moonshine_decoder_mlp, moonshine_decoder_norm,
+    moonshine_heads, moonshine_kv, moonshine_rotate;
+from audio.moonshine.moonshine_streaming_encoder import moonshine_scaled_normalization;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.masked_attention import causal_prefix_mask, masked_sdpa;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import cat, flatten, repeat_interleave, select, slice, swap_axis, unsqueeze;
+from torch.unary_ops import cos, sin;
+from torch.vae_primitives import sdpa;
+
+module earlybird_prepare_audio<B, F, D, H, HD, L, POSITIONS>(
+    in extent start[], in audio[B, F, D], out cross: moonshine_kv<L, B, H, F, HD>) {
+    const position_table[POSITIONS, D];
+    normalized = moonshine_scaled_normalization(x=audio);
+    positions = slice<AXIS=0, START=start, STOP=start + F, STEP=1>(x=position_table);
+    positioned = add(a=normalized.y, b=positions.y);
+    FOR layers[i in 0:L] {
+        key = moonshine_heads<H=H, HD=HD>(x=positioned.y);
+        value = moonshine_heads<H=H, HD=HD>(x=positioned.y);
+        key_layer = unsqueeze<AXIS=0>(x=key.y);
+        value_layer = unsqueeze<AXIS=0>(x=value.y);
+        IF (i == 0) {
+            keys = key_layer.y;
+            values = value_layer.y;
+        }
+        else {
+            key_stack = cat<AXIS=0>(a=layers[i - 1].keys, b=key_layer.y, y=keys);
+            value_stack = cat<AXIS=0>(a=layers[i - 1].values, b=value_layer.y, y=values);
+        }
+    }
+    cross.keys = layers[L - 1].keys;
+    cross.values = layers[L - 1].values;
+}
+
+module earlybird_rotary<Q, ROTARY>(in positions[Q], out c[1, 1, Q, ROTARY], out s[1, 1, Q, ROTARY]) {
+    const inverse_frequencies[exact_div(ROTARY, 2)];
+    column = unsqueeze<AXIS=1>(x=positions);
+    frequencies = mul(a=column.y, b=inverse_frequencies);
+    cosine = cos(x=frequencies.y);
+    sine = sin(x=frequencies.y);
+    repeated_cos = repeat_interleave<AXIS=1, REPEATS=2>(x=cosine.y);
+    repeated_sin = repeat_interleave<AXIS=1, REPEATS=2>(x=sine.y);
+    cosine_batch = unsqueeze<AXIS=0>(x=repeated_cos.y);
+    sine_batch = unsqueeze<AXIS=0>(x=repeated_sin.y);
+    cosine_heads = unsqueeze<AXIS=0>(x=cosine_batch.y, y=c);
+    sine_heads = unsqueeze<AXIS=0>(x=sine_batch.y, y=s);
+}
+
+module earlybird_attention_output<B, Q, D, H, HD>(in heads[B, H, Q, HD], out y[B, Q, D]) {
+    const weight[D, H * HD];
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=heads);
+    dense = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=dense.y);
+    projected = linear(x=merged.y, weight=weight, y=y);
+}
+
+module earlybird_decoder_block<B, Q, F, D, H, HD, FFN, ROTARY>(
+    in extent past[], in x[B, Q, D], in c[1, 1, Q, ROTARY], in s[1, 1, Q, ROTARY],
+    in self_mask[Q, past + Q],
+    in old_keys[B, H, past, HD], in old_values[B, H, past, HD],
+    in audio_keys[B, H, F, HD], in audio_values[B, H, F, HD],
+    out y[B, Q, D], out keys[B, H, past + Q, HD], out values[B, H, past + Q, HD]) {
+    before = moonshine_decoder_norm(x=x);
+    self_query = moonshine_heads<H=H, HD=HD>(x=before.y);
+    self_key = moonshine_heads<H=H, HD=HD>(x=before.y);
+    self_value = moonshine_heads<H=H, HD=HD>(x=before.y);
+    query = moonshine_rotate(x=self_query.y, c=c, s=s);
+    key = moonshine_rotate(x=self_key.y, c=c, s=s);
+    append_key = cat<AXIS=2>(a=old_keys, b=key.y, y=keys);
+    append_value = cat<AXIS=2>(a=old_values, b=self_value.y, y=values);
+    IF (Q > 1) {
+        attended = masked_sdpa(query=query.y, key=keys, value=values, mask=self_mask, y=self_heads);
+    }
+    else {
+        attended = sdpa<CAUSAL=0>(query=query.y, key=keys, value=values, y=self_heads);
+    }
+    attention = earlybird_attention_output<D=D>(heads=self_heads);
+    with_tokens = add(a=x, b=attention.y);
+    cross_norm = moonshine_decoder_norm(x=with_tokens.y);
+    cross_query = moonshine_heads<H=H, HD=HD>(x=cross_norm.y);
+    audio_attended = sdpa<CAUSAL=0>(query=cross_query.y, key=audio_keys, value=audio_values);
+    cross = earlybird_attention_output<D=D>(heads=audio_attended.y);
+    with_audio = add(a=with_tokens.y, b=cross.y);
+    after = moonshine_decoder_norm(x=with_audio.y);
+    mlp = moonshine_decoder_mlp<FFN=FFN>(x=after.y);
+    residual = add(a=with_audio.y, b=mlp.y, y=y);
+}
+
+module earlybird_decoder<B, Q, F, D, H, HD, FFN, L, ROTARY, VOCAB>(
+    in extent past[], in token_ids[B, Q], in previous: moonshine_kv<L, B, H, past, HD>,
+    in cross: moonshine_kv<L, B, H, F, HD>, out logits[B, Q, VOCAB],
+    out next_tokens: moonshine_kv<L, B, H, past + Q, HD>) {
+    const token_embeddings[VOCAB, D];
+    ids = arange<N=Q>();
+    positions = add(a=ids.y, b=past);
+    rope = earlybird_rotary<ROTARY=ROTARY>(positions=positions.y);
+    self_mask = causal_prefix_mask<Q=Q>(past=past);
+    embedded = embedding(indices=token_ids, weight=token_embeddings);
+    FOR layers[i in 0:L] {
+        prior_key = select<AXIS=0, INDEX=i>(x=previous.keys);
+        prior_value = select<AXIS=0, INDEX=i>(x=previous.values);
+        cross_key = select<AXIS=0, INDEX=i>(x=cross.keys);
+        cross_value = select<AXIS=0, INDEX=i>(x=cross.values);
+        block = earlybird_decoder_block<FFN=FFN>(past=past,
+            x=i == 0 ? embedded.y : layers[i - 1].block.y, c=rope.c, s=rope.s, self_mask=self_mask.mask,
+            old_keys=prior_key.y, old_values=prior_value.y, audio_keys=cross_key.y, audio_values=cross_value.y);
+        key_layer = unsqueeze<AXIS=0>(x=block.keys);
+        value_layer = unsqueeze<AXIS=0>(x=block.values);
+        IF (i == 0) {
+            keys = key_layer.y;
+            values = value_layer.y;
+        }
+        else {
+            key_stack = cat<AXIS=0>(a=layers[i - 1].keys, b=key_layer.y, y=keys);
+            value_stack = cat<AXIS=0>(a=layers[i - 1].values, b=value_layer.y, y=values);
+        }
+    }
+    next_tokens.keys = layers[L - 1].keys;
+    next_tokens.values = layers[L - 1].values;
+    norm = moonshine_decoder_norm(x=layers[L - 1].block.y);
+    output = linear(x=norm.y, weight=token_embeddings, y=logits);
+}
