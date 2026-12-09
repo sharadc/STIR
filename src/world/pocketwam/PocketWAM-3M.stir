@@ -1,0 +1,72 @@
+from pocketwam_trunk import pocketwam_trunk;
+from pocketwam_vision import pocketwam_goal_image, pocketwam_goal_tokens, pocketwam_observation_tokens;
+from torch.binary_ops import add, div, mul, sub;
+from torch.shape_ops import cat, select, slice, unsqueeze;
+from torch.unary_ops import clamp, silu, tanh;
+from vision.common.transformer_ops import biased_fc;
+
+primitive module pocketwam_time_vector<B>(in value[], out y[B]);
+
+module pocketwam_denoise<B>(
+    in image[B, 3, 64, 64], in tokens[B, 10], in pad[B, 10], in proprio[B, 6],
+    in goal_noisy[B, 3, 64, 64], in action_noisy[B, 3], in t[B],
+    out goal[B, 3, 64, 64], out action[B, 3]) {
+    visual = pocketwam_observation_tokens<D=192, EXTRA=4,
+        WIDTHS=[{width: 24}, {width: 48}, {width: 72}, {width: 96}, {width: 96}]>(observation=image);
+    proprio_features = biased_fc<OUTPUT=192>(x=proprio);
+    state_tokens = unsqueeze<AXIS=1>(x=proprio_features.y);
+    noisy_goal = pocketwam_goal_tokens<D=192, G1=48, G2=80>(noisy_goal=goal_noisy);
+    noisy_action = biased_fc<OUTPUT=192>(x=action_noisy);
+    action_tokens = unsqueeze<AXIS=1>(x=noisy_action.y);
+    trunk = pocketwam_trunk<VOCAB=22, HEADS=4, FFN=448, LAYERS=6>(tokens=tokens, pad=pad,
+        vision=visual.y, proprio=state_tokens.y, goal=noisy_goal.y, action=action_tokens.y, t=t);
+    visual_rows = slice<AXIS=1, START=0, STOP=64, STEP=1>(x=trunk.y);
+    goal_rows = slice<AXIS=1, START=75, STOP=139, STEP=1>(x=trunk.y);
+    action_row = select<AXIS=1, INDEX=139>(x=trunk.y);
+    scene_rows = cat<AXIS=1>(a=goal_rows.y, b=visual_rows.y);
+    scene = pocketwam_goal_image<GH=8, GW=8, G1=48, G2=80>(x=scene_rows.y);
+    pixels = mul(a=2, b=image);
+    flow_image = sub(a=pixels.y, b=1);
+    estimated_goal = add(a=flow_image.y, b=scene.delta, y=goal);
+    lift = biased_fc<OUTPUT=640>(x=action_row.y);
+    active = silu(x=lift.y);
+    reduced = biased_fc<OUTPUT=160>(x=active.y);
+    compressed = silu(x=reduced.y);
+    estimate = biased_fc<OUTPUT=3>(x=compressed.y);
+    bounds = tanh(x=estimate.y, y=action);
+}
+
+module pocketwam_flash<B>(in image[B, 3, 64, 64], in tokens[B, 10], in pad[B, 10], in proprio[B, 6],
+    in goal_noise[B, 3, 64, 64], in action_noise[B, 3], out goal[B, 3, 64, 64], out action[B, 3]) {
+    start = pocketwam_time_vector<B=B>(value=0);
+    end = pocketwam_time_vector<B=B>(value=1);
+    draft = pocketwam_denoise(image=image, tokens=tokens, pad=pad, proprio=proprio,
+        goal_noisy=goal_noise, action_noisy=action_noise, t=start.y);
+    goal_difference = sub(a=draft.goal, b=goal_noise);
+    goal_step = mul(a=1, b=goal_difference.y);
+    goal_increment = div(a=goal_step.y, b=1);
+    next_goal = add(a=goal_noise, b=goal_increment.y);
+    next_image = clamp(x=next_goal.y, minimum=-1, maximum=1, y=goal);
+    action_difference = sub(a=draft.action, b=action_noise);
+    action_step = mul(a=1, b=action_difference.y);
+    action_increment = div(a=action_step.y, b=1);
+    next_action = add(a=action_noise, b=action_increment.y);
+    clipped = clamp(x=next_action.y, minimum=-1, maximum=1);
+    inverse = pocketwam_denoise(image=image, tokens=tokens, pad=pad, proprio=proprio,
+        goal_noisy=goal, action_noisy=clipped.y, t=end.y);
+    final_action = clamp(x=inverse.action, minimum=-1, maximum=1, y=action);
+}
+
+module pocketwam_3m<B>(in image[B, 3, 64, 64], in tokens[B, 10], in pad[B, 10], in proprio[B, 6],
+    in goal_noise[B, 3, 64, 64], in action_noise[B, 3], out goal[B, 3, 64, 64], out action[B, 3]) {
+    model = pocketwam_flash(image=image, tokens=tokens, pad=pad, proprio=proprio,
+        goal_noise=goal_noise, action_noise=action_noise, goal=goal, action=action);
+}
+
+module pocketwam_3m_denoise<B>(
+    in image[B, 3, 64, 64], in tokens[B, 10], in pad[B, 10], in proprio[B, 6],
+    in goal_noisy[B, 3, 64, 64], in action_noisy[B, 3], in t[B],
+    out goal[B, 3, 64, 64], out action[B, 3]) {
+    model = pocketwam_denoise(image=image, tokens=tokens, pad=pad, proprio=proprio,
+        goal_noisy=goal_noisy, action_noisy=action_noisy, t=t, goal=goal, action=action);
+}

@@ -1,0 +1,64 @@
+from torch.cnn_primitives import conv2d;
+from torch.shape_ops import flatten, swap_axis, unflatten;
+from torch.unary_ops import silu;
+from torch.vae_primitives import group_norm2d, nearest_scale2d;
+from vision.common.transformer_ops import biased_fc;
+
+module pocketwam_conv<B, C, H, W, OUTPUT, STRIDE>(in x[B, C, H, W],
+    out y[B, OUTPUT, floor_div(H - 1, STRIDE) + 1, floor_div(W - 1, STRIDE) + 1]) {
+    const weight[OUTPUT, C, 3, 3];
+    const bias[OUTPUT];
+    conv = conv2d<SH=STRIDE, SW=STRIDE, PH=1, PW=1, DH=1, DW=1, GROUPS=1>(
+        x=x, weight=weight, bias=bias, y=y);
+}
+
+module pocketwam_conv_activation<B, C, H, W, OUTPUT, STRIDE, NORM>(in x[B, C, H, W], out y) {
+    convolution = pocketwam_conv<OUTPUT=OUTPUT, STRIDE=STRIDE>(x=x);
+    IF (NORM > 0) {
+        const weight[OUTPUT];
+        const bias[OUTPUT];
+        const epsilon[];
+        static GROUPS = OUTPUT == 16 ? 4 : 8;
+        normalized = group_norm2d<GROUPS=GROUPS>(x=convolution.y, weight=weight, bias=bias, epsilon=epsilon);
+        activated = silu(x=normalized.y, y=y);
+    }
+    else {
+        activated = silu(x=convolution.y, y=y);
+    }
+}
+
+module pocketwam_observation_tokens<B, H, W, D, static WIDTHS, EXTRA>(
+    in observation[B, 3, H, W], out y[B, exact_div(H, 8) * exact_div(W, 8), D]) {
+    FOR layers[i in 0:5 + EXTRA] {
+        static STRIDE = i < 3 ? 2 : 1;
+        static OUTPUT = i < 5 ? WIDTHS[i].width : WIDTHS[4].width;
+        conv = pocketwam_conv_activation<OUTPUT=OUTPUT, STRIDE=STRIDE, NORM=1>(
+            x=i == 0 ? observation : layers[i - 1].conv.y);
+    }
+    grid = flatten<AXIS=2>(x=layers[4 + EXTRA].conv.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=grid.y);
+    projection = biased_fc<OUTPUT=D>(x=rows.y, y=y);
+}
+
+module pocketwam_goal_tokens<B, H, W, D, G1, G2>(
+    in noisy_goal[B, 3, H, W], out y[B, exact_div(H, 8) * exact_div(W, 8), D]) {
+    first = pocketwam_conv_activation<OUTPUT=G1, STRIDE=2, NORM=1>(x=noisy_goal);
+    second = pocketwam_conv_activation<OUTPUT=G2, STRIDE=2, NORM=1>(x=first.y);
+    third = pocketwam_conv_activation<OUTPUT=D, STRIDE=2, NORM=0>(x=second.y);
+    grid = flatten<AXIS=2>(x=third.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=grid.y, y=y);
+}
+
+module pocketwam_goal_image<B, D, GH, GW, G1, G2>(
+    in x[B, 2 * GH * GW, D], out delta[B, 3, GH * 8, GW * 8]) {
+    channels_first = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    plane = flatten<AXIS=1>(x=channels_first.y);
+    channels = unflatten<AXIS=1, FACTOR=2 * D>(x=plane.y);
+    grid = unflatten<AXIS=2, FACTOR=GH>(x=channels.y);
+    coarse = nearest_scale2d<FACTOR=2>(x=grid.y);
+    first = pocketwam_conv_activation<OUTPUT=G2, STRIDE=1, NORM=0>(x=coarse.y);
+    medium = nearest_scale2d<FACTOR=2>(x=first.y);
+    second = pocketwam_conv_activation<OUTPUT=G1, STRIDE=1, NORM=0>(x=medium.y);
+    fine = nearest_scale2d<FACTOR=2>(x=second.y);
+    final = pocketwam_conv<OUTPUT=3, STRIDE=1>(x=fine.y, y=delta);
+}
