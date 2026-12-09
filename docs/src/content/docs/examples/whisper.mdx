@@ -39,6 +39,19 @@ Elaborate with `<B, Q>`. Set `B` to the positive batch size and `Q` to the numbe
 
 <EntryInterfaces usage="usage" />
 
+### 2026 Tiny and Base checkpoints
+
+Use the release tokenizer and choose the transcription prompt before the
+prefill call. The two English accent checkpoints use the 51,865-token
+multilingual table.
+
+| Checkpoint | Prompt or generation setting |
+| --- | --- |
+| Whisper Tiny WAXAL Ewe | Use the release tokenizer and transcription prompt for Ewe audio. |
+| Whisper Tiny Arabic Mix Norm | The generation config selects Arabic transcription and retains English in the legacy forced IDs. Supply the intended Arabic prompt explicitly. |
+| Whisper Base Pashto CV24 | The Pashto transcription preset stops at 255 tokens. The STIR position table has 448 slots. |
+| Whisper Tiny Japanese Fine-tune | The published generation preset selects English transcription. Choose the prompt language explicitly for Japanese transcription. |
+
 ## Call `whisper_tiny_decode`
 
 The cached decoder modules in the table use `<B, Q>` with the same batch as prefill and the number of tokens in this step. Set the INT64 scalar extent `past` to the number of already cached tokens, shared by every row of the batch. Keep `past + Q ≤ 448`. Pass `ids`, `positions`, and `bias` as during prefill, widening the last bias axis to `past + Q`. The decoder returns `logits[B, Q, V]` and the following cache tensors.
