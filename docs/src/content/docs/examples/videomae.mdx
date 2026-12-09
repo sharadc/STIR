@@ -79,9 +79,24 @@ applies the RGB rescaling and normalization above.
 | Four Actions | `videomae_four_actions` | `logits[B, 4]` | First token after final normalization |
 | Table Tennis Strokes | `videomae_table_tennis_strokes` | `logits[B, 21]` | First token after final normalization |
 | UCF101 Ten Actions | `videomae_ucf101_ten_actions` | `logits[B, 10]` | First token after final normalization |
+| `AbdullahTheScientist/videomae-base-finetuned-shoplifting` | `videomae_base_first_2` | `logits[B, 2]` | First token after final normalization |
+| `AbdullahTheScientist/videomae-base-finetuned-ucf101-subset` | `videomae_base_first_2` | `logits[B, 2]` | First token after final normalization |
+| `bachnguyen523/videomae-base-finetuned-ucf101-subset` | `videomae_base_first_10` | `logits[B, 10]` | First token after final normalization |
+| `edmondho/videomae-base-finetuned-ucf101-subset` | `videomae_base_first_2` | `logits[B, 2]` | First token after final normalization |
+| `ashishgimekar/shot_model` | `videomae_base_first_10` | `logits[B, 10]` | First token after final normalization |
+| `star092304/vi-sign-language-videomae-base` | `videomae_base_mean_100` | `logits[B, 100]` | Mean over tokens |
+| `AnnaelleMyriam/videomaev2-finetuned-finebio` | `videomae_base_mean_32` | `logits[B, 32]` | Mean over tokens |
 
 Both readouts use attention over the entire clip. The first-token
 variants read the first tubelet position. Match each score column to the
 checkpoint's `id2label`. For mutually exclusive classes, apply softmax
 across the label axis. Anticipa Colisiones returns a single raw collision
 score. Each call returns only scores, so later clips need no state.
+
+### FineBio normalization
+
+Call `videomae_base_mean_32<B>` with the number of clips in the batch.
+Scale pixels to `[0, 1]`, then subtract `0.5` and divide by `0.5` in
+each RGB channel. Supply the same 16-frame tensor
+layout and read the 32 scores in label order.
+[Clip calling convention](#classify-a-16-frame-clip)
