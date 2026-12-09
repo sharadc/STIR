@@ -1,0 +1,144 @@
+from llm.bert.bert_ops import padding_keys;
+from llm.qwen3_5.ops import fc;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, bitwise_and, mul;
+from torch.creation_ops import arange, full_like;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import conv1d, softmax;
+from torch.reduction_ops import all;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, pad, split, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import cos, neg, relu, sin;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+
+module nemotron3_stack_frames<B, F>(in mel[B, F, 128], out embeddings[B, floor_div(F + 7, 8), 512],
+    out silence[512]) {
+    const zero[];
+    const silence_embedding[512];
+    aligned = pad<AXIS=1, LEFT=0, RIGHT=8 * floor_div(F + 7, 8) - F>(x=mel, value=zero);
+    groups = unflatten<AXIS=1, FACTOR=floor_div(F + 7, 8)>(x=aligned.y);
+    features = flatten<AXIS=2>(x=groups.y);
+    projected = fc<OUTPUT_DIM=512>(x=features.y, y=embeddings);
+    silence = silence_embedding;
+}
+
+module nemotron3_diarization_rotary<N>(out cosine[1, 1, N, 64], out sine[1, 1, N, 64]) {
+    const inverse_frequencies[32];
+    const attention_scaling[];
+    positions = arange<N=N>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    position_column = unsqueeze<AXIS=2>(x=row.y);
+    float_positions = to_float(x=position_column.y);
+    phase = mul(a=float_positions.y, b=inverse_frequencies);
+    doubled = cat<AXIS=2>(a=phase.y, b=phase.y);
+    sin_value = sin(x=doubled.y);
+    cos_value = cos(x=doubled.y);
+    weighted_sine = mul(a=sin_value.y, b=attention_scaling);
+    weighted_cosine = mul(a=cos_value.y, b=attention_scaling);
+    prepared_sine = to_float(x=weighted_sine.y);
+    prepared_cosine = to_float(x=weighted_cosine.y);
+    sine_heads = unsqueeze<AXIS=1>(x=prepared_sine.y, y=sine);
+    cosine_heads = unsqueeze<AXIS=1>(x=prepared_cosine.y, y=cosine);
+}
+
+module nemotron3_diarization_rotate<B, N>(in x[B, 8, N, 64], in cosine[1, 1, N, 64],
+    in sine[1, 1, N, 64], out y[B, 8, N, 64]) {
+    halves = split<AXIS=3, FIRST=32>(x=x);
+    inverted = neg(x=halves.second);
+    orthogonal = cat<AXIS=3>(a=inverted.y, b=halves.first);
+    cosine_component = mul(a=x, b=cosine);
+    sine_component = mul(a=orthogonal.y, b=sine);
+    combined = add(a=cosine_component.y, b=sine_component.y, y=y);
+}
+
+module nemotron3_diarization_mask<B, N>(in mask[B, N], out bias[B, 1, N, N], out all_valid[]) {
+    const zero[];
+    const negative[];
+    keep = to_mask(x=mask);
+    flat = flatten<AXIS=0>(x=keep.y);
+    complete = all<AXIS=0, KEEPDIM=0>(x=flat.y, y=all_valid);
+    keys = padding_keys(mask=keep.y);
+    positions = arange<N=N>();
+    query_row = unsqueeze<AXIS=0>(x=positions.y);
+    query_head = unsqueeze<AXIS=0>(x=query_row.y);
+    query_column = unsqueeze<AXIS=3>(x=query_head.y);
+    available = full_like(x=query_column.y, value=1);
+    permitted = bitwise_and(a=available.y, b=keys.y);
+    additive = where(condition=permitted.y, a=zero, b=negative, y=bias);
+}
+
+module nemotron3_diarization_attention<B, N>(in x[B, N, 512], in cosine[1, 1, N, 64], in sine[1, 1, N, 64],
+    in bias[B, 1, N, N], in all_valid[], out y[B, N, 512]) {
+    const scale[];
+    query = fc<OUTPUT_DIM=512>(x=x);
+    key = fc<OUTPUT_DIM=512>(x=x);
+    value = fc<OUTPUT_DIM=512>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=8>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=8>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=8>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotated_q = nemotron3_diarization_rotate(x=q.y, cosine=cosine, sine=sine);
+    rotated_k = nemotron3_diarization_rotate(x=k.y, cosine=cosine, sine=sine);
+    key_rows = swap_axis<AXIS0=2, AXIS1=3>(x=rotated_k.y);
+    scores = matmul(a=rotated_q.y, b=key_rows.y);
+    scaled = mul(a=scores.y, b=scale);
+    if (all_valid) {
+        logits = scaled.y;
+    }
+    else {
+        masked = add(a=scaled.y, b=bias, y=logits);
+    }
+    probabilities = softmax<AXIS=3>(x=logits);
+    context = matmul(a=probabilities.y, b=v.y);
+    token_heads = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    packed = contiguous(x=token_heads.y);
+    tokens = flatten<AXIS=2>(x=packed.y);
+    output = biased_fc<OUTPUT=512>(x=tokens.y, y=y);
+}
+
+module nemotron3_diarization_layer<B, N>(in x[B, N, 512], in cosine[1, 1, N, 64], in sine[1, 1, N, 64],
+    in bias[B, 1, N, N], in all_valid[], out y[B, N, 512]) {
+    attention_norm = vision_norm(x=x);
+    context = nemotron3_diarization_attention(x=attention_norm.y, cosine=cosine, sine=sine, bias=bias, all_valid=all_valid);
+    context_residual = add(a=x, b=context.y);
+    ffn_norm = vision_norm(x=context_residual.y);
+    ffn = vision_mlp<FFN=2048, APPROXIMATE=0>(x=ffn_norm.y);
+    residual = add(a=context_residual.y, b=ffn.y, y=y);
+}
+
+module nemotron3_diarization_speaker_scores<B, N, L>(in embeddings[B, N, 512], in mask[B, N], out logits[B, 8 * N, 8]) {
+    const upsample_weight[1536, 192, 3];
+    const upsample_bias[1536];
+    initial = vision_norm(x=embeddings);
+    rotary = nemotron3_diarization_rotary<N=N>();
+    masks = nemotron3_diarization_mask(mask=mask);
+    FOR layers[i in 0:L] {
+        layer = nemotron3_diarization_layer(x=i == 0 ? initial.y : layers[i - 1].layer.y,
+            cosine=rotary.cosine, sine=rotary.sine, bias=masks.bias, all_valid=masks.all_valid);
+    }
+    normalized = vision_norm(x=layers[L - 1].layer.y);
+    projected = biased_fc<OUTPUT=192>(x=normalized.y);
+    channel_rows = swap_axis<AXIS0=1, AXIS1=2>(x=projected.y);
+    upsampled = conv1d<STRIDE=1, PADDING=1, DILATION=1, GROUPS=1>(x=channel_rows.y,
+        weight=upsample_weight, bias=upsample_bias);
+    frame_rows = swap_axis<AXIS0=1, AXIS1=2>(x=upsampled.y);
+    subframes = unflatten<AXIS=2, FACTOR=8>(x=frame_rows.y);
+    merged = flatten<AXIS=1>(x=subframes.y);
+    activated = relu(x=merged.y);
+    dense = biased_fc<OUTPUT=192>(x=activated.y);
+    dense_activation = relu(x=dense.y);
+    scores = biased_fc<OUTPUT=8>(x=dense_activation.y, y=logits);
+}
+
+module nemotron3_diarization_stack<B, F>(in mel[B, F, 128], out embeddings[B, floor_div(F + 7, 8), 512],
+    out silence[512]) {
+    model = nemotron3_stack_frames(mel=mel, embeddings=embeddings, silence=silence);
+}
+
+module nemotron3_diarization_score<B, N>(in embeddings[B, N, 512], in mask[B, N], out logits[B, 8 * N, 8]) {
+    model = nemotron3_diarization_speaker_scores<L=31>(embeddings=embeddings, mask=mask, logits=logits);
+}

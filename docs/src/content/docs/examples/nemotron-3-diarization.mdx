@@ -1,0 +1,59 @@
+---
+title: Nemotron 3 Diarization
+description: Convert spectrogram chunks to eight-speaker activity logits and carry speaker history.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Stack spectrogram frames
+
+Elaborate `nemotron3_diarization_stack<B, F>` with the positive batch
+size `B` and number of mel frames `F`. Supply BF16 `mel[B, F, 128]` in
+batch, time, mel-bin order. The checkpoint's processor expects 16 kHz
+mono audio. Its feature extractor uses a 400-sample window, a 160-sample
+hop, and 0.97 preemphasis.
+
+The entry pads the final incomplete group with zeros. It returns BF16
+`embeddings[B, ceil(F / 8), 512]` and the BF16 `silence[512]` embedding
+used when the speaker-cache policy reserves silence slots. Downsample the
+processor's frame mask by keeping indices `0, 8, 16, ...`.
+
+<EntryInterfaces usage="stack-spectrogram-frames" />
+
+## Score a diarization chunk
+
+Elaborate `nemotron3_diarization_score<B, N>` with the same positive
+batch size and the total number of embeddings in the window. Supply BF16
+`embeddings[B, N, 512]` and INT64 `mask[B, N]`. Mark valid embeddings
+with `1` and padding with `0`. Concatenate the speaker-cache embeddings,
+recent FIFO embeddings, current chunk, and look-ahead in that order.
+Mark the concatenated history valid. Positions start at zero in each call.
+
+The output is BF16 `logits[B, 8 * N, 8]` in batch, spectrogram frame,
+speaker order. Apply sigmoid independently for each speaker. Speaker slots
+follow first-arrival order. Keep the logits for the current chunk and trim
+any padded frames in its last stack group. Give the cache policy the
+full embedding window and corresponding logits before dropping the
+history and look-ahead slices.
+
+| Mode | Current encoder frames | Look-ahead encoder frames |
+| --- | ---: | ---: |
+| Low latency | 9 | 4 |
+| Very low latency | 6 | 2 |
+| Ultra low latency | 3 | 1 |
+| Offline | Up to 340 | Up to 40 |
+
+The last chunk has zero look-ahead. For ultra low latency, stack the first
+32 mel frames into four embeddings and score with `N=4` and an empty
+history. Return the first 24 logit rows. Update the cache from the three
+committed embeddings. The fourth embedding is look-ahead.
+
+For the second call, stack a window beginning at the previous look-ahead
+frame group. If the cache now has three embeddings and the new input has
+four, concatenate them and score with `N=7`. Return logit rows 24 through
+47. Carry the arrival-order speaker cache, its speaker probabilities, and
+the recent FIFO embeddings between calls. The streaming config has 264
+encoder-frame slots in each cache. The offline FIFO uses 40 slots and the
+same speaker-cache capacity.
+
+<EntryInterfaces usage="score-a-diarization-chunk" />
