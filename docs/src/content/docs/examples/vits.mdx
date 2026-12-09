@@ -1,0 +1,68 @@
+---
+title: VITS
+description: Predict phoneme durations and synthesize audio with a single-speaker VITS checkpoint.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Prepare the text prior and durations, then pass them to the renderer to
+generate the waveform. Use the checkpoint's VITS tokenizer, including its
+text normalization and blank insertion settings.
+
+## Prepare the text prior and durations
+
+Elaborate the selected `vits_mms_<vocab>_prepare<B, N>` with a positive
+batch size `B` and token count `N`, including any right padding.
+`<vocab>` is fixed by the checkpoint, and each ID must index that vocabulary.
+
+| Port | Shape and dtype | Meaning |
+| --- | --- | --- |
+| `ids` | INT64 `[B, N]` | Token IDs in text order |
+| `mask` | INT64 `[B, N]` | `1` for a token to use, `0` for right padding |
+| `duration_noise` | BF16 `[B, 2, N]` | Caller-sampled standard normal noise for the stochastic duration flow |
+| `duration_scale` | FP32 scalar | Positive reciprocal of the desired speaking rate. The default rate of 1 uses a scale of 1. |
+| `means`, `log_scales` | BF16 `[B, N, 192]` each | Token-aligned acoustic prior |
+| `durations` | BF16 `[B, 1, N]` | Whole acoustic-frame counts, with zero counts for padding |
+
+<EntryInterfaces usage="prepare-the-text-prior-and-durations" />
+
+## Render the waveform
+
+Elaborate the renderer with `<B, N, F>` using `B` and `N` from
+preparation. Sum `durations` for each row, clamp each sum to at least one,
+and choose `F` as the largest resulting frame count. Supply the same
+`mask` and the three tensors returned by preparation.
+
+| Port | Shape and dtype | Meaning |
+| --- | --- | --- |
+| `means`, `log_scales` | BF16 `[B, N, 192]` each | Prior returned by preparation |
+| `durations` | BF16 `[B, 1, N]` | Durations returned by preparation |
+| `mask` | INT64 `[B, N]` | Original text mask, shared with the prepare call |
+| `latent_noise` | BF16 `[B, 192, F]` | Fresh standard normal noise in batch, channel, acoustic-frame order |
+| `waveform` | BF16 `[B, 256 * F]` | 16 kHz mono waveform. Trim each row using `lengths`. |
+| `lengths` | INT64 `[B]` | Valid waveform samples for each row |
+| `spectrogram` | BF16 `[B, 192, F]` | Acoustic latent in channel-first order, as returned by the native model |
+
+For example, prepare a single token sequence with `B=1, N=5`. If the
+durations sum to 12, render with `F=12` and `latent_noise[1, 192, 12]`.
+Carry `means`, `log_scales`, `durations`, and `mask` from the first call.
+The renderer returns 3,072 samples for that row.
+
+<EntryInterfaces usage="render-the-waveform" />
+
+## Checkpoint settings
+
+| Checkpoint | Vocabulary | Default speaking rate |
+| --- | ---: | ---: |
+| Saudi Najdi VITS | 39 | 1.0 |
+| MMS VITS Dutch v6 | 42 | 1.0 |
+| MMS VITS Twi Bible | 30 | 1.0 |
+| MMS VITS Urdu AYD | 58 | 1.0 |
+| MeStory MMS VITS Korean H1 | 25 | 1.0 |
+| MMS VITS Igbo | 74 | 1.0 |
+| MMS VITS Tajik | 41 | 1.0 |
+| MMS VITS Kinyarwanda | 44 | 1.0 |
+| MMS VITS Cebuano PLD | 41 | 1.0 |
+| MMS VITS Dari | 44 | 1.0 |
+| Senad MMS VITS Somali | 27 | 1.0 |
+| MMS VITS Khmer v2 | 74 | 1.0 |

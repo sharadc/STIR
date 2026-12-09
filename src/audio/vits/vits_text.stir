@@ -1,0 +1,153 @@
+from vits_layers import vits_convolution;
+from llm.bert.bert_ops import padding_keys;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, bitwise_and, mul;
+from torch.creation_ops import arange, full_like;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import bmm, matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import all;
+from torch.selection_ops import where;
+from torch.shape_ops import flatten, pad, permute, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import relu;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module vits_text_masks<B, N>(in mask[B, N], out valid[B, N, 1], out bias[B, 1, N, N], out all_valid[]) {
+    const zero[];
+    const negative[];
+    rows = unsqueeze<AXIS=2>(x=mask);
+    numeric = to_float(x=rows.y, y=valid);
+    keep = to_mask(x=mask);
+    flat = flatten<AXIS=0>(x=keep.y);
+    complete = all<AXIS=0, KEEPDIM=0>(x=flat.y, y=all_valid);
+    keys = padding_keys(mask=keep.y);
+    positions = arange<N=N>();
+    query_row = unsqueeze<AXIS=0>(x=positions.y);
+    query_head = unsqueeze<AXIS=0>(x=query_row.y);
+    query_column = unsqueeze<AXIS=3>(x=query_head.y);
+    available = full_like(x=query_column.y, value=1);
+    permitted = bitwise_and(a=available.y, b=keys.y);
+    additive = where(condition=permitted.y, a=zero, b=negative, y=bias);
+}
+
+module vits_text_heads<B, N>(in x[B, N, 192], out y[2 * B, N, 96]) {
+    heads = unflatten<AXIS=2, FACTOR=2>(x=x);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y);
+    packed = contiguous(x=rows.y);
+    merged = flatten<AXIS=0>(x=packed.y, y=y);
+}
+
+module vits_relative_window<N>(in table[1, 9, 96], out y[1, 2 * N - 1, 96]) {
+    const zero[];
+    IF (N > 5) {
+        padded = pad<AXIS=1, LEFT=N - 5, RIGHT=N - 5>(x=table, value=zero);
+        selected = slice<AXIS=1, START=0, STOP=2 * N - 1, STEP=1>(x=padded.y, y=y);
+    }
+    else {
+        selected = slice<AXIS=1, START=5 - N, STOP=N + 4, STEP=1>(x=table, y=y);
+    }
+}
+
+module vits_relative_to_absolute<E, N>(in x[E, N, 2 * N - 1], out y[E, N, N]) {
+    const zero[];
+    padded = pad<AXIS=2, LEFT=0, RIGHT=1>(x=x, value=zero);
+    flat = flatten<AXIS=1>(x=padded.y);
+    tail = pad<AXIS=1, LEFT=0, RIGHT=N - 1>(x=flat.y, value=zero);
+    rows = unflatten<AXIS=1, FACTOR=N + 1>(x=tail.y);
+    queries = slice<AXIS=1, START=0, STOP=N, STEP=1>(x=rows.y);
+    keys = slice<AXIS=2, START=N - 1, STOP=2 * N - 1, STEP=1>(x=queries.y, y=y);
+}
+
+module vits_absolute_to_relative<E, N>(in x[E, N, N], out y[E, N, 2 * N - 1]) {
+    const zero[];
+    padded = pad<AXIS=2, LEFT=0, RIGHT=N - 1>(x=x, value=zero);
+    flat = flatten<AXIS=1>(x=padded.y);
+    front = pad<AXIS=1, LEFT=N, RIGHT=0>(x=flat.y, value=zero);
+    rows = unflatten<AXIS=1, FACTOR=N>(x=front.y);
+    centered = slice<AXIS=2, START=1, STOP=2 * N, STEP=1>(x=rows.y, y=y);
+}
+
+module vits_text_attention<B, N>(in x[B, N, 192], in bias[B, 1, N, N], in all_valid[], out y[B, N, 192]) {
+    const scale[];
+    const relative_keys[1, 9, 96];
+    const relative_values[1, 9, 96];
+    query = biased_fc<OUTPUT=192>(x=x);
+    key = biased_fc<OUTPUT=192>(x=x);
+    value = biased_fc<OUTPUT=192>(x=x);
+    scaled = mul(a=query.y, b=scale);
+    q = vits_text_heads(x=scaled.y);
+    k = vits_text_heads(x=key.y);
+    v = vits_text_heads(x=value.y);
+    kt = swap_axis<AXIS0=1, AXIS1=2>(x=k.y);
+    direct = bmm(a=q.y, b=kt.y);
+    rel_key = vits_relative_window<N=N>(table=relative_keys);
+    rel_key_rows = swap_axis<AXIS0=1, AXIS1=2>(x=rel_key.y);
+    relative = matmul(a=q.y, b=rel_key_rows.y);
+    position = vits_relative_to_absolute(x=relative.y);
+    scores = add(a=direct.y, b=position.y);
+    if (all_valid) {
+        logits = scores.y;
+    }
+    else {
+        score_batches = unflatten<AXIS=0, FACTOR=B>(x=scores.y);
+        masked = add(a=score_batches.y, b=bias);
+        collapsed = flatten<AXIS=0>(x=masked.y, y=logits);
+    }
+    attention = softmax<AXIS=2>(x=logits);
+    absolute = bmm(a=attention.y, b=v.y);
+    rel_value = vits_relative_window<N=N>(table=relative_values);
+    rel_attention = vits_absolute_to_relative(x=attention.y);
+    positional_values = matmul(a=rel_attention.y, b=rel_value.y);
+    context = add(a=absolute.y, b=positional_values.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=context.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=batches.y);
+    merged = flatten<AXIS=2>(x=sequence.y);
+    output = biased_fc<OUTPUT=192>(x=merged.y, y=y);
+}
+
+module vits_text_ffn<B, N>(in x[B, N, 192], in mask[B, N, 1], out y[B, N, 192]) {
+    const zero[];
+    channels = permute<ORDER=(0, 2, 1)>(x=x);
+    valid = permute<ORDER=(0, 2, 1)>(x=mask);
+    initial = mul(a=channels.y, b=valid.y);
+    padded = pad<AXIS=2, LEFT=1, RIGHT=1>(x=initial.y, value=zero);
+    up = vits_convolution<O=768, K=3, D=1, P=0, G=1>(x=padded.y);
+    active = relu(x=up.y);
+    hidden = mul(a=active.y, b=valid.y);
+    hidden_padded = pad<AXIS=2, LEFT=1, RIGHT=1>(x=hidden.y, value=zero);
+    down = vits_convolution<O=192, K=3, D=1, P=0, G=1>(x=hidden_padded.y);
+    masked = mul(a=down.y, b=valid.y);
+    rows = permute<ORDER=(0, 2, 1)>(x=masked.y, y=y);
+}
+
+module vits_text_block<B, N>(in x[B, N, 192], in mask[B, N, 1], in bias[B, 1, N, N],
+    in all_valid[], out y[B, N, 192]) {
+    attention = vits_text_attention(x=x, bias=bias, all_valid=all_valid);
+    attention_residual = add(a=x, b=attention.y);
+    attention_norm = vision_norm(x=attention_residual.y);
+    ffn = vits_text_ffn(x=attention_norm.y, mask=mask);
+    ffn_residual = add(a=attention_norm.y, b=ffn.y);
+    final_norm = vision_norm(x=ffn_residual.y, y=y);
+}
+
+module vits_text_prior<B, N, VOCAB>(in ids[B, N], in mask[B, N], out hidden[B, 192, N],
+    out valid[B, 1, N], out means[B, N, 192], out log_scales[B, N, 192]) {
+    const weight[VOCAB, 192];
+    const scale[];
+    text_masks = vits_text_masks(mask=mask);
+    embed = embedding(indices=ids, weight=weight);
+    scaled = mul(a=embed.y, b=scale);
+    initial = mul(a=scaled.y, b=text_masks.valid);
+    FOR layers[i in 0:6] {
+        block = vits_text_block(x=i == 0 ? initial.y : layers[i - 1].block.y, mask=text_masks.valid,
+            bias=text_masks.bias, all_valid=text_masks.all_valid);
+    }
+    encoded = mul(a=layers[5].block.y, b=text_masks.valid);
+    projected_input = swap_axis<AXIS0=1, AXIS1=2>(x=encoded.y, y=hidden);
+    projected = vits_convolution<O=384, K=1, D=1, P=0, G=1>(x=projected_input.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=projected.y);
+    stats = mul(a=rows.y, b=text_masks.valid);
+    parts = split<AXIS=2, FIRST=192>(x=stats.y, first=means, second=log_scales);
+    mask_channels = swap_axis<AXIS0=1, AXIS1=2>(x=text_masks.valid, y=valid);
+}

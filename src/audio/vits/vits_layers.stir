@@ -1,0 +1,19 @@
+from torch.audio_primitives import weight_norm;
+from torch.nn_ops import conv1d;
+
+generic primitive module vits_zeros_like(in x&, out y&x.dim);
+
+module vits_convolution<B, I, T, O, K, D, P, G>(in x[B, I, T], out y) {
+    const weight[O, exact_div(I, G), K];
+    const bias[O];
+    convolution = conv1d<STRIDE=1, PADDING=P, DILATION=D, GROUPS=G>(x=x, weight=weight, bias=bias, y=y);
+}
+
+module vits_normalized_convolution<B, I, T, O, K, D>(in x[B, I, T], out y[B, O, T]) {
+    const magnitude[O, 1, 1];
+    const direction[O, I, K];
+    const bias[O];
+    weight = weight_norm<AXIS=0>(v=direction, g=magnitude);
+    convolution = conv1d<STRIDE=1, PADDING=floor_div((K - 1) * D, 2), DILATION=D, GROUPS=1>(
+        x=x, weight=weight.y, bias=bias, y=y);
+}

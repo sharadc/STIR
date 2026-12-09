@@ -1,0 +1,15 @@
+from vits_acoustic import vits_render_mms;
+from vits_duration import vits_prepare_mms;
+
+module vits_mms_39_prepare<B, N>(in ids[B, N], in mask[B, N], in duration_noise[B, 2, N], in duration_scale[],
+    out means[B, N, 192], out log_scales[B, N, 192], out durations[B, 1, N]) {
+    model = vits_prepare_mms<VOCAB=39>(ids=ids, mask=mask, duration_noise=duration_noise,
+        duration_scale=duration_scale, means=means, log_scales=log_scales, durations=durations);
+}
+
+module vits_mms_39_render<B, N, F>(in means[B, N, 192], in log_scales[B, N, 192],
+    in durations[B, 1, N], in mask[B, N], in latent_noise[B, 192, F],
+    out waveform[B, 256 * F], out lengths[B], out spectrogram[B, 192, F]) {
+    model = vits_render_mms(means=means, log_scales=log_scales, durations=durations, mask=mask,
+        latent_noise=latent_noise, waveform=waveform, lengths=lengths, spectrogram=spectrogram);
+}

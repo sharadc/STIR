@@ -1,0 +1,94 @@
+from vits_layers import vits_convolution;
+from vits_text import vits_text_prior;
+from torch.audio_primitives import flip;
+from torch.binary_ops import add, div, mul, sub;
+from torch.shape_ops import cat, slice, split, swap_axis, unflatten, permute;
+from torch.unary_ops import exp, gelu, neg;
+from vision.common.transformer_ops import vision_norm;
+
+static DUR_DILATIONS = [{dilation:1}, {dilation:3}, {dilation:9}];
+
+// Invert the duration flow's monotone spline with identity tails.
+primitive module rational_quadratic_spline_inverse<B, C, N, BINS>(
+    in x[B, C, N], in widths[B, C, N, BINS], in heights[B, C, N, BINS],
+    in derivatives[B, C, N, BINS - 1], in tail_bound[], out y[B, C, N]);
+
+// Round the positive frame counts upward in their input floating-point format.
+generic primitive module vits_ceil(in x&, out y&x.dim);
+
+module vits_duration_convolutions<B, N>(in x[B, 192, N], in valid[B, 1, N], out y[B, 192, N]) {
+    FOR layers[i in 0:len(DUR_DILATIONS)] {
+        previous = i == 0 ? x : layers[i - 1].residual.y;
+        masked = mul(a=previous, b=valid);
+        depth = vits_convolution<O=192, K=3, D=DUR_DILATIONS[i].dilation, P=DUR_DILATIONS[i].dilation, G=192>(x=masked.y);
+        depth_rows = swap_axis<AXIS0=1, AXIS1=2>(x=depth.y);
+        depth_norm = vision_norm(x=depth_rows.y);
+        depth_channels = swap_axis<AXIS0=1, AXIS1=2>(x=depth_norm.y);
+        depth_activation = gelu<APPROXIMATE=0>(x=depth_channels.y);
+        point = vits_convolution<O=192, K=1, D=1, P=0, G=1>(x=depth_activation.y);
+        point_rows = swap_axis<AXIS0=1, AXIS1=2>(x=point.y);
+        point_norm = vision_norm(x=point_rows.y);
+        point_channels = swap_axis<AXIS0=1, AXIS1=2>(x=point_norm.y);
+        point_activation = gelu<APPROXIMATE=0>(x=point_channels.y);
+        residual = add(a=previous, b=point_activation.y);
+    }
+    output = mul(a=layers[2].residual.y, b=valid, y=y);
+}
+
+module vits_reverse_duration_flow<B, N>(in x[B, 2, N], in valid[B, 1, N],
+    in conditioning[B, 192, N], out y[B, 2, N]) {
+    const channel_scale[];
+    const tail_bound[];
+    flipped = flip<AXIS=1>(x=x);
+    halves = split<AXIS=1, FIRST=1>(x=flipped.y);
+    projected = vits_convolution<O=192, K=1, D=1, P=0, G=1>(x=halves.first);
+    conditioned = add(a=projected.y, b=conditioning);
+    hidden = vits_duration_convolutions(x=conditioned.y, valid=valid);
+    parameters = vits_convolution<O=29, K=1, D=1, P=0, G=1>(x=hidden.y);
+    masked = mul(a=parameters.y, b=valid);
+    channels = unflatten<AXIS=1, FACTOR=1>(x=masked.y);
+    rows = permute<ORDER=(0, 1, 3, 2)>(x=channels.y);
+    width_logits = slice<AXIS=3, START=0, STOP=10, STEP=1>(x=rows.y);
+    height_logits = slice<AXIS=3, START=10, STOP=20, STEP=1>(x=rows.y);
+    derivatives = slice<AXIS=3, START=20, STOP=29, STEP=1>(x=rows.y);
+    widths = div(a=width_logits.y, b=channel_scale);
+    heights = div(a=height_logits.y, b=channel_scale);
+    inverse = rational_quadratic_spline_inverse(x=halves.second, widths=widths.y, heights=heights.y,
+        derivatives=derivatives.y, tail_bound=tail_bound);
+    joined = cat<AXIS=1>(a=halves.first, b=inverse.y);
+    output = mul(a=joined.y, b=valid, y=y);
+}
+
+module vits_predict_durations<B, N>(in x[B, 192, N], in valid[B, 1, N],
+    in duration_noise[B, 2, N], in duration_scale[], out durations[B, 1, N]) {
+    const noise_scale[];
+    const translate[2, 1];
+    const log_scale[2, 1];
+    projected = vits_convolution<O=192, K=1, D=1, P=0, G=1>(x=x);
+    hidden = vits_duration_convolutions(x=projected.y, valid=valid);
+    encoded = vits_convolution<O=192, K=1, D=1, P=0, G=1>(x=hidden.y);
+    conditioning = mul(a=encoded.y, b=valid);
+    noise = mul(a=duration_noise, b=noise_scale);
+    FOR flows[i in 0:3] {
+        flow = vits_reverse_duration_flow(x=i == 0 ? noise.y : flows[i - 1].flow.y,
+            valid=valid, conditioning=conditioning.y);
+    }
+    flipped = flip<AXIS=1>(x=flows[2].flow.y);
+    centered = sub(a=flipped.y, b=translate);
+    exponent = neg(x=log_scale);
+    scale = exp(x=exponent.y);
+    scaled = mul(a=centered.y, b=scale.y);
+    masked = mul(a=scaled.y, b=valid);
+    channels = split<AXIS=1, FIRST=1>(x=masked.y);
+    lengths = exp(x=channels.first);
+    valid_lengths = mul(a=lengths.y, b=valid);
+    scaled_lengths = mul(a=valid_lengths.y, b=duration_scale);
+    rounded = vits_ceil(x=scaled_lengths.y, y=durations);
+}
+
+module vits_prepare_mms<B, N, VOCAB>(in ids[B, N], in mask[B, N], in duration_noise[B, 2, N], in duration_scale[],
+    out means[B, N, 192], out log_scales[B, N, 192], out durations[B, 1, N]) {
+    text = vits_text_prior<VOCAB=VOCAB>(ids=ids, mask=mask, means=means, log_scales=log_scales);
+    timing = vits_predict_durations(x=text.hidden, valid=text.valid, duration_noise=duration_noise,
+        duration_scale=duration_scale, durations=durations);
+}

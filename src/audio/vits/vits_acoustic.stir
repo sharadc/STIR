@@ -1,0 +1,139 @@
+from vits_layers import vits_convolution, vits_normalized_convolution, vits_zeros_like;
+from audio.speecht5.hifigan_ops import hifigan_convolution, hifigan_stage;
+from torch.audio_primitives import flip;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, lt, mul, sub;
+from torch.codec_primitives import leaky_relu;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import conv1d;
+from torch.reduction_ops import cumsum, sum;
+from torch.shape_ops import cat, flatten, pad, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import clamp_min, exp, neg, sigmoid, tanh;
+
+static UPSAMPLING = [{channels:256, stride:8, kernel:16, first:0}, {channels:128, stride:8, kernel:16, first:3},
+    {channels:64, stride:2, kernel:4, first:6}, {channels:32, stride:2, kernel:4, first:9}];
+static RESIDUAL = [{kernel:3, first:0, steps:3}, {kernel:7, first:3, steps:3}, {kernel:11, first:6, steps:3}];
+static DILATIONS = [{dilation:1}, {dilation:3}, {dilation:5}, {dilation:1}, {dilation:3}, {dilation:5},
+    {dilation:1}, {dilation:3}, {dilation:5}];
+
+module vits_wavenet<B, F>(in x[B, 192, F], in valid[B, 1, F], out y[B, 192, F]) {
+    initial = vits_zeros_like(x=x);
+    FOR stages[i in 0:4] {
+        incoming = i == 0 ? x : stages[i - 1].masked.y;
+        history = i == 0 ? initial.y : stages[i - 1].accumulated.y;
+        hidden = vits_normalized_convolution<O=384, K=5, D=1>(x=incoming);
+        zeros = vits_zeros_like(x=hidden.y);
+        unconditioned = add(a=hidden.y, b=zeros.y);
+        halves = split<AXIS=1, FIRST=192>(x=unconditioned.y);
+        activation = tanh(x=halves.first);
+        gate = sigmoid(x=halves.second);
+        gated = mul(a=activation.y, b=gate.y);
+        IF (i < 3) {
+            projected = vits_normalized_convolution<O=384, K=1, D=1>(x=gated.y);
+            parts = split<AXIS=1, FIRST=192>(x=projected.y);
+            residual = add(a=incoming, b=parts.first);
+            masked = mul(a=residual.y, b=valid);
+            skip = parts.second;
+        }
+        else {
+            projected = vits_normalized_convolution<O=192, K=1, D=1>(x=gated.y);
+            skip = projected.y;
+        }
+        accumulated = add(a=history, b=skip);
+    }
+    output = mul(a=stages[3].accumulated.y, b=valid, y=y);
+}
+
+module vits_reverse_coupling<B, F>(in x[B, 192, F], in valid[B, 1, F], out y[B, 192, F]) {
+    flipped = flip<AXIS=1>(x=x);
+    halves = split<AXIS=1, FIRST=96>(x=flipped.y);
+    projected = vits_convolution<O=192, K=1, D=1, P=0, G=1>(x=halves.first);
+    gated = mul(a=projected.y, b=valid);
+    wavenet = vits_wavenet(x=gated.y, valid=valid);
+    predicted = vits_convolution<O=96, K=1, D=1, P=0, G=1>(x=wavenet.y);
+    means = mul(a=predicted.y, b=valid);
+    zero_log_scale = vits_zeros_like(x=means.y);
+    negated = neg(x=zero_log_scale.y);
+    scale = exp(x=negated.y);
+    centered = sub(a=halves.second, b=means.y);
+    scaled = mul(a=centered.y, b=scale.y);
+    masked = mul(a=scaled.y, b=valid);
+    joined = cat<AXIS=1>(a=halves.first, b=masked.y, y=y);
+}
+
+module vits_hifigan<B, F>(in spectrogram[B, 192, F], out waveform[B, 256 * F]) {
+    const output_weight[1, 32, 7];
+    const slope[];
+    initial = hifigan_convolution<CO=512, KERNEL=7, DILATION=1>(x=spectrogram);
+    FOR stages[i in 0:len(UPSAMPLING)] {
+        upsampled = hifigan_stage<SPEC=UPSAMPLING[i], BRANCHES=RESIDUAL, DILATIONS=DILATIONS>(
+            x=i == 0 ? initial.y : stages[i - 1].upsampled.y);
+    }
+    activated = leaky_relu(x=stages[3].upsampled.y, slope=slope);
+    convolution = conv1d<STRIDE=1, PADDING=3, DILATION=1, GROUPS=1>(x=activated.y, weight=output_weight);
+    bounded = tanh(x=convolution.y);
+    mono = squeeze<AXIS=1>(x=bounded.y, y=waveform);
+}
+
+module vits_expand_prior<B, N, F>(in means[B, N, 192], in log_scales[B, N, 192],
+    in durations[B, 1, N], in mask[B, N], out expanded_means[B, 192, F],
+    out expanded_log_scales[B, 192, F], out valid[B, 1, F], out lengths[B]) {
+    const zero[];
+    const one[];
+    const hop[];
+    summed = sum<AXIS=2, KEEPDIM=0>(x=durations);
+    batch_lengths = squeeze<AXIS=1>(x=summed.y);
+    bounded_lengths = clamp_min(x=batch_lengths.y, minimum=one);
+    frame_lengths = to_index(x=bounded_lengths.y);
+    sample_lengths = mul(a=frame_lengths.y, b=hop, y=lengths);
+    frame_positions = arange<N=F>();
+    length_column = unsqueeze<AXIS=1>(x=frame_lengths.y);
+    position_row = unsqueeze<AXIS=0>(x=frame_positions.y);
+    frame_allowed = lt(a=position_row.y, b=length_column.y);
+    frame_mask_channel = unsqueeze<AXIS=1>(x=frame_allowed.y);
+    frame_mask = to_float(x=frame_mask_channel.y, y=valid);
+    frame_mask_column = unsqueeze<AXIS=3>(x=frame_mask.y);
+    token_rows = unsqueeze<AXIS=1>(x=mask);
+    token_columns = unsqueeze<AXIS=2>(x=token_rows.y);
+    token_mask = to_float(x=token_columns.y);
+    attention_mask = mul(a=token_mask.y, b=frame_mask_column.y);
+
+    boundaries = cumsum<AXIS=2>(x=durations);
+    tokens = squeeze<AXIS=1>(x=boundaries.y);
+    linear = flatten<AXIS=0>(x=tokens.y);
+    column = unsqueeze<AXIS=1>(x=linear.y);
+    feature_positions = arange<N=F>();
+    feature_row = unsqueeze<AXIS=0>(x=feature_positions.y);
+    before_boundary = lt(a=feature_row.y, b=column.y);
+    typed = to_float(x=before_boundary.y);
+    by_token = unflatten<AXIS=0, FACTOR=B>(x=typed.y);
+    padded = pad<AXIS=1, LEFT=1, RIGHT=0>(x=by_token.y, value=zero);
+    previous = slice<AXIS=1, START=0, STOP=N, STEP=1>(x=padded.y);
+    spans = sub(a=by_token.y, b=previous.y);
+    head = unsqueeze<AXIS=1>(x=spans.y);
+    query_major = swap_axis<AXIS0=2, AXIS1=3>(x=head.y);
+    aligned = mul(a=query_major.y, b=attention_mask.y);
+    weights = squeeze<AXIS=1>(x=aligned.y);
+    frame_means = matmul(a=weights.y, b=means);
+    frame_logs = matmul(a=weights.y, b=log_scales);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=frame_means.y, y=expanded_means);
+    log_channels = swap_axis<AXIS0=1, AXIS1=2>(x=frame_logs.y, y=expanded_log_scales);
+}
+
+module vits_render_mms<B, N, F>(in means[B, N, 192], in log_scales[B, N, 192],
+    in durations[B, 1, N], in mask[B, N], in latent_noise[B, 192, F],
+    out waveform[B, 256 * F], out lengths[B], out spectrogram[B, 192, F]) {
+    const noise_scale[];
+    prior = vits_expand_prior<F=F>(means=means, log_scales=log_scales, durations=durations, mask=mask, lengths=lengths);
+    deviation = exp(x=prior.expanded_log_scales);
+    sampled = mul(a=latent_noise, b=deviation.y);
+    scaled = mul(a=sampled.y, b=noise_scale);
+    latent = add(a=prior.expanded_means, b=scaled.y);
+    FOR flows[i in 0:4] {
+        coupling = vits_reverse_coupling(x=i == 0 ? latent.y : flows[i - 1].coupling.y, valid=prior.valid);
+    }
+    acoustic = mul(a=flows[3].coupling.y, b=prior.valid, y=spectrogram);
+    audio = vits_hifigan(spectrogram=acoustic.y, waveform=waveform);
+}
