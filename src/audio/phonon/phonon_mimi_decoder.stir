@@ -1,0 +1,53 @@
+from phonon_mimi_transformer import phonon_mimi_transformer;
+from torch.binary_ops import add;
+from torch.codec_primitives import elu, conv_transpose1d;
+from torch.nn_ops import conv1d;
+from torch.shape_ops import pad, slice, swap_axis;
+from torch.unbiased_conv_transpose1d import unbiased_conv_transpose1d;
+
+module phonon_mimi_causal_conv<B, CI, T, CO, K>(in x[B, CI, T], out y[B, CO, T]) {
+    const weight[CO, CI, K];
+    const bias[CO];
+    padded = pad<AXIS=2, LEFT=K - 1, RIGHT=0>(x=x, value=0);
+    convolved = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=padded.y, weight=weight, bias=bias, y=y);
+}
+
+module phonon_mimi_residual<B, C, T, K, COMPRESS>(in x[B, C, T], out y[B, C, T]) {
+    activated = elu(x=x);
+    compressed = phonon_mimi_causal_conv<CO=exact_div(C, COMPRESS), K=K>(x=activated.y);
+    nonlinear = elu(x=compressed.y);
+    projected = phonon_mimi_causal_conv<CO=C, K=1>(x=nonlinear.y);
+    residual = add(a=x, b=projected.y, y=y);
+}
+
+module phonon_mimi_upsample<B, CI, T, CO, RATIO, K, COMPRESS>(in x[B, CI, T], out y[B, CO, T * RATIO]) {
+    const weight[CI, CO, 2 * RATIO];
+    const bias[CO];
+    activated = elu(x=x);
+    expanded = conv_transpose1d<STRIDE=RATIO, PADDING=0, DILATION=1, OUTPUT_PADDING=0, GROUPS=1>(
+        x=activated.y, weight=weight, bias=bias);
+    retained = slice<AXIS=2, START=0, STOP=T * RATIO, STEP=1>(x=expanded.y);
+    refined = phonon_mimi_residual<K=K, COMPRESS=COMPRESS>(x=retained.y, y=y);
+}
+
+module phonon_mimi_decoder<B, F, L, D, H, HD, FFN, LAYERS, WINDOW, STRIDE, GROUPS,
+    FILTERS, INITIAL, FINAL, RESIDUAL, COMPRESS, R1, R2, R3>(
+    in latents[B, F, L], out waveform[B, 1, F * STRIDE * R1 * R2 * R3]) {
+    const latent_projection[D, L, 1];
+    const expand_weight[D, exact_div(D, GROUPS), 2 * STRIDE];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=latents);
+    projected = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(
+        x=channels.y, weight=latent_projection);
+    expanded = unbiased_conv_transpose1d<STRIDE=STRIDE, GROUPS=GROUPS>(x=projected.y, weight=expand_weight);
+    retained = slice<AXIS=2, START=0, STOP=F * STRIDE, STEP=1>(x=expanded.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=retained.y);
+    transformed = phonon_mimi_transformer<H=H, HD=HD, FFN=FFN, LAYERS=LAYERS, WINDOW=WINDOW>(x=rows.y);
+    bottleneck = swap_axis<AXIS0=1, AXIS1=2>(x=transformed.y);
+
+    first = phonon_mimi_causal_conv<CO=8 * FILTERS, K=INITIAL>(x=bottleneck.y);
+    stage_one = phonon_mimi_upsample<CO=4 * FILTERS, RATIO=R1, K=RESIDUAL, COMPRESS=COMPRESS>(x=first.y);
+    stage_two = phonon_mimi_upsample<CO=2 * FILTERS, RATIO=R2, K=RESIDUAL, COMPRESS=COMPRESS>(x=stage_one.y);
+    stage_three = phonon_mimi_upsample<CO=FILTERS, RATIO=R3, K=RESIDUAL, COMPRESS=COMPRESS>(x=stage_two.y);
+    activated = elu(x=stage_three.y);
+    audio = phonon_mimi_causal_conv<CO=1, K=FINAL>(x=activated.y, y=waveform);
+}

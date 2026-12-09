@@ -1,0 +1,7 @@
+from phonon_mimi_decoder import phonon_mimi_decoder;
+
+module phonon_mimi_decode<B, F>(in latents[B, F, 32], out waveform[B, 1, 1920 * F]) {
+    decoder = phonon_mimi_decoder<D=512, H=8, HD=64, FFN=2048, LAYERS=2, WINDOW=251, STRIDE=16,
+        GROUPS=512, FILTERS=64, INITIAL=7, FINAL=3, RESIDUAL=3, COMPRESS=2, R1=6, R2=5, R3=4>(
+        latents=latents, waveform=waveform);
+}

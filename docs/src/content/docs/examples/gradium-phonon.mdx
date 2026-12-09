@@ -87,3 +87,24 @@ conditioning. Pass its BF16 `embeddings[B, Q, 512]` to the decoder.
 <EntryInterfaces usage="embed-generated-latents" />
 
 [Released Phonon 31M configuration](https://huggingface.co/gradium/phonon-31m-en/blob/8f7a37c94a4c58b04c8287300c53f11d2e208eae/config.json) · [Voice catalogue](https://huggingface.co/gradium/phonon-voices) · [Phonon Mimi codec](https://huggingface.co/gradium/phonon-mimi)
+
+## Decode codec latents to audio
+
+Use Phonon Mimi with `<B, F>`. Set `B` to the positive batch
+size and `F` to the number of valid latent frames per row. Use
+equal-length rows and keep `16 * F` within the codec's declared
+8,000 positions.
+
+Pass BF16 `latents[B, F, 32]` in batch, time, and channel order.
+Stack the Phonon sampler's `codec_latent` outputs in frame order.
+The decoder returns BF16 `waveform[B, 1, 1920 * F]`, with one mono
+channel at 24 kHz. The waveform is ready for audio postprocessing
+and export.
+
+This call decodes a complete latent window. To refresh audio after
+appending a latent, pass the extended window. Each call returns a
+waveform without cache state.
+
+<EntryInterfaces usage="decode-codec-latents-to-audio" />
+
+[Released Phonon Mimi configuration](https://huggingface.co/gradium/phonon-mimi/blob/33519be1a8e61c6fa00c6e154e2d38e76a367919/config.json)

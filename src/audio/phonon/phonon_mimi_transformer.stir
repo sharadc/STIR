@@ -1,0 +1,62 @@
+from audio.cohere_transcribe2.cohere_encoder import cohere_apply_rotary, cohere_rotary, cohere_rotary_table;
+from audio.moonshine.moonshine_streaming_decoder import moonshine_heads, moonshine_projected_attention;
+from torch.binary_ops import add, bitwise_and, gt, le, mul, sub;
+from torch.creation_ops import arange;
+from torch.nn_ops import linear;
+from torch.selection_ops import where;
+from torch.shape_ops import expand, unsqueeze;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import vision_norm;
+
+module phonon_mimi_window<B, T, WINDOW>(in position[T], out bias[B, 1, T, T]) {
+    const zero[];
+    const minimum[];
+    query = unsqueeze<AXIS=1>(x=position);
+    key = unsqueeze<AXIS=0>(x=position);
+    start = sub(a=query.y, b=WINDOW);
+    causal = le(a=key.y, b=query.y);
+    recent = gt(a=key.y, b=start.y);
+    visible = bitwise_and(a=causal.y, b=recent.y);
+    head = unsqueeze<AXIS=0>(x=visible.y);
+    batch = unsqueeze<AXIS=0>(x=head.y);
+    expanded = expand<AXIS=0, SIZE=B>(x=batch.y);
+    additive = where(condition=expanded.y, a=zero, b=minimum, y=bias);
+}
+
+module phonon_mimi_transformer_layer<B, T, D, H, HD, FFN>(
+    in x[B, T, D], in rotary: cohere_rotary_table<T, HD>, in mask[B, 1, T, T], out y[B, T, D]) {
+    const unmasked[];
+    const attention_scale[D];
+    const mlp_scale[D];
+    const up_weight[FFN, D];
+    const down_weight[D, FFN];
+
+    before = vision_norm(x=x);
+    query_heads = moonshine_heads<H=H, HD=HD>(x=before.y);
+    key_heads = moonshine_heads<H=H, HD=HD>(x=before.y);
+    value_heads = moonshine_heads<H=H, HD=HD>(x=before.y);
+    query = cohere_apply_rotary(x=query_heads.y, table=rotary);
+    key = cohere_apply_rotary(x=key_heads.y, table=rotary);
+    extent total = add(a=T, b=0);
+    attention = moonshine_projected_attention<D=D>(
+        total=total.y, q=query.y, k=key.y, v=value_heads.y, bias=mask, all_valid=unmasked);
+    scaled = mul(a=attention_scale, b=attention.y);
+    attended = add(a=x, b=scaled.y);
+    after = vision_norm(x=attended.y);
+    expanded = linear(x=after.y, weight=up_weight);
+    nonlinear = gelu<APPROXIMATE=0>(x=expanded.y);
+    compressed = linear(x=nonlinear.y, weight=down_weight);
+    scaled_mlp = mul(a=mlp_scale, b=compressed.y);
+    residual = add(a=attended.y, b=scaled_mlp.y, y=y);
+}
+
+module phonon_mimi_transformer<B, T, D, H, HD, FFN, LAYERS, WINDOW>(in x[B, T, D], out y[B, T, D]) {
+    position = arange<N=T>();
+    rope = cohere_rotary<HD=HD>(positions=position.y);
+    mask = phonon_mimi_window<B=B, WINDOW=WINDOW>(position=position.y);
+    FOR layers[i in 0:LAYERS] {
+        block = phonon_mimi_transformer_layer<H=H, HD=HD, FFN=FFN>(
+            x=i == 0 ? x : layers[i - 1].block.y, rotary=rope.table, mask=mask.bias);
+    }
+    y = layers[LAYERS - 1].block.y;
+}
