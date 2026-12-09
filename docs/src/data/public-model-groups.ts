@@ -22,11 +22,28 @@ function groupSections<T>(entries: T[], labelOf: (entry: T) => string) {
     });
 }
 
+function groupByInitial<T>(entries: T[], labelOf: (entry: T) => string) {
+  const labels = ['0–9', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'Other'];
+  const groups = Object.groupBy(entries, (entry) => {
+    const initial = labelOf(entry).trimStart().normalize('NFKD').toUpperCase().charAt(0);
+    if (/^[A-Z]$/.test(initial)) return initial;
+    if (/^[0-9]$/.test(initial)) return '0–9';
+    return 'Other';
+  });
+
+  return labels.flatMap((label) => {
+    const members = groups[label];
+    if (!members) return [];
+    const id = `initial-${label.toLowerCase().replace('–', '-')}`;
+    return [{ label, id, members }];
+  });
+}
+
 const developerLabels = new Map(models.map(({ developer }) => developer).toSorted().reverse()
   .map((developer) => [developer.toLowerCase(), developer] as const));
 const developerLabel = (name: string) => developerLabels.get(name.toLowerCase()) ?? name;
 
-export const publicModelGroups = groupSections(models, (model) => developerLabel(model.developer))
+const publicModelGroups = groupSections(models, (model) => developerLabel(model.developer))
   .map(({ label: developer, slug, models }) => ({
     developer,
     slug,
@@ -37,6 +54,8 @@ export const publicModelGroups = groupSections(models, (model) => developerLabel
       models,
     })),
   }));
+
+export const publicModelInitials = groupByInitial(publicModelGroups, ({ developer }) => developer);
 
 type QuantizedRelease = { id: string; base: string; format: string; formats?: string[]; component?: string };
 type HuggingFaceMapping = Pick<PublicModel, 'id' | 'source' | 'family'> & ModelEntries & {
@@ -91,5 +110,7 @@ export const huggingFaceProviders = groupSections(mappings, ({ provider }) => pr
       })),
     };
   });
+
+export const huggingFaceProviderInitials = groupByInitial(huggingFaceProviders, ({ name }) => name);
 
 export type { HuggingFaceMapping };

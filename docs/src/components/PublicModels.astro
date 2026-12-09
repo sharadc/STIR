@@ -1,36 +1,41 @@
 ---
-import { publicModelGroups } from '../data/public-model-groups';
+import { publicModelInitials } from '../data/public-model-groups';
 import ModelEntryLinks from './ModelEntryLinks.astro';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 ---
 
-{publicModelGroups.map(({ developer, id, families }) => (
+{publicModelInitials.map(({ label, id, members }) => (
   <section>
-    <h2 id={id}>{developer}</h2>
-    {families.map(({ name, models }) => (
+    <h2 id={id}>{label}</h2>
+    {members.map(({ developer, id, families }) => (
       <section>
-        <h3>{name}</h3>
-        <table>
-          <thead>
-            <tr><th scope="col">Model</th><th scope="col">Entry point</th><th scope="col">Source</th></tr>
-          </thead>
-          <tbody>
-            {models.map((model) => (
-              <tr id={model.id}>
-                <th scope="row">
-                  <a href={`${base}/${model.guide}/`}>{model.name}</a>
-                </th>
-                <td><ModelEntryLinks model={model} /></td>
-                <td>
-                  <a href={`https://github.com/sharadc/STIR/blob/main/src/${model.source.split('/').map(encodeURIComponent).join('/')}`}>
-                    {model.source.split('/').at(-1)}
-                  </a>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <h3 id={id}>{developer}</h3>
+        {families.map(({ name, models }) => (
+          <section>
+            <h4>{name}</h4>
+            <table>
+              <thead>
+                <tr><th scope="col">Model</th><th scope="col">Entry point</th><th scope="col">Source</th></tr>
+              </thead>
+              <tbody>
+                {models.map((model) => (
+                  <tr id={model.id}>
+                    <th scope="row">
+                      <a href={`${base}/${model.guide}/`}>{model.name}</a>
+                    </th>
+                    <td><ModelEntryLinks model={model} /></td>
+                    <td>
+                      <a href={`https://github.com/sharadc/STIR/blob/main/src/${model.source.split('/').map(encodeURIComponent).join('/')}`}>
+                        {model.source.split('/').at(-1)}
+                      </a>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        ))}
       </section>
     ))}
   </section>
