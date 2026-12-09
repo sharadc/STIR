@@ -1,6 +1,6 @@
 ---
-title: Wav2Vec2 Base 960h
-description: Meta Wav2Vec2 waveform inference and CTC logits.
+title: Wav2Vec2
+description: Call Wav2Vec2 checkpoints for waveform inference and CTC logits.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -23,3 +23,25 @@ the encoder zeros padded features and builds the matching attention mask.
 ## Call `wav2vec2_base_960h_padded`
 
 <EntryInterfaces usage="call-wav2vec2_base_960h_padded" />
+
+## Call the English phone model
+
+Elaborate `wav2vec2_base_phones_en<B, T>` with a positive batch size
+and the common number of waveform samples. Each recording needs at least
+400 valid samples. Supply one mono 16 kHz waveform per row as
+BF16 `waveform[B, T]`. Normalize the valid samples to zero mean and
+unit variance, then right-pad with zeros. Supply INT64 `mask[B, T]`
+with 1 for valid samples and 0 for padding. Use an all-ones mask for a
+batch of full-length recordings. [Published preprocessor](https://huggingface.co/OpenPronounce/wav2vec2-base-phones-en/blob/2e12ec2f203c8bf6019647add921482fa593da21/preprocessor_config.json)
+
+The entry returns BF16 `logits[B, F, 392]`, where
+`F = 1 + floor((T - 400) / 320)`. Apply the same formula to each
+unpadded length and keep that many output frames for its recording. Each
+frame has 392 phone scores, with pad token ID 0 as the CTC blank. Use the
+release vocabulary to map nonblank CTC outputs to phone tokens.
+[Phone vocabulary](https://huggingface.co/OpenPronounce/wav2vec2-base-phones-en/blob/2e12ec2f203c8bf6019647add921482fa593da21/vocab.json)
+
+The encoder uses bidirectional attention over each recording. Calls are
+independent and have no state handoff. This entry covers the checkpoint's
+stock phone head. The separate pronunciation scorer uses an auxiliary
+hidden-state projection supplied by the publisher. [Release scope](https://huggingface.co/OpenPronounce/wav2vec2-base-phones-en)
