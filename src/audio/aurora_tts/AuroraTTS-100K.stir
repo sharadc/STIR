@@ -1,0 +1,23 @@
+from aurora_tts_decoder import aurora_tts_acoustic;
+from aurora_tts_dsp import aurora_tts_dsp;
+from aurora_tts_encoder import aurora_tts_prepare;
+
+module aurora_tts_100k_prepare<N>(in tokens[1, N], in speed[], out conditioned[1, 56, N],
+    out token_mask[1, 1, N], out durations[1, N], out frame_count[]) {
+    encoder = aurora_tts_prepare<D=56, VOCAB=79, K=5, PASSES=4, H=28, C=32, PRED_K=5>(tokens=tokens, speed=speed,
+        conditioned=conditioned, token_mask=token_mask, durations=durations, frame_count=frame_count);
+}
+
+module aurora_tts_render<N, F>(in conditioned[1, 56, N], in token_mask[1, 1, N], in durations[1, N],
+    in pitch_shift[], in white_noise[1, 256 * (F - 1)], out waveform[256 * (F - 1)]) {
+    acoustic = aurora_tts_acoustic<F=F, K=5, LAYERS=9, DILATIONS=[{rate: 1}, {rate: 2}, {rate: 4}], GROUPS=3, KH=40, KN=24>(
+        conditioned=conditioned, durations=durations, token_mask=token_mask, pitch_shift=pitch_shift);
+    dsp = aurora_tts_dsp<H=80, FFT=1024, HOP=256, FIR=65>(f0_hz=acoustic.f0_hz, voiced=acoustic.voiced,
+        log_harmonic=acoustic.harmonic, log_noise=acoustic.noise, white_noise=white_noise, waveform=waveform);
+}
+
+module aurora_tts_100k_waveform<N, F>(in conditioned[1, 56, N], in token_mask[1, 1, N], in durations[1, N],
+    in pitch_shift[], in white_noise[1, 256 * (F - 1)], out waveform[256 * (F - 1)]) {
+    synthesis = aurora_tts_render<F=F>(conditioned=conditioned, token_mask=token_mask, durations=durations,
+        pitch_shift=pitch_shift, white_noise=white_noise, waveform=waveform);
+}

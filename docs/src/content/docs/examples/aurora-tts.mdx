@@ -1,0 +1,40 @@
+---
+title: AuroraTTS
+description: Prepare phoneme durations and synthesize English speech with AuroraTTS-100K.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+AuroraTTS-100K takes phonemes from one utterance and synthesizes mono audio at 22,050 Hz. The first call returns a frame count. Use that count to elaborate the second call, which predicts the harmonic and noise envelopes and renders the waveform.
+
+## Prepare an utterance
+
+Elaborate `aurora_tts_100k_prepare` with `N ≥ 4` token slots for one utterance. Use token IDs from the checkpoint's 79-symbol vocabulary. The publisher's English phonemizer converts text to ARPAbet, preserves stress markers, and adds silence tokens at both ends. Supply the unpadded token sequence.
+
+| Port | Direction | Shape and dtype in the BF16 binding | Meaning |
+| --- | --- | --- | --- |
+| `tokens` | In | INT64 `[1, N]` | The phoneme and punctuation IDs, including boundary silence IDs |
+| `speed` | In | FP32 scalar | Positive duration divisor. Use `1.0` for the default speaking speed. |
+| `conditioned` | Out | BF16 `[1, 56, N]` | Text features with token-level pitch conditioning, in batch, channel, token order |
+| `token_mask` | Out | BF16 `[1, 1, N]` | `1` for a nonzero token ID and `0` for padding |
+| `durations` | Out | FP32 `[1, N]` | Whole frame counts per token, with a minimum of one |
+| `frame_count` | Out | INT64 scalar | Sum of the token durations used to size the waveform call |
+
+<EntryInterfaces usage="prepare-an-utterance" />
+
+## Synthesize an utterance
+
+Elaborate `aurora_tts_100k_waveform` with the same `N` and `F = frame_count`. Supply at least four frames so the centered Fourier transform has enough samples to reflect-pad the noise signal. The sample count is `L = 256 * (F - 1)`. The implementation uses FP32 for harmonic phase accumulation through 32,768 samples and FP64 above that length.
+
+| Port | Direction | Shape and dtype in the BF16 binding | Meaning |
+| --- | --- | --- | --- |
+| `conditioned` | In | BF16 `[1, 56, N]` | Pass from preparation |
+| `token_mask` | In | BF16 `[1, 1, N]` | Pass from preparation |
+| `durations` | In | FP32 `[1, N]` | Pass the exact durations from preparation |
+| `pitch_shift` | In | FP32 scalar | Additive shift in log-Hz. Use `0.0` for the default. For a shift of `s` semitones, use `s * ln(2) / 12`. |
+| `white_noise` | In | FP32 `[1, L]` | Independent standard-normal samples for the noise renderer |
+| `waveform` | Out | BF16 `[L]` | Mono samples at 22,050 Hz, clipped to `[-1, 1]` |
+
+For example, run preparation with `N=12` and `speed=1.0`. If it returns `frame_count=52`, elaborate the waveform call with `N=12` and `F=52`. Pass the three named preparation tensors, `pitch_shift=0.0`, and noise of shape `[1, 13056]`. The result is one 13,056-sample utterance. For another utterance, start from preparation with its own token sequence.
+
+<EntryInterfaces usage="synthesize-an-utterance" />

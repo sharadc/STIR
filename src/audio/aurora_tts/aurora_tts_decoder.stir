@@ -1,0 +1,114 @@
+from aurora_tts_encoder import aurora_tts_cln, aurora_tts_ffn, aurora_tts_ffn_weights;
+from aurora_tts_ops import frame_ones, logical_not, masked_fill, stack_channels;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, div, gt, mul, pow, sub;
+from torch.linalg_ops import bmm;
+from torch.nn_ops import conv1d, softmax;
+from torch.reduction_ops import cumsum, sum;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import cat, select, slice, squeeze, swap_axis, unsqueeze;
+from torch.unary_ops import clamp, clamp_min, exp, log, neg, sigmoid, softplus;
+
+module aurora_tts_gaussian<D, N, F>(in x[1, D, N], in durations[1, N], in token_mask[1, 1, N],
+    out y[1, D + 2, F]) {
+    const sigma_raw[];
+    const masked_value[];
+    const half_frame[];
+    sigma = softplus(x=sigma_raw);
+    sigma_square = pow(a=sigma.y, b=2);
+    denominator = mul(a=2, b=sigma_square.y);
+    x_wide = to_float(x=x);
+    durations_wide = to_float(x=durations);
+    end = cumsum<AXIS=1>(x=durations_wide.y);
+    half = div(a=durations_wide.y, b=2);
+    centers = sub(a=end.y, b=half.y);
+    frames = arange_interval<START=0, N=F, STEP=1>();
+    float_frames = to_float(x=frames.y);
+    frame_centers = add(a=float_frames.y, b=half_frame);
+    single_batch = unsqueeze<AXIS=0>(x=frame_centers.y);
+    time = unsqueeze<AXIS=2>(x=single_batch.y);
+    token_centers = unsqueeze<AXIS=1>(x=centers.y);
+    delta = sub(a=time.y, b=token_centers.y);
+    squares = pow(a=delta.y, b=2);
+    negative = neg(x=squares.y);
+    logits = div(a=negative.y, b=denominator.y);
+    valid = gt(a=token_mask, b=0);
+    invalid = logical_not(x=valid.y);
+    candidates = masked_fill(x=logits.y, mask=invalid.y, value=masked_value);
+    weights = softmax<AXIS=2>(x=candidates.y);
+    frame_weights = swap_axis<AXIS0=1, AXIS1=2>(x=weights.y);
+    upsampled = bmm(a=x_wide.y, b=frame_weights.y);
+    safe_duration = clamp_min(x=durations_wide.y, minimum=1);
+    safe_rank = unsqueeze<AXIS=1>(x=safe_duration.y);
+    positions = div(a=delta.y, b=safe_rank.y);
+    relative = mul(a=weights.y, b=positions.y);
+    position = sum<AXIS=2, KEEPDIM=0>(x=relative.y);
+    duration_log = log(x=safe_duration.y);
+    duration_rank = unsqueeze<AXIS=1>(x=duration_log.y);
+    duration_weighted = mul(a=weights.y, b=duration_rank.y);
+    log_duration = sum<AXIS=2, KEEPDIM=0>(x=duration_weighted.y);
+    positions_out = stack_channels(position=position.y, log_duration=log_duration.y);
+    features = cat<AXIS=1>(a=upsampled.y, b=positions_out.y, y=y);
+}
+
+module aurora_tts_frame_decoder<D, F, K, LAYERS, static DILATIONS, GROUPS>(in x[1, D + 2, F],
+    in frame_mask[1, 1, F], out y[1, D, F]) {
+    const input_weight[D, D + 2, 1];
+    const input_bias[D];
+    const output_weight[D];
+    const output_bias[D];
+    const epsilon[];
+    FOR groups[j in 0:GROUPS] {
+        const weights: aurora_tts_ffn_weights<D>;
+    }
+    masked_inputs = mul(a=x, b=frame_mask);
+    projected = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=masked_inputs.y, weight=input_weight, bias=input_bias);
+    active = mul(a=projected.y, b=frame_mask);
+    FOR layers[i in 0:LAYERS] {
+        const weight[D, 1, K];
+        const bias[D];
+        const norm_weight[D];
+        const norm_bias[D];
+        static DILATION = DILATIONS[i % len(DILATIONS)].rate;
+        previous = i == 0 ? active.y : layers[i - 1].valid.y;
+        conv = conv1d<STRIDE=1, PADDING=DILATION * floor_div(K - 1, 2), DILATION=DILATION, GROUPS=D>(
+            x=previous, weight=weight, bias=bias);
+        norm = aurora_tts_cln(x=conv.y, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+        ffn = aurora_tts_ffn(x=norm.y, weights=groups[i % GROUPS].weights);
+        updated = add(a=previous, b=ffn.y);
+        valid = mul(a=updated.y, b=frame_mask);
+    }
+    norm = aurora_tts_cln(x=layers[LAYERS - 1].valid.y, weight=output_weight, bias=output_bias, epsilon=epsilon, y=y);
+}
+
+module aurora_tts_acoustic<D, N, F, K, LAYERS, static DILATIONS, GROUPS, KH, KN>(
+    in conditioned[1, D, N], in durations[1, N], in token_mask[1, 1, N], in pitch_shift[],
+    out f0_hz[1, F], out voiced[1, F], out harmonic[1, F, KH], out noise[1, F, KN]) {
+    const head_weight[2 + KH + KN, D, 1];
+    const head_bias[2 + KH + KN];
+    const log_f0_mean[];
+    const log_f0_std[];
+    const voicing_threshold[];
+    features = aurora_tts_gaussian<F=F>(x=conditioned, durations=durations, token_mask=token_mask);
+    mask = frame_ones<T=F>();
+    decoded = aurora_tts_frame_decoder<D=D, K=K, LAYERS=LAYERS, DILATIONS=DILATIONS, GROUPS=GROUPS>(
+        x=features.y, frame_mask=mask.y);
+    projected = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=decoded.y, weight=head_weight, bias=head_bias);
+    wide = to_float(x=projected.y);
+    normalized = select<AXIS=1, INDEX=0>(x=wide.y);
+    logits = select<AXIS=1, INDEX=1>(x=wide.y);
+    harmonic_slice = slice<AXIS=1, START=2, STOP=2 + KH, STEP=1>(x=wide.y);
+    noise_slice = slice<AXIS=1, START=2 + KH, STOP=2 + KH + KN, STEP=1>(x=wide.y);
+    harmonic_frames = swap_axis<AXIS0=1, AXIS1=2>(x=harmonic_slice.y);
+    noise_frames = swap_axis<AXIS0=1, AXIS1=2>(x=noise_slice.y);
+    log_harmonic = clamp(x=harmonic_frames.y, minimum=-14, maximum=2, y=harmonic);
+    log_noise = clamp(x=noise_frames.y, minimum=-14, maximum=2, y=noise);
+    scale = mul(a=normalized.y, b=log_f0_std);
+    center = add(a=scale.y, b=log_f0_mean);
+    shift = add(a=center.y, b=pitch_shift);
+    frequency = exp(x=shift.y);
+    bounded = clamp(x=frequency.y, minimum=60, maximum=600, y=f0_hz);
+    probability = sigmoid(x=logits.y);
+    voiced_bool = gt(a=probability.y, b=voicing_threshold);
+    voiced_float = to_float(x=voiced_bool.y, y=voiced);
+}

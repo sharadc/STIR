@@ -1,0 +1,135 @@
+from torch.audio_sequence_ops import glu, to_float;
+from torch.bidirectional_gru import bidirectional_gru;
+from torch.binary_ops import add, div, mul, ne, sub;
+from torch.nn_ops import conv1d, embedding, layer_norm;
+from torch.reduction_ops import sum;
+from torch.rounding_ops import round;
+from torch.shape_ops import squeeze, swap_axis, unsqueeze;
+from torch.unary_ops import clamp_min, exp, gelu, relu;
+from torch.tensor_primitives import to_index;
+
+bundle aurora_tts_ffn_weights<D> {
+    in_weight[2 * D, D, 1];
+    in_bias[2 * D];
+    out_weight[D, 2 * D, 1];
+    out_bias[D];
+}
+
+module aurora_tts_cln<D, T>(in x[1, D, T], in weight[D], in bias[D], in epsilon[], out y[1, D, T]) {
+    time = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    normalized = layer_norm(x=time.y, weight=weight, bias=bias, epsilon=epsilon);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y, y=y);
+}
+
+module aurora_tts_ffn<D, T>(in x[1, D, T], in weights: aurora_tts_ffn_weights<D>, out y[1, D, T]) {
+    hidden = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=x, weight=weights.in_weight, bias=weights.in_bias);
+    activated = gelu<APPROXIMATE=0>(x=hidden.y);
+    projected = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=activated.y, weight=weights.out_weight,
+        bias=weights.out_bias, y=y);
+}
+
+module aurora_tts_encoder<D, T, K, PASSES>(in x[1, D, T], in mask[1, 1, T], out y[1, D, T]) {
+    const dw_weight[D, 1, K];
+    const dw_bias[D];
+    const gate_weight[2 * D, D, 1];
+    const gate_bias[2 * D];
+    const ffn: aurora_tts_ffn_weights<D>;
+    const epsilon[];
+    FOR passes[i in 0:PASSES] {
+        const first_weight[D];
+        const first_bias[D];
+        const second_weight[D];
+        const second_bias[D];
+        previous = i == 0 ? x : passes[i - 1].finish.y;
+        first_norm = aurora_tts_cln(x=previous, weight=first_weight, bias=first_bias, epsilon=epsilon);
+        first_mask = mul(a=first_norm.y, b=mask);
+        depthwise = conv1d<STRIDE=1, PADDING=floor_div(K, 2), DILATION=1, GROUPS=D>(x=first_mask.y,
+            weight=dw_weight, bias=dw_bias);
+        doubled = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=depthwise.y, weight=gate_weight, bias=gate_bias);
+        gated = glu<AXIS=1>(x=doubled.y);
+        residual = add(a=previous, b=gated.y);
+        second_norm = aurora_tts_cln(x=residual.y, weight=second_weight, bias=second_bias, epsilon=epsilon);
+        second_mask = mul(a=second_norm.y, b=mask);
+        feed_forward = aurora_tts_ffn(x=second_mask.y, weights=ffn);
+        updated = add(a=residual.y, b=feed_forward.y);
+        finish = mul(a=updated.y, b=mask);
+    }
+    y = passes[PASSES - 1].finish.y;
+}
+
+module aurora_tts_context<D, N, H>(in x[1, D, N], out y[1, D, N]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    const forward_input_weight[3 * H, D];
+    const forward_hidden_weight[3 * H, H];
+    const forward_input_bias[3 * H];
+    const forward_hidden_bias[3 * H];
+    const reverse_input_weight[3 * H, D];
+    const reverse_hidden_weight[3 * H, H];
+    const reverse_input_bias[3 * H];
+    const reverse_hidden_bias[3 * H];
+    normalized = aurora_tts_cln(x=x, weight=weight, bias=bias, epsilon=epsilon);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y);
+    hidden = bidirectional_gru(x=tokens.y, forward_input_weight=forward_input_weight, forward_hidden_weight=forward_hidden_weight,
+        forward_input_bias=forward_input_bias, forward_hidden_bias=forward_hidden_bias, reverse_input_weight=reverse_input_weight,
+        reverse_hidden_weight=reverse_hidden_weight, reverse_input_bias=reverse_input_bias, reverse_hidden_bias=reverse_hidden_bias);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=hidden.y);
+    narrowed = to_float(x=channels.y);
+    residual = add(a=x, b=narrowed.y, y=y);
+}
+
+module aurora_tts_token_prediction<D, N, C, K>(in x[1, D, N], in mask[1, 1, N], out y[1, N]) {
+    const norm_weight[D];
+    const norm_bias[D];
+    const epsilon[];
+    const dw_weight[D, 1, K];
+    const dw_bias[D];
+    const first_weight[C, D, 1];
+    const first_bias[C];
+    const second_weight[C, C, 1];
+    const second_bias[C];
+    const output_weight[1, C, 1];
+    const output_bias[1];
+    normalized = aurora_tts_cln(x=x, weight=norm_weight, bias=norm_bias, epsilon=epsilon);
+    valid = mul(a=normalized.y, b=mask);
+    filtered = conv1d<STRIDE=1, PADDING=floor_div(K, 2), DILATION=1, GROUPS=D>(x=valid.y, weight=dw_weight, bias=dw_bias);
+    first = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=filtered.y, weight=first_weight, bias=first_bias);
+    first_active = relu(x=first.y);
+    second = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=first_active.y, weight=second_weight, bias=second_bias);
+    second_active = relu(x=second.y);
+    output = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=second_active.y, weight=output_weight, bias=output_bias);
+    squeezed = squeeze<AXIS=1>(x=output.y, y=y);
+}
+
+module aurora_tts_prepare<N, D, VOCAB, K, PASSES, H, C, PRED_K>(in tokens[1, N], in speed[],
+    out conditioned[1, D, N], out token_mask[1, 1, N], out durations[1, N], out frame_count[]) {
+    const embedding_weight[VOCAB, D];
+    const pitch_weight[D, 1, 1];
+    const pitch_bias[D];
+    valid = ne(a=tokens, b=0);
+    mask_rank = unsqueeze<AXIS=1>(x=valid.y);
+    mask = to_float(x=mask_rank.y, y=token_mask);
+    embedded = embedding(indices=tokens, weight=embedding_weight);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=embedded.y);
+    active = mul(a=channels.y, b=token_mask);
+    shared = aurora_tts_encoder<K=K, PASSES=PASSES>(x=active.y, mask=token_mask);
+    context = aurora_tts_context<H=H>(x=shared.y);
+    encoded = mul(a=context.y, b=token_mask);
+    log_duration = aurora_tts_token_prediction<C=C, K=PRED_K>(x=encoded.y, mask=token_mask);
+    token_pitch = aurora_tts_token_prediction<C=C, K=PRED_K>(x=encoded.y, mask=token_mask);
+    duration_wide = to_float(x=log_duration.y);
+    exponential = exp(x=duration_wide.y);
+    frame_delta = sub(a=exponential.y, b=1);
+    sped = div(a=frame_delta.y, b=speed);
+    rounded = round(x=sped.y);
+    bounded = clamp_min(x=rounded.y, minimum=1, y=durations);
+    total = sum<AXIS=1, KEEPDIM=0>(x=durations);
+    single = squeeze<AXIS=0>(x=total.y);
+    frames = to_index(x=single.y, y=frame_count);
+    pitch_rank = unsqueeze<AXIS=1>(x=token_pitch.y);
+    pitch_typed = to_float(x=pitch_rank.y);
+    pitch = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=pitch_typed.y, weight=pitch_weight, bias=pitch_bias);
+    pitch_mask = mul(a=pitch.y, b=token_mask);
+    plus_pitch = add(a=encoded.y, b=pitch_mask.y, y=conditioned);
+}
