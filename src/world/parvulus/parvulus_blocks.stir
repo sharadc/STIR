@@ -1,0 +1,59 @@
+from torch.multihead_attention import multihead_attention;
+from torch.binary_ops import add, mul;
+from torch.cnn_primitives import conv2d;
+from torch.shape_ops import chunk, unsqueeze;
+from torch.unary_ops import silu;
+from torch.vae_primitives import group_norm2d;
+from vision.common.transformer_ops import biased_fc;
+
+module parvulus_conv<B, C, H, W, O, K, S>(in x[B, C, H, W],
+    out y[B, O, floor_div(H - 1, S) + 1, floor_div(W - 1, S) + 1]) {
+    const weight[O, C, K, K];
+    const bias[O];
+    static PAD = floor_div(K, 2);
+    conv = conv2d<SH=S, SW=S, PH=PAD, PW=PAD, DH=1, DW=1, GROUPS=1>(x=x, weight=weight, bias=bias, y=y);
+}
+
+module parvulus_group_norm<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const weight[C];
+    const bias[C];
+    const epsilon[];
+    static GROUPS = C < 8 ? C : 8;
+    norm = group_norm2d<GROUPS=GROUPS>(x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module parvulus_residual<B, C, H, W, O, D>(in x[B, C, H, W], in condition[B, D], out y[B, O, H, W]) {
+    IF (C == O) {
+        shortcut = x;
+    }
+    else {
+        projection = parvulus_conv<O=O, K=1, S=1>(x=x);
+        shortcut = projection.y;
+    }
+    first_norm = parvulus_group_norm(x=x);
+    first_gate = silu(x=first_norm.y);
+    first_conv = parvulus_conv<O=O, K=3, S=1>(x=first_gate.y);
+    affine = biased_fc<OUTPUT=2 * O>(x=condition);
+    pair = chunk<AXIS=1>(x=affine.y);
+    scale_row = unsqueeze<AXIS=2>(x=pair.left);
+    scale_image = unsqueeze<AXIS=3>(x=scale_row.y);
+    shift_row = unsqueeze<AXIS=2>(x=pair.right);
+    shift_image = unsqueeze<AXIS=3>(x=shift_row.y);
+    scale = add(a=1, b=scale_image.y);
+    second_norm = parvulus_group_norm(x=first_conv.y);
+    scaled = mul(a=second_norm.y, b=scale.y);
+    shifted = add(a=scaled.y, b=shift_image.y);
+    second_gate = silu(x=shifted.y);
+    second_conv = parvulus_conv<O=O, K=3, S=1>(x=second_gate.y);
+    residual = add(a=second_conv.y, b=shortcut, y=y);
+}
+
+module parvulus_attention<B, Q, K, D, HEADS, WEIGHTS>(
+    in query[B, Q, D], in key[B, K, D], in value[B, K, D], out y[B, Q, D]) {
+    const input_weight[3 * D, D];
+    const input_bias[3 * D];
+    const output_weight[D, D];
+    const output_bias[D];
+    attention = multihead_attention<HEADS=HEADS, NEED_WEIGHTS=WEIGHTS>(query=query, key=key, value=value,
+        input_weight=input_weight, input_bias=input_bias, output_weight=output_weight, output_bias=output_bias, y=y);
+}

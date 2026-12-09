@@ -1,0 +1,46 @@
+---
+title: Parvulus
+description: Predict dual-view frames and eight-step action chunks with the Parvulus world-action model.
+---
+
+Parvulus encodes an agent-view image and a wrist-view image with a
+four-scale vision tower. It uses the resulting skip features for frame
+prediction, reconstruction, and change maps. A four-layer action decoder
+reads sixteen pooled visual tokens. [Publisher model](https://huggingface.co/aasivas/Parvulus/blob/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a/parvulus.py)
+
+## Prepare conditioning
+
+The model takes `observation[B,6,H,W]` with the agent RGB channels first
+and the wrist RGB channels second. Scale both views to `[-1,1]`. The
+released camera resolution is 256 × 256. The STIR spatial extents `H` and
+`W` must be multiples of 16. [Publisher preprocessing](https://huggingface.co/aasivas/Parvulus/blob/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a/infer.py)
+
+Use `parvulus_encode_text<B,T>` to turn T5-small encoder states
+`hidden[B,T,512]` and a 0/1 `valid[B,T]` mask into `text[B,256]`. The
+entry averages the valid token states and applies the Parvulus text
+projection. [Publisher text encoder](https://huggingface.co/aasivas/Parvulus/blob/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a/text_encoder.py)
+
+## Sample frames and actions
+
+| Entry point | Extra input | Output |
+| --- | --- | --- |
+| `parvulus_predict_frame<B,H,W>` | Standard-normal `noise[B,6,H,W]` | Next agent and wrist RGB views in `[-1,1]` |
+| `parvulus_predict_actions<B,H,W>` | Standard-normal `noise[B,8,7]` | Eight normalized seven-coordinate actions |
+
+Both samplers take the observation and text conditioning and run ten Euler
+steps. The action sampler computes the visual keys and values once per
+invocation and reuses them at each step. Use the action scales from your
+checkpoint to convert the normalized output into controller coordinates.
+[Publisher inference](https://huggingface.co/aasivas/Parvulus/blob/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a/infer.py)
+
+## Evaluate individual fields
+
+`parvulus<B,H,W>` evaluates all four learned heads from the same observation.
+Supply `noisy_action[B,8,7]`, `action_time[B]`, and `video_time[B]` to read
+the action and video flow fields. It also returns a six-channel
+reconstruction and a two-channel change map.
+
+The base and `parvulus-post/` releases share this invocation interface.
+Choose the full checkpoint, or pair the policy weights with the matching
+auxiliary decoder weights, to use all four heads.
+[Released checkpoint layout](https://huggingface.co/aasivas/Parvulus/tree/d096b8125259ff879e0ed3d73fcdd3ad9ddd3c2a)

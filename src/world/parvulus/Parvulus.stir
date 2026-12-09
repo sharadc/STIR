@@ -1,0 +1,105 @@
+from parvulus_action_cache import parvulus_cached_action_block, parvulus_visual_kv;
+from parvulus_encoder import parvulus_encoder;
+from parvulus_heads import parvulus_action_decoder, parvulus_image_decoder, parvulus_time;
+from parvulus_text import parvulus_text_condition;
+from torch.binary_ops import add, mul;
+from torch.shape_ops import slice;
+from torch.unary_ops import clamp;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+primitive module parvulus_solver_time<B, static INDEX, static STEPS>(out y[B]);
+
+module parvulus_dual_view<B, H, W>(in observation[B, 6, H, W], in text[B, 256],
+    out skip0[B, 96, exact_div(H, 2), exact_div(W, 2)], out skip1[B, 192, exact_div(H, 4), exact_div(W, 4)],
+    out skip2[B, 192, exact_div(H, 8), exact_div(W, 8)], out skip3[B, 384, exact_div(H, 16), exact_div(W, 16)],
+    out tokens[B, 16, 256]) {
+    vision = parvulus_encoder<C=48, Q=4, PLAN=[{multiplier: 1}, {multiplier: 2}, {multiplier: 2}, {multiplier: 4}]>(
+        observation=observation, text=text, skip0=skip0, skip1=skip1, skip2=skip2, skip3=skip3, tokens=tokens);
+}
+
+module parvulus_fields<B, H, W>(in observation[B, 6, H, W], in text[B, 256], in noisy_action[B, 8, 7],
+    in action_time[B], in video_time[B], out action_flow[B, 8, 7], out video_flow[B, 6, H, W],
+    out reconstruction[B, 6, H, W], out change[B, 2, H, W]) {
+    encoded = parvulus_dual_view(observation=observation, text=text);
+    action_timestep = parvulus_time<D=256>(time=action_time);
+    action_condition = add(a=text, b=action_timestep.y);
+    action = parvulus_action_decoder<HEADS=8, LAYERS=4>(noisy_action=noisy_action,
+        vision=encoded.tokens, condition=action_condition.y, velocity=action_flow);
+    video_timestep = parvulus_time<D=256>(time=video_time);
+    video_condition = add(a=text, b=video_timestep.y);
+    video = parvulus_image_decoder<O=6>(skip0=encoded.skip0, skip1=encoded.skip1,
+        skip2=encoded.skip2, skip3=encoded.skip3, condition=video_condition.y, y=video_flow);
+    reconstruct = parvulus_image_decoder<O=6>(skip0=encoded.skip0, skip1=encoded.skip1,
+        skip2=encoded.skip2, skip3=encoded.skip3, condition=text, y=reconstruction);
+    difference = parvulus_image_decoder<O=2>(skip0=encoded.skip0, skip1=encoded.skip1,
+        skip2=encoded.skip2, skip3=encoded.skip3, condition=text, y=change);
+}
+
+module parvulus_action_euler<B, H, W, STEPS>(in observation[B, 6, H, W], in text[B, 256],
+    in noise[B, 8, 7], out actions[B, 8, 7]) {
+    const dt[];
+    const positions[1, 8, 256];
+    encoded = parvulus_dual_view(observation=observation, text=text);
+    FOR cache[i in 0:4] {
+        visual = parvulus_visual_kv(vision=encoded.tokens);
+    }
+    FOR steps[i in 0:STEPS] {
+        time = parvulus_solver_time<B=B, INDEX=i, STEPS=STEPS>();
+        timestep = parvulus_time<D=256>(time=time.y);
+        condition = add(a=text, b=timestep.y);
+        previous = i == 0 ? noise : steps[i - 1].advance.y;
+        projected = biased_fc<OUTPUT=256>(x=previous);
+        position_rows = slice<AXIS=1, START=0, STOP=8, STEP=1>(x=positions);
+        positioned = add(a=projected.y, b=position_rows.y);
+        FOR layers[j in 0:4] {
+            block = parvulus_cached_action_block<HEADS=8>(x=j == 0 ? positioned.y : layers[j - 1].block.y,
+                key=cache[j].visual.key, value=cache[j].visual.value,
+                input_weight=cache[j].visual.input_weight, input_bias=cache[j].visual.input_bias,
+                condition=condition.y);
+        }
+        normalized = vision_norm(x=layers[3].block.y);
+        estimate = biased_fc<OUTPUT=7>(x=normalized.y);
+        increment = mul(a=estimate.y, b=dt);
+        advance = add(a=previous, b=increment.y);
+    }
+    limited = clamp(x=steps[STEPS - 1].advance.y, minimum=-1, maximum=1, y=actions);
+}
+
+module parvulus_video_euler<B, H, W, STEPS>(in observation[B, 6, H, W], in text[B, 256],
+    in noise[B, 6, H, W], out frame[B, 6, H, W]) {
+    const dt[];
+    encoded = parvulus_dual_view(observation=observation, text=text);
+    FOR steps[i in 0:STEPS] {
+        time = parvulus_solver_time<B=B, INDEX=i, STEPS=STEPS>();
+        timestep = parvulus_time<D=256>(time=time.y);
+        condition = add(a=text, b=timestep.y);
+        previous = i == 0 ? noise : steps[i - 1].advance.y;
+        estimate = parvulus_image_decoder<O=6>(skip0=encoded.skip0, skip1=encoded.skip1,
+            skip2=encoded.skip2, skip3=encoded.skip3, condition=condition.y);
+        increment = mul(a=estimate.y, b=dt);
+        advance = add(a=previous, b=increment.y);
+    }
+    limited = clamp(x=steps[STEPS - 1].advance.y, minimum=-1, maximum=1, y=frame);
+}
+
+module parvulus<B, H, W>(in observation[B, 6, H, W], in text[B, 256], in noisy_action[B, 8, 7],
+    in action_time[B], in video_time[B], out action_flow[B, 8, 7], out video_flow[B, 6, H, W],
+    out reconstruction[B, 6, H, W], out change[B, 2, H, W]) {
+    model = parvulus_fields(observation=observation, text=text, noisy_action=noisy_action,
+        action_time=action_time, video_time=video_time, action_flow=action_flow,
+        video_flow=video_flow, reconstruction=reconstruction, change=change);
+}
+
+module parvulus_predict_frame<B, H, W>(in observation[B, 6, H, W], in text[B, 256],
+    in noise[B, 6, H, W], out frame[B, 6, H, W]) {
+    model = parvulus_video_euler<STEPS=10>(observation=observation, text=text, noise=noise, frame=frame);
+}
+
+module parvulus_predict_actions<B, H, W>(in observation[B, 6, H, W], in text[B, 256],
+    in noise[B, 8, 7], out actions[B, 8, 7]) {
+    model = parvulus_action_euler<STEPS=10>(observation=observation, text=text, noise=noise, actions=actions);
+}
+
+module parvulus_encode_text<B, T>(in hidden[B, T, 512], in valid[B, T], out text[B, 256]) {
+    model = parvulus_text_condition(hidden=hidden, valid=valid, text=text);
+}

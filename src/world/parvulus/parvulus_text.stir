@@ -1,0 +1,20 @@
+from torch.binary_ops import div, mul;
+from torch.layout_primitives import contiguous;
+from torch.reduction_ops import sum;
+from torch.shape_ops import unsqueeze;
+from torch.unary_ops import clamp_min, silu;
+from vision.common.transformer_ops import biased_fc;
+
+module parvulus_text_condition<B, T>(in hidden[B, T, 512], in valid[B, T], out text[B, 256]) {
+    const minimum_count[];
+    mask = unsqueeze<AXIS=2>(x=valid);
+    typed_mask = contiguous(x=mask.y);
+    weighted = mul(a=hidden, b=typed_mask.y);
+    summed = sum<AXIS=1, KEEPDIM=0>(x=weighted.y);
+    count = sum<AXIS=1, KEEPDIM=0>(x=typed_mask.y);
+    denominator = clamp_min(x=count.y, minimum=minimum_count);
+    pooled = div(a=summed.y, b=denominator.y);
+    projection = biased_fc<OUTPUT=256>(x=pooled.y);
+    active = silu(x=projection.y);
+    output = biased_fc<OUTPUT=256>(x=active.y, y=text);
+}

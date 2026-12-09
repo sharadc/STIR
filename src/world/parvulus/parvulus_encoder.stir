@@ -1,0 +1,77 @@
+from parvulus_blocks import parvulus_attention, parvulus_conv, parvulus_group_norm, parvulus_residual;
+from torch.binary_ops import add, mul;
+from torch.cnn_primitives import conv2d;
+from torch.scaled_resize_primitives import bilinear2d_scale;
+from torch.shape_ops import cat, expand, flatten, slice, swap_axis;
+from torch.unary_ops import sigmoid, silu;
+from vision.common.transformer_ops import vision_norm;
+
+module parvulus_view_mix<B, C, H, W>(in agent[B, C, H, W], in wrist[B, C, H, W],
+    out next_agent[B, C, H, W], out next_wrist[B, C, H, W], out mixed[B, 2 * C, H, W]) {
+    joined = cat<AXIS=1>(a=agent, b=wrist);
+    projected = parvulus_conv<O=C, K=1, S=1>(x=joined.y);
+    normalized = parvulus_group_norm(x=projected.y);
+    context = silu(x=normalized.y);
+    agent_projection = parvulus_conv<O=C, K=3, S=1>(x=context.y);
+    agent_score = parvulus_conv<O=C, K=1, S=1>(x=context.y);
+    agent_gate = sigmoid(x=agent_score.y);
+    agent_delta = mul(a=agent_projection.y, b=agent_gate.y);
+    agent_residual = add(a=agent, b=agent_delta.y, y=next_agent);
+    wrist_projection = parvulus_conv<O=C, K=3, S=1>(x=context.y);
+    wrist_score = parvulus_conv<O=C, K=1, S=1>(x=context.y);
+    wrist_gate = sigmoid(x=wrist_score.y);
+    wrist_delta = mul(a=wrist_projection.y, b=wrist_gate.y);
+    wrist_residual = add(a=wrist, b=wrist_delta.y, y=next_wrist);
+    context_pair = cat<AXIS=1>(a=next_agent, b=next_wrist, y=mixed);
+}
+
+module parvulus_view_tokens<B, C, H, W, Q, D>(in x[B, C, H, W], out y[B, Q, D]) {
+    const queries[1, Q, D];
+    projected = parvulus_conv<O=D, K=1, S=1>(x=x);
+    grid = flatten<AXIS=2>(x=projected.y);
+    pixels = swap_axis<AXIS0=1, AXIS1=2>(x=grid.y);
+    query = expand<AXIS=0, SIZE=B>(x=queries);
+    pooled = parvulus_attention<HEADS=4, WEIGHTS=1>(query=query.y, key=pixels.y, value=pixels.y);
+    normalized = vision_norm(x=pooled.y, y=y);
+}
+
+module parvulus_shared_down<B, C, H, W>(in agent[B, C, H, W], in wrist[B, C, H, W],
+    out next_agent[B, C, floor_div(H - 1, 2) + 1, floor_div(W - 1, 2) + 1],
+    out next_wrist[B, C, floor_div(H - 1, 2) + 1, floor_div(W - 1, 2) + 1]) {
+    const weight[C, C, 3, 3];
+    const bias[C];
+    agent_down = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=1>(
+        x=agent, weight=weight, bias=bias, y=next_agent);
+    wrist_down = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=1>(
+        x=wrist, weight=weight, bias=bias, y=next_wrist);
+}
+
+module parvulus_encoder<B, H, W, C, D, Q, static PLAN>(in observation[B, 6, H, W], in text[B, D],
+    out skip0[B, 2 * C * PLAN[0].multiplier, exact_div(H, 2), exact_div(W, 2)],
+    out skip1[B, 2 * C * PLAN[1].multiplier, exact_div(H, 4), exact_div(W, 4)],
+    out skip2[B, 2 * C * PLAN[2].multiplier, exact_div(H, 8), exact_div(W, 8)],
+    out skip3[B, 2 * C * PLAN[3].multiplier, exact_div(H, 16), exact_div(W, 16)], out tokens[B, 4 * Q, D]) {
+    agent = slice<AXIS=1, START=0, STOP=3, STEP=1>(x=observation);
+    wrist = slice<AXIS=1, START=3, STOP=6, STEP=1>(x=observation);
+    agent_stem = parvulus_conv<O=C, K=3, S=1>(x=agent.y);
+    wrist_stem = parvulus_conv<O=C, K=3, S=1>(x=wrist.y);
+    agent_half = bilinear2d_scale<H_NUM=1, H_DEN=2, W_NUM=1, W_DEN=2>(x=agent_stem.y);
+    wrist_half = bilinear2d_scale<H_NUM=1, H_DEN=2, W_NUM=1, W_DEN=2>(x=wrist_stem.y);
+    FOR levels[i in 0:4] {
+        static WIDTH = C * PLAN[i].multiplier;
+        a = parvulus_residual<O=WIDTH>(x=i == 0 ? agent_half.y : levels[i - 1].down.next_agent, condition=text);
+        w = parvulus_residual<O=WIDTH>(x=i == 0 ? wrist_half.y : levels[i - 1].down.next_wrist, condition=text);
+        mixing = parvulus_view_mix(agent=a.y, wrist=w.y);
+        pooling = parvulus_view_tokens<Q=Q, D=D>(x=mixing.mixed);
+        IF (i < 3) {
+            down = parvulus_shared_down(agent=mixing.next_agent, wrist=mixing.next_wrist);
+        }
+    }
+    skip0 = levels[0].mixing.mixed;
+    skip1 = levels[1].mixing.mixed;
+    skip2 = levels[2].mixing.mixed;
+    skip3 = levels[3].mixing.mixed;
+    shallow = cat<AXIS=1>(a=levels[0].pooling.y, b=levels[1].pooling.y);
+    deep = cat<AXIS=1>(a=levels[2].pooling.y, b=levels[3].pooling.y);
+    bank = cat<AXIS=1>(a=shallow.y, b=deep.y, y=tokens);
+}

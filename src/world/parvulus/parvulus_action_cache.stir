@@ -1,0 +1,48 @@
+from parvulus_blocks import parvulus_attention;
+from parvulus_heads import parvulus_action_tail;
+from torch.binary_ops import add;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import linear;
+from torch.shape_ops import flatten, slice, swap_axis, unflatten;
+from torch.vae_primitives import sdpa;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module parvulus_visual_kv<B, N, D>(in vision[B, N, D],
+    out key[B, N, D], out value[B, N, D], out input_weight[3 * D, D], out input_bias[3 * D]) {
+    const weight[3 * D, D];
+    const bias[3 * D];
+    key_weights = slice<AXIS=0, START=D, STOP=2 * D, STEP=1>(x=weight);
+    key_bias = slice<AXIS=0, START=D, STOP=2 * D, STEP=1>(x=bias);
+    value_weights = slice<AXIS=0, START=2 * D, STOP=3 * D, STEP=1>(x=weight);
+    value_bias = slice<AXIS=0, START=2 * D, STOP=3 * D, STEP=1>(x=bias);
+    key_projection = linear(x=vision, weight=key_weights.y, bias=key_bias.y, y=key);
+    value_projection = linear(x=vision, weight=value_weights.y, bias=value_bias.y, y=value);
+    input_weight = weight;
+    input_bias = bias;
+}
+
+module parvulus_cached_action_block<B, T, N, D, HEADS>(in x[B, T, D],
+    in key[B, N, D], in value[B, N, D], in input_weight[3 * D, D], in input_bias[3 * D],
+    in condition[B, D], out y[B, T, D]) {
+    self_query = vision_norm(x=x);
+    self_attention = parvulus_attention<HEADS=HEADS, WEIGHTS=0>(
+        query=self_query.y, key=self_query.y, value=self_query.y);
+    attended = add(a=x, b=self_attention.y);
+    cross_query = vision_norm(x=attended.y);
+    query_weights = slice<AXIS=0, START=0, STOP=D, STEP=1>(x=input_weight);
+    query_bias = slice<AXIS=0, START=0, STOP=D, STEP=1>(x=input_bias);
+    projected = linear(x=cross_query.y, weight=query_weights.y, bias=query_bias.y);
+    query_split = unflatten<AXIS=2, FACTOR=HEADS>(x=projected.y);
+    key_split = unflatten<AXIS=2, FACTOR=HEADS>(x=key);
+    value_split = unflatten<AXIS=2, FACTOR=HEADS>(x=value);
+    query_heads = swap_axis<AXIS0=1, AXIS1=2>(x=query_split.y);
+    key_heads = swap_axis<AXIS0=1, AXIS1=2>(x=key_split.y);
+    value_heads = swap_axis<AXIS0=1, AXIS1=2>(x=value_split.y);
+    attention = sdpa<CAUSAL=0>(query=query_heads.y, key=key_heads.y, value=value_heads.y);
+    token_order = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    contiguous_heads = contiguous(x=token_order.y);
+    merged = flatten<AXIS=2>(x=contiguous_heads.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y);
+    context = add(a=attended.y, b=output.y);
+    tail = parvulus_action_tail(x=context.y, condition=condition, y=y);
+}

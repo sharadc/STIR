@@ -1,0 +1,95 @@
+from parvulus_blocks import parvulus_attention, parvulus_conv, parvulus_group_norm, parvulus_residual;
+from torch.binary_ops import add, div, mul;
+from torch.creation_ops import arange;
+from torch.nn_ops import layer_norm;
+from torch.shape_ops import cat, chunk, slice, unsqueeze;
+from torch.unary_ops import cos, exp, gelu, silu, sin;
+from torch.vae_primitives import nearest_scale2d;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module parvulus_time<B, D>(in time[B], out y[B, D]) {
+    const negative_log_base[];
+    static HALF = exact_div(D, 2);
+    bins = arange<N=HALF>();
+    exponents = mul(a=negative_log_base, b=bins.y);
+    normalized = div(a=exponents.y, b=HALF);
+    frequencies = exp(x=normalized.y);
+    freq_row = unsqueeze<AXIS=0>(x=frequencies.y);
+    times = unsqueeze<AXIS=1>(x=time);
+    angles = mul(a=times.y, b=freq_row.y);
+    phases = mul(a=angles.y, b=1000);
+    sine = sin(x=phases.y);
+    cosine = cos(x=phases.y);
+    features = cat<AXIS=1>(a=sine.y, b=cosine.y);
+    hidden = biased_fc<OUTPUT=D>(x=features.y);
+    activated = silu(x=hidden.y);
+    projection = biased_fc<OUTPUT=D>(x=activated.y, y=y);
+}
+
+module parvulus_action_block<B, T, N, D, HEADS>(in x[B, T, D], in vision[B, N, D], in condition[B, D], out y[B, T, D]) {
+    const norm1_weight[D];
+    const norm1_bias[D];
+    const norm1_epsilon[];
+    query = layer_norm(x=x, weight=norm1_weight, bias=norm1_bias, epsilon=norm1_epsilon);
+    key = layer_norm(x=x, weight=norm1_weight, bias=norm1_bias, epsilon=norm1_epsilon);
+    value = layer_norm(x=x, weight=norm1_weight, bias=norm1_bias, epsilon=norm1_epsilon);
+    self_attention = parvulus_attention<HEADS=HEADS, WEIGHTS=1>(query=query.y, key=key.y, value=value.y);
+    attended = add(a=x, b=self_attention.y);
+    cross_query = vision_norm(x=attended.y);
+    cross_attention = parvulus_attention<HEADS=HEADS, WEIGHTS=1>(query=cross_query.y, key=vision, value=vision);
+    context = add(a=attended.y, b=cross_attention.y);
+    tail = parvulus_action_tail(x=context.y, condition=condition, y=y);
+}
+
+module parvulus_action_tail<B, T, D>(in x[B, T, D], in condition[B, D], out y[B, T, D]) {
+    affine = biased_fc<OUTPUT=2 * D>(x=condition);
+    row = unsqueeze<AXIS=1>(x=affine.y);
+    pair = chunk<AXIS=2>(x=row.y);
+    scale = add(a=1, b=pair.left);
+    normalized = vision_norm(x=x);
+    scaled = mul(a=normalized.y, b=scale.y);
+    shifted = add(a=scaled.y, b=pair.right);
+    expanded = biased_fc<OUTPUT=4 * D>(x=shifted.y);
+    hidden = gelu<APPROXIMATE=0>(x=expanded.y);
+    reduced = biased_fc<OUTPUT=D>(x=hidden.y);
+    residual = add(a=x, b=reduced.y, y=y);
+}
+
+module parvulus_action_decoder<B, T, N, D, A, HEADS, LAYERS>(in noisy_action[B, T, A],
+    in vision[B, N, D], in condition[B, D], out velocity[B, T, A]) {
+    const positions[1, T, D];
+    projection = biased_fc<OUTPUT=D>(x=noisy_action);
+    position_rows = slice<AXIS=1, START=0, STOP=T, STEP=1>(x=positions);
+    positioned = add(a=projection.y, b=position_rows.y);
+    FOR layers[i in 0:LAYERS] {
+        block = parvulus_action_block<HEADS=HEADS>(x=i == 0 ? positioned.y : layers[i - 1].block.y,
+            vision=vision, condition=condition);
+    }
+    normalized = vision_norm(x=layers[LAYERS - 1].block.y);
+    head = biased_fc<OUTPUT=A>(x=normalized.y, y=velocity);
+}
+
+module parvulus_upsample<B, C, H, W>(in x[B, C, H, W], out y[B, C, 2 * H, 2 * W]) {
+    enlarged = nearest_scale2d<FACTOR=2>(x=x);
+    projected = parvulus_conv<O=C, K=3, S=1>(x=enlarged.y, y=y);
+}
+
+module parvulus_image_decoder<B, C0, C1, C2, C3, H, W, D, O>(
+    in skip0[B, C0, 8 * H, 8 * W], in skip1[B, C1, 4 * H, 4 * W],
+    in skip2[B, C2, 2 * H, 2 * W], in skip3[B, C3, H, W], in condition[B, D], out y[B, O, 16 * H, 16 * W]) {
+    deepest = cat<AXIS=1>(a=skip3, b=skip3);
+    deep = parvulus_residual<O=C3>(x=deepest.y, condition=condition);
+    up3 = parvulus_upsample(x=deep.y);
+    joined2 = cat<AXIS=1>(a=up3.y, b=skip2);
+    stage2 = parvulus_residual<O=C2>(x=joined2.y, condition=condition);
+    up2 = parvulus_upsample(x=stage2.y);
+    joined1 = cat<AXIS=1>(a=up2.y, b=skip1);
+    stage1 = parvulus_residual<O=C1>(x=joined1.y, condition=condition);
+    up1 = parvulus_upsample(x=stage1.y);
+    joined0 = cat<AXIS=1>(a=up1.y, b=skip0);
+    stage0 = parvulus_residual<O=C0>(x=joined0.y, condition=condition);
+    up0 = parvulus_upsample(x=stage0.y);
+    normalized = parvulus_group_norm(x=up0.y);
+    activated = silu(x=normalized.y);
+    head = parvulus_conv<O=O, K=3, S=1>(x=activated.y, y=y);
+}
