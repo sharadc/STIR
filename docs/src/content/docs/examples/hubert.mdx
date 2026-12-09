@@ -27,9 +27,11 @@ The DSN 2026 output order is `yor`, `ibo`, `hau`, `ego`, `anw`,
 
 ## Classify padded clips
 
-Set `T` to the padded length shared by the batch. Subtract the mean
-and divide by `sqrt(variance + 1e-7)` over the valid samples in each
-clip, then pad on the right with zeros. Pass BF16 `waveform[B, T]`
+Set `T` to the padded length shared by the batch. Follow the
+checkpoint's waveform preprocessing settings. When the processor
+enables normalization, subtract the mean and divide by
+`sqrt(variance + 1e-7)` over the valid samples in each clip. Pad on
+the right with zeros. Pass BF16 `waveform[B, T]`
 and INT64 `mask[B, T]` with 1 for each valid sample and 0 for padding.
 The valid prefix length is set separately for each row. For a full
 row, fill its mask with ones.
