@@ -1,0 +1,9 @@
+from llm.xlm_roberta.xlm_roberta_token_classifier import xlm_roberta_token_classifier;
+
+module roberta_obi_claims<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, Q, 97]
+) {
+    model = xlm_roberta_token_classifier<
+        VOCAB=50265, POSITIONS=514, D=1024, FFN=4096,
+        HEADS=16, LAYERS=24, LABELS=97>(ids=ids, positions=positions, mask=mask, logits=logits);
+}

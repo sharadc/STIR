@@ -48,8 +48,15 @@ label order for every input token. Read the scores for valid token slots
 and apply the caller's span or subword aggregation policy. The classifier
 is stateless.
 
+The monolingual RoBERTa classifiers below use a 50,265-token vocabulary,
+with pad ID 1 and one learned token-type row at index zero. Apply any
+external tokenizer or windowing policy before invoking the entry.
+
 | Checkpoint | Maximum tokens | Last position ID | Labels |
 | --- | ---: | ---: | ---: |
+| SemEval 2014 ABSA RoBERTa | 512 | 513 | 7 |
+| Wechsel Base | 512 | 513 | 9 |
+| OBI Claims RoBERTa | 512 | 513 | 97 |
 | OpenMed PII Italian BigMed | 512 | 513 | 76 |
 | OpenMed PII French mClinicalE5 | 512 | 513 | 76 |
 | OpenMed PII Hindi SnowflakeMed | 8,192 | 8,193 | 76 |
@@ -149,3 +156,92 @@ one token batch and carries no state.
 | ClimateBERT Macro Sentiment | Single-label logits | `opportunity`, `neutral`, `risk` |
 
 <EntryInterfaces usage="sequence-classification" />
+
+<details>
+<summary>SemEval 2014 ABSA RoBERTa label IDs</summary>
+
+| ID | Label |
+| ---: | --- |
+| 0 | `O` |
+| 1 | `B-POS` |
+| 2 | `I-POS` |
+| 3 | `B-NEG` |
+| 4 | `I-NEG` |
+| 5 | `B-NEU` |
+| 6 | `I-NEU` |
+
+</details>
+
+<details>
+<summary>Wechsel Base label IDs</summary>
+
+| ID | Label |
+| ---: | --- |
+| 0 | `O` |
+| 1 | `B-ОСОБА` |
+| 2 | `I-ОСОБА` |
+| 3 | `B-АДРЕСА` |
+| 4 | `I-АДРЕСА` |
+| 5 | `B-НОМЕР` |
+| 6 | `I-НОМЕР` |
+| 7 | `B-ІНФОРМАЦІЯ` |
+| 8 | `I-ІНФОРМАЦІЯ` |
+
+</details>
+
+<details>
+<summary>OBI Claims RoBERTa label IDs</summary>
+
+| ID | Label | ID | Label |
+| ---: | --- | ---: | --- |
+| 0 | `O` | 49 | `B-ADDRESS__PATIENT` |
+| 1 | `B-NAME__PATIENT` | 50 | `I-ADDRESS__PATIENT` |
+| 2 | `I-NAME__PATIENT` | 51 | `B-ADDRESS__COPAYER` |
+| 3 | `B-NAME__COPAYER` | 52 | `I-ADDRESS__COPAYER` |
+| 4 | `I-NAME__COPAYER` | 53 | `B-ADDRESS__RELATIVE` |
+| 5 | `B-NAME__RELATIVE` | 54 | `I-ADDRESS__RELATIVE` |
+| 6 | `I-NAME__RELATIVE` | 55 | `B-ADDRESS__OTHER_PERSON` |
+| 7 | `B-NAME__OTHER_PERSON` | 56 | `I-ADDRESS__OTHER_PERSON` |
+| 8 | `I-NAME__OTHER_PERSON` | 57 | `B-ADDRESS__TREATING_STAFF` |
+| 9 | `B-NAME__TREATING_STAFF` | 58 | `I-ADDRESS__TREATING_STAFF` |
+| 10 | `I-NAME__TREATING_STAFF` | 59 | `B-ADDRESS__PROVIDER` |
+| 11 | `B-NAME__PROVIDER` | 60 | `I-ADDRESS__PROVIDER` |
+| 12 | `I-NAME__PROVIDER` | 61 | `B-PHONE__PATIENT` |
+| 13 | `B-NRIC__PATIENT` | 62 | `I-PHONE__PATIENT` |
+| 14 | `I-NRIC__PATIENT` | 63 | `B-PHONE__COPAYER` |
+| 15 | `B-NRIC__COPAYER` | 64 | `I-PHONE__COPAYER` |
+| 16 | `I-NRIC__COPAYER` | 65 | `B-PHONE__RELATIVE` |
+| 17 | `B-NRIC__RELATIVE` | 66 | `I-PHONE__RELATIVE` |
+| 18 | `I-NRIC__RELATIVE` | 67 | `B-PHONE__OTHER_PERSON` |
+| 19 | `B-NRIC__OTHER_PERSON` | 68 | `I-PHONE__OTHER_PERSON` |
+| 20 | `I-NRIC__OTHER_PERSON` | 69 | `B-PHONE__TREATING_STAFF` |
+| 21 | `B-NRIC__TREATING_STAFF` | 70 | `I-PHONE__TREATING_STAFF` |
+| 22 | `I-NRIC__TREATING_STAFF` | 71 | `B-PHONE__PROVIDER` |
+| 23 | `B-NRIC__PROVIDER` | 72 | `I-PHONE__PROVIDER` |
+| 24 | `I-NRIC__PROVIDER` | 73 | `B-EMAIL__PATIENT` |
+| 25 | `B-PASSPORT__PATIENT` | 74 | `I-EMAIL__PATIENT` |
+| 26 | `I-PASSPORT__PATIENT` | 75 | `B-EMAIL__COPAYER` |
+| 27 | `B-PASSPORT__COPAYER` | 76 | `I-EMAIL__COPAYER` |
+| 28 | `I-PASSPORT__COPAYER` | 77 | `B-EMAIL__RELATIVE` |
+| 29 | `B-PASSPORT__RELATIVE` | 78 | `I-EMAIL__RELATIVE` |
+| 30 | `I-PASSPORT__RELATIVE` | 79 | `B-EMAIL__OTHER_PERSON` |
+| 31 | `B-PASSPORT__OTHER_PERSON` | 80 | `I-EMAIL__OTHER_PERSON` |
+| 32 | `I-PASSPORT__OTHER_PERSON` | 81 | `B-EMAIL__TREATING_STAFF` |
+| 33 | `B-PASSPORT__TREATING_STAFF` | 82 | `I-EMAIL__TREATING_STAFF` |
+| 34 | `I-PASSPORT__TREATING_STAFF` | 83 | `B-EMAIL__PROVIDER` |
+| 35 | `B-PASSPORT__PROVIDER` | 84 | `I-EMAIL__PROVIDER` |
+| 36 | `I-PASSPORT__PROVIDER` | 85 | `B-ACCOUNT_NUMBER__PATIENT` |
+| 37 | `B-DOB__PATIENT` | 86 | `I-ACCOUNT_NUMBER__PATIENT` |
+| 38 | `I-DOB__PATIENT` | 87 | `B-ACCOUNT_NUMBER__COPAYER` |
+| 39 | `B-DOB__COPAYER` | 88 | `I-ACCOUNT_NUMBER__COPAYER` |
+| 40 | `I-DOB__COPAYER` | 89 | `B-ACCOUNT_NUMBER__RELATIVE` |
+| 41 | `B-DOB__RELATIVE` | 90 | `I-ACCOUNT_NUMBER__RELATIVE` |
+| 42 | `I-DOB__RELATIVE` | 91 | `B-ACCOUNT_NUMBER__OTHER_PERSON` |
+| 43 | `B-DOB__OTHER_PERSON` | 92 | `I-ACCOUNT_NUMBER__OTHER_PERSON` |
+| 44 | `I-DOB__OTHER_PERSON` | 93 | `B-ACCOUNT_NUMBER__TREATING_STAFF` |
+| 45 | `B-DOB__TREATING_STAFF` | 94 | `I-ACCOUNT_NUMBER__TREATING_STAFF` |
+| 46 | `I-DOB__TREATING_STAFF` | 95 | `B-ACCOUNT_NUMBER__PROVIDER` |
+| 47 | `B-DOB__PROVIDER` | 96 | `I-ACCOUNT_NUMBER__PROVIDER` |
+| 48 | `I-DOB__PROVIDER` |
+
+</details>
