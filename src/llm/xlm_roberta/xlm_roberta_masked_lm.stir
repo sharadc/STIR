@@ -1,0 +1,12 @@
+from llm.bert.bert_text import bert_encoder;
+from llm.bert.bert_ops import bert_prediction;
+from torch.creation_ops import full_like;
+
+module xlm_roberta_masked_lm<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, Q, VOCAB]
+) {
+    token_types = full_like(x=ids, value=0);
+    encoder = bert_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=1, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, types=token_types.y, mask=mask);
+    prediction = bert_prediction<VOCAB=VOCAB>(x=encoder.last_hidden_state, y=logits);
+}

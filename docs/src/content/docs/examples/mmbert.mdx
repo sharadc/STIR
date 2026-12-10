@@ -160,3 +160,17 @@ output slots can have scores. Each call is independent.
 | 37 | `B-ORDINALDIRECTION` | 75 | `I-USERAGENT` |
 
 </details>
+
+## Masked language modeling
+
+Use the [ModernBERT token, validity and rotary-position convention](#usage). Set positive `B` and `Q` from 1 to 8,192. Supply INT64 `ids[B,Q]` with pad ID 0, `valid[B,Q]` with 1 for visible keys and 0 for padding, and `positions[B,Q]` from 0 to 8,191. Replace tokens to predict with the checkpoint tokenizer’s mask ID and keep those slots visible. Use at least one visible key per row.
+
+Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token slot has a logit vector. Select masked positions for token prediction. Each call is independent.
+
+| Checkpoint | Vocabulary |
+| --- | ---: |
+| Impresso Multilingual mmBERT | 256,000 |
+
+Impresso’s tokenizer mask ID is 4. The local and full rotary bases both use theta 160,000.
+
+<EntryInterfaces usage="masked-language-modeling" />

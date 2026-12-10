@@ -245,3 +245,15 @@ one token batch and carries no state.
 | 48 | `I-DOB__PROVIDER` |
 
 </details>
+
+## Masked language modeling
+
+Use the [pad-offset position and key-mask convention](#usage). Set positive `B` and `Q` from 1 to 512. Supply INT64 `ids[B,Q]` and `positions[B,Q]` and Boolean `mask[B,Q]`. The pad ID is 1, the native learned non-pad positions range from 2 to 513, and the entry uses token type zero. Replace tokens to predict with the checkpoint tokenizer’s mask ID and keep those slots visible. Use at least one visible key per row.
+
+Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token slot has a logit vector. Select masked positions for token prediction. Each call is independent.
+
+| Checkpoint | Vocabulary |
+| --- | ---: |
+| Sindhi Extended XLM-RoBERTa | 264,636 |
+
+<EntryInterfaces usage="masked-language-modeling" />

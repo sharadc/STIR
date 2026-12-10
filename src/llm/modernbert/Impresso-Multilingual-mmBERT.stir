@@ -1,0 +1,15 @@
+from "StoriesLM-v2.stir" import storieslm_v2_mlm;
+
+static ATTENTION_PLAN = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}
+];
+
+module modernbert_impresso_mlm<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, 256000]
+) {
+    model = storieslm_v2_mlm<VOCAB=256000, D=768, H=12, F=1152, RADIUS=64, PLAN=ATTENTION_PLAN>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}
