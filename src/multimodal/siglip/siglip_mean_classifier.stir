@@ -1,0 +1,14 @@
+from multimodal.siglip.siglip_vision import siglip_vision;
+from torch.reduction_ops import mean;
+from torch.nn_ops import linear;
+
+module siglip_mean_classifier<B, H, W, D, FFN, HEADS, LAYERS, PATCH, CLASSES>(
+    in pixel_values[B, 3, H, W], out logits[B, CLASSES]) {
+    const classifier_weight[CLASSES, D];
+    const classifier_bias[CLASSES];
+
+    vision = siglip_vision<D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS, PATCH=PATCH, APPROXIMATE=1>(
+        pixel_values=pixel_values);
+    pooled = mean<AXIS=1, KEEPDIM=0>(x=vision.features);
+    classifier = linear(x=pooled.y, weight=classifier_weight, bias=classifier_bias, y=logits);
+}

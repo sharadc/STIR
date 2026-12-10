@@ -1,0 +1,26 @@
+---
+title: SigLIP image classifiers
+description: Call the stock SigLIP image classifier entries with normalized RGB pixels.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+Set `B` to the positive number of independent images in the batch.
+Pass BF16 `pixel_values[B, 3, 224, 224]` in RGB channel-first order.
+Resize with the checkpoint's 224 × 224 processor, rescale the pixel
+values by 1/255, then normalize each channel with mean and standard
+deviation 0.5.
+
+The encoder produces 196 normalized patch tokens per image.
+The classifier takes their mean across the patch axis and applies
+a biased linear readout. The entry returns BF16 `logits[B, C]`
+in the release's numeric `id2label` order. Each call processes the
+supplied image batch independently.
+
+| Checkpoint | STIR module | Resize interpolation | Columns `C` | Interpretation |
+| --- | --- | --- | ---: | --- |
+| SigLIP Image App V2 | `siglip_image_app_v2` | bilinear | 5 | Single-label class scores |
+
+<EntryInterfaces usage="usage" />
