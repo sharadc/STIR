@@ -1,6 +1,6 @@
 ---
-title: XLM-RoBERTa
-description: Score answer spans and token labels with XLM-RoBERTa.
+title: RoBERTa and XLM-RoBERTa
+description: Score sequences, answer spans, and token labels with RoBERTa and XLM-RoBERTa.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -124,3 +124,22 @@ is stateless.
 | 10 | `I-TEST` |
 
 </details>
+
+## Sequence classification
+
+Set `B` to the batch size and `Q` to the padded token width, from 1 to 512.
+Pass INT64 `ids[B,Q]` and `positions[B,Q]` and Boolean `mask[B,Q]`,
+following the [token-derived position and key-mask conventions](#usage).
+Use the chosen checkpoint's tokenizer. Put its classification token in
+slot zero and keep that token visible. The model uses the single
+learned token-type row internally.
+
+The head reads slot zero and returns BF16 `logits[B,N]`. Use the score
+type and column order listed for the checkpoint. Each call processes
+one token batch and carries no state.
+
+| Checkpoint | Score type | Output order |
+| --- | --- | --- |
+| ClimateBERT Macro Sentiment | Single-label logits | `opportunity`, `neutral`, `risk` |
+
+<EntryInterfaces usage="sequence-classification" />

@@ -1,0 +1,13 @@
+from llm.bert.bert_text import bert_encoder, bert_pooler;
+from llm.bert.bert_ops import bert_linear;
+from torch.creation_ops import full_like;
+
+module roberta_sequence_classifier<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, LABELS>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, LABELS]
+) {
+    token_types = full_like(x=ids, value=0);
+    encoder = bert_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=1, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, types=token_types.y, mask=mask);
+    sequence = bert_pooler(hidden=encoder.last_hidden_state);
+    classifier = bert_linear<OUTPUT=LABELS>(x=sequence.pooler_output, y=logits);
+}
