@@ -128,3 +128,39 @@ final normalized state. Classify a new window by invoking the same
 entry with another feature tensor.
 
 <EntryInterfaces usage="classify-an-audio-window" />
+
+## AlphaEdge compact vocabularies
+
+Use the selected checkpoint's processor and tokenizer to prepare the audio and
+decoder inputs. The [shared usage](#usage) describes mask polarity and prefill
+outputs. Elaborate `B` as the positive batch size and `Q` as the positive
+decoder query length. Pass a full mel canvas for each sequence.
+Supply start and prompt IDs inside the selected checkpoint's vocabulary.
+Some published generation defaults retain an upstream start ID outside the
+compact vocabulary. These entries take the decoder IDs supplied by the caller.
+
+| Checkpoint | Mel bins | Mel frames | Vocabulary | Decoder layers | Cache heads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `whisper-tiny-afr-32768` | 80 | 3,000 | 32,768 | 4 | 6 |
+| `whisper-tiny-afr-16384` | 80 | 3,000 | 16,384 | 4 | 6 |
+| `whisper-small-afr-32768` | 80 | 3,000 | 32,768 | 12 | 12 |
+| `whisper-medium-bel-16384` | 80 | 3,000 | 16,384 | 24 | 16 |
+| `whisper-medium-aze-32768` | 80 | 3,000 | 32,768 | 24 | 16 |
+| `whisper-small-bre-16384` | 80 | 3,000 | 16,384 | 12 | 12 |
+| `whisper-base-afr-32768` | 80 | 3,000 | 32,768 | 6 | 8 |
+| `whisper-large-v3-turbo-aze-32768` | 128 | 3,000 | 32,768 | 4 | 20 |
+| `whisper-base-bak-16384` | 80 | 3,000 | 16,384 | 6 | 8 |
+| `whisper-large-v3-turbo-amh-16384` | 128 | 3,000 | 16,384 | 4 | 20 |
+
+<EntryInterfaces usage="alphaedge-compact-vocabularies" />
+
+### AlphaEdge cached decoding
+
+After prefill with four tokens, set `past=4` and pass both the self-attention
+`cache` and the encoder `context_cache` to the matching decode entry. Use
+`Q=1` with the next ID at position 4 and a bias that spans all five positions.
+Carry the returned `cache` and `retained_cache` to the next call and advance
+`past` to 5. Both groups use the selected checkpoint's decoder layer and head
+counts from the table above.
+
+<EntryInterfaces usage="alphaedge-cached-decoding" />

@@ -1,0 +1,53 @@
+from whisper import whisper_model;
+from whisper_decode import whisper_decode;
+
+bundle cache_tensors {
+    keys;
+    values;
+}
+
+module alphaedge_whisper_medium_bel_16384<B, Q>(
+    in features[B, 80, 3000],
+    in ids[B, Q],
+    in positions[B, Q],
+    in bias[B, 1, Q, Q],
+    out logits,
+    out encoded,
+    out cache: cache_tensors,
+    out context_cache: cache_tensors
+) {
+    model = whisper_model<
+        MEL=80, SOURCE=1500, D=1024, EFFN=4096, DFFN=4096,
+        EH=16, DH=16, EL=24, DL=24,
+        VOCAB=16384, MAX_POS=448>(
+        features=features, ids=ids, positions=positions, bias=bias, logits=logits, encoded=encoded,
+        cache=cache, context_cache=context_cache);
+}
+
+bundle past_cache_tensors<B, past> {
+    keys[24, B, 16, past, 64];
+    values[24, B, 16, past, 64];
+}
+
+bundle context_cache_tensors<B> {
+    keys[24, B, 16, 1500, 64];
+    values[24, B, 16, 1500, 64];
+}
+
+module alphaedge_whisper_medium_bel_16384_decode<B, Q>(
+    in extent past[],
+    in ids[B, Q],
+    in positions[B, Q],
+    in bias[B, 1, Q, (past + Q)],
+    in past_cache: past_cache_tensors<B, past>,
+    in context_cache: context_cache_tensors<B>,
+    out logits,
+    out cache: cache_tensors,
+    out retained_cache: cache_tensors
+) {
+    model = whisper_decode<
+        SOURCE=1500, D=1024, FFN=4096, H=16, L=24,
+        VOCAB=16384, MAX_POS=448>(
+        past=past, ids=ids, positions=positions, bias=bias, past_cache=past_cache,
+        context_cache=context_cache, logits=logits, cache=cache, retained_cache=retained_cache);
+}
