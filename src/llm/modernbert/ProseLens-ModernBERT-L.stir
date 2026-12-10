@@ -1,0 +1,16 @@
+from modernbert_sequence_classifier import modernbert_mean_classifier;
+
+static ATTENTION_PLAN = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}
+];
+
+module proselens_modernbert_large<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, 2]
+) {
+    model = modernbert_mean_classifier<VOCAB=50368, D=1024, H=16, F=2624, RADIUS=64, LABELS=2, PLAN=ATTENTION_PLAN>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}
