@@ -1,0 +1,16 @@
+from modernbert_token_classifier import modernbert_token_classifier;
+
+static ATTENTION_PLAN = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}
+];
+
+module modernbert_openmed_pii_portuguese<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, 76]
+) {
+    model = modernbert_token_classifier<VOCAB=50368, D=1024, H=16, F=2624, RADIUS=64, LABELS=76, PLAN=ATTENTION_PLAN>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}
