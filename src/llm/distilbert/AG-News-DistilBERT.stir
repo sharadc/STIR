@@ -1,0 +1,9 @@
+from distilbert_classifier import distilbert_sequence_classifier;
+
+module froxi_distilbert_ag_news<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, 4]
+) {
+    model = distilbert_sequence_classifier<
+        VOCAB=30522, POSITIONS=512, D=768, FFN=3072, HEADS=12, LAYERS=6, LABELS=4>(
+        ids=ids, positions=positions, mask=mask, logits=logits);
+}
