@@ -20,11 +20,26 @@ experts and adds its shared expert output.
 
 ## Carry the attention and recurrent states
 
-Pass each sequence's committed prefix length in `past[B]`. Start a
-prompt with `CACHED=0` and empty states. Use `CACHED=1` for
-one-token and multi-token continuation. Carry the attention K/V,
-Mamba convolution histories, and FP32 recurrent matrices into
-the next call. The attention layers support up to 1,048,576 positions.
+Pass each sequence's committed prefix length in `past[B]`. Set
+`B` and `Q` to the batch size and query length. Use integer token IDs
+laid out as `[B * Q]`, with the `Q` tokens for each sequence contiguous.
+
+| Call | Elaboration | Inputs | Result |
+| --- | --- | --- | --- |
+| Prefill | `CACHED=0`, `Q≥1` | Prompt tokens and zero `past` for every sequence | Logits for every token and initialized state |
+| Decode | `CACHED=1`, `Q=1` | One token per sequence, committed lengths, and saved state | One logit row per sequence and advanced state |
+| Chunk continuation | `CACHED=1`, `Q>1` | New token chunk, committed lengths, and saved state | Logits for the new tokens and advanced state |
+
+For one sequence, first pass a three-token prompt with `B=1`, `Q=3`,
+`CACHED=0`, and `past=[0]`. Next pass one token with `B=1`, `Q=1`,
+`CACHED=1`, and `past=[3]`. Rebind the attention K/V, Mamba convolution
+histories, and FP32 recurrent matrices from the first call before
+running the second.
+
+| Checkpoint | Attention cache capacity per sequence |
+| --- | ---: |
+| Nemotron 3.5 Super VL BF16 | 1,048,576 |
+| Nemotron 3.5 Super VL Base BF16 | 262,144 |
 
 The BF16 comparison constructs the publisher's text configuration in
 the stock native language decoder with seeded synthetic resources.
