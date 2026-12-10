@@ -47,3 +47,19 @@ checkpoint weights. Chat templates and generation settings are applied by
 the caller.
 
 Find each dense variant's entry point and source in the [public model catalog](../../models/).
+
+## Token classification
+
+The OpenMed QwenMed token classifiers read a whole sequence in each call.
+Set `B` to the batch size and `Q` to the number of tokens per sequence.
+Pass the checkpoint tokenizer’s `ids[B,Q]`, a binary
+`attention_mask[B,Q]` with 1 for valid tokens, and absolute
+`positions[B,Q]` in the range 0–32,767. All three inputs are int64.
+
+Read the BF16 `logits[B,Q,C]` in the checkpoint’s `id2label` order.
+The checkpoint fixes the label count `C`. Each token attends to its valid
+prefix. Use the attention mask and tokenizer offsets when reading token
+labels. Each call starts with empty state. Span reconstruction and
+redaction are downstream operations.
+
+<EntryInterfaces usage="token-classification" />

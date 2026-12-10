@@ -1,0 +1,22 @@
+from llm.gemma3.gemma3_ops import gemma_rope;
+from llm.granite.ops import norm as qwen_norm;
+from multimodal.qwen3_vl.qwen3_vl import token_embeddings;
+from multimodal.qwen3_vl.qwen3_vl_text import qwen_block;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import retrieval_attention, retrieval_mask;
+from torch.nn_ops import linear;
+
+module qwen3_token_classifier<B, Q, VOCAB, D, FFN, H, KV, HD, LAYERS, LABELS>(
+    in ids[B, Q], in attention_mask[B, Q], in positions[B, Q], out logits[B, Q, LABELS]) {
+    words = token_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    mask = retrieval_mask(attention_mask=attention_mask);
+    rope = gemma_rope<HD=HD>(positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = qwen_block<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=Q>(
+            past=0, x=i == 0 ? words.y : layers[i - 1].block.y, rope=rope.rope, bias=mask.bias);
+        replace block.attention with retrieval_attention<H=H, KV=KV, HD=HD, MAX_T=Q>;
+    }
+    final_norm = qwen_norm(x=layers[LAYERS - 1].block.y);
+    const head_weight[LABELS, D];
+    const head_bias[LABELS];
+    classifier = linear(x=final_norm.y, weight=head_weight, bias=head_bias, y=logits);
+}
