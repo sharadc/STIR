@@ -7,7 +7,7 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-Whisper Tiny and Base use a prefill call and a cached decoder call.
+Whisper transcription uses a prefill call and a cached decoder call.
 Pick the module pair for the checkpoint's size and vocabulary, and
 use that checkpoint's tokenizer for all token IDs. `D`, `L`, `H`, and
 `V` are fixed by the selected modules.
@@ -18,6 +18,7 @@ use that checkpoint's tokenizer for all token IDs. `D`, `L`, `H`, and
 | Tiny English | `whisper_tiny_en` | `whisper_tiny_en_decode` | 384 | 4 | 6 | 51,864 |
 | Base multilingual | `whisper_base` | `whisper_base_decode` | 512 | 6 | 8 | 51,865 |
 | Base English | `whisper_base_en` | `whisper_base_en_decode` | 512 | 6 | 8 | 51,864 |
+| Small multilingual | `whisper_small` | `whisper_small_decode` | 768 | 12 | 12 | 51,865 |
 
 Elaborate with `<B, Q>`. Set `B` to the positive batch size and `Q` to the number of decoder prompt tokens. The decoder position table has 448 slots. Use the checkpoint's 16 kHz mono feature extractor and its padded or trimmed 30-second window.
 
@@ -51,6 +52,22 @@ multilingual table.
 | Whisper Tiny Arabic Mix Norm | The generation config selects Arabic transcription and retains English in the legacy forced IDs. Supply the intended Arabic prompt explicitly. |
 | Whisper Base Pashto CV24 | The Pashto transcription preset stops at 255 tokens. The STIR position table has 448 slots. |
 | Whisper Tiny Japanese Fine-tune | The published generation preset selects English transcription. Choose the prompt language explicitly for Japanese transcription. |
+
+### 2026 Small checkpoints
+
+The Small checkpoints use the same feature window, token and position
+ports, and cache handoff. Each key and value tensor has 12 layers,
+12 heads, and a head width of 64. Use each checkpoint's tokenizer to
+construct its prompt and interpret the scores.
+
+| Checkpoint | Prompt or generation setting |
+| --- | --- |
+| Whisper Small Serbian Distill V3 | The release uses the multilingual transcription prompt. Choose the Serbian language prompt for Serbian audio. |
+| Whisper Small Moroccan Darija | The generation config selects Arabic transcription and retains English in the legacy forced IDs. Supply the intended Arabic prompt explicitly. |
+| Whisper Small Baoulé | The release uses a French language prompt for transcription. |
+| Whisper Small WAXAL Tigrinya | The generation preset leaves the language unset. The legacy transcription prefix is `[50258, 50359, 50363]` for start, transcribe, and no timestamps. |
+| Whisper Small Hebrew | Choose the Hebrew language prompt for Hebrew audio. |
+| Whisper Small Ukrainian Dialects | Use the generation preset’s prefix `[50258, 50280, 50359, 50363]` for start, Ukrainian, transcribe, and no timestamps. |
 
 ## Call `whisper_tiny_decode`
 
