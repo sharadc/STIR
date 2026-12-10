@@ -1,0 +1,13 @@
+from llm.granite.embedding.modernbert_encoder import modernbert_encoder;
+
+static ATTENTION_PLAN = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}
+];
+
+module modernbert_ettin_32m_nq_tokens<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out tokens[B, Q, 384]
+) {
+    model = modernbert_encoder<VOCAB=50368, D=384, H=6, F=576, RADIUS=64, SILU=0, PLAN=ATTENTION_PLAN>(
+        ids=ids, valid=valid, positions=positions, tokens=tokens);
+}

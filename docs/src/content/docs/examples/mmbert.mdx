@@ -174,3 +174,18 @@ Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token sl
 Impresso’s tokenizer mask ID is 4. The local and full rotary bases both use theta 160,000.
 
 <EntryInterfaces usage="masked-language-modeling" />
+
+## Bare token encoders
+
+Set `B` to the positive batch size and `Q` to the padded width within the checkpoint limit below. Use the [ModernBERT input convention](#usage). Pass INT64 `ids[B,Q]` from the checkpoint tokenizer with pad ID 50,283, INT64 `valid[B,Q]` with 1 for visible keys and 0 for padding, and INT64 `positions[B,Q]` from zero through the checkpoint’s last rotary position.
+
+Read BF16 `tokens[B,Q,D]` in batch, token, feature order. Select valid tokens with the validity mask. Call the encoder for each complete batch and apply any sentence pooling after reading the token states.
+
+| Checkpoint | Maximum tokens | Last rotary position | Token width |
+| --- | ---: | ---: | ---: |
+| Ettin Encoder 32M Natural Questions | 7,999 | 7,998 | 384 |
+| SciEmbed CTX token encoder | 8,192 | 8,191 | 768 |
+
+The published SciEmbed sentence pipeline truncates at 512 tokens. The bare encoder supports the longer limit shown above.
+
+<EntryInterfaces usage="bare-token-encoders" />
