@@ -31,3 +31,23 @@ state. Each call accepts a complete token sequence. Apply pooling and any
 normalization required for your application after the encoder call.
 
 <EntryInterfaces />
+
+## Sequence classification
+
+Use the same INT64 token IDs, validity mask and rotary positions described
+in [Usage](#usage). Set positive elaboration sizes `B` and `Q`, with `Q`
+at most 8,192. Supply token IDs from the selected checkpoint's tokenizer.
+Use 1 for valid tokens and 0 for padding. Each row needs at least one
+valid token.
+
+The classifier averages the valid final token states, applies its
+classification head and returns BF16 `logits[B, labels]`. Use the
+model's label order below. The caller selects a class or applies its
+own threshold or decision policy. Each call processes one batch with
+no carried state.
+
+| Checkpoint | Vocabulary | Classes in logit order |
+| --- | ---: | --- |
+| ModernLogBERT GCE | 50,384 | `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL` |
+
+<EntryInterfaces usage="sequence-classification" />

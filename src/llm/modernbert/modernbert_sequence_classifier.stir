@@ -1,0 +1,31 @@
+from llm.granite.embedding.modernbert_encoder import modernbert_encoder;
+from torch.binary_ops import div, mul;
+from torch.nn_ops import linear;
+from torch.reduction_ops import sum;
+from torch.shape_ops import unsqueeze;
+from torch.unary_ops import gelu;
+
+primitive module modernbert_biasless_layer_norm<B, D>(
+    in x[B, D], in weight[D], in epsilon[], out y[B, D]);
+
+module modernbert_mean_classifier<B, Q, VOCAB, D, H, F, RADIUS, LABELS, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, LABELS]
+) {
+    const transform_weight[D, D];
+    const norm_weight[D];
+    const norm_epsilon[];
+    const classifier_weight[LABELS, D];
+    const classifier_bias[LABELS];
+
+    encoder = modernbert_encoder<VOCAB=VOCAB, D=D, H=H, F=F, RADIUS=RADIUS, SILU=0, PLAN=PLAN>(
+        ids=ids, valid=valid, positions=positions);
+    token_valid = unsqueeze<AXIS=2>(x=valid);
+    kept = mul(a=encoder.tokens, b=token_valid.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=kept.y);
+    count = sum<AXIS=1, KEEPDIM=1>(x=valid);
+    mean = div(a=total.y, b=count.y);
+    transform = linear(x=mean.y, weight=transform_weight);
+    activate = gelu<APPROXIMATE=0>(x=transform.y);
+    normalize = modernbert_biasless_layer_norm(x=activate.y, weight=norm_weight, epsilon=norm_epsilon);
+    classify = linear(x=normalize.y, weight=classifier_weight, bias=classifier_bias, y=logits);
+}
