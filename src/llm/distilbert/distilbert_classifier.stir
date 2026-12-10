@@ -1,0 +1,23 @@
+from llm.bert.bert_ops import bert_block, bert_linear, bert_norm, bert_padding, sequence_embedding;
+from torch.binary_ops import add;
+from torch.shape_ops import select;
+from torch.unary_ops import relu;
+
+module distilbert_sequence_classifier<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, LABELS>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, LABELS]
+) {
+    tokens = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    position = sequence_embedding<ROWS=POSITIONS, D=D>(ids=positions);
+    positioned = add(a=tokens.y, b=position.y);
+    embedding_norm = bert_norm(x=positioned.y);
+    padding = bert_padding(mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = bert_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? embedding_norm.y : layers[i - 1].block.y,
+            bias=padding.bias, all_valid=padding.all_valid);
+    }
+    first = select<AXIS=1, INDEX=0>(x=layers[LAYERS - 1].block.y);
+    projection = bert_linear<OUTPUT=D>(x=first.y);
+    activated = relu(x=projection.y);
+    output = bert_linear<OUTPUT=LABELS>(x=activated.y, y=logits);
+}

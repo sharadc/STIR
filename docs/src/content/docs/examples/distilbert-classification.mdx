@@ -1,0 +1,32 @@
+---
+title: DistilBERT sequence classification
+description: Score a tokenized sequence with a DistilBERT classification head.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+The entry takes a batch of tokenized sequences and returns one score
+per class for each sequence. Set `B` to the positive batch size and `Q`
+to the padded sequence width, from 1 to 512. The model fixes six layers,
+12 heads of width 64, and a 30,522-entry vocabulary.
+
+| Port | Dtype and shape | What to pass or read |
+| --- | --- | --- |
+| `ids` | INT64 `[B,Q]` | IDs from the selected checkpoint's tokenizer. Place its classification token in slot zero. |
+| `positions` | INT64 `[B,Q]` | Indices from 0 through 511. To match the native default, use `0, 1, …, Q-1` in every row. |
+| `mask` | Boolean `[B,Q]` | True for visible tokens, including the classification token, and false for padded slots. |
+| `logits` | BF16 `[B,labels]` | Raw class scores in the checkpoint's label order. |
+
+Use the checkpoint tokenizer's special tokens and right padding. The
+classifier reads the hidden state at slot zero, so keep that slot valid.
+Every call returns a new set of logits and carries no state.
+
+### Amazon Food Sentiment
+
+`amazon_food_sentiment_distilbert` returns three logits ordered
+Negative, Neutral, Positive. Choose the highest-scoring label or apply
+softmax if the caller needs normalized scores.
+
+<EntryInterfaces />
