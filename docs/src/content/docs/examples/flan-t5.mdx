@@ -1,37 +1,56 @@
 ---
-title: Flan-T5 Small
-description: Text-to-text inference with Google Flan-T5 Small.
+title: T5
+description: Text-to-text prefill and cached decoding with the T5 family.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-`flan_t5_small` takes encoder token IDs `[B, E]`, a Boolean encoder mask
+The prefill module takes INT64 encoder token IDs `[B, E]`, a Boolean encoder mask
 `[B, E]`, and decoder prefix IDs `[B, Q]`. The decoder bias has shape
 `[B, 1, Q, Q]` and permits each query to attend to itself and earlier tokens.
 Use token ID `0` as the first decoder token. Set allowed bias entries to zero
-and blocked entries to the minimum BF16 value.
+and blocked entries to the minimum BF16 value. In the encoder mask,
+`true` marks visible positions. Set positive sizes for batch `B`, encoder
+length `E`, and decoder prefix length `Q`. Pad ID is 0 and EOS ID is 1.
 
-The prefill entry returns logits `[B, Q, 32128]`, encoder states
-`[B, E, 512]`, and separate self-attention and cross-attention key/value
-pairs. Each cache tensor has shape `[8, B, 6, S, 64]`. The self-attention cache
+| Checkpoint | Prefill module | Cached module | Vocabulary `V` | Width `D` | Layers `L` | Heads `H` |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Flan-T5 Small | `flan_t5_small` | `flan_t5_small_decode` | 32128 | 512 | 8 | 6 |
+| T5 Base Naija Address Normalizer | `t5_base_naija_address` | `t5_base_naija_address_decode` | 32102 | 768 | 12 | 12 |
+
+The prefill entry returns BF16 logits `[B, Q, V]`, BF16 encoder states
+`[B, E, D]`, and separate self-attention and cross-attention key/value
+pairs. Each cache tensor has shape `[L, B, H, S, 64]`. The self-attention cache
 uses the decoder prefix length for `S`. The cross-attention cache uses the
 encoder length for `S`.
 
-`flan_t5_small_decode` takes a cache with `past` decoder tokens and `Q` new
-decoder IDs. Its bias has shape `[B, 1, Q, past + Q]`. For query row `i`,
+The cached module for your checkpoint takes both caches with `past`
+decoder tokens and `Q` new INT64 decoder IDs. The runtime scalar `past` is
+shared by the batch. Its bias has shape `[B, 1, Q, past + Q]`. For query row `i`,
 allow key columns through `past + i`. The decoder appends `Q` self-attention
 entries and returns the cross-attention cache for reuse. Pass the returned
 caches and the updated decoder length into the following call.
 
-The model uses relative-position buckets, eight encoder and eight decoder
-layers, and the native shared embedding and logits weight. The BF16
-comparison preserves FP32 accumulation in RMS normalization and FP32
-feed-forward output weights.
+Both entries use relative-position buckets. Flan-T5 ties its input embeddings
+and logits weight. The Naija checkpoint shares its encoder and decoder
+embeddings and has an independent logits projection. Use the release
+tokenizer, which supplies the added IDs 32100 and 32101 for Naija. The
+BF16 comparison preserves FP32 RMS accumulation and feed-forward output weights.
 
 <EntryInterfaces />
 
 ## Call `flan_t5_small_decode`
+
+| Call | Required state | Returned state |
+| --- | --- | --- |
+| Prefill | Source and decoder IDs, encoder mask, and decoder bias | Self cache and cross cache |
+| Decode | New IDs and bias, encoder mask, runtime `past`, both input caches | Extended self cache and reused cross cache |
+
+After a prefill of three decoder tokens, pass `self_cache` as `past_cache`
+and `cross_cache` as `context_cache` to decode with `past=3` and `Q=1`.
+Carry both returned caches and set `past=4` for the next decode.
+Token selection and stopping at EOS happen in the caller.
 
 <EntryInterfaces usage="call-flan_t5_small_decode" />
