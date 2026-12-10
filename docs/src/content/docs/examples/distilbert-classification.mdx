@@ -1,6 +1,6 @@
 ---
-title: DistilBERT sequence classification
-description: Score a tokenized sequence with a DistilBERT classification head.
+title: DistilBERT
+description: Call DistilBERT classifiers, span scorers, and masked language models.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -40,3 +40,16 @@ the selected checkpoint’s published tokenizer and its class order.
 | Emotion DistilBERT (ktysu1026) | sadness, joy, love, anger, fear, surprise |
 
 <EntryInterfaces />
+
+## Masked language modeling
+
+Use the [DistilBERT input convention](#usage). Set positive `B` and `Q` from 1 to 512. Supply INT64 `ids[B,Q]` with pad ID 0, INT64 `positions[B,Q]` numbered from zero through `Q-1` in each row for native positions, and Boolean `mask[B,Q]` with true for valid keys. Replace tokens to predict with the checkpoint tokenizer’s mask ID and keep those slots visible. Use at least one visible key per row.
+
+Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token slot has a logit vector. Select masked positions for token prediction. Each call is independent.
+
+| Checkpoint | Vocabulary |
+| --- | ---: |
+| IMDb DistilBERT masked LM (bnewmiller) | 30,522 |
+| IMDb DistilBERT masked LM (KhaledAalnobani) | 30,522 |
+
+<EntryInterfaces usage="masked-language-modeling" />

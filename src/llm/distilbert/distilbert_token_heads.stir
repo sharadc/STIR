@@ -1,0 +1,41 @@
+from llm.bert.bert_ops import bert_block, bert_linear, bert_norm, bert_padding, bert_prediction, sequence_embedding;
+from torch.binary_ops import add;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import split, squeeze;
+
+module distilbert_token_encoder<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out tokens_out[B, Q, D]
+) {
+    tokens = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    position = sequence_embedding<ROWS=POSITIONS, D=D>(ids=positions);
+    positioned = add(a=tokens.y, b=position.y);
+    embedding_norm = bert_norm(x=positioned.y);
+    padding = bert_padding(mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = bert_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? embedding_norm.y : layers[i - 1].block.y,
+            bias=padding.bias, all_valid=padding.all_valid);
+    }
+    tokens_out = layers[LAYERS - 1].block.y;
+}
+
+module distilbert_masked_lm<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, Q, VOCAB]
+) {
+    encoder = distilbert_token_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, mask=mask);
+    prediction = bert_prediction<VOCAB=VOCAB>(x=encoder.tokens_out, y=logits);
+}
+
+module distilbert_span_qa<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out start_logits[B, Q], out end_logits[B, Q]
+) {
+    encoder = distilbert_token_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, mask=mask);
+    span = bert_linear<OUTPUT=2>(x=encoder.tokens_out);
+    projected = split<AXIS=2, FIRST=1>(x=span.y);
+    start = squeeze<AXIS=2>(x=projected.first);
+    end = squeeze<AXIS=2>(x=projected.second);
+    start_scores = contiguous(x=start.y, y=start_logits);
+    end_scores = contiguous(x=end.y, y=end_logits);
+}

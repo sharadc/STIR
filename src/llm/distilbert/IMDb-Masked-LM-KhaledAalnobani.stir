@@ -1,0 +1,8 @@
+from llm.distilbert.distilbert_token_heads import distilbert_masked_lm;
+
+module distilbert_imdb_mlm_khaled<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, Q, 30522]
+) {
+    model = distilbert_masked_lm<VOCAB=30522, POSITIONS=512, D=768, FFN=3072, HEADS=12, LAYERS=6>(
+        ids=ids, positions=positions, mask=mask, logits=logits);
+}
