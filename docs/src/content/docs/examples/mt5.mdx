@@ -7,9 +7,9 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-Call `mt5_small_32768<B, E, Q>` to encode source text and prefill the
-decoder. Set `B` to the batch size, `E` to the padded encoder length,
-and `Q` to the decoder prefix length. Use positive integers for all
+Call `mt5_small_32768<B, E, Q>` or `mt5_small_16384<B, E, Q>` to encode
+source text and prefill the decoder. Set `B` to the batch size, `E` to the
+padded encoder length, and `Q` to the decoder prefix length. Use positive integers for all
 three sizes. Each row should contain at least one visible encoder
 token. The entry has a fixed eight-layer encoder and eight-layer
 decoder, with six heads of width 64.
@@ -17,6 +17,7 @@ decoder, with six heads of width 64.
 | Checkpoint | Vocabulary size | Pad ID | Decoder start ID | EOS ID |
 | --- | ---: | ---: | ---: | ---: |
 | mT5 Small Urdu 32K | 32768 | 0 | 0 | 1 |
+| mT5 Small Nepali 16K | 16384 | 0 | 0 | 1 |
 
 Use the checkpoint’s tokenizer for both source and generated text.
 Pass INT64 `ids[B, E]` and a Boolean `encoder_mask[B, E]`, with `true`
@@ -25,9 +26,9 @@ with the decoder start token in each row. For the BF16 causal
 `decoder_bias[B, 1, Q, Q]`, use zero for visible keys through the
 query’s own position and the minimum finite BF16 value for blocked keys.
 
-Prefill returns BF16 `encoded[B, E, 512]` and raw BF16
-`logits[B, Q, 32768]`. Every key or value tensor has layout
-`[layers, batch, heads, tokens, head_width]`. The returned
+Prefill returns BF16 `encoded[B, E, 512]` and raw BF16 `logits[B, Q, V]`,
+where `V` is the checkpoint vocabulary size in the table. Every key or
+value tensor has layout `[layers, batch, heads, tokens, head_width]`. The returned
 `self_cache` has `Q` tokens per layer and `cross_cache` has `E`.
 Each cache contains separate `keys` and `values` tensors. The input
 embeddings are shared across the encoder and decoder, and the logits
@@ -38,7 +39,8 @@ and the feed-forward output projections retain FP32 weights.
 
 ## Call `mt5_small_32768_decode`
 
-Use the same `B` and `E` as prefill. Set `Q` to the number of new
+Call `mt5_small_32768_decode` or `mt5_small_16384_decode` for the matching
+checkpoint. Use the same `B` and `E` as prefill. Set `Q` to the number of new
 decoder tokens, which can be one or more. The runtime extent `past`
 is the number of cached decoder positions shared by the batch.
 Pass the original encoder mask, the new INT64 decoder IDs, and a BF16
