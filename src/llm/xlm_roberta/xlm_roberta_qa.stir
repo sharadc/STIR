@@ -1,0 +1,19 @@
+from llm.bert.bert_text import bert_encoder;
+from llm.bert.bert_ops import bert_linear;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import split, squeeze;
+
+module xlm_roberta_span_qa<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out start_logits[B, Q], out end_logits[B, Q]
+) {
+    token_types = full_like(x=ids, value=0);
+    encoder = bert_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=1, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, types=token_types.y, mask=mask);
+    span = bert_linear<OUTPUT=2>(x=encoder.last_hidden_state);
+    projected = split<AXIS=2, FIRST=1>(x=span.y);
+    start = squeeze<AXIS=2>(x=projected.first);
+    end = squeeze<AXIS=2>(x=projected.second);
+    start_scores = contiguous(x=start.y, y=start_logits);
+    end_scores = contiguous(x=end.y, y=end_logits);
+}

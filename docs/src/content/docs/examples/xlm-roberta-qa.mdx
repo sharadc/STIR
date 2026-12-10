@@ -1,0 +1,36 @@
+---
+title: XLM-RoBERTa question answering
+description: Score candidate answer spans in a tokenized question and passage.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+`xlm_roberta_qasina` scores where an answer begins and ends in a tokenized
+question and passage. Set `B` to the positive batch size and `Q` to the
+padded token width, from 1 to 512. The learned position table has 514 rows.
+Native non-padding positions range from 2 through 513. Use the selected checkpoint's tokenizer
+to construct the question–passage sequence and preserve its special
+tokens. The checkpoint fixes a 250,002-token vocabulary.
+
+| Port | Dtype and shape | What to pass or read |
+| --- | --- | --- |
+| `ids` | INT64 `[B,Q]` | Token IDs, with the published padding ID 1. |
+| `positions` | INT64 `[B,Q]` | Use position 1 where the token ID is 1. At each other slot, count non-pad token IDs in that row through the slot and add 1. |
+| `mask` | Boolean `[B,Q]` | True keeps an attention key and false hides it. Set padded keys to false and keep at least one key per row. |
+| `start_logits` | BF16 `[B,Q]` | A score for each candidate answer-start token. |
+| `end_logits` | BF16 `[B,Q]` | A score for each candidate answer-end token. |
+
+The native position rule depends on token IDs. For example, ID slots
+`[pad, token, token, pad]` have positions `[1, 2, 3, 1]`. A caller can
+also hide a non-pad key with the attention mask and preserve its
+token-derived position. Every slot uses the single learned token-type
+row at index zero.
+
+Select answer spans from the passage token slots. Discard padded slots,
+apply the caller's span-length and start/end ordering constraints, then
+map the selected indices back to passage text. Each invocation processes
+one input batch and returns raw scores without carried state.
+
+<EntryInterfaces />
