@@ -17,6 +17,8 @@ the 60 layers.
 
 Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
 
+For `DeepSeek-V2-Chat-0628`, format messages with that checkpoint’s chat template before tokenization. Pass the resulting token IDs in the same flattened layout.
+
 Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
 
 <EntryInterfaces />
