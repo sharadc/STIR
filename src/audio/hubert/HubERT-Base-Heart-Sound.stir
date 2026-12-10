@@ -1,0 +1,11 @@
+from hubert_classifier import hubert_unmasked_classifier;
+
+module hubert_base_heart_sound<B, T>(in waveform[B, T], out logits[B, 2]) {
+    model = hubert_unmasked_classifier<D=768, FFN=3072, H=12, L=12, PROJECTOR=256, LABELS=2,
+        POSITION_KERNEL=128, GROUPS=16, FEATURE_NORM=1,
+        PLAN=[{width: 512, kernel: 10, stride: 5, norm: 1},
+            {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0},
+            {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0},
+            {width: 512, kernel: 2, stride: 2, norm: 0}, {width: 512, kernel: 2, stride: 2, norm: 0}]>(
+        waveform=waveform, logits=logits);
+}
