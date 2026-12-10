@@ -1,0 +1,18 @@
+from llm.granite.embedding.modernbert_encoder import modernbert_encoder, modernbert_norm;
+from torch.nn_ops import linear;
+from torch.unary_ops import gelu;
+
+module modernbert_token_classifier<B, Q, VOCAB, D, H, F, RADIUS, LABELS, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, LABELS]
+) {
+    const transform_weight[D, D];
+    const classifier_weight[LABELS, D];
+    const classifier_bias[LABELS];
+
+    encoder = modernbert_encoder<VOCAB=VOCAB, D=D, H=H, F=F, RADIUS=RADIUS, SILU=0, PLAN=PLAN>(
+        ids=ids, valid=valid, positions=positions);
+    transform = linear(x=encoder.tokens, weight=transform_weight);
+    activate = gelu<APPROXIMATE=0>(x=transform.y);
+    normalize = modernbert_norm(x=activate.y);
+    classify = linear(x=normalize.y, weight=classifier_weight, bias=classifier_bias, y=logits);
+}

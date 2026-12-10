@@ -1,0 +1,15 @@
+from modernbert_token_classifier import modernbert_token_classifier;
+
+static ATTENTION_PLAN = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}
+];
+
+module modernbert_tamil_pos<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, 14]
+) {
+    model = modernbert_token_classifier<VOCAB=256000, D=384, H=6, F=1152, RADIUS=64, LABELS=14, PLAN=ATTENTION_PLAN>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}

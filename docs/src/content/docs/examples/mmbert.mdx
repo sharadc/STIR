@@ -55,3 +55,49 @@ no carried state.
 | ModernLogBERT GCE | 50,384 | `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL` |
 
 <EntryInterfaces usage="sequence-classification" />
+
+## Token classification
+
+Set `B` to the positive batch size and `Q` to the padded token width from 1
+to 8,192. Use INT64 `ids[B,Q]` from the selected checkpoint tokenizer,
+INT64 `valid[B,Q]` with 1 for valid keys and 0 for padding, and INT64
+`positions[B,Q]` for rotary positions from 0 to 8,191. Keep at least one
+valid key per row. Every third layer uses full attention, starting with
+the first layer. The other layers use an inclusive radius of 64 token
+slots on each side. Position IDs determine the rotary phase. The validity
+mask and token-slot offsets determine which keys are visible.
+
+Read BF16 `logits[B,Q,labels]` in the checkpoint's label order. Each
+column supplies one label score for that token slot. Use the tokenizer's
+subword alignment and your application's label or span policy. Padded
+output slots can have scores. Each call is independent.
+
+| Checkpoint | Tokenizer pad ID | Vocabulary | Labels |
+| --- | ---: | ---: | ---: |
+| Tamil POS mmBERT | 0 | 256,000 | 14 |
+
+<EntryInterfaces usage="token-classification" />
+
+### Token label order
+
+<details>
+<summary>Tamil POS mmBERT label IDs</summary>
+
+| ID | Label |
+| ---: | --- |
+| 0 | `ADJ` |
+| 1 | `ADP` |
+| 2 | `ADV` |
+| 3 | `AUX` |
+| 4 | `CCONJ` |
+| 5 | `DET` |
+| 6 | `NOUN` |
+| 7 | `NUM` |
+| 8 | `PART` |
+| 9 | `PRON` |
+| 10 | `PROPN` |
+| 11 | `PUNCT` |
+| 12 | `VERB` |
+| 13 | `X` |
+
+</details>
