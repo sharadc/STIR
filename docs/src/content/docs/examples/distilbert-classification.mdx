@@ -53,3 +53,15 @@ Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token sl
 | IMDb DistilBERT masked LM (KhaledAalnobani) | 30,522 |
 
 <EntryInterfaces usage="masked-language-modeling" />
+
+## Span question answering
+
+Use the [DistilBERT input convention](#usage) with a positive batch size `B` and padded width `Q` from 1 to 512. Pass the tokenizer’s paired question and passage IDs as INT64 `ids[B,Q]`, with pad ID 0. Pass INT64 `positions[B,Q]` from 0 to 511 and Boolean `mask[B,Q]` with true for visible keys. For native positions, number all slots from zero in each row.
+
+Read BF16 `start_logits[B,Q]` and `end_logits[B,Q]`. Keep candidate spans inside the passage and use the tokenizer’s offset mapping to recover text. Each call is independent.
+
+| Checkpoint | Maximum tokens |
+| --- | ---: |
+| XRe03 DistilBERT QA | 512 |
+
+<EntryInterfaces usage="span-question-answering" />
