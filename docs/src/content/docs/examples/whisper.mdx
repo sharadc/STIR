@@ -19,8 +19,9 @@ use that checkpoint's tokenizer for all token IDs. `D`, `L`, `H`, and
 | Base multilingual | `whisper_base` | `whisper_base_decode` | 512 | 6 | 8 | 51,865 |
 | Base English | `whisper_base_en` | `whisper_base_en_decode` | 512 | 6 | 8 | 51,864 |
 | Small multilingual | `whisper_small` | `whisper_small_decode` | 768 | 12 | 12 | 51,865 |
+| German Large-v3-Turbo | `whisper_large_v3_turbo_german` | `whisper_large_v3_turbo_german_decode` | 1280 | 4 | 20 | 51,867 |
 
-Elaborate with `<B, Q>`. Set `B` to the positive batch size and `Q` to the number of decoder prompt tokens. The decoder position table has 448 slots. Use the checkpoint's 16 kHz mono feature extractor and its padded or trimmed 30-second window.
+Elaborate with `<B, Q>`. Set `B` to the positive batch size and `Q` to the number of decoder prompt tokens. The decoder position table has 448 slots. The feature width `M` is 128 for German Turbo and 80 for the other entries above. Use the checkpoint's 16 kHz mono feature extractor and its padded or trimmed 30-second window.
 
 | Phase | Module and settings | Required inputs | State for the next call |
 | --- | --- | --- | --- |
@@ -29,7 +30,7 @@ Elaborate with `<B, Q>`. Set `B` to the positive batch size and `Q` to the numbe
 
 | Port | Direction | Shape and dtype in the BF16 binding | Meaning |
 | --- | --- | --- | --- |
-| `features` | In | BF16 `[B, 80, 3000]` | Log-Mel features in batch, mel-bin, time order |
+| `features` | In | BF16 `[B, M, 3000]` | Log-Mel features in batch, mel-bin, time order |
 | `ids` | In | INT64 `[B, Q]` | Decoder prompt IDs |
 | `positions` | In | INT64 `[B, Q]` | Zero-based positions for the prompt tokens |
 | `bias` | In | BF16 `[B, 1, Q, Q]` | Causal additive bias. Use zero for visible keys and the smallest finite BF16 value for masked keys. |
@@ -68,6 +69,24 @@ construct its prompt and interpret the scores.
 | Whisper Small WAXAL Tigrinya | The generation preset leaves the language unset. The legacy transcription prefix is `[50258, 50359, 50363]` for start, transcribe, and no timestamps. |
 | Whisper Small Hebrew | Choose the Hebrew language prompt for Hebrew audio. |
 | Whisper Small Ukrainian Dialects | Use the generation preset’s prefix `[50258, 50280, 50359, 50363]` for start, Ukrainian, transcribe, and no timestamps. |
+
+### German Whisper Large-v3-Turbo
+
+Pass BF16 `features[B, 128, 3000]` from the release's 16 kHz mono
+feature extractor. The 30-second window, 160-sample hop and 400-sample FFT
+match upstream Turbo. The encoder emits `[B, 1500, 1280]`. Each decoder
+cache tensor has four layers, 20 heads and head width 64.
+
+The release leaves language and task unset. For German transcription
+without timestamps, prefill one clip with `Q=4` and the ID row
+`[50258, 50261, 50360, 50364]` at positions 0 through 3. For the next call, pass both caches, set `past=4`,
+and use position 4 with `bias[B, 1, 1, 5]`. Keep the returned `cache` and
+`retained_cache` for the call after that.
+
+Use this release's tokenizer. Its extra `<|en_to_de|>` token has ID 51866,
+so these entries return 51,867 token scores per position. The standard
+generation task map contains `transcribe` and `translate`. The STIR
+entry consumes the decoder IDs you supply and returns the raw scores.
 
 ## Call `whisper_tiny_decode`
 
