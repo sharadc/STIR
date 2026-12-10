@@ -18,6 +18,7 @@ Every attention head has width 64.
 | mT5 Small Nepali 16K | `mt5_small_16384` | `mt5_small_16384_decode` | 16384 | 512 | 8 | 6 |
 | mT5 Base Malay 16K | `mt5_base_16384` | `mt5_base_16384_decode` | 16384 | 768 | 12 | 12 |
 | mT5 Base Norwegian Bokmål 32K | `mt5_base_32768` | `mt5_base_32768_decode` | 32768 | 768 | 12 | 12 |
+| mT5 Base Subtitle Summarizer | `mt5_base_250112` | `mt5_base_250112_decode` | 250112 | 768 | 12 | 12 |
 
 All entries use pad ID 0, decoder start ID 0, and EOS ID 1.
 
@@ -37,6 +38,11 @@ Each cache contains separate `keys` and `values` tensors. The input
 embeddings are shared across the encoder and decoder, and the logits
 use their own projection. RMS normalization accumulates in FP32
 and the feed-forward output projections retain FP32 weights.
+
+For the subtitle summarizer, tokenize the source subtitles with the
+release tokenizer. Its generation preset selects four beams, a
+maximum decoder length of 84 IDs, length penalty 0.6, and a ban on
+repeated bigrams. Apply these settings in the caller’s token search.
 
 <EntryInterfaces />
 
