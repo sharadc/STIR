@@ -1,0 +1,9 @@
+from llm.roberta.roberta_sequence_classifier import roberta_sequence_classifier;
+
+module setswana_sentiment_afroxlmr<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, 3]
+) {
+    model = roberta_sequence_classifier<
+        VOCAB=250002, POSITIONS=514, D=1024, FFN=4096,
+        HEADS=16, LAYERS=24, LABELS=3>(ids=ids, positions=positions, mask=mask, logits=logits);
+}

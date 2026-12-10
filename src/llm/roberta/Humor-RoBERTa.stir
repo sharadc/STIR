@@ -1,0 +1,9 @@
+from llm.roberta.roberta_sequence_classifier import roberta_sequence_classifier;
+
+module humor_roberta<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, 1]
+) {
+    model = roberta_sequence_classifier<
+        VOCAB=50265, POSITIONS=514, D=768, FFN=3072,
+        HEADS=12, LAYERS=12, LABELS=1>(ids=ids, positions=positions, mask=mask, logits=logits);
+}
