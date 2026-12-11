@@ -1,0 +1,112 @@
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, div, mul, pow, sub;
+from torch.nn_ops import embedding, linear;
+from torch.reduction_ops import mean, sum;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, swap_axis, unflatten;
+from torch.unary_ops import rsqrt, silu;
+
+// True mask entries allow attention to the key.
+primitive module vectabass_sdpa<B, H, Q, HD>(
+    in query[B, H, Q, HD], in key[B, H, Q, HD], in value[B, H, Q, HD],
+    in visible[B, 1, Q, Q], out y[B, H, Q, HD]);
+
+module vectabass_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    const exponent[];
+    fp32 = to_float(x=x);
+    squared = pow(a=fp32.y, b=exponent);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    stabilized = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=stabilized.y);
+    normalized = mul(a=fp32.y, b=inverse.y);
+    learned = mul(a=weight, b=normalized.y, y=y);
+}
+
+module vectabass_rotate<B, H, Q, HD>(in x[B, H, Q, HD],
+    in cos[B, 1, Q, exact_div(HD, 2)], in sin[B, 1, Q, exact_div(HD, 2)],
+    out y[B, H, Q, HD]) {
+    left = slice<AXIS=3, START=0, STOP=exact_div(HD, 2), STEP=1>(x=x);
+    right = slice<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=x);
+    left_cos = mul(a=left.y, b=cos);
+    right_cos = mul(a=right.y, b=cos);
+    left_sin = mul(a=left.y, b=sin);
+    right_sin = mul(a=right.y, b=sin);
+    real = sub(a=left_cos.y, b=right_sin.y);
+    imaginary = add(a=right_cos.y, b=left_sin.y);
+    rotated = cat<AXIS=3>(a=real.y, b=imaginary.y, y=y);
+}
+
+module vectabass_exclude_self<B, H, Q, HD>(in attended[B, H, Q, HD],
+    in own_value[B, H, Q, HD], out y[B, H, Q, HD]) {
+    const epsilon[];
+    context = to_float(x=attended);
+    value = to_float(x=own_value);
+    similarity = mul(a=context.y, b=value.y);
+    energy = mul(a=value.y, b=value.y);
+    dot = sum<AXIS=3, KEEPDIM=1>(x=similarity.y);
+    norm = sum<AXIS=3, KEEPDIM=1>(x=energy.y);
+    stabilized = add(a=norm.y, b=epsilon);
+    coefficient = div(a=dot.y, b=stabilized.y);
+    projection = mul(a=coefficient.y, b=value.y);
+    remaining = sub(a=context.y, b=projection.y, y=y);
+}
+
+module vectabass_attention<B, Q, D, H, KV, HD>(
+    in x[B, Q, D], in cos[B, 1, Q, exact_div(HD, 2)],
+    in sin[B, 1, Q, exact_div(HD, 2)], in visible[B, 1, Q, Q], out y[B, Q, D]) {
+    const query_weight[H * HD, D];
+    const key_weight[KV * HD, D];
+    const value_weight[KV * HD, D];
+    const output_weight[D, H * HD];
+    query = linear(x=x, weight=query_weight);
+    key = linear(x=x, weight=key_weight);
+    value = linear(x=x, weight=value_weight);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    q_ordered = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k_ordered = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v_ordered = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    queries = vectabass_rotate(x=q_ordered.y, cos=cos, sin=sin);
+    keys = vectabass_rotate(x=k_ordered.y, cos=cos, sin=sin);
+    key_groups = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=keys.y);
+    value_groups = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v_ordered.y);
+    attended = vectabass_sdpa(query=queries.y, key=key_groups.y, value=value_groups.y, visible=visible);
+    exclusive = vectabass_exclude_self(attended=attended.y, own_value=value_groups.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=exclusive.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output = linear(x=merged.y, weight=output_weight, y=y);
+}
+
+module vectabass_block<B, Q, D, H, KV, HD, FFN>(
+    in x[B, Q, D], in cos[B, 1, Q, exact_div(HD, 2)],
+    in sin[B, 1, Q, exact_div(HD, 2)], in visible[B, 1, Q, Q], out y[B, Q, D]) {
+    const gate_weight[FFN, D];
+    const up_weight[FFN, D];
+    const down_weight[D, FFN];
+    prenorm = vectabass_norm(x=x);
+    attention = vectabass_attention<H=H, KV=KV, HD=HD>(x=prenorm.y, cos=cos, sin=sin, visible=visible);
+    residual = add(a=x, b=attention.y);
+    postnorm = vectabass_norm(x=residual.y);
+    gate = linear(x=postnorm.y, weight=gate_weight);
+    up = linear(x=postnorm.y, weight=up_weight);
+    activated = silu(x=gate.y);
+    gated = mul(a=activated.y, b=up.y);
+    down = linear(x=gated.y, weight=down_weight);
+    output = add(a=residual.y, b=down.y, y=y);
+}
+
+module vectabass_denoiser<B, Q, D, H, KV, HD, FFN, LAYERS, VOCAB>(
+    in ids[B, Q], in visible[B, 1, Q, Q],
+    in cos[B, 1, Q, exact_div(HD, 2)], in sin[B, 1, Q, exact_div(HD, 2)],
+    out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=ids, weight=token_weight);
+    FOR layers[i in 0:LAYERS] {
+        block = vectabass_block<H=H, KV=KV, HD=HD, FFN=FFN>(
+            x=(i == 0 ? embedded.y : layers[i - 1].block.y), cos=cos, sin=sin, visible=visible);
+    }
+    final = vectabass_norm(x=layers[LAYERS - 1].block.y);
+    scores = linear(x=final.y, weight=token_weight, y=logits);
+}

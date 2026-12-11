@@ -1,0 +1,7 @@
+from vectabass_denoiser import vectabass_denoiser;
+
+module vectabass_151m_denoise<B, Q>(in ids[B, Q], in visible[B, 1, Q, Q],
+    in cos[B, 1, Q, 32], in sin[B, 1, Q, 32], out logits[B, Q, 50304]) {
+    decoder = vectabass_denoiser<D=1024, H=16, KV=8, HD=64, FFN=2592, LAYERS=9, VOCAB=50304>(
+        ids=ids, visible=visible, cos=cos, sin=sin, logits=logits);
+}

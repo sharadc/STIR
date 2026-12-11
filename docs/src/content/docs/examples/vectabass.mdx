@@ -1,0 +1,38 @@
+---
+title: VectaBass masked diffusion
+description: Score every token position in one masked-denoising step.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Denoise a token block
+
+Set `B` to the batch size and `Q` to the width of the complete token block,
+including the prompt, the masked continuation, and any padding. Both sizes
+must be positive. All listed checkpoints use a vocabulary of 50,304 and
+support up to 2,048 positions. The checkpoint fixes the width and layer
+count. Every call performs the same bidirectional denoising step.
+
+| Input or output | Type and layout | Meaning |
+| --- | --- | --- |
+| `ids` | int64 `[B, Q]` | Token IDs in sequence order. Use 50283 at positions still to fill. |
+| `visible` | bool `[B, 1, Q, Q]` | True lets a query see a key. For padded input, broadcast the per-sequence valid-key mask across queries and OR it with the identity matrix so every query sees its own position. |
+| `cos`, `sin` | FP32 `[B, 1, Q, 32]` | Rotary tables for positions 0 through `Q - 1`. For column `j`, take cosine and sine of `position / 10000^(j / 32)`. |
+| `logits` | BF16 `[B, Q, 50304]` | Scores for the clean token at the same position. |
+
+For an unpadded block, fill `visible` with true. Preserve the prompt and
+choose which masked positions to fill from the first call's logits. Replace
+those IDs in the block and call again with the updated `ids` and the same
+visibility and rotary tables. The caller carries the running token block and
+sampling schedule. No tensor cache passes between denoising steps.
+
+| Checkpoint size | Hidden width | Layers |
+| --- | ---: | ---: |
+| 59M | 640 | 6 |
+| 151M | 1,024 | 9 |
+| 232M | 1,152 | 12 |
+| 618M | 1,792 | 15 |
+
+<EntryInterfaces usage="denoise-a-token-block" />
+
+[Publisher model card](https://huggingface.co/VectaBass/vectabass-59m-11.5bt-mdlm-cooled)
