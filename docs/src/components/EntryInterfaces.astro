@@ -26,6 +26,7 @@ type Signature = {
   settings?: Record<string, Setting>;
   phases?: Phase[];
   ports: [string, string, string][];
+  portNotes?: Record<string, string>;
   states: string[];
 };
 type Checkpoint = { name: string; entry: string; source: string; limits: Limits; signature: Signature };
@@ -43,9 +44,9 @@ for (const model of models.filter((candidate) => candidate.guide === guide)) {
     if (!contract) throw new Error(`Missing guide interface for ${source} · ${call.entry}. Refresh entry-interfaces.json.`);
     const [id, limits] = contract;
     const signature = data.signatures[id] as Signature;
-    const { sizes, selectors, staticData, settings, phases, ports, states } = signature;
+    const { sizes, selectors, staticData, settings, phases, ports, portNotes, states } = signature;
     const group = JSON.stringify([sizes, selectors, staticData, settings, phases,
-      ports.map(([direction, name]) => [direction, name]), states]);
+      ports.map(([direction, name]) => [direction, name]), portNotes, states]);
     const checkpoints = groups.get(group) ?? [];
     checkpoints.push({ name: model.name, entry: call.entry, source, limits, signature });
     groups.set(group, checkpoints);
@@ -67,7 +68,7 @@ const limits = [
 
 {[...groups.values()].map((checkpoints) => {
   const first = checkpoints[0];
-  const { sizes, selectors, staticData = [], settings = {}, phases = [], ports, states } = first.signature;
+  const { sizes, selectors, staticData = [], settings = {}, phases = [], ports, portNotes, states } = first.signature;
   const documentedSizes = sizes.filter((name) => settings[name]);
   const names = new Map(checkpoints.map((checkpoint) =>
     [`${checkpoint.source}:${checkpoint.entry}`, checkpoint]));
@@ -131,7 +132,9 @@ const limits = [
       )}
       <table>
         <thead>
-          <tr><th scope="col">Port</th><th scope="col">Direction</th><th scope="col">Shape</th></tr>
+          <tr><th scope="col">Port</th><th scope="col">Direction</th><th scope="col">Shape</th>
+            {portNotes && <th scope="col">Notes</th>}
+          </tr>
         </thead>
         <tbody>
           {ports.map(([direction, name, shape], index) => (
@@ -139,6 +142,7 @@ const limits = [
               <th scope="row"><code>{name}</code></th>
               <td>{direction === 'extent' ? 'Input extent (integer)' : direction === 'in' ? 'Input' : 'Output'}</td>
               <td>{variablePorts.has(index) ? 'See checkpoint dimensions' : shape ? <code>{shape}</code> : 'Inferred by STIR'}</td>
+              {portNotes && <td>{portNotes[name]}</td>}
             </tr>
           ))}
         </tbody>

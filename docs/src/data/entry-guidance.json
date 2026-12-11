@@ -67,7 +67,9 @@
       "K": {"kind": "size", "values": "At most the number of eligible positions", "description": "Number of positions to transfer from the proposal in this call."}
     },
     "unlimited_svg_normalized_pixels": {
-      "GLOBAL": {"description": "Side length of the normalized global image. Match the processor’s crop and both spatial axes of global_pixels. A 1,024-pixel side uses SAM’s learned position grid directly. Other supported sides resize the grid."}
+      "GLOBAL": {"description": "Side length of the normalized global image. Match the processor’s crop and both spatial axes of global_pixels. A 1,024-pixel side uses SAM’s learned position grid directly. Other supported sides resize the grid."},
+      "CX": {"description": "Number of crop columns. Set CX=CY=0 for a global-only prompt and pass an empty local_pixels batch."},
+      "CY": {"description": "Number of crop rows."}
     },
     "vits_mms_.*_prepare": {
       "N": {"description": "Input token count. Up to 5 tokens use a slice of the learned relative position table. Longer inputs extend the table with zero padding."}
@@ -76,6 +78,15 @@
       "T": {"description": "Frame count. Use 1 for the image patch path. Video uses pairs of frames in the temporal patch projection."}
     }
   },
+  "portNotes": [
+    {
+      "entries": ["qwen3_asr_0_6b", "qwen3_asr_1_7b", "qwen3_forcedaligner_0_6b"],
+      "notes": {
+        "windows": "Unused compatibility input. Pass the Int64 scalar 0.",
+        "boundaries": "Unused compatibility input. Pass the one-element Int64 vector [0]."
+      }
+    }
+  ],
   "phases": {
     "cached": [
       {"name": "First call", "parameters": {"CACHED": 0}, "inputs": "Use an empty cache and the initial prefix."},

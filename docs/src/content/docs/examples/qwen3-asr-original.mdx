@@ -9,7 +9,11 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 The original Qwen3-ASR 0.6B and 1.7B releases use the publisher's original model layout. Each entry accepts one prepared log-mel clip and an unpadded decoder prompt. The encoder runs the three learned convolution stages, adds the sinusoidal positions, encodes the clip's valid acoustic rows, and projects them into decoder embeddings. The Torch eager reference attends bidirectionally over the full clip. [Original publisher model source](https://github.com/QwenLM/Qwen3-ASR/blob/c17a131fe028b2e428b6e80a33d30bb4fa57b8df/qwen_asr/core/transformers_backend/modeling_qwen3_asr.py)
 
-For a clip of length `M`, make consecutive 100-frame slices and right-pad the last slice to `min(100, M)` with zeros. Pass `chunks[C, 128, FRAMES]` with that width. Pass the indices of valid CNN rows in `valid_rows[N]`. A full slice yields 13 rows, and a partial slice yields `ceil(valid_frames / 8)` rows. Use `windows[] = 1` and `boundaries[2] = [0, N]` for this eager path. The prompt uses token ID 151676 for the corresponding `N` audio rows, in order.
+For a clip of length `M`, make consecutive 100-frame slices and right-pad the last slice to `min(100, M)` with zeros. Pass `chunks[C, 128, FRAMES]` with that width. Pass the indices of valid CNN rows in `valid_rows[N]`. A full slice yields 13 rows, and a partial slice yields `ceil(valid_frames / 8)` rows. The prompt uses token ID 151676 for the corresponding `N` audio rows, in order.
+
+On the two original transcription entries and the ForcedAligner, `windows`
+and `boundaries` are unused compatibility inputs. Pass the scalar Int64
+`windows=0` and the one-element Int64 vector `boundaries=[0]`.
 
 The two transcription entries return projected audio rows, all prompt vocabulary logits, and one BF16 key and value snapshot per decoder layer. The text-only companion entries ending in `_text` consume those 56 snapshots and the updated token position count for each continuation. Start a new clip with `past[1] = [0]` and empty histories.
 
