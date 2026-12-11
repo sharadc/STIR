@@ -1,8 +1,9 @@
 from "Unlimited-SVG-SAM-Encoder.stir" import unlimited_svg_sam_tower;
 from "Unlimited-SVG-Prepared-Vision-Text.stir" import unlimited_svg_vision_text;
 from llm.llama.ops import rope_tensors;
+from torch.shape_ops import slice;
 
-// Cold prefill for one tiled image prompt. Supply normalized RGB views, marker
+// Cold prefill for one image prompt. Supply normalized RGB views, marker
 // positions in the unpadded prompt, matching RoPE and bias, and an empty cache (past=0).
 module unlimited_svg_normalized_pixels<Q, GLOBAL, LOCAL, CX, CY>(
     in extent past[], in global_pixels[1, 3, GLOBAL, GLOBAL], in local_pixels[CX * CY, 3, LOCAL, LOCAL],
@@ -25,11 +26,18 @@ module unlimited_svg_pixel_prefill<Q, GLOBAL, LOCAL, CX, CY, PATCH, SAM_BASE, SA
     in mask[1, Q], out logits[1, Q, VOCAB]) {
     global_view = unlimited_svg_sam_tower<PATCH=PATCH, BASE=SAM_BASE, DEPTH=SAM_LAYERS, D=SAM_D,
         FFN=SAM_FFN, HEADS=SAM_HEADS, WINDOW=WINDOW, NECK=NECK, MID=MID, OUT=V>(pixels=global_pixels);
-    local_view = unlimited_svg_sam_tower<PATCH=PATCH, BASE=SAM_BASE, DEPTH=SAM_LAYERS, D=SAM_D,
-        FFN=SAM_FFN, HEADS=SAM_HEADS, WINDOW=WINDOW, NECK=NECK, MID=MID, OUT=V>(pixels=local_pixels);
+    static HAS_LOCAL = CX * CY > 0;
+    IF (HAS_LOCAL) {
+        local_view = unlimited_svg_sam_tower<PATCH=PATCH, BASE=SAM_BASE, DEPTH=SAM_LAYERS, D=SAM_D,
+            FFN=SAM_FFN, HEADS=SAM_HEADS, WINDOW=WINDOW, NECK=NECK, MID=MID, OUT=V>(pixels=local_pixels);
+    }
+    else {
+        // A global-only prompt ignores the empty grid's spatial dimensions.
+        empty_local = slice<AXIS=0, START=0, STOP=0, STEP=1>(x=global_view.compressed);
+    }
     decoder = unlimited_svg_vision_text<CX=CX, CY=CY, D=D, H=H, HD=HD, FFN=FFN, MOE_DIM=MOE_DIM,
         EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED, LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T,
         V=V, VISION_FFN=VISION_FFN, VISION_HEADS=VISION_HEADS, VISION_LAYERS=VISION_LAYERS, BASE=BASE>(
         past=past, token_ids=token_ids, rope=rope, bias=bias, global_sam=global_view.compressed,
-        local_sam=local_view.compressed, mask=mask, logits=logits);
+        local_sam=HAS_LOCAL ? local_view.compressed : empty_local.y, mask=mask, logits=logits);
 }

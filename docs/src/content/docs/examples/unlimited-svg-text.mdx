@@ -103,9 +103,14 @@ and the cold text prompt in a single call. Pass the normalized global view
 and the normalized crops in tile order, together with the prepared token IDs,
 marker mask, rotary tables, and causal bias. Start with an empty text cache.
 
-The tiled BF16 check matched the publisher’s visual placement, FP32 logits,
-and all 24 cache tensors bitwise. An independently prepared three-token
-chunk and one-token continuation also matched using that cache.
+For a global-only prompt, set `CX=CY=0` and pass an empty BF16
+`local_pixels[0, 3, LOCAL, LOCAL]` tensor. Mark one prompt position per
+packed global-view row and one for the view separator.
+
+The global-only and tiled BF16 checks matched the publisher’s FP32 logits
+and all 24 cache tensors bitwise. Both checks carried the cache through a
+three-token chunk and a one-token continuation. The tiled check also
+matched the publisher’s visual placement.
 
 <Code code={pixels} lang="stir" title="Unlimited-SVG-Normalized-Pixels.stir" />
 
