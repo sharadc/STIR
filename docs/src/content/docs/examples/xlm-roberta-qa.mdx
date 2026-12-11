@@ -270,3 +270,18 @@ first token visible and read its single BF16 score from `logits[B,1]`.
 Each call is independent.
 
 <EntryInterfaces usage="long-context-sequence-scoring" />
+
+## Encode tokens and pool the first token
+
+Set `B` and `Q` to the batch size and padded sequence width. Pass
+`ids[B,Q]` and `positions[B,Q]` as int64 tensors. A true entry in
+`mask[B,Q]` marks a usable token. With the checkpoint's default position
+numbering, give each padded token the checkpoint's padding index and add
+that index to the one-based count of nonpadding tokens.
+
+The entry returns BF16 token states `[B,Q,D]` and the checkpoint's
+learned first-token pooler output `[B,D]`. Put the token to pool in column
+zero. The entry owns the single segment ID and carries no state between
+calls.
+
+<EntryInterfaces usage="encode-tokens-and-pool-the-first-token" />
