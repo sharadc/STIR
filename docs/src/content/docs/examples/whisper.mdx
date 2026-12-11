@@ -191,3 +191,27 @@ On the next call, pass the new `cache` and `retained_cache` with `past=5`.
 The encoder context is reused across continuation calls.
 
 <EntryInterfaces usage="buzzasr-cached-decoding" />
+
+## Additional Whisper checkpoints
+
+Use the [shared input convention](#usage) to prepare the audio features and
+the selected checkpoint's decoder tokens. Elaborate positive `B` and `Q` as
+the batch size and decoder query length. Use token and position IDs within
+the limits for the chosen release.
+
+| Checkpoint | Mel bins | Mel frames | Vocabulary | Decoder positions |
+| --- | ---: | ---: | ---: | ---: |
+| `kjarni-ai/whisper-large-v3-turbo` | 128 | 3,000 | 51,866 | 448 |
+| `Danieljava/whisper-small-finetuned-asr` | 80 | 3,000 | 51,866 | 448 |
+
+<EntryInterfaces usage="additional-whisper-checkpoints" />
+
+### Continuation for additional checkpoints
+
+Prefill with four decoder tokens. Pass the returned self-attention `cache`
+and encoder `context_cache` into the matching continuation entry with
+`past=4`. Elaborate `Q=1` for a single next token at position 4 and supply
+the bias covering all five positions. Pass the returned `cache` and
+`retained_cache` to the following call with `past=5`.
+
+<EntryInterfaces usage="continuation-for-additional-checkpoints" />
