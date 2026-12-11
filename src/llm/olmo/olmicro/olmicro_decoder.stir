@@ -109,7 +109,7 @@ module olmicro_delta<B, Q, D, HEADS, KD, VD, KERNEL, CHUNK, DECODE, CACHED>(
     core = chunk_delta<CACHED=CACHED, CHUNK=CHUNK>(
         query=queries.y, key=keys.y, value=values.y, g=g.y, beta=scaled_beta.y,
         previous=recurrent_cache, new_state=next(recurrent_cache));
-    IF (DECODE > 0) {
+    IF (((Q == 1) ? DECODE : 0) > 0) {
         IF (CACHED > 0) {
             replace core with recurrent_delta;
         }
