@@ -1,0 +1,37 @@
+---
+title: Ouro fixed-depth prompt scoring
+description: Score a complete prompt through four visits to the shared transformer.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score a prompt at the last pass
+
+Set `B` to the positive batch size and `Q` to the number of prompt tokens
+per sequence. This entry runs all four recurrent passes. It reuses the same
+learned transformer layers in each pass and reads out the last pass.
+
+| Port | Type and layout | Meaning |
+| --- | --- | --- |
+| `ids` | int64 `[B,Q]` | Prompt tokens with the selected checkpoint's tokenizer. |
+| `cos`, `sin` | BF16 `[B,Q,HD]` | Default rotary tables for positions 0 through `Q - 1`. Duplicate the half-width frequency table across the final axis. |
+| `bias` | BF16 `[B,1,Q,Q]` | Add zero for visible keys at or before the query and the minimum finite BF16 value for future or padded keys. Each scored query needs a visible key. |
+| `logits` | BF16 `[B,Q,49152]` | Vocabulary scores for every prompt position. |
+
+Use the checkpoint's rotary base. Set each half-table column `j` to the
+cosine or sine of `position / base^(2j / HD)`. The head dimension and position
+limit are fixed by the entry.
+
+| Checkpoint | `HD` | Position limit | Shared layers |
+| --- | ---: | ---: | ---: |
+| tiny-random-ouro | 8 | 256 | 2 |
+| model-26 and model-37 | 128 | 65,536 | 48 |
+
+To extend an unpadded prompt, select a token from the final position, append
+it to `ids`, and call again with the longer prompt and matching bias and
+rotary tables. No cache passes between calls. The entry implements the
+publisher's explicit final-pass scoring option with caching disabled.
+
+<EntryInterfaces usage="score-a-prompt-at-the-last-pass" />
+
+[Ouro test checkpoint](https://huggingface.co/optimum-intel-internal-testing/tiny-random-ouro)

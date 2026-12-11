@@ -1,0 +1,117 @@
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, mul, pow;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.reduction_ops import mean;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import neg, rsqrt, silu;
+
+bundle ouro_weights<D, H, KV, HD, F> {
+    query[H * HD, D];
+    key[KV * HD, D];
+    value[KV * HD, D];
+    attention[D, H * HD];
+    gate[F, D];
+    up[F, D];
+    down[D, F];
+    attention_input_norm[D];
+    attention_output_norm[D];
+    feedforward_input_norm[D];
+    feedforward_output_norm[D];
+}
+
+module ouro_norm<B, Q, D>(in x[B, Q, D], in weight[D], in epsilon[], out y[B, Q, D]) {
+    const exponent[];
+    fp32 = to_float(x=x);
+    squared = pow(a=fp32.y, b=exponent);
+    mean_squared = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    stabilised = add(a=mean_squared.y, b=epsilon);
+    norm = rsqrt(x=stabilised.y);
+    normalised = mul(a=fp32.y, b=norm.y);
+    result = mul(a=weight, b=normalised.y, y=y);
+}
+
+module ouro_rope<B, H, Q, HD>(in x[B, H, Q, HD], in cos[B, Q, HD],
+    in sin[B, Q, HD], out y[B, H, Q, HD]) {
+    left = slice<AXIS=3, START=0, STOP=exact_div(HD, 2), STEP=1>(x=x);
+    right = slice<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=x);
+    negative = neg(x=right.y);
+    turned = cat<AXIS=3>(a=negative.y, b=left.y);
+    c = unsqueeze<AXIS=1>(x=cos);
+    s = unsqueeze<AXIS=1>(x=sin);
+    main = mul(a=x, b=c.y);
+    angled = mul(a=turned.y, b=s.y);
+    sum = add(a=main.y, b=angled.y, y=y);
+}
+
+module ouro_attention<B, Q, D, H, KV, HD, F>(in x[B, Q, D],
+    in weights: ouro_weights<D, H, KV, HD, F>, in cos[B, Q, HD], in sin[B, Q, HD],
+    in bias[B, 1, Q, Q], in scale[], out y[B, Q, D]) {
+    queries = linear(x=x, weight=weights.query);
+    keys = linear(x=x, weight=weights.key);
+    values = linear(x=x, weight=weights.value);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=queries.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=keys.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=values.y);
+    q_ordered = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k_ordered = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v_ordered = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rope = ouro_rope(x=q_ordered.y, cos=cos, sin=sin);
+    k_rope = ouro_rope(x=k_ordered.y, cos=cos, sin=sin);
+    IF (H == KV) {
+        k_grouped = k_rope.y;
+        v_grouped = v_ordered.y;
+    }
+    else {
+        key_repeat = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=k_rope.y, y=k_grouped);
+        value_repeat = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v_ordered.y, y=v_grouped);
+    }
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=k_grouped);
+    scores = matmul(a=q_rope.y, b=columns.y);
+    scaled = mul(a=scores.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probability = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probability.y, b=v_grouped);
+    aligned = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=aligned.y);
+    projection = linear(x=merged.y, weight=weights.attention, y=y);
+}
+
+module ouro_block<B, Q, D, H, KV, HD, F>(in x[B, Q, D],
+    in weights: ouro_weights<D, H, KV, HD, F>, in cos[B, Q, HD], in sin[B, Q, HD],
+    in bias[B, 1, Q, Q], in epsilon[], in scale[], out y[B, Q, D]) {
+    preattention = ouro_norm(x=x, weight=weights.attention_input_norm, epsilon=epsilon);
+    attended = ouro_attention(x=preattention.y, weights=weights, cos=cos, sin=sin, bias=bias, scale=scale);
+    postattention = ouro_norm(x=attended.y, weight=weights.attention_output_norm, epsilon=epsilon);
+    residual = add(a=x, b=postattention.y);
+    prefeedforward = ouro_norm(x=residual.y, weight=weights.feedforward_input_norm, epsilon=epsilon);
+    gate = linear(x=prefeedforward.y, weight=weights.gate);
+    up = linear(x=prefeedforward.y, weight=weights.up);
+    activated = silu(x=gate.y);
+    gated = mul(a=activated.y, b=up.y);
+    down = linear(x=gated.y, weight=weights.down);
+    postfeedforward = ouro_norm(x=down.y, weight=weights.feedforward_output_norm, epsilon=epsilon);
+    output = add(a=residual.y, b=postfeedforward.y, y=y);
+}
+
+module ouro_prompt<B, Q, D, H, KV, HD, F, LAYERS, STEPS, VOCAB>(
+    in ids[B, Q], in cos[B, Q, HD], in sin[B, Q, HD], in bias[B, 1, Q, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    const output_weight[VOCAB, D];
+    const final_norm_weight[D];
+    const epsilon[];
+    const scale[];
+    FOR physical[i in 0:LAYERS] {
+        const weights: ouro_weights<D, H, KV, HD, F>;
+    }
+    embedded = embedding(indices=ids, weight=token_weight);
+    FOR passes[p in 0:STEPS] {
+        FOR layers[i in 0:LAYERS] {
+            block = ouro_block(x=(i > 0 ? layers[i - 1].block.y
+                : (p > 0 ? passes[p - 1].normalised.y : embedded.y)),
+                weights=physical[i].weights, cos=cos, sin=sin, bias=bias, epsilon=epsilon, scale=scale);
+        }
+        normalised = ouro_norm(x=layers[LAYERS - 1].block.y, weight=final_norm_weight, epsilon=epsilon);
+    }
+    projected = linear(x=passes[STEPS - 1].normalised.y, weight=output_weight, y=logits);
+}

@@ -1,0 +1,6 @@
+from ouro_prompt import ouro_prompt;
+
+module ouro_tiny_prompt<B, Q>(in ids[B, Q], in cos[B, Q, 8], in sin[B, Q, 8],
+    in bias[B, 1, Q, Q], out logits[B, Q, 49152]) {
+    decoder = ouro_prompt<D=32, H=4, KV=2, HD=8, F=64, LAYERS=2, STEPS=4, VOCAB=49152>(ids=ids, cos=cos, sin=sin, bias=bias, logits=logits);
+}
