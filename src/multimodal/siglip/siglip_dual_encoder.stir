@@ -1,0 +1,116 @@
+from siglip_vision import siglip_vision;
+from vision_ops import vision_mlp, vision_norm;
+from multimodal.clip.clip_text_ops import clip_text_embeddings, clip_masked_attention;
+from torch.binary_ops import add, div, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import bmm, matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import norm;
+from torch.shape_ops import flatten, permute, repeat, select, split, swap_axis, unflatten;
+from torch.unary_ops import exp;
+
+module siglip_text_block<B, Q, D, FFN, HEADS, APPROXIMATE>(
+    in x[B, Q, D], in bias[B, 1, Q, Q], out y[B, Q, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = clip_masked_attention<HEADS=HEADS>(x=attention_norm.y, bias=bias);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=APPROXIMATE>(x=mlp_norm.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module siglip_text_tower<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, PROJECTION, APPROXIMATE>(
+    in ids[B, Q], in positions[B, Q], in bias[B, 1, Q, Q],
+    out encoded[B, Q, D], out pooled[B, PROJECTION]) {
+    const head_weight[PROJECTION, D];
+    const head_bias[PROJECTION];
+    embeddings = clip_text_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, D=D>(ids=ids, positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = siglip_text_block<FFN=FFN, HEADS=HEADS, APPROXIMATE=APPROXIMATE>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, bias=bias);
+    }
+    final_layer_norm = vision_norm(x=layers[LAYERS - 1].block.y, y=encoded);
+    final_token = select<AXIS=1, INDEX=Q - 1>(x=encoded);
+    head = linear(x=final_token.y, weight=head_weight, bias=head_bias, y=pooled);
+}
+
+module siglip_pool_attention<B, N, D, HEADS>(in probe[B, 1, D], in encoded[B, N, D], out y[B, 1, D]) {
+    const input_weight[3 * D, D];
+    const input_bias[3 * D];
+    const output_weight[D, D];
+    const output_bias[D];
+    const scale[];
+
+    weights = split<AXIS=0, FIRST=D>(x=input_weight);
+    biases = split<AXIS=0, FIRST=D>(x=input_bias);
+    probe_sequence = swap_axis<AXIS0=0, AXIS1=1>(x=probe);
+    image_sequence = swap_axis<AXIS0=0, AXIS1=1>(x=encoded);
+    query = linear(x=probe_sequence.y, weight=weights.first, bias=biases.first);
+    key_value = linear(x=image_sequence.y, weight=weights.second, bias=biases.second);
+    paired = unflatten<AXIS=2, FACTOR=2>(x=key_value.y);
+    pair_major = permute<ORDER=(2, 0, 1, 3)>(x=paired.y);
+    projected = contiguous(x=pair_major.y);
+    key = select<AXIS=0, INDEX=0>(x=projected.y);
+    value = select<AXIS=0, INDEX=1>(x=projected.y);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    query_batches = flatten<AXIS=1>(x=query_heads.y);
+    key_batches = flatten<AXIS=1>(x=key_heads.y);
+    value_batches = flatten<AXIS=1>(x=value_heads.y);
+    q = swap_axis<AXIS0=0, AXIS1=1>(x=query_batches.y);
+    k = swap_axis<AXIS0=0, AXIS1=1>(x=key_batches.y);
+    v = swap_axis<AXIS0=0, AXIS1=1>(x=value_batches.y);
+    scaled_query = mul(a=q.y, b=scale);
+    transposed_key = swap_axis<AXIS0=1, AXIS1=2>(x=k.y);
+    scores = bmm(a=scaled_query.y, b=transposed_key.y);
+    probabilities = softmax<AXIS=2>(x=scores.y);
+    attended = bmm(a=probabilities.y, b=v.y);
+    token_major = swap_axis<AXIS0=0, AXIS1=1>(x=attended.y);
+    contiguous_tokens = contiguous(x=token_major.y);
+    separated = unflatten<AXIS=1, FACTOR=B>(x=contiguous_tokens.y);
+    channels = flatten<AXIS=2>(x=separated.y);
+    rows = flatten<AXIS=0>(x=channels.y);
+    output = linear(x=rows.y, weight=output_weight, bias=output_bias);
+    sequence = unflatten<AXIS=0, FACTOR=1>(x=output.y);
+    batch_major = swap_axis<AXIS0=0, AXIS1=1>(x=sequence.y, y=y);
+}
+
+module siglip_vision_pool<B, N, D, FFN, HEADS, APPROXIMATE>(in encoded[B, N, D], out pooled[B, D]) {
+    const probe[1, 1, D];
+    queries = repeat<REPEATS=(B, 1, 1)>(x=probe);
+    attention = siglip_pool_attention<HEADS=HEADS>(probe=queries.y, encoded=encoded);
+    layernorm = vision_norm(x=attention.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=APPROXIMATE>(x=layernorm.y);
+    residual = add(a=attention.y, b=mlp.y);
+    readout = select<AXIS=1, INDEX=0>(x=residual.y, y=pooled);
+}
+
+module siglip_unit_norm<B, D>(in x[B, D], out y[B, D]) {
+    length = norm<AXIS=1, KEEPDIM=1>(x=x);
+    normalized = div(a=x, b=length.y, y=y);
+}
+
+module siglip_dual_encoder<I, T, Q, C, H, W, VD, VFFN, VH, PATCH, VL, VAPPROX,
+                            VOCAB, POSITIONS, TD, TFFN, TH, TL, TAPPROX>(
+    in pixel_values[I, C, H, W], in ids[T, Q], in positions[T, Q], in text_bias[T, 1, Q, Q],
+    out image_embeddings[I, VD], out text_embeddings[T, VD],
+    out logits_per_image[I, T], out logits_per_text[T, I], out image_hidden, out text_hidden) {
+    const logit_scale[1];
+    const logit_bias[1];
+
+    vision = siglip_vision<D=VD, FFN=VFFN, HEADS=VH, PATCH=PATCH, LAYERS=VL, APPROXIMATE=VAPPROX>(
+        pixel_values=pixel_values, features=image_hidden);
+    image_pool = siglip_vision_pool<FFN=VFFN, HEADS=VH, APPROXIMATE=VAPPROX>(encoded=image_hidden);
+    image_norm = siglip_unit_norm(x=image_pool.pooled, y=image_embeddings);
+    text = siglip_text_tower<VOCAB=VOCAB, POSITIONS=POSITIONS, D=TD, FFN=TFFN,
+        HEADS=TH, LAYERS=TL, PROJECTION=VD, APPROXIMATE=TAPPROX>(
+        ids=ids, positions=positions, bias=text_bias, encoded=text_hidden);
+    text_norm = siglip_unit_norm(x=text.pooled, y=text_embeddings);
+    transposed = swap_axis<AXIS0=0, AXIS1=1>(x=image_embeddings);
+    cosine = matmul(a=text_embeddings, b=transposed.y);
+    scale = exp(x=logit_scale);
+    scaled = mul(a=cosine.y, b=scale.y);
+    text_logits = add(a=scaled.y, b=logit_bias, y=logits_per_text);
+    image_logits = swap_axis<AXIS0=0, AXIS1=1>(x=logits_per_text, y=logits_per_image);
+}

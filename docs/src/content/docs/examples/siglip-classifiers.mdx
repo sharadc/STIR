@@ -25,3 +25,31 @@ supplied image batch independently.
 | SigLIP CelebA 224 | `siglip_celeba_224` | bicubic | 40 | Independent attribute scores. Apply sigmoid and thresholds in the caller. |
 
 <EntryInterfaces usage="usage" />
+
+## AlphaEdge retrieval
+
+Elaborate `I` and `T` as the positive numbers of images and texts, and `Q` as
+the token count per text. Use the checkpoint image processor and pass its BF16
+RGB output as `pixel_values[I, 3, H, W]`. Use the checkpoint tokenizer's
+valid vocabulary IDs in `ids[T, Q]` and integer position IDs in `positions[T, Q]`.
+For the pretrained pooling convention, pad to the checkpoint's text position
+limit. The text tower pools the final position in each supplied sequence.
+
+Pass BF16 `text_bias[T, 1, Q, Q]` with zero at allowed attention positions and
+the smallest finite BF16 value at masked keys. Text attention is bidirectional.
+The entry returns both normalized embedding matrices, logits in image-by-text
+and text-by-image order, and the final patch and token states. Apply sigmoid
+to the logits when your application needs pair probabilities.
+
+| Checkpoint | Image size | Vocabulary | Text position limit | Embedding width |
+| --- | ---: | ---: | ---: | ---: |
+| `siglip2-base-patch16-512-arb-16384` | 512 × 512 | 16,384 | 64 | 768 |
+| `siglip2-base-patch16-512-arb-32768` | 512 × 512 | 32,768 | 64 | 768 |
+| `siglip2-giant-opt-patch16-384-eng-16384` | 384 × 384 | 16,384 | 64 | 1,536 |
+| `siglip2-large-patch16-512-arb-16384` | 512 × 512 | 16,384 | 64 | 1,024 |
+| `siglip2-large-patch16-512-arb-32768` | 512 × 512 | 32,768 | 64 | 1,024 |
+| `siglip2-so400m-patch16-512-arb-16384` | 512 × 512 | 16,384 | 64 | 1,152 |
+| `siglip2-so400m-patch16-512-arb-32768` | 512 × 512 | 32,768 | 64 | 1,152 |
+| `siglip2-giant-opt-patch16-384-eng-32768` | 384 × 384 | 32,768 | 64 | 1,536 |
+
+<EntryInterfaces usage="alphaedge-retrieval" />

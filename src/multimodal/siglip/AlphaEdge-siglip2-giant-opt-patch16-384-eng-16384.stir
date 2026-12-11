@@ -1,0 +1,15 @@
+from siglip_dual_encoder import siglip_dual_encoder;
+
+module alphaedge_siglip2_giant_opt_patch16_384_eng_16384<I, T, Q>(
+    in pixel_values[I, 3, 384, 384],
+    in ids[T, Q], in positions[T, Q], in text_bias[T, 1, Q, Q],
+    out image_embeddings, out text_embeddings, out logits_per_image, out logits_per_text,
+    out image_hidden, out text_hidden
+) {
+    model = siglip_dual_encoder<
+        VD=1536, VFFN=6144, VH=16, PATCH=16, VL=40, VAPPROX=1,
+        VOCAB=16384, POSITIONS=64, TD=1152, TFFN=4304, TH=16, TL=27, TAPPROX=1>(
+        pixel_values=pixel_values, ids=ids, positions=positions, text_bias=text_bias,
+        image_embeddings=image_embeddings, text_embeddings=text_embeddings, logits_per_image=logits_per_image,
+        logits_per_text=logits_per_text, image_hidden=image_hidden, text_hidden=text_hidden);
+}
