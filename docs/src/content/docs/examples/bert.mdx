@@ -131,3 +131,40 @@ pipeline.
 | CeLLaTe TAPT Freeze 41-label NER | 31,802 | 0–511 | 41 |
 
 <EntryInterfaces usage="token-classification" />
+
+## Sequence classification
+
+Set `B` to the positive batch size and `Q` to the padded token width. Use the
+[raw encoder input convention](#raw-bert-encoder) for token IDs, absolute
+positions, segment IDs, and the Boolean visibility mask. Read BF16 `logits[B,labels]` in the selected checkpoint’s label order. Keep the first token visible. The classifier applies the learned first-token pooler and returns one score per class.
+
+| Checkpoint | Vocabulary | Maximum positions |
+| --- | ---: | ---: |
+| `alirezaaminzadeh/SecReranker` | 30,522 | 512 |
+| `AnonymousCS/bert-chinese-weibo-100p-v1` | 21,128 | 512 |
+| `isspek/bert-base-cased_ebola_gpt4o_1_2e-5_16` | 28,996 | 512 |
+| `danjai/scamlens-qs-google-bert-v1` | 30,522 | 512 |
+| `endor-qa-sanity-hf/ms-macro-mini6` | 30,522 | 512 |
+| `kwondw/reranker-MiniLM-L12-H384-uncased-gooaq-cmnrl` | 30,522 | 512 |
+| `jmroth/nlp-reranker-finetuned` | 30,522 | 512 |
+| `brojaa2/yelp_review_classifier` | 28,996 | 512 |
+| `azherali/CodeGenDetect-Bert-T1` | 30,522 | 512 |
+
+<EntryInterfaces usage="sequence-classification" />
+
+## Extractive question answering
+
+Set `B` to the positive batch size and `Q` to the padded token width. Use the
+[raw encoder input convention](#raw-bert-encoder) for token IDs, absolute
+positions, segment IDs, and the Boolean visibility mask. Read BF16 `start_logits[B,Q]` and `end_logits[B,Q]`. Use the checkpoint tokenizer’s offsets to map valid token spans back to the context. The caller chooses and scores spans.
+
+| Checkpoint | Vocabulary | Maximum positions |
+| --- | ---: | ---: |
+| `mhdafifan/indobert-baseline-fiqhqa-ML-384` | 50,000 | 512 |
+| `Msoldier-ai/parsbert-qa` | 100,000 | 512 |
+| `khadija123it/BERT-Multilingual-QA` | 119,547 | 512 |
+| `animay1106/bert-finetuned-squad` | 28,996 | 512 |
+| `abelcetina/u2t01-bert-squad` | 30,522 | 512 |
+| `amidblue/AfrimBert-QA` | 119,547 | 512 |
+
+<EntryInterfaces usage="extractive-question-answering" />

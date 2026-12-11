@@ -1,0 +1,26 @@
+from bert_text import bert_encoder, bert_encoder_with_pooler;
+from bert_ops import bert_linear;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import split, squeeze;
+
+module bert_sequence_classifier<B, Q, VOCAB, POSITIONS, TYPES, D, FFN, HEADS, LAYERS, LABELS>(
+    in ids[B,Q], in positions[B,Q], in types[B,Q], in mask[B,Q], out logits[B,LABELS]
+) {
+    encoder = bert_encoder_with_pooler<
+        VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, types=types, mask=mask);
+    classifier = bert_linear<OUTPUT=LABELS>(x=encoder.pooler_output, y=logits);
+}
+
+module bert_span_scores<B, Q, VOCAB, POSITIONS, TYPES, D, FFN, HEADS, LAYERS>(
+    in ids[B,Q], in positions[B,Q], in types[B,Q], in mask[B,Q], out start_logits[B,Q], out end_logits[B,Q]
+) {
+    encoder = bert_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, types=types, mask=mask);
+    span = bert_linear<OUTPUT=2>(x=encoder.last_hidden_state);
+    projected = split<AXIS=2, FIRST=1>(x=span.y);
+    start = squeeze<AXIS=2>(x=projected.first);
+    end = squeeze<AXIS=2>(x=projected.second);
+    start_scores = contiguous(x=start.y, y=start_logits);
+    end_scores = contiguous(x=end.y, y=end_logits);
+}
