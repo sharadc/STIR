@@ -1,0 +1,11 @@
+from bert_text import bert_encoder_with_pooler;
+
+module bert_bare_5b31fcfa37c9<B, Q>(
+    in ids[B,Q], in positions[B,Q], in types[B,Q], in mask[B,Q],
+    out last_hidden_state[B,Q,768], out pooler_output[B, 768]
+) {
+    model = bert_encoder_with_pooler<
+        VOCAB=29794, POSITIONS=512, TYPES=2, D=768, FFN=3072, HEADS=12, LAYERS=12
+    >(ids=ids, positions=positions, types=types, mask=mask,
+        last_hidden_state=last_hidden_state, pooler_output=pooler_output);
+}
