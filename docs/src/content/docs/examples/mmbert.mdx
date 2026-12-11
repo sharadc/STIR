@@ -178,14 +178,25 @@ Impresso’s tokenizer mask ID is 4. The local and full rotary bases both use th
 
 ## Bare token encoders
 
-Set `B` to the positive batch size and `Q` to the padded width within the checkpoint limit below. Use the [ModernBERT input convention](#usage). Pass INT64 `ids[B,Q]` from the checkpoint tokenizer with pad ID 50,283, INT64 `valid[B,Q]` with 1 for visible keys and 0 for padding, and INT64 `positions[B,Q]` from zero through the checkpoint’s last rotary position.
+Set `B` to the positive batch size and `Q` to the padded width within the checkpoint limit below. Use the [ModernBERT input convention](#usage). Pass INT64 `ids[B,Q]` from the checkpoint tokenizer with the pad ID shown below, INT64 `valid[B,Q]` with 1 for visible keys and 0 for padding, and INT64 `positions[B,Q]` from zero through the checkpoint’s last rotary position.
 
 Read BF16 `tokens[B,Q,D]` in batch, token, feature order. Select valid tokens with the validity mask. Call the encoder for each complete batch and apply any sentence pooling after reading the token states.
 
-| Checkpoint | Maximum tokens | Last rotary position | Token width |
-| --- | ---: | ---: | ---: |
-| Ettin Encoder 32M Natural Questions | 7,999 | 7,998 | 384 |
-| SciEmbed CTX token encoder | 8,192 | 8,191 | 768 |
+| Checkpoint | Maximum tokens | Last rotary position | Token width | Pad ID |
+| --- | ---: | ---: | ---: | ---: |
+| Ettin Encoder 32M Natural Questions | 7,999 | 7,998 | 384 | 50,283 |
+| SciEmbed CTX token encoder | 8,192 | 8,191 | 768 | 50,283 |
+| `hotchpotch/ModernBERT-embedding-CMNRL` | 8,192 | 8,191 | 768 | 50,283 |
+| `alphaedge-ai/mmBERT-small-asm-16384` | 8,192 | 8,191 | 384 | 0 |
+| `alphaedge-ai/mmBERT-base-asm-32768` | 8,192 | 8,191 | 768 | 0 |
+| `bugBug04S/legal-embed-modernbert-v1` | 8,192 | 8,191 | 768 | 50,283 |
+| `aaa961/modernbert-embed-base-legal-MRL_reverse_dataset` | 8,192 | 8,191 | 768 | 50,283 |
+| `lightonai/ColBERT-Zero` | 8,192 | 8,191 | 768 | 50,283 |
+| `tomaarsen/modernbert-base-dense-msmarco32k-1e-4-20261014` | 8,192 | 8,191 | 768 | 50,283 |
+| `genshiai-daichi/med-ruri-v3-310m-v2-from-med` | 8,192 | 8,191 | 768 | 3 |
+| `aneuwirth/tars` | 8,192 | 8,191 | 1,024 | 50,283 |
+| `nanovdr/ColNanoVDR-Q-Ettin150M-ColQwen35-320-ML` | 7,999 | 7,998 | 768 | 50,283 |
+| `alphaedge-ai/mmBERT-small-guj-32768` | 8,192 | 8,191 | 384 | 0 |
 
 The published SciEmbed sentence pipeline truncates at 512 tokens. The bare encoder supports the longer limit shown above.
 
