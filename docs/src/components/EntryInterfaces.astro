@@ -7,7 +7,27 @@ interface Props {
 }
 
 type Limits = { vocabulary?: number; capacity?: number; window?: number };
-type Signature = (typeof data.signatures)[number];
+type Setting = {
+  description: string;
+  values?: number[] | string;
+  fields?: Record<string, string>;
+  example?: string;
+};
+type Phase = {
+  name: string;
+  parameters: Record<string, number>;
+  extents?: Record<string, number>;
+  inputs: string;
+};
+type Signature = {
+  sizes: string[];
+  selectors: string[];
+  staticData?: string[];
+  settings?: Record<string, Setting>;
+  phases?: Phase[];
+  ports: [string, string, string][];
+  states: string[];
+};
 type Checkpoint = { name: string; entry: string; source: string; limits: Limits; signature: Signature };
 const { usage = 'usage' } = Astro.props;
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
@@ -22,9 +42,10 @@ for (const model of models.filter((candidate) => candidate.guide === guide)) {
     const contract = entries[source]?.[call.entry];
     if (!contract) throw new Error(`Missing guide interface for ${source} · ${call.entry}. Refresh entry-interfaces.json.`);
     const [id, limits] = contract;
-    const signature = data.signatures[id];
-    const { sizes, selectors, ports, states } = signature;
-    const group = JSON.stringify([sizes, selectors, ports.map(([direction, name]) => [direction, name]), states]);
+    const signature = data.signatures[id] as Signature;
+    const { sizes, selectors, staticData, settings, phases, ports, states } = signature;
+    const group = JSON.stringify([sizes, selectors, staticData, settings, phases,
+      ports.map(([direction, name]) => [direction, name]), states]);
     const checkpoints = groups.get(group) ?? [];
     checkpoints.push({ name: model.name, entry: call.entry, source, limits, signature });
     groups.set(group, checkpoints);
@@ -36,12 +57,7 @@ if (groups.size === 0) throw new Error(`No public entries for ${guide}#${usage}`
 const sourceURL = (source: string) =>
   `https://github.com/sharadc/STIR/blob/main/src/${source.split('/').map(encodeURIComponent).join('/')}`;
 const quantity = (value: number | undefined) => value?.toLocaleString('en-US') ?? '—';
-const modeSettings: Record<string, string> = {
-  CACHED: 'Use 0 for a fresh call or 1 to use the existing cache.',
-  DECODE: 'Use 1 for the single-token decode phase and 0 for the prefill phase, including chunks where supported.',
-  LAST_ONLY: 'Use 0 for all query positions or 1 to read out only the last position.',
-  MASK_GDN: 'Use 1 to mask padding in the Gated DeltaNet update and 0 when every position is valid.',
-};
+const settingValues = (values: Setting['values']) => Array.isArray(values) ? values.join(', ') : values;
 const limits = [
   ['vocabulary', 'Vocabulary rows'],
   ['capacity', 'Cache capacity'],
@@ -51,7 +67,8 @@ const limits = [
 
 {[...groups.values()].map((checkpoints) => {
   const first = checkpoints[0];
-  const { sizes, selectors, ports, states } = first.signature;
+  const { sizes, selectors, staticData = [], settings = {}, phases = [], ports, states } = first.signature;
+  const documentedSizes = sizes.filter((name) => settings[name]);
   const names = new Map(checkpoints.map((checkpoint) =>
     [`${checkpoint.source}:${checkpoint.entry}`, checkpoint]));
   const columns = limits.filter(([key]) => checkpoints.some((checkpoint) => checkpoint.limits[key] !== undefined));
@@ -68,13 +85,49 @@ const limits = [
   return (
     <div class="entry-interface">
       {names.size === 1 && <p>STIR module <a href={sourceURL(first.source)}><code>{first.entry}</code></a></p>}
-      {sizes.length > 0 && <p>Set {sizes.map((name) => <code>{name}</code>)} at elaboration to match the port dimensions.</p>}
-      {selectors.length > 0 && (
+      {sizes.length > 0 && <p><strong>Sizes and counts</strong> {sizes.map((name) => <code>{name}</code>)}</p>}
+      {documentedSizes.length > 0 && (
         <ul>
-          {selectors.map((name) => (
-            <li><code>{name}</code>{modeSettings[name] ? ` · ${modeSettings[name]}` : ' is a separate elaboration setting.'}</li>
+          {documentedSizes.map((name) => (
+            <li><code>{name}</code> · {settings[name].description}
+              {settings[name].values && <> Values {settingValues(settings[name].values)}.</>}
+            </li>
           ))}
         </ul>
+      )}
+      {selectors.length > 0 && (
+        <table>
+          <thead><tr><th scope="col">Selector</th><th scope="col">Values</th><th scope="col">Effect</th></tr></thead>
+          <tbody>{selectors.map((name) => (
+            <tr><th scope="row"><code>{name}</code></th><td>{settingValues(settings[name].values)}</td><td>{settings[name].description}</td></tr>
+          ))}</tbody>
+        </table>
+      )}
+      {staticData.length > 0 && (
+        <table>
+          <thead><tr><th scope="col">Static data</th><th scope="col">Contents</th><th scope="col">Example value</th></tr></thead>
+          <tbody>{staticData.map((name) => (
+            <tr><th scope="row"><code>{name}</code></th>
+              <td>{settings[name].description}
+                <ul>{Object.entries(settings[name].fields ?? {}).map(([field, meaning]) => (
+                  <li><code>{field}</code> · {meaning}</li>
+                ))}</ul>
+              </td>
+              <td><code>{settings[name].example}</code></td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+      {phases.length > 0 && (
+        <table>
+          <thead><tr><th scope="col">Call</th><th scope="col">Elaboration settings</th><th scope="col">Inputs</th></tr></thead>
+          <tbody>{phases.map(({ name, parameters, extents, inputs }) => (
+            <tr><th scope="row">{name}</th>
+              <td><code>{Object.entries(parameters).map(([key, value]) => `${key}=${value}`).join(', ')}</code></td>
+              <td>{extents && <><code>{Object.entries(extents).map(([key, value]) => `${key}=${value}`).join(', ')}</code>. </>}{inputs}</td>
+            </tr>
+          ))}</tbody>
+        </table>
       )}
       <table>
         <thead>

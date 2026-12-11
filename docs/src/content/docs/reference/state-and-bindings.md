@@ -113,6 +113,8 @@ layer. Use the binding's datatypes and logical state layout. A windowed
 entry may retain only the recent part of the key/value history. Its
 `past[b]` still counts the full prefix.
 
-Some entries expose `CACHED`, `DECODE`, or `LAST_ONLY`. These are
-elaboration selectors. Follow the family guide's phase settings and
-carry any additional state named there.
+Some entries expose `CACHED`, `DECODE`, or `LAST_ONLY`. Use the family
+guide's phase table for the elaboration settings and input extents, and
+carry any additional state named there. Single-token decode uses one
+query position per sequence. The entry signature tells you whether the
+query width is an elaboration parameter such as `Q` or a runtime extent.

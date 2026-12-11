@@ -1,0 +1,98 @@
+{
+  "selectors": {
+    "CACHED": {"values": [0, 1], "description": "Use 0 to initialize the entry’s cache and 1 to continue from the saved cache."},
+    "COMMIT": {"values": [0, 1], "description": "Use 0 to sample against the prefix and 1 to append the sampled block’s keys and values."},
+    "DECODE": {"values": [0, 1], "description": "Use 0 for prefill or a cached chunk and 1 for the single-token decode mode. Use a query width of one for that mode."},
+    "FINE": {"values": [0, 1], "description": "Use 0 for the coarse image route and 1 for the fine route."},
+    "FROM_POINTS": {"values": [0, 1], "description": "Use 0 for a propagated mask (sigmoid) and 1 for a mask from point prompts (threshold the logits at zero)."},
+    "HEAD": {"values": [0, 1, 2, 3, 4, 5], "description": "The embedding prefix widths are 64, 128, 256, 512, 1,024 and 2,048 in that order."},
+    "IMAGE": {"values": [0, 1], "description": "Use 0 for the video modality embedding and 1 for the still-image embedding."},
+    "KEY_MASKED": {"values": [0, 1], "description": "Use 0 when every row has length Q and 1 for right-padded rows with their valid token counts in lengths."},
+    "LAST": {"values": [0, 1], "description": "Use 0 for logits at all query positions and 1 for logits at the last query position."},
+    "LAST_ONLY": {"values": [0, 1], "description": "Use 0 for all query positions and 1 for the last query position."},
+    "LAYER": {"values": "0 or the positive index of a later block", "description": "Use 0 to initialize the residual. For a later block, supply that block’s indexed resources and its incoming FP32 residual."},
+    "LOOP": {"values": [0, 1], "description": "Choose the cache slot for the first (0) or second (1) attention loop."},
+    "MASKED": {"values": [0, 1], "description": "Use 0 for the full supplied prefix and 1 to apply the visibility mask. True marks a visible key."},
+    "MASK_GDN": {"values": [0, 1], "description": "Use 0 when every position is valid and 1 to mask padding in the Gated DeltaNet update."},
+    "MASK_INDEX": {"values": "Integer 0–7", "description": "Choose a learned mask token. The publisher uses 1 by default."},
+    "NORMALIZE": {"values": [0, 1], "description": "Use 0 for raw BF16 projections and 1 for FP32 unit retrieval vectors."},
+    "NUCLEUS": {"values": [0, 1], "description": "Use 0 for the full distribution and 1 to retain the ranked prefix through the nucleus threshold."},
+    "PADDED": {"values": [0, 1], "description": "Use 0 for unpadded rows and 1 for left-padded rows. Supply the number of leading pad tokens per row."},
+    "PASSES": {"values": [1, 2, 3, 4, 5], "description": "Select the loop depth. Use the same setting when continuing with the resulting cache."},
+    "REF": {"values": [0, 1], "description": "Use 0 for timestep conditioning and 1 to also embed the target time for moving tokens."},
+    "SHIFT": {"values": [0, 1], "description": "Use 0 to score each position from its own logit row and 1 to score from the previous row while retaining the first token."},
+    "USE_AUX": {"values": [0, 1], "description": "Use 0 for features[Q, 8192] or 1 for features[Q, 24576] with the concatenated auxiliary features."},
+    "WINDOWED": {"values": [0, 1], "description": "Use 0 for the 4× merge path and 1 for the 16× windowed path with the processor’s window permutation."}
+  },
+  "staticData": {
+    "LENGTHS": {"description": "Supply one record per replay row, in the same order as replay_indices.", "fields": {"length": "Number of valid suffix tokens in that replay row."}, "example": "[{length: 2}, {length: 4}]"},
+    "GRID": {"description": "Supply one grid record per media item.", "fields": {"t": "Frame count.", "h": "Patch rows per frame.", "w": "Patch columns per frame.", "stop": "Cumulative patch count through this item."}, "example": "[{t: 1, h: 4, w: 6, stop: 24}]"},
+    "FRAMES": {"description": "Supply one record per frame in grid order.", "fields": {"stop": "Cumulative patch count through this frame."}, "example": "[{stop: 24}]"},
+    "IMAGE_GRID": {"description": "Supply the image grids in packed image order. Use [] when no image is present.", "fields": {"t": "Frame count for the item.", "h": "Patch rows.", "w": "Patch columns.", "stop": "Cumulative image patch count through this item."}, "example": "[{t: 1, h: 4, w: 6, stop: 24}]"},
+    "IMAGE_FRAMES": {"description": "Supply the frame records for IMAGE_GRID. Use [] when no image is present.", "fields": {"stop": "Cumulative image patch count through this frame."}, "example": "[{stop: 24}]"},
+    "VIDEO_GRID": {"description": "Supply the video grids in packed video order. Use [] when no video is present.", "fields": {"t": "Frame count for the item.", "h": "Patch rows per frame.", "w": "Patch columns per frame.", "stop": "Cumulative video patch count through this item."}, "example": "[{t: 2, h: 4, w: 6, stop: 48}]"},
+    "VIDEO_FRAMES": {"description": "Supply the frame records for VIDEO_GRID. Use [] when no video is present.", "fields": {"stop": "Cumulative video patch count through this frame."}, "example": "[{stop: 24}, {stop: 48}]"}
+  },
+  "entries": {
+    "ernie_55_flash_(?:base_bf16_cached|hca|hca_compression|layer_0)": {
+      "PENDING": {"values": "0–127", "description": "Number of uncompressed rows in the previous HCA window. Use 0 for an empty window. Each group of 128 rows from the saved tail and new chunk adds a compressed row."},
+      "HISTORY": {"values": "Nonnegative integer", "description": "Number of completed compressed rows carried in the HCA memory."}
+    },
+    "flung_8b_sample_step": {
+      "LAST": {"values": [0, 1], "description": "Use 0 for another sampled denoising step and 1 for the final argmax readout."}
+    },
+    "flung_8b_(?:denoise_decode|denoiser_block|clean_cache_commit)": {
+      "P": {"values": "Nonnegative integer", "description": "Retained prefix width. Use 0 for an empty prefix. A positive value includes the retained keys and values."}
+    },
+    "lfm2_5_vl_.*_projected": {
+      "I": {"values": "Nonnegative integer", "description": "Use 0 for text-only inputs and a positive image count to include packed visual inputs."}
+    },
+    "molmo3_.*_visual_decode": {
+      "P": {"values": "Nonnegative integer", "description": "Use 0 with empty key and value ports for a fresh call. A positive value appends the new positions to P prepared prefix rows."}
+    },
+    "muse_spark_open_eagle4_candidate_head": {
+      "SHARDS": {"kind": "size", "values": "Positive divisors of 202,048 with at least 128 vocabulary rows per shard", "description": "Use 1 for an unsharded shortlist. Larger counts merge shortlists from contiguous vocabulary shards."},
+      "TOP": {"values": "1–128 for a nonempty result", "description": "Number of ranked probabilities and token IDs returned per hidden row."}
+    },
+    "pplx_decider_.*_v13_isolated_text": {
+      "M": {"description": "Number of marker locations to score. Match the lengths of rows and columns; the entry returns M rows of logits."}
+    },
+    "pplx_decider_.*_v13_locate_text": {
+      "M": {"description": "Number of label marker indices to gather. The entry returns one label vector per marker."}
+    },
+    "qwen(?:38_flash_next|4_35b_a3b_media)_continue": {
+      "P": {"kind": "size", "description": "Retained prefix width for the position history. Match the scalar runtime extent past."}
+    },
+    "stable_diffcoder_8b_transfer": {
+      "K": {"kind": "size", "values": "At most the number of eligible positions", "description": "Number of positions to transfer from the proposal in this call."}
+    },
+    "unlimited_svg_normalized_pixels": {
+      "GLOBAL": {"description": "Side length of the normalized global image. Match the processor’s crop and both spatial axes of global_pixels. A 1,024-pixel side uses SAM’s learned position grid directly. Other supported sides resize the grid."}
+    },
+    "vits_mms_.*_prepare": {
+      "N": {"description": "Input token count. Up to 5 tokens use a slice of the learned relative position table. Longer inputs extend the table with zero padding."}
+    },
+    "vjepa21_vit_base_384_context": {
+      "T": {"description": "Frame count. Use 1 for the image patch path. Video uses pairs of frames in the temporal patch projection."}
+    }
+  },
+  "phases": {
+    "cached": [
+      {"name": "First call", "parameters": {"CACHED": 0}, "inputs": "Use an empty cache and the initial prefix."},
+      {"name": "Continuation", "parameters": {"CACHED": 1}, "inputs": "Supply retained state and the consumed prefix."}
+    ],
+    "cachedDecode": [
+      {"name": "Prefill", "parameters": {"DECODE": 0, "CACHED": 0}, "inputs": "Use an empty cache and a zero prefix."},
+      {"name": "Single-token decode", "parameters": {"DECODE": 1, "CACHED": 1, "Q": 1}, "inputs": "Supply the saved cache, prefix and one new token per sequence."},
+      {"name": "Cached chunk", "parameters": {"DECODE": 0, "CACHED": 1}, "inputs": "Supply the saved cache and prefix. Set Q to the chunk width."}
+    ],
+    "fixedDecode": [
+      {"name": "Prefill or cached chunk", "parameters": {"DECODE": 0}, "inputs": "Set Q to the query width. Supply the cache for the current prefix."},
+      {"name": "Single-token decode", "parameters": {"DECODE": 1, "Q": 1}, "inputs": "Supply the saved cache and prefix with one new token per sequence."}
+    ],
+    "extentDecode": [
+      {"name": "Prefill or cached chunk", "parameters": {"DECODE": 0}, "inputs": "Set the runtime extent queries to the query width. Supply the cache for the current prefix."},
+      {"name": "Single-token decode", "parameters": {"DECODE": 1}, "extents": {"queries": 1}, "inputs": "Supply the saved cache and prefix with one new token per sequence."}
+    ]
+  }
+}
