@@ -1,0 +1,7 @@
+from llm.xlm_roberta.xlm_roberta_masked_lm import xlm_roberta_masked_lm;
+
+module camembert_base_mlm<B, Q>(in ids[B,Q], in positions[B,Q], in mask[B,Q], out logits[B,Q,32005]) {
+    model = xlm_roberta_masked_lm<
+        VOCAB=32005, POSITIONS=514, D=768, FFN=3072, HEADS=12, LAYERS=12
+    >(ids=ids, positions=positions, mask=mask, logits=logits);
+}

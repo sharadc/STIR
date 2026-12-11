@@ -1,0 +1,14 @@
+from llm.modernbert.modernbert_token_classifier import modernbert_token_classifier;
+
+static ATTENTION_PLAN = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}
+];
+
+module mmbert_small_token_scores<B, Q>(in ids[B,Q], in positions[B,Q], in valid[B,Q], out logits[B,Q,2]) {
+    model = modernbert_token_classifier<
+        VOCAB=256000, D=384, H=6, F=1152, RADIUS=64, LABELS=2, PLAN=ATTENTION_PLAN
+    >(ids=ids, positions=positions, valid=valid, logits=logits);
+}

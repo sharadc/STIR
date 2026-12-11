@@ -134,7 +134,7 @@ external tokenizer or windowing policy before invoking the entry.
 
 ## Sequence classification
 
-Set `B` to the batch size and `Q` to the padded token width, from 1 to 512.
+Set `B` to the batch size and `Q` to the padded token width within the checkpoint limit. The score heads listed below support up to 512 tokens.
 Pass INT64 `ids[B,Q]` and `positions[B,Q]` and Boolean `mask[B,Q]`,
 following the [token-derived position and key-mask conventions](#usage).
 Use the chosen checkpoint's tokenizer. Put its classification token in
@@ -248,12 +248,25 @@ one token batch and carries no state.
 
 ## Masked language modeling
 
-Use the [pad-offset position and key-mask convention](#usage). Set positive `B` and `Q` from 1 to 512. Supply INT64 `ids[B,Q]` and `positions[B,Q]` and Boolean `mask[B,Q]`. The pad ID is 1, the native learned non-pad positions range from 2 to 513, and the entry uses token type zero. Replace tokens to predict with the checkpoint tokenizer’s mask ID and keep those slots visible. Use at least one visible key per row.
+XLM-RoBERTa and CamemBERT use the same [pad-offset position and key-mask convention](#usage). Set positive `B` and `Q` from 1 to 512. Supply INT64 `ids[B,Q]` and `positions[B,Q]` and Boolean `mask[B,Q]`. The pad ID is 1, the native learned non-pad positions range from 2 to 513, and the entry uses token type zero. Replace tokens to predict with the checkpoint tokenizer’s mask ID and keep those slots visible. Use at least one visible key per row.
 
 Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token slot has a logit vector. Select masked positions for token prediction. Each call is independent.
 
 | Checkpoint | Vocabulary |
 | --- | ---: |
 | Sindhi Extended XLM-RoBERTa | 264,636 |
+| `Akbar369/dummy-model` (CamemBERT Base) | 32,005 |
 
 <EntryInterfaces usage="masked-language-modeling" />
+
+
+## Long-context sequence scoring
+
+Use the [sequence classification](#sequence-classification) ports with the
+chosen tokenizer. The `aer0vane/bge-city-reranker-v0.3.1` configuration supports `Q` from 1 to
+8,192 and fixes the vocabulary at 250,002 tokens. Position 1 is reserved
+for padding. Non-padding positions range from 2 through 8,193. Keep the
+first token visible and read its single BF16 score from `logits[B,1]`.
+Each call is independent.
+
+<EntryInterfaces usage="long-context-sequence-scoring" />
