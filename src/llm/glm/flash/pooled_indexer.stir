@@ -19,8 +19,10 @@ module pool_layout<B, ID, POOL>(in extent total[], in x[B, total, 2 * ID + 1], o
     extent last = sub(a=total, b=1);
     keys = slice<AXIS=2, START=0, STOP=ID, STEP=1>(x=x);
     gates = slice<AXIS=2, START=ID, STOP=2 * ID, STEP=1>(x=x);
-    valid_keys = select<AXIS=2, INDEX=2 * ID>(x=x);
-    first_key = argmax<AXIS=1, KEEPDIM=0>(x=valid_keys.y);
+    // The packed validity column shares the floating-point key dtype.
+    valid_flags = select<AXIS=2, INDEX=2 * ID>(x=x);
+    valid_keys = ne(a=valid_flags.y, b=0);
+    first_key = argmax<AXIS=1, KEEPDIM=0>(x=valid_flags.y);
     offsets = arange<N=floor_div(total + POOL - 1, POOL) * POOL>();
     column = unsqueeze<AXIS=1>(x=offsets.y);
     row = unsqueeze<AXIS=0>(x=column.y);
@@ -95,7 +97,8 @@ module pooled_indexer<B, Q, D, QR, IH, ID, POOL, INDEX_TOPK, MAX_T>(in extent pa
     packed = cat<AXIS=1>(a=past_packet.y, b=current_packet.y);
     append_keys = slice<AXIS=2, START=0, STOP=ID, STEP=1>(x=packed.y, y=next(index_keys));
     append_gates = slice<AXIS=2, START=ID, STOP=2 * ID, STEP=1>(x=packed.y, y=next(index_gates));
-    valid_keys = select<AXIS=2, INDEX=2 * ID>(x=packed.y);
+    valid_flags = select<AXIS=2, INDEX=2 * ID>(x=packed.y);
+    valid_keys = ne(a=valid_flags.y, b=0);
     pools = pool_layout<ID=ID, POOL=POOL>(total=total, x=packed.y);
     pool_columns = swap_axis<AXIS0=1, AXIS1=2>(x=pools.y);
     key_columns = unsqueeze<AXIS=1>(x=pool_columns.y);
@@ -136,7 +139,7 @@ module pooled_indexer<B, Q, D, QR, IH, ID, POOL, INDEX_TOPK, MAX_T>(in extent pa
     topk = where(condition=invalid_tokens.y, a=negative_one, b=selected_tokens.y);
     visible_count = sum<AXIS=2, KEEPDIM=0>(x=visible.y);
     tail_count = remainder(a=visible_count.y, b=POOL);
-    first_key = argmax<AXIS=1, KEEPDIM=0>(x=valid_keys.y);
+    first_key = argmax<AXIS=1, KEEPDIM=0>(x=valid_flags.y);
     first_row = unsqueeze<AXIS=1>(x=first_key.y);
     relative_start = sub(a=visible_count.y, b=tail_count.y);
     tail_start = add(a=first_row.y, b=relative_start.y);
@@ -159,7 +162,8 @@ module pooled_indexer<B, Q, D, QR, IH, ID, POOL, INDEX_TOPK, MAX_T>(in extent pa
         x=joined.y, value=negative_one);
     truncated = slice<AXIS=2, START=0, STOP=INDEX_TOPK + POOL - 1, STEP=1>(x=padded.y);
     query_prototype = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=x);
-    valid_queries = full_like(x=query_prototype.y, value=one);
+    query_flags = full_like(x=query_prototype.y, value=one);
+    valid_queries = ne(a=query_flags.y, b=0);
     invalid_queries = bitwise_not(x=valid_queries.y);
     result = where(condition=invalid_queries.y, a=negative_one, b=truncated.y, y=indices);
 }
