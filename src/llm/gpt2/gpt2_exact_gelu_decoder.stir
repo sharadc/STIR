@@ -1,0 +1,42 @@
+from gpt2_decoder import gpt2_attention, gpt2_normalize, gpt2_projection;
+from torch.binary_ops import add;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import unsqueeze;
+from torch.unary_ops import gelu;
+
+module gpt2_exact_gelu_block<B, Q, D, FF, H, HD, MAX_T>(in extent past[B], in x[B, Q, D], out y[B, Q, D]) {
+    attention_norm = gpt2_normalize(x=x);
+    attention = gpt2_attention<H=H, HD=HD, MAX_T=MAX_T>(past=past, x=attention_norm.y);
+    residual = add(a=x, b=attention.y);
+    ff_norm = gpt2_normalize(x=residual.y);
+    expanded = gpt2_projection<OUT=FF>(x=ff_norm.y);
+    activated = gelu<APPROXIMATE=0>(x=expanded.y);
+    contracted = gpt2_projection<OUT=D>(x=activated.y);
+    output = add(a=residual.y, b=contracted.y, y=y);
+}
+
+module gpt2_exact_gelu_decoder<B, Q, D, FF, H, HD, LAYERS, VOCAB, MAX_T, TIED>(
+    in extent past[B], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    const position_weight[MAX_T, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    offsets = arange<N=Q>();
+    starts = unsqueeze<AXIS=1>(x=past);
+    offset_row = unsqueeze<AXIS=0>(x=offsets.y);
+    positions = add(a=starts.y, b=offset_row.y);
+    positional = embedding(indices=positions.y, weight=position_weight);
+    input_hidden = add(a=embedded.y, b=positional.y);
+    FOR layers[i in 0:LAYERS] {
+        block = gpt2_exact_gelu_block<FF=FF, H=H, HD=HD, MAX_T=MAX_T>(past=past,
+            x=i == 0 ? input_hidden.y : layers[i - 1].block.y);
+    }
+    norm = gpt2_normalize(x=layers[LAYERS - 1].block.y);
+    IF (TIED) {
+        output = linear(x=norm.y, weight=token_weight, y=logits);
+    }
+    else {
+        const output_weight[VOCAB, D];
+        output = linear(x=norm.y, weight=output_weight, y=logits);
+    }
+}
