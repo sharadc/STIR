@@ -1,0 +1,53 @@
+from whisper import whisper_model;
+from whisper_decode import whisper_decode;
+
+bundle cache_tensors {
+    keys;
+    values;
+}
+
+module buzzasr_afrikaans<B, Q>(
+    in features[B, 128, 3000],
+    in ids[B, Q],
+    in positions[B, Q],
+    in bias[B, 1, Q, Q],
+    out logits,
+    out encoded,
+    out cache: cache_tensors,
+    out context_cache: cache_tensors
+) {
+    model = whisper_model<
+        MEL=128, SOURCE=1500, D=1280, EFFN=5120, DFFN=5120,
+        EH=20, DH=20, EL=32, DL=32,
+        VOCAB=51866, MAX_POS=448>(
+        features=features, ids=ids, positions=positions, bias=bias, logits=logits, encoded=encoded,
+        cache=cache, context_cache=context_cache);
+}
+
+bundle past_cache_tensors<B, past> {
+    keys[32, B, 20, past, 64];
+    values[32, B, 20, past, 64];
+}
+
+bundle context_cache_tensors<B> {
+    keys[32, B, 20, 1500, 64];
+    values[32, B, 20, 1500, 64];
+}
+
+module buzzasr_afrikaans_decode<B, Q>(
+    in extent past[],
+    in ids[B, Q],
+    in positions[B, Q],
+    in bias[B, 1, Q, (past + Q)],
+    in past_cache: past_cache_tensors<B, past>,
+    in context_cache: context_cache_tensors<B>,
+    out logits,
+    out cache: cache_tensors,
+    out retained_cache: cache_tensors
+) {
+    model = whisper_decode<
+        SOURCE=1500, D=1280, FFN=5120, H=20, L=32,
+        VOCAB=51866, MAX_POS=448>(
+        past=past, ids=ids, positions=positions, bias=bias, past_cache=past_cache,
+        context_cache=context_cache, logits=logits, cache=cache, retained_cache=retained_cache);
+}

@@ -164,3 +164,30 @@ Carry the returned `cache` and `retained_cache` to the next call and advance
 counts from the table above.
 
 <EntryInterfaces usage="alphaedge-cached-decoding" />
+
+## BuzzASR
+
+Follow the [shared Whisper calling convention](#usage). Use the selected
+release's processor to prepare BF16 log-mel features in `[B, 128, 3000]`
+order and its tokenizer for decoder IDs. Set positive elaboration sizes `B`
+and `Q` for the number of audio sequences and decoder tokens. The decoder
+accepts positions from 0 through 447. Start with the selected release's
+decoder start ID and supply any additional language or task prompt IDs.
+
+| Checkpoint mapped to the entry | Vocabulary | Decoder start ID |
+| --- | ---: | ---: |
+| `BuzzASR/afrikaans` | 51,866 | 50,258 |
+| `BuzzASR/amharic` | 53,474 | 51,866 |
+
+<EntryInterfaces usage="buzzasr" />
+
+### BuzzASR cached decoding
+
+Call prefill with the audio and its first `Q` decoder IDs. For a four-token
+prefill, pass its self-attention `cache` and encoder `context_cache` to the
+decode entry with `past=4`. For single-token decoding, elaborate `Q=1` and
+pass the next ID at position 4 with BF16 bias of shape `[B, 1, 1, 5]`.
+On the next call, pass the new `cache` and `retained_cache` with `past=5`.
+The encoder context is reused across continuation calls.
+
+<EntryInterfaces usage="buzzasr-cached-decoding" />
