@@ -1,0 +1,21 @@
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import div, mul;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import swap_axis;
+from torch.unary_ops import tanh;
+
+module karpo_readout<N, D, CODES, static CAPPED>(in hidden[N, D], out logits[N, CODES]) {
+    const weight[CODES, D];
+    prepared = to_float(x=hidden);
+    columns = swap_axis<AXIS0=0, AXIS1=1>(x=weight);
+    scores = matmul(a=prepared.y, b=columns.y);
+    IF (CAPPED) {
+        const cap[];
+        scaled = div(a=scores.y, b=cap);
+        bounded = tanh(x=scaled.y);
+        restored = mul(a=cap, b=bounded.y, y=logits);
+    }
+    else {
+        logits = scores.y;
+    }
+}

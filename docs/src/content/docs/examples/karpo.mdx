@@ -1,0 +1,38 @@
+---
+title: Karpo Decision readout
+description: Score answer codes at prepared question markers.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score answer codes
+
+Set `N` to the number of question markers across the current sequences.
+Pass one row of the backbone's final hidden state for each marker, in
+question order. The published decision template defines where markers appear.
+Use the same checkpoint's backbone and learned readout.
+
+| Port | Type and layout | Meaning |
+| --- | --- | --- |
+| `hidden` | BF16 `[N, D]` | Final hidden rows selected at the question markers. |
+| `logits` | FP32 `[N, 255]` | Answer-code logits in checkpoint order. |
+
+Slice each row to the first `count` choices for that question. Divide by
+the checkpoint's temperature for the question type and apply softmax over
+that slice to get probabilities. Karpo uses a single decision pass with no
+readout state to carry into the next call. Text and image preparation,
+the backbone, and answer formatting happen outside this entry.
+
+| Checkpoint | Hidden width `D` | Score cap |
+| --- | ---: | ---: |
+| 0.8B | 1,024 | None |
+| 2B | 2,048 | None |
+| 4B | 2,560 | None |
+| 9B | 4,096 | None |
+| 12B | 3,840 | 30 |
+| 27B-act | 5,120 | None |
+| 31B | 5,376 | 30 |
+
+<EntryInterfaces usage="score-answer-codes" />
+
+[Publisher decision model](https://huggingface.co/MachinePulseAI/karpo-decision-2B)
