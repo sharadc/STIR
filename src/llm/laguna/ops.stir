@@ -100,7 +100,6 @@ module attention<B, Q, D, H, KV, HD, ROPE_DIM, LOCAL, PER_HEAD, WINDOW, MAX_T>(i
     probabilities = softmax<AXIS=3>(x=masked.y);
     context = matmul(a=probabilities.y, b=values.y);
     tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
-    merged = flatten<AXIS=2>(x=tokens.y);
     gate_projection = fc<OUTPUT_DIM=(PER_HEAD > 0 ? H : H * HD)>(x=x);
     positive_gate = softplus(x=gate_projection.y);
     IF (PER_HEAD > 0) {
@@ -109,6 +108,7 @@ module attention<B, Q, D, H, KV, HD, ROPE_DIM, LOCAL, PER_HEAD, WINDOW, MAX_T>(i
         gated = flatten<AXIS=2>(x=gated_heads.y, y=attended);
     }
     else {
+        merged = flatten<AXIS=2>(x=tokens.y);
         gated = mul(a=merged.y, b=positive_gate.y, y=attended);
     }
     output_projection = fc<OUTPUT_DIM=D>(x=attended, y=y);
