@@ -1,0 +1,120 @@
+---
+title: BLIP
+description: Caption an image or answer a visual question using BLIP image and text encoders and cached generation.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+All six checkpoints start with an image. The captioner uses its patch
+features directly. The VQA decoder instead reads a question that
+has already attended to those features. Choose all modules from the
+same checkpoint and keep the batch order fixed across calls.
+
+| Hugging Face checkpoint | Entry name for the first decoder call | Task |
+| --- | --- | --- |
+| `Salesforce/blip-image-captioning-large` | `blip_image_captioning_large` | Caption |
+| `Salesforce/blip-image-captioning-base` | `blip_image_captioning_base` | Caption |
+| `noamrot/FuseCap_Image_Captioning` | `blip_image_captioning_base` | Caption with a tied output projection |
+| `Salesforce/blip-vqa-base` | `blip_vqa_base` | Answer |
+| `Salesforce/blip-vqa-capfilt-large` | `blip_vqa_base` | Answer |
+| `icyheat23/blip-fine-tuned-2ep` | `blip_vqa_2ep` | Answer with eight text attention heads |
+
+Append `_image` for the image encoder, `_question` for the question
+encoder in a VQA model, or `_decode` for a cached continuation.
+
+## Encode an image
+
+Set `B` to the positive number of images. Convert each image to RGB,
+resize to 384 × 384 with bicubic interpolation, and divide 8-bit
+values by 255. Subtract the RGB means
+`[0.48145466, 0.4578275, 0.40821073]` and divide by
+`[0.26862954, 0.26130258, 0.27577711]`. Arrange the result as BF16
+`pixels[B,3,384,384]`, with channels before height and width.
+
+| Entry | BF16 output | Next input |
+| --- | --- | --- |
+| `blip_image_captioning_large_image` | `image[B,577,1024]` | Caption prefill’s `encoded` |
+| `blip_image_captioning_base_image` | `image[B,577,768]` | Caption prefill’s `encoded` |
+| `blip_vqa_base_image` or `blip_vqa_2ep_image` | `image[B,577,768]` | Question encoder’s `image` |
+
+Keep the first row and all 576 patches in row-major order. You can
+reuse an image encoding across questions for that image. The 2ep
+configuration omits its image processor. The input above follows the
+base BLIP convention for that entry.
+
+<EntryInterfaces usage="encode-an-image" />
+
+## Encode a question
+
+Call `blip_vqa_base_question` or `blip_vqa_2ep_question` with the
+VQA image tensor and int64
+`ids[B,Q]`. Set `Q` to the question length, from 1 through 512,
+including the tokenizer’s special tokens. Use unpadded questions of
+equal length. Every question token can attend to the full question
+and the entire image. Keep the returned BF16 `question[B,Q,768]`
+and use this value of `Q` as `E` when decoding the answer.
+
+<EntryInterfaces usage="encode-a-question" />
+
+## Start a caption or answer
+
+Set `B` as above and `Q` to the number of decoder tokens, including
+the start token. Use 1 to 512 tokens. For answers, also set `E`
+to the encoded question length. The two lengths are independent.
+
+| Entry | BF16 `encoded` | Context length S |
+| --- | --- | --- |
+| `blip_image_captioning_large` | `image[B,577,1024]` | 577 |
+| `blip_image_captioning_base` | `image[B,577,768]` | 577 |
+| `blip_vqa_base` or `blip_vqa_2ep` | `question[B,E,768]` | E |
+
+Pass int64 `decoder_ids[B,Q]` in the range 0 through 30,523. Begin
+with 30,522. To prompt a caption, replace the initial tokenizer
+marker with 30,522 and omit the final separator. For an answer or
+an unprompted caption, begin with that one start token alone.
+
+Supply additive BF16 `decoder_bias[B,1,Q,Q]` with zero at and below
+the diagonal and the most negative finite BF16 value above it.
+Keep sequences unpadded. The result includes BF16
+`logits[B,Q,30524]`. Choose the next token from the last row and
+stop at the separator, 102. Sampling and stopping belong to the caller.
+
+The two returned caches each contain BF16 `keys` and `values`,
+ordered by layer, batch, head, sequence and head channel.
+Keep both caches. The 2ep decoder has wider channels per head and
+takes a different cache layout from the other VQA checkpoints.
+
+| Decoder | Each `self_cache` tensor | Each `cross_cache` tensor |
+| --- | --- | --- |
+| `blip_vqa_2ep` | `[12,B,8,Q,96]` | `[12,B,8,S,96]` |
+| All other entries | `[12,B,12,Q,64]` | `[12,B,12,S,64]` |
+
+<EntryInterfaces usage="start-a-caption-or-answer" />
+
+## Continue a caption or answer
+
+Use `blip_image_captioning_large_decode`, `blip_image_captioning_base_decode`,
+`blip_vqa_base_decode` or `blip_vqa_2ep_decode` for the same checkpoint.
+Keep `B` and, for VQA, `E` fixed. Set `Q` to the number of **new**
+tokens. Pass the existing token count as the shared scalar extent
+`past` and keep `1 ≤ Q ≤ 512 − past`. Both single tokens and
+chunks use the same entry. Pass the previous `self_cache` as
+`past_cache` and `cross_cache` as `context_cache`. The cached
+context replaces the encoded input.
+
+Pass only new int64 `decoder_ids[B,Q]`. In BF16
+`decoder_bias[B,1,Q,past + Q]`, row `i` allows all previous
+tokens and new tokens through `i`. Set column `j` to zero for
+`j ≤ past + i` and to the most negative finite BF16 value otherwise.
+The call returns logits for the new tokens, an extended self cache
+and the unchanged cross cache.
+
+| Call for one image | Settings | What to pass | What to keep |
+| --- | --- | --- | --- |
+| Start | `B=1, Q=1` | Encoded context, 30,522 and a zero bias | Both caches and the token chosen from row 0 |
+| Continue | `B=1, Q=1, past=1` | Both caches, the chosen token and two zero bias entries | New self cache of length 2, the cross cache and next token |
+
+For a second continuation set `past=2`. Start fresh when the image
+or question changes.
+
+<EntryInterfaces usage="continue-a-caption-or-answer" />

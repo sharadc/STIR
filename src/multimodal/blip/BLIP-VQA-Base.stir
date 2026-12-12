@@ -1,0 +1,34 @@
+from blip_vision import blip_vision;
+from blip_text import blip_question, blip_prefill, blip_decode;
+from llm.t5.t5 import layer_cache;
+
+module blip_vqa_base_image<B>(in pixels[B, 3, 384, 384], out image[B, 577, 768]) {
+    model = blip_vision<PATCH=16, D=768, FFN=3072, H=12, L=12>(
+        pixels=pixels, y=image);
+}
+
+module blip_vqa_base_question<B, Q>(
+    in ids[B, Q], in image[B, 577, 768], out question[B, Q, 768]) {
+    model = blip_question<D=768, H=12, L=12, FFN=3072, VOCAB=30524, LIMIT=512>(
+        ids=ids, image=image, question=question);
+}
+
+module blip_vqa_base<B, E, Q>(
+    in encoded[B, E, 768], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, 30524], out self_cache: layer_cache<12, B, 12, Q, 64>,
+    out cross_cache: layer_cache<12, B, 12, E, 64>) {
+    model = blip_prefill<D=768, H=12, L=12, FFN=3072, VOCAB=30524, LIMIT=512>(
+        encoded=encoded, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module blip_vqa_base_decode<B, E, Q>(
+    in extent past[], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<12, B, 12, past, 64>,
+    in context_cache: layer_cache<12, B, 12, E, 64>,
+    out logits[B, Q, 30524], out self_cache: layer_cache<12, B, 12, past + Q, 64>,
+    out cross_cache: layer_cache<12, B, 12, E, 64>) {
+    model = blip_decode<D=768, H=12, L=12, FFN=3072, VOCAB=30524, LIMIT=512>(
+        past=past, decoder_ids=decoder_ids, decoder_bias=decoder_bias, past_cache=past_cache,
+        context_cache=context_cache, logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}

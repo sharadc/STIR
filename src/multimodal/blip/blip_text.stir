@@ -1,0 +1,156 @@
+from llm.bart.bart_attention import bart_heads, bart_mix, bart_causal, bart_cached;
+from llm.bart.bart import bart_post_norm, bart_ffn;
+from llm.bert.bert_ops import bert_prediction;
+from llm.t5.t5 import layer_cache, attention_cache;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.binary_ops import add, div;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding;
+from torch.shape_ops import unsqueeze, select, cat, unflatten, swap_axis;
+from torch.linalg_ops import matmul;
+
+module blip_embedding<B, Q, D, VOCAB, LIMIT>(in extent past[], in ids[B, Q], out y[B, Q, D]) {
+    const tokens[VOCAB, D];
+    const positions[LIMIT, D];
+    words = embedding(indices=ids, weight=tokens);
+    sequence = arange<N=Q>();
+    index = add(a=sequence.y, b=past);
+    row = unsqueeze<AXIS=0>(x=index.y);
+    location = embedding(indices=row.y, weight=positions);
+    combined = add(a=words.y, b=location.y);
+    norm = vision_norm(x=combined.y, y=y);
+}
+
+module blip_keys<B, E, C, D, H>(in x[B, E, C], out y[B, H, E, exact_div(D, H)]) {
+    projection = biased_fc<OUTPUT=D>(x=x);
+    split = unflatten<AXIS=2, FACTOR=H>(x=projection.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=split.y, y=y);
+}
+
+module blip_scores<B, Q, D, H>(in extent total[], in x[B, Q, D],
+    in keys[B, H, total, exact_div(D, H)], out y[B, H, Q, total]) {
+    const scale[];
+    query = bart_heads<H=H>(x=x);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
+    product = matmul(a=query.y, b=transposed.y);
+    scaled = div(a=product.y, b=scale, y=y);
+}
+
+// Image and question context contain only valid rows.
+module blip_cross<B, Q, E, D, H>(in x[B, Q, D],
+    in cache: attention_cache<B, H, E, exact_div(D, H)>, out y[B, Q, D]) {
+    scores = blip_scores<H=H>(total=E, x=x, keys=cache.keys);
+    result = bart_mix(total=E, scores=scores.y, values=cache.values, y=y);
+}
+
+module blip_context<B, Q, E, C, D, H>(in x[B, Q, D], in source[B, E, C],
+    out cache: attention_cache<B, H, E, exact_div(D, H)>, out y[B, Q, D]) {
+    key = blip_keys<D=D, H=H>(x=source, y=cache.keys);
+    value = blip_keys<D=D, H=H>(x=source, y=cache.values);
+    attention = blip_cross<H=H>(x=x, cache=cache, y=y);
+}
+
+module blip_question<B, E, Q, C, D, H, L, FFN, VOCAB, LIMIT>(
+    in ids[B, Q], in image[B, E, C], out question[B, Q, D]) {
+    tokens = blip_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT>(ids=ids, past=0);
+    FOR layers[i in 0:L] {
+        x = i == 0 ? tokens.y : layers[i - 1].ffn.y;
+        self_attention = blip_context<H=H>(x=x, source=x);
+        residual = bart_post_norm(x=x, update=self_attention.y);
+        cross = blip_context<H=H>(x=residual.y, source=image);
+        context = bart_post_norm(x=residual.y, update=cross.y);
+        ffn = bart_ffn<FFN=FFN>(x=context.y);
+    }
+    question = layers[L - 1].ffn.y;
+}
+
+module blip_prefill_block<B, E, Q, C, D, H, FFN>(in x[B, Q, D], in encoded[B, E, C],
+    in bias[B, 1, Q, Q], out y[B, Q, D],
+    out cache: attention_cache<B, H, Q, exact_div(D, H)>,
+    out cross_cache: attention_cache<B, H, E, exact_div(D, H)>) {
+    self_attention = bart_causal<H=H>(x=x, bias=bias, cache=cache);
+    replace self_attention.scores with blip_scores;
+    residual = bart_post_norm(x=x, update=self_attention.y);
+    cross = blip_context<H=H>(x=residual.y, source=encoded, cache=cross_cache);
+    context = bart_post_norm(x=residual.y, update=cross.y);
+    ffn = bart_ffn<FFN=FFN>(x=context.y, y=y);
+}
+
+module blip_cached_block<B, E, Q, D, H, FFN>(in extent past[], in x[B, Q, D],
+    in bias[B, 1, Q, past + Q], in past_cache: attention_cache<B, H, past, exact_div(D, H)>,
+    in context_cache: attention_cache<B, H, E, exact_div(D, H)>,
+    out y[B, Q, D], out cache: attention_cache<B, H, past + Q, exact_div(D, H)>) {
+    self_attention = bart_cached<H=H>(past=past, x=x, bias=bias, prefix=past_cache, cache=cache);
+    replace self_attention.scores with blip_scores;
+    residual = bart_post_norm(x=x, update=self_attention.y);
+    cross = blip_cross<H=H>(x=residual.y, cache=context_cache);
+    context = bart_post_norm(x=residual.y, update=cross.y);
+    ffn = bart_ffn<FFN=FFN>(x=context.y, y=y);
+}
+
+module blip_prefill<B, E, Q, C, D, VOCAB, LIMIT, H, FFN, L>(
+    in encoded[B, E, C], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    target = blip_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT>(ids=decoder_ids, past=0);
+    FOR decoder[i in 0:L] {
+        block = blip_prefill_block<H=H, FFN=FFN>(
+            x=i == 0 ? target.y : decoder[i - 1].block.y, encoded=encoded, bias=decoder_bias);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        context_key = unsqueeze<AXIS=0>(x=block.cross_cache.keys);
+        context_value = unsqueeze<AXIS=0>(x=block.cross_cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+            cross_keys = context_key.y;
+            cross_values = context_value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+            append_cross_key = cat<AXIS=0>(a=decoder[i - 1].cross_keys, b=context_key.y, y=cross_keys);
+            append_cross_value = cat<AXIS=0>(a=decoder[i - 1].cross_values, b=context_value.y, y=cross_values);
+        }
+    }
+    head = bert_prediction<VOCAB=VOCAB>(x=decoder[L - 1].block.y, y=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = decoder[L - 1].cross_keys;
+    cross_cache.values = decoder[L - 1].cross_values;
+}
+
+module blip_decode<B, E, Q, D, VOCAB, LIMIT, H, FFN, L>(
+    in extent past[], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<L, B, H, past, exact_div(D, H)>,
+    in context_cache: layer_cache<L, B, H, E, exact_div(D, H)>,
+    out logits[B, Q, VOCAB], out self_cache: layer_cache<L, B, H, past + Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    target = blip_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT>(ids=decoder_ids, past=past);
+    FOR decoder[i in 0:L] {
+        prefix_k = select<AXIS=0, INDEX=i>(x=past_cache.keys);
+        prefix_v = select<AXIS=0, INDEX=i>(x=past_cache.values);
+        context_k = select<AXIS=0, INDEX=i>(x=context_cache.keys);
+        context_v = select<AXIS=0, INDEX=i>(x=context_cache.values);
+        block = blip_cached_block<H=H, FFN=FFN>(past=past,
+            x=i == 0 ? target.y : decoder[i - 1].block.y, bias=decoder_bias,
+            past_cache.keys=prefix_k.y, past_cache.values=prefix_v.y,
+            context_cache.keys=context_k.y, context_cache.values=context_v.y);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    head = bert_prediction<VOCAB=VOCAB>(x=decoder[L - 1].block.y, y=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = context_cache.keys;
+    cross_cache.values = context_cache.values;
+}
