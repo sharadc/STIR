@@ -1,5 +1,5 @@
 ---
-title: Chronos-2
+title: Chronos-2 and Chronos-Bolt
 description: Forecast independent or related time series from raw samples, gaps and optional known future values.
 ---
 
@@ -7,7 +7,7 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Forecast series
 
-Choose the entry for the checkpoint. The entries share the same call
+For Chronos-2, choose the entry for the checkpoint. The entries share the same call
 and return quantile forecasts in the original units of each series.
 
 | Checkpoint | STIR module | Quantiles K | Median row, zero-based |
@@ -44,3 +44,33 @@ them to each history, keep the latest 8,192 steps and realign
 the future rows before calling again.
 
 <EntryInterfaces usage="forecast-series" />
+
+## Chronos-Bolt
+
+Choose one entry for a direct 64-step forecast. Each batch row represents
+one independent series sampled at regular intervals.
+
+| Release | STIR module | Model width | Layers per stack |
+| --- | --- | ---: | ---: |
+| Amazon Tiny | `chronos_bolt_tiny` | 256 | 4 |
+| Amazon Mini | `chronos_bolt_mini` | 384 | 4 |
+| Amazon and AutoGluon Small | `chronos_bolt_small` | 512 | 6 |
+| Amazon and AutoGluon Base | `chronos_bolt_base` | 768 | 12 |
+
+Set `B` to the number of series and `C` to the number of 16-sample
+patches per row, from 1 to 128. Pass FP32 `history[B, C * 16]` in
+chronological order, with the latest sample at the right. Keep at most
+the last 2,048 samples. Fill missing values and any unused positions
+at the left with NaNs. Use the original units. The model computes the
+scale from observed values and masks entirely missing patches.
+
+The FP32 result `forecasts[B, 9, 64]` has the same units as the input.
+Axis 1 contains quantiles 0.1 through 0.9 in steps of 0.1. The first
+time column predicts the step immediately after the last history column.
+
+For example, set `B=1, C=3` for 43 samples. Put five NaNs before the
+samples and take `forecasts[0, 4, :]` for the median forecast. On the
+next call append the new measurements to the original series, trim to
+the context limit and update the left padding. No state is retained.
+
+<EntryInterfaces usage="chronos-bolt" />

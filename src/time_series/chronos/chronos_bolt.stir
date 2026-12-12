@@ -1,0 +1,75 @@
+from chronos2 import chronos_projection;
+from chronos_patches import chronos_stats;
+from llm.t5.t5 import t5_embedding, t5_encoder, t5_decoder;
+from llm.t5.t5_scaled import t5_relu_mlp;
+from torch.binary_ops import add, div, eq, gt, le, mul, ne, sub;
+from torch.creation_ops import arange;
+from torch.prompt_primitives import full;
+from torch.reduction_ops import sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, unflatten, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.time_series_ops import logical_not, replace_nan, unfold;
+from torch.unary_ops import ones_like;
+
+// The single decoder query is causal and attends to its start token.
+module bolt_start_bias<B>(out bias[B, 1, 1, 1]) {
+    const zero[];
+    const negative[];
+    position = arange<N=1>();
+    query = unsqueeze<AXIS=1>(x=position.y);
+    key = unsqueeze<AXIS=0>(x=position.y);
+    causal = le(a=key.y, b=query.y);
+    head = unsqueeze<AXIS=0>(x=causal.y);
+    row = unsqueeze<AXIS=0>(x=head.y);
+    batch = expand<AXIS=0, SIZE=B>(x=row.y);
+    additive = where(condition=batch.y, a=zero, b=negative, y=bias);
+}
+
+module chronos_bolt<B, C, D, H, HD, FFN, LAYERS>(
+    in history[B, C * 16], out forecasts[B, 9, 64]) {
+    const epsilon[];
+    stats = chronos_stats(x=history);
+    constant = eq(a=stats.deviation, b=0);
+    scale = where(condition=constant.y, a=epsilon, b=stats.deviation);
+    centered = sub(a=history, b=stats.mean);
+    scaled = div(a=centered.y, b=scale.y);
+
+    missing = ne(a=history, b=history);
+    observed = logical_not(x=missing.y);
+    values = unfold<SIZE=16>(x=scaled.y);
+    flags = unfold<SIZE=16>(x=observed.y);
+    mask = replace_nan(x=flags.y, value=0);
+    keep = gt(a=mask.y, b=0);
+    filled = where(condition=keep.y, a=values.y, b=0);
+    patches = cat<AXIS=2>(a=filled.y, b=mask.y);
+    count = sum<AXIS=2, KEEPDIM=0>(x=mask.y);
+    valid = gt(a=count.y, b=0);
+
+    past = chronos_projection<FFN=FFN, OUTPUT=D>(x=patches.y);
+    register_ids = full<A0=B, A1=1>(value=1);
+    encoder_tokens = t5_embedding<VOCAB=2, D=D>(ids=register_ids.y);
+    tokens = cat<AXIS=1>(a=past.y, b=encoder_tokens.y);
+    enabled = ones_like(x=register_ids.y);
+    combined = cat<AXIS=1>(a=valid.y, b=enabled.y);
+    attention_mask = to_mask(x=combined.y);
+    encoder = t5_encoder<FFN=FFN, H=H, HD=HD, L=LAYERS, BUCKETS=32, APPROXIMATE=0>(
+        x=tokens.y, mask=attention_mask.y);
+    FOR (i in 0:LAYERS) {
+        replace encoder.layers[i].block.mlp with t5_relu_mlp<FFN=FFN>;
+    }
+
+    start = full<A0=B, A1=1>(value=0);
+    decoder_tokens = t5_embedding<VOCAB=2, D=D>(ids=start.y);
+    causal = bolt_start_bias<B=B>();
+    decoder = t5_decoder<FFN=FFN, H=H, HD=HD, L=LAYERS, BUCKETS=32, APPROXIMATE=0>(
+        x=decoder_tokens.y, encoded=encoder.y, bias=causal.bias, mask=attention_mask.y);
+    FOR (i in 0:LAYERS) {
+        replace decoder.layers[i].block.mlp with t5_relu_mlp<FFN=FFN>;
+    }
+    head = chronos_projection<FFN=FFN, OUTPUT=576>(x=decoder.y);
+    flat = flatten<AXIS=1>(x=head.y);
+    relative = mul(a=flat.y, b=scale.y);
+    absolute = add(a=relative.y, b=stats.mean);
+    restored = unflatten<AXIS=1, FACTOR=9>(x=absolute.y, y=forecasts);
+}
