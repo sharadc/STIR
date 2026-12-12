@@ -1,0 +1,92 @@
+from audio.kitten_tts2.vocoder_layers import kitten_conv, kitten_deconv;
+from torch.binary_ops import add, mul, div, pow;
+from torch.nn_ops import conv1d;
+from torch.replicate_pad1d import replicate_pad1d;
+from torch.shape_ops import expand, slice, unsqueeze;
+from torch.unary_ops import exp, reciprocal, sin, tanh, clamp;
+from torch.unbiased_conv_transpose1d import unbiased_conv_transpose1d;
+
+module snake_beta<B, C, T>(in x[B, C, T], out y[B, C, T]) {
+    const log_alpha[C];
+    const log_beta[C];
+    const epsilon[];
+    a = unsqueeze<AXIS=0>(x=log_alpha);
+    b = unsqueeze<AXIS=0>(x=log_beta);
+    a_channels = unsqueeze<AXIS=2>(x=a.y);
+    b_channels = unsqueeze<AXIS=2>(x=b.y);
+    alpha = exp(x=a_channels.y);
+    beta = exp(x=b_channels.y);
+    shifted = add(a=beta.y, b=epsilon);
+    inverse = reciprocal(x=shifted.y);
+    amplitude = mul(a=inverse.y, b=1);
+    angle = mul(a=x, b=alpha.y);
+    wave = sin(x=angle.y);
+    squared = pow(a=wave.y, b=2);
+    periodic = mul(a=amplitude.y, b=squared.y);
+    residual = add(a=x, b=periodic.y, y=y);
+}
+
+module bigvgan_activation<B, C, T>(in x[B, C, T], out y[B, C, T]) {
+    const up_filter[1, 1, 12];
+    const down_filter[1, 1, 12];
+
+    // Oversample at twice the rate, then trim both FIR transients.
+    extended = replicate_pad1d<LEFT=5, RIGHT=5>(x=x);
+    up = expand<AXIS=0, SIZE=C>(x=up_filter);
+    filtered = unbiased_conv_transpose1d<STRIDE=2, GROUPS=C, CIG=1, COG=1>(
+        x=extended.y, weight=up.y);
+    scaled = mul(a=filtered.y, b=2);
+    centered = slice<AXIS=2, START=15, STOP=15 + 2 * T, STEP=1>(x=scaled.y);
+    nonlinear = snake_beta(x=centered.y);
+    padded = replicate_pad1d<LEFT=5, RIGHT=6>(x=nonlinear.y);
+    down = expand<AXIS=0, SIZE=C>(x=down_filter);
+    lowpass = conv1d<STRIDE=2, PADDING=0, DILATION=1, GROUPS=C>(
+        x=padded.y, weight=down.y, y=y);
+}
+
+module bigvgan_residual<B, C, T, K, static DILATIONS>(in x[B, C, T], out y[B, C, T]) {
+    FOR steps[j in 0:len(DILATIONS)] {
+        before = j == 0 ? x : steps[j - 1].residual.y;
+        first = bigvgan_activation(x=before);
+        dilated = kitten_conv<CO=C, K=K, STRIDE=1, PADDING=exact_div(DILATIONS[j].rate * (K - 1), 2),
+            DILATION=DILATIONS[j].rate, BIASED=1>(x=first.y);
+        second = bigvgan_activation(x=dilated.y);
+        plain = kitten_conv<CO=C, K=K, STRIDE=1, PADDING=exact_div(K - 1, 2),
+            DILATION=1, BIASED=1>(x=second.y);
+        residual = add(a=plain.y, b=before);
+    }
+    y = steps[len(DILATIONS) - 1].residual.y;
+}
+
+module bigvgan_stage<static STAGE, static BRANCHES, static DILATIONS, B, CI, T>(
+    in x[B, CI, T], out y[B, STAGE.channels, STAGE.stride * T]) {
+    upsample = kitten_deconv<CO=STAGE.channels, K=STAGE.kernel, STRIDE=STAGE.stride,
+        PADDING=exact_div(STAGE.kernel - STAGE.stride, 2), EXTRA=0, GROUPS=1>(x=x);
+    FOR branches[r in STAGE.first:STAGE.first + len(BRANCHES)] {
+        block = bigvgan_residual<K=BRANCHES[r % len(BRANCHES)].kernel, DILATIONS=DILATIONS>(x=upsample.y);
+        IF (r == STAGE.first) {
+            combined = block.y;
+        }
+        else {
+            accumulated = add(a=branches[r - 1].combined, b=block.y, y=combined);
+        }
+    }
+    average = div(a=branches[STAGE.first + len(BRANCHES) - 1].combined, b=len(BRANCHES), y=y);
+}
+
+module bigvgan<B, T, MEL, CHANNELS, HOP, static STAGES, static BRANCHES, static DILATIONS, BIAS, TANH>(
+    in log_mel[B, MEL, T], out waveform[B, 1, T * HOP]) {
+    projection = kitten_conv<CO=CHANNELS, K=7, STRIDE=1, PADDING=3, DILATION=1, BIASED=1>(x=log_mel);
+    FOR stages[i in 0:len(STAGES)] {
+        stage = bigvgan_stage<STAGE=STAGES[i], BRANCHES=BRANCHES, DILATIONS=DILATIONS>(
+            x=i == 0 ? projection.y : stages[i - 1].stage.y);
+    }
+    activation = bigvgan_activation(x=stages[len(STAGES) - 1].stage.y);
+    mono = kitten_conv<CO=1, K=7, STRIDE=1, PADDING=3, DILATION=1, BIASED=BIAS>(x=activation.y);
+    IF (TANH) {
+        bounded = tanh(x=mono.y, y=waveform);
+    }
+    else {
+        bounded = clamp(x=mono.y, minimum=-1, maximum=1, y=waveform);
+    }
+}

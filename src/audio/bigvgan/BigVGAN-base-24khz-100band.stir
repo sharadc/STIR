@@ -1,0 +1,12 @@
+from bigvgan import bigvgan;
+
+module bigvgan_base_24khz_100band<B, T>(in log_mel[B, 100, T], out waveform[B, 1, T * 256]) {
+    model = bigvgan<MEL=100, CHANNELS=512, HOP=256,
+        STAGES=[{channels: 256, stride: 8, kernel: 16, first: 0},
+            {channels: 128, stride: 8, kernel: 16, first: 3},
+            {channels: 64, stride: 2, kernel: 4, first: 6},
+            {channels: 32, stride: 2, kernel: 4, first: 9}],
+        BRANCHES=[{kernel: 3}, {kernel: 7}, {kernel: 11}],
+        DILATIONS=[{rate: 1}, {rate: 3}, {rate: 5}],
+        BIAS=1, TANH=1>(log_mel=log_mel, waveform=waveform);
+}

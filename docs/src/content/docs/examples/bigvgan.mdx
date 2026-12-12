@@ -1,0 +1,49 @@
+---
+title: BigVGAN
+description: Synthesize mono audio from log mel spectrograms at 22.05, 24 or 44.1 kHz with NVIDIA BigVGAN.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Synthesize a waveform
+
+Choose the generator trained for your acoustic model's sample rate, mel
+band count, frequency range and frame spacing. Two 80-band inputs can
+have the same shape and represent different frequencies.
+
+| STIR module | Sample rate (Hz) | Bands | Upper edge (Hz) | FFT and window | Hop | Output limit |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `bigvgan_22khz_80band` | 22,050 | 80 | 8,000 | 1024 | 256 | Tanh |
+| `bigvgan_24khz_100band` | 24,000 | 100 | 12,000 | 1024 | 256 | Tanh |
+| `bigvgan_base_22khz_80band` | 22,050 | 80 | 8,000 | 1024 | 256 | Tanh |
+| `bigvgan_base_24khz_100band` | 24,000 | 100 | 12,000 | 1024 | 256 | Tanh |
+| `bigvgan_v2_22khz_80band_256x` | 22,050 | 80 | 11,025 | 1024 | 256 | Clamp |
+| `bigvgan_v2_22khz_80band_fmax8k_256x` | 22,050 | 80 | 8,000 | 1024 | 256 | Clamp |
+| `bigvgan_v2_24khz_100band_256x` | 24,000 | 100 | 12,000 | 1024 | 256 | Clamp |
+| `bigvgan_v2_44khz_128band_256x` | 44,100 | 128 | 22,050 | 1024 | 256 | Clamp |
+| `bigvgan_v2_44khz_128band_512x` | 44,100 | 128 | 22,050 | 2048 | 512 | Clamp |
+
+Set `B` to the positive batch size and `T` to the positive number of mel
+frames per sequence. Pass `log_mel[B,bands,T]` in batch, frequency, time
+order. Use the natural logarithm of mel magnitudes floored at `1e-5`.
+The BF16 binding takes BF16 features. It expects all frames to be
+present. Batch equal-length inputs together.
+
+When extracting features from audio, follow the
+[NVIDIA reference](https://github.com/NVIDIA/BigVGAN/blob/main/meldataset.py).
+Use mono samples at the row's sample rate. Reflect-pad each end by
+`(FFT - hop) / 2` samples and compute a one-sided, unnormalized STFT
+with a periodic Hann window and centering disabled. Use
+`sqrt(real² + imag² + 1e-9)` as the magnitude. Apply a Slaney-normalized
+mel filter bank from 0 Hz to the upper edge above, then floor and take
+the logarithm.
+
+Read `waveform[B,1,T*hop]` in chronological order. The single channel
+contains samples in `[-1,1]`. For example, 100 frames from the two
+44.1 kHz models produce 25,600 or 51,200 samples depending on the hop.
+
+Each call is independent. The convolution kernels use neighboring
+frames, so splitting an utterance changes the samples near the cut.
+For continuous synthesis, pass the whole utterance when possible.
+
+<EntryInterfaces usage="synthesize-a-waveform" />
