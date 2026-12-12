@@ -1,0 +1,8 @@
+from dinov3_features import dinov3_features;
+
+module dinov3_vitl16<B, H, W>(in pixels[B, 3, H, W],
+    in mask[B, floor_div(H, 16) * floor_div(W, 16)],
+    out encoded[B, 5 + floor_div(H, 16) * floor_div(W, 16), 1024], out pooled[B, 1024]) {
+    model = dinov3_features<D=1024, PATCH=16, R=4, HEADS=16, FFN=4096, LAYERS=24, GATED=0, QV_BIAS=1>(
+        pixels=pixels, mask=mask, encoded=encoded, pooled=pooled);
+}

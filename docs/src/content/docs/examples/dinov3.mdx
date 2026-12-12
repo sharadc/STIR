@@ -1,0 +1,50 @@
+---
+title: DINOv3 image features
+description: Extract global and spatial features from a batch of images with Meta’s DINOv3 vision transformers.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Extract image features
+
+Choose the module for the checkpoint and set `B` to the number of images.
+Set `H` and `W` to the processed height and width in pixels. Use a positive
+batch size and at least 16 pixels on each axis. The model processes complete
+16 × 16 patches in row-major order and drops any incomplete edge patches.
+The number of patch rows in the sequence is
+`N = floor(H / 16) × floor(W / 16)`.
+
+| Checkpoint variant | Module | Feature width `D` |
+| --- | --- | ---: |
+| ViT-S/16 | `dinov3_vits16` | 384 |
+| ViT-S+/16 | `dinov3_vits16plus` | 384 |
+| ViT-B/16 | `dinov3_vitb16` | 768 |
+| ViT-L/16 | `dinov3_vitl16` | 1,024 |
+| ViT-H+/16 | `dinov3_vith16plus` | 1,280 |
+| ViT-7B/16 | `dinov3_vit7b16` | 4,096 |
+
+Supply normalized BF16 RGB `pixels[B,3,H,W]`. The default processor produces
+224 × 224 images. If preparing pixels manually, scale them to 0–1, subtract
+the channel means and divide by the channel standard deviations.
+
+| Training data | RGB mean | RGB standard deviation |
+| --- | --- | --- |
+| LVD-1689M | `[0.485, 0.456, 0.406]` | `[0.229, 0.224, 0.225]` |
+| SAT-493M, ViT-L and ViT-7B | `[0.430, 0.411, 0.296]` | `[0.213, 0.156, 0.143]` |
+
+Pass a Boolean `mask[B,N]`. Set every bit to false for ordinary inference.
+A true bit replaces the corresponding image patch with the learned mask token.
+The class token and four registers have no mask columns. The encoder builds
+rotary positions from patch centers on the selected grid.
+
+Read BF16 `pooled[B,D]` as one feature vector per image. It is the class
+token at row 0 of the normalized BF16 `encoded[B,5+N,D]` sequence. Rows 1–4
+are the registers. Reshape rows 5 onward to
+`[B,floor(H/16),floor(W/16),D]` for a spatial feature map.
+
+For example, an unmasked pair of 224 × 224 images on ViT-L uses
+`B=2, H=224, W=224` and an all-false mask of shape `[2,196]`.
+The outputs are `encoded[2,201,1024]` and `pooled[2,1024]`.
+Each call is independent. No state carries between batches.
+
+<EntryInterfaces usage="extract-image-features" />
