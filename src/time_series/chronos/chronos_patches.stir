@@ -1,0 +1,79 @@
+from torch.binary_ops import add, div, eq, gt, mul, ne, pow, sub;
+from torch.hyperbolic_ops import asinh;
+from torch.reduction_ops import sum;
+from torch.scalar_creation import arange_interval;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, unflatten, unsqueeze;
+from torch.time_series_ops import logical_not, nansum, replace_nan, sinh, unfold;
+from torch.unary_ops import sqrt;
+
+module chronos_nanmean<B, T>(in x[B, T], out mean[B, 1]) {
+    missing = ne(a=x, b=x);
+    observed = logical_not(x=missing.y);
+    counts = sum<AXIS=1, KEEPDIM=1>(x=observed.y);
+    total = nansum(x=x);
+    ratio = div(a=total.y, b=counts.y, y=mean);
+}
+
+module chronos_stats<B, T>(in x[B, T], out mean[B, 1], out deviation[B, 1]) {
+    average = chronos_nanmean(x=x);
+    center = replace_nan(x=average.mean, value=0, y=mean);
+    offset = sub(a=x, b=mean);
+    squares = pow(a=offset.y, b=2);
+    variance = chronos_nanmean(x=squares.y);
+    root = sqrt(x=variance.mean);
+    spread = replace_nan(x=root.y, value=1, y=deviation);
+}
+
+module chronos_standardize<B, T>(
+    in x[B, T], in mean[B, 1], in scale[B, 1], out y[B, T]) {
+    shifted = sub(a=x, b=mean);
+    normalized = div(a=shifted.y, b=scale);
+    scaled = asinh(x=normalized.y, y=y);
+}
+
+module chronos_values<B, N, P, static START>(
+    in samples[B, N, P], in mask[B, N, P], out patch[B, N, 3 * P]) {
+    const time_scale[];
+    stamps = arange_interval<START=START, N=N * P, STEP=1>();
+    grid = unflatten<AXIS=0, FACTOR=N>(x=stamps.y);
+    row = unsqueeze<AXIS=0>(x=grid.y);
+    copies = expand<AXIS=0, SIZE=B>(x=row.y);
+    time = div(a=copies.y, b=time_scale);
+    values = cat<AXIS=2>(a=samples, b=mask);
+    features = cat<AXIS=2>(a=time.y, b=values.y, y=patch);
+}
+
+module chronos_history<B, C, P>(
+    in x[B, C * P], in mean[B, 1], in scale[B, 1], out patches[B, C, 3 * P], out visible[B, C]) {
+    scaled = chronos_standardize(x=x, mean=mean, scale=scale);
+    missing = ne(a=x, b=x);
+    observed = logical_not(x=missing.y);
+    values = unfold<SIZE=P>(x=scaled.y);
+    flags = unfold<SIZE=P>(x=observed.y);
+    mask = replace_nan(x=flags.y, value=0);
+    keep = gt(a=mask.y, b=0);
+    filled = where(condition=keep.y, a=values.y, b=0);
+    count = sum<AXIS=2, KEEPDIM=0>(x=mask.y);
+    valid = gt(a=count.y, b=0, y=visible);
+    prepared = chronos_values<START=0 - C * P>(samples=filled.y, mask=mask.y, patch=patches);
+}
+
+module chronos_future<B, F, P>(
+    in x[B, F * P], in mean[B, 1], in scale[B, 1], out patches[B, F, 3 * P]) {
+    scaled = chronos_standardize(x=x, mean=mean, scale=scale);
+    missing = ne(a=scaled.y, b=scaled.y);
+    observed = logical_not(x=missing.y);
+    valid = gt(a=observed.y, b=0);
+    filled = where(condition=valid.y, a=scaled.y, b=0);
+    values = unflatten<AXIS=1, FACTOR=F>(x=filled.y);
+    mask = unflatten<AXIS=1, FACTOR=F>(x=observed.y);
+    prepared = chronos_values<START=0>(samples=values.y, mask=mask.y, patch=patches);
+}
+
+module chronos_unscale<B, N>(
+    in x[B, N], in mean[B, 1], in scale[B, 1], out y[B, N]) {
+    inverse = sinh(x=x);
+    relative = mul(a=inverse.y, b=scale);
+    absolute = add(a=relative.y, b=mean, y=y);
+}

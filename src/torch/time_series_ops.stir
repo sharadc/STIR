@@ -1,0 +1,10 @@
+// Sum the observed samples in a row, ignoring NaNs and keeping the time axis.
+primitive module nansum<B, T>(in x[B, T], out y[B, 1]);
+
+// Replace NaNs by a scalar while retaining the input shape.
+generic primitive module replace_nan(in x&, in value[], out y&x.dim);
+generic primitive module logical_not(in x&, out y&x.dim);
+generic primitive module sinh(in x&, out y&x.dim);
+
+// A view of non-overlapping time windows. The caller supplies whole patches.
+primitive module unfold<B, T, SIZE>(in x[B, T], out y[B, exact_div(T, SIZE), SIZE]);

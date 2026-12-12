@@ -1,0 +1,7 @@
+from chronos2 import chronos2_forecast;
+
+module chronos_2_synth<B, C, F>(in history[B, C * 16], in future[B, F * 16],
+    in group_ids[B], out forecasts[B, 13, F * 16]) {
+    model = chronos2_forecast<C=C, F=F, P=16, D=768, H=12, HD=64, FFN=3072, LAYERS=12, K=13>(
+        history=history, future=future, group_ids=group_ids, forecasts=forecasts);
+}

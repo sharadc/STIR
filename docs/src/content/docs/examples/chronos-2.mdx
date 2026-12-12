@@ -1,0 +1,46 @@
+---
+title: Chronos-2
+description: Forecast independent or related time series from raw samples, gaps and optional known future values.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Forecast series
+
+Choose the entry for the checkpoint. The entries share the same call
+and return quantile forecasts in the original units of each series.
+
+| Checkpoint | STIR module | Quantiles K | Median row, zero-based |
+| --- | --- | ---: | ---: |
+| Amazon Chronos-2 and AutoGluon Chronos-2 | `chronos_2` | 21 | 10 |
+| AutoGluon Chronos-2 Synth | `chronos_2_synth` | 13 | 6 |
+| AutoGluon Chronos-2 Small | `chronos_2_small` | 13 | 6 |
+
+Set `B` to the positive number of series, including covariates.
+Set `C` to 1–512 history patches and `F` to 1–64 forecast patches.
+Each patch covers 16 consecutive time steps. For a 50-step history
+and a 20-step forecast, use `C=4, F=2`. Pad on the left with 14
+missing values and keep the first 20 of the 32 output steps.
+
+| Port | Shape and type | How to use it |
+| --- | --- | --- |
+| `history` | `[B, C * 16]` float32 | Oldest value first, ending immediately before the forecast. Use NaN for padding and missing observations. |
+| `future` | `[B, F * 16]` float32 | Start at the first forecast step. Supply only values available at prediction time. Mark unknowns, including every unknown target, with NaN. |
+| `group_ids` | `[B]` int64 | Use equal IDs for aligned series that may attend to each other. Use distinct IDs for independent forecasts. |
+| `forecasts` | `[B, K, F * 16]` float32 | Quantile rows ordered by increasing probability. There is an output for every input row, including covariates. |
+
+For example, set `B=3` and use IDs `[7, 7, 9]` for a target, a
+known future covariate and an unrelated series. Fill the second
+future row with the known values and leave the first and third
+rows all NaN. Read the first and third forecast rows. With no
+covariates, use a distinct ID per series and an all-NaN future.
+
+The 21-quantile entries return 0.01, 0.05 through 0.95 in steps
+of 0.05, then 0.99. The 13-quantile entries return 0.01, 0.05,
+0.10 through 0.90 in steps of 0.10, 0.95 and 0.99.
+
+No hidden state carries over. When new observations arrive, append
+them to each history, keep the latest 8,192 steps and realign
+the future rows before calling again.
+
+<EntryInterfaces usage="forecast-series" />

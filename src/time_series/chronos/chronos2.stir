@@ -1,0 +1,147 @@
+from chronos_patches import chronos_stats, chronos_history, chronos_future, chronos_unscale;
+from llm.t5.t5 import fc, t5_head_projection, t5_norm, t5_embedding;
+from torch.binary_ops import add, eq, mul, sub;
+from torch.creation_ops import arange;
+from torch.forecast_ops import ones_matrix;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.prompt_primitives import full;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, neg, ones_like, relu, sin;
+from vision.common.transformer_ops import biased_fc;
+
+module chronos_projection<B, N, INPUT, FFN, OUTPUT>(
+    in x[B, N, INPUT], out y[B, N, OUTPUT]) {
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    active = relu(x=up.y);
+    down = biased_fc<OUTPUT=OUTPUT>(x=active.y);
+    skip = biased_fc<OUTPUT=OUTPUT>(x=x);
+    result = add(a=down.y, b=skip.y, y=y);
+}
+
+module chronos2_masks<B, N>(in group_ids[B], in valid[B, N],
+    out time[B, 1, 1, N], out group[N, 1, B, B]) {
+    const one[];
+    const minimum[];
+    batch = unsqueeze<AXIS=1>(x=valid);
+    keys = unsqueeze<AXIS=2>(x=batch.y);
+    invalid = sub(a=one, b=keys.y);
+    time_bias = mul(a=invalid.y, b=minimum, y=time);
+
+    rows = unsqueeze<AXIS=1>(x=group_ids);
+    columns = unsqueeze<AXIS=0>(x=group_ids);
+    same = eq(a=rows.y, b=columns.y);
+    aligned = unsqueeze<AXIS=0>(x=same.y);
+    steps = swap_axis<AXIS0=0, AXIS1=1>(x=valid);
+    mask = unsqueeze<AXIS=1>(x=steps.y);
+    permitted = mul(a=aligned.y, b=mask.y);
+    packed = contiguous(x=permitted.y);
+    heads = unsqueeze<AXIS=1>(x=packed.y);
+    excluded = sub(a=one, b=heads.y);
+    group_bias = mul(a=excluded.y, b=minimum, y=group);
+}
+
+module chronos2_angles<T, HD>(in positions[1, T], out cosine[1, 1, T, HD], out sine[1, 1, T, HD]) {
+    const frequencies[exact_div(HD, 2)];
+    const factor[];
+    table = unsqueeze<AXIS=0>(x=frequencies);
+    column = unsqueeze<AXIS=2>(x=table.y);
+    indices = unsqueeze<AXIS=1>(x=positions);
+    grid = matmul(a=column.y, b=indices.y);
+    angles = swap_axis<AXIS0=1, AXIS1=2>(x=grid.y);
+    repeated = cat<AXIS=2>(a=angles.y, b=angles.y);
+    c = cos(x=repeated.y);
+    s = sin(x=repeated.y);
+    real = mul(a=c.y, b=factor);
+    imaginary = mul(a=s.y, b=factor);
+    cos_heads = unsqueeze<AXIS=1>(x=real.y, y=cosine);
+    sin_heads = unsqueeze<AXIS=1>(x=imaginary.y, y=sine);
+}
+
+module chronos2_rotate<B, H, T, HD>(in x[B, H, T, HD],
+    in cosine[1, 1, T, HD], in sine[1, 1, T, HD], out y[B, H, T, HD]) {
+    first = slice<AXIS=3, START=0, STOP=exact_div(HD, 2), STEP=1>(x=x);
+    second = slice<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=x);
+    negative = neg(x=second.y);
+    turn = cat<AXIS=3>(a=negative.y, b=first.y);
+    straight = mul(a=x, b=cosine);
+    rotated = mul(a=turn.y, b=sine);
+    combined = add(a=straight.y, b=rotated.y, y=y);
+}
+
+module chronos2_mix<B, T, D, H, HD, R>(in x[B, T, D], in normalized[B, T, D],
+    in q[B, H, T, HD], in k[B, H, T, HD], in bias[B, 1, R, T], out y[B, T, D]) {
+    v = t5_head_projection<H=H, HD=HD>(x=normalized);
+    transpose = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    scores = matmul(a=q, b=transpose.y);
+    masked = add(a=scores.y, b=bias);
+    weights = softmax<AXIS=3>(x=masked.y);
+    mixed = matmul(a=weights.y, b=v.y);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    merged = flatten<AXIS=2>(x=ordered.y);
+    output = fc<OUTPUT=D>(x=merged.y);
+    residual = add(a=x, b=output.y, y=y);
+}
+
+module chronos2_layer<B, T, D, H, HD, FFN>(in x[B, T, D], in positions[1, T],
+    in time_bias[B, 1, 1, T], in group_bias[T, 1, B, B], out y[B, T, D]) {
+    temporal = t5_norm(x=x);
+    queries = t5_head_projection<H=H, HD=HD>(x=temporal.y);
+    keys = t5_head_projection<H=H, HD=HD>(x=temporal.y);
+    angles = chronos2_angles<HD=HD>(positions=positions);
+    q = chronos2_rotate(x=queries.y, cosine=angles.cosine, sine=angles.sine);
+    k = chronos2_rotate(x=keys.y, cosine=angles.cosine, sine=angles.sine);
+    time = chronos2_mix(x=x, normalized=temporal.y, q=q.y, k=k.y, bias=time_bias);
+
+    swapped = swap_axis<AXIS0=0, AXIS1=1>(x=time.y);
+    across = t5_norm(x=swapped.y);
+    rows = t5_head_projection<H=H, HD=HD>(x=across.y);
+    columns = t5_head_projection<H=H, HD=HD>(x=across.y);
+    group = chronos2_mix(x=swapped.y, normalized=across.y, q=rows.y, k=columns.y, bias=group_bias);
+    series = swap_axis<AXIS0=0, AXIS1=1>(x=group.y);
+
+    norm = t5_norm(x=series.y);
+    up = fc<OUTPUT=FFN>(x=norm.y);
+    active = relu(x=up.y);
+    down = fc<OUTPUT=D>(x=active.y);
+    residual = add(a=series.y, b=down.y, y=y);
+}
+
+module chronos2_forecast<B, C, F, P, D, H, HD, FFN, LAYERS, K>(
+    in history[B, C * P], in future[B, F * P], in group_ids[B], out forecasts[B, K, F * P]) {
+    const epsilon[];
+    stats = chronos_stats(x=history);
+    constant = eq(a=stats.deviation, b=0);
+    scale = where(condition=constant.y, a=epsilon, b=stats.deviation);
+    context = chronos_history<C=C, P=P>(x=history, mean=stats.mean, scale=scale.y);
+    targets = chronos_future<F=F, P=P>(x=future, mean=stats.mean, scale=scale.y);
+    past = chronos_projection<FFN=FFN, OUTPUT=D>(x=context.patches);
+    queries = chronos_projection<FFN=FFN, OUTPUT=D>(x=targets.patches);
+    ids = full<A0=B, A1=1>(value=1);
+    register = t5_embedding<VOCAB=2, D=D>(ids=ids.y);
+    prefix = cat<AXIS=1>(a=past.y, b=register.y);
+    tokens = cat<AXIS=1>(a=prefix.y, b=queries.y);
+    enabled = ones_like(x=ids.y);
+    prefix_mask = cat<AXIS=1>(a=context.visible, b=enabled.y);
+    query_mask = ones_matrix<R=B, C=F>();
+    valid = cat<AXIS=1>(a=prefix_mask.y, b=query_mask.y);
+    masks = chronos2_masks(group_ids=group_ids, valid=valid.y);
+    positions = arange<N=C + 1 + F>();
+    indices = unsqueeze<AXIS=0>(x=positions.y);
+    FOR layers[i in 0:LAYERS] {
+        block = chronos2_layer<H=H, HD=HD, FFN=FFN>(
+            x=i == 0 ? tokens.y : layers[i - 1].block.y, positions=indices.y,
+            time_bias=masks.time, group_bias=masks.group);
+    }
+    encoded = t5_norm(x=layers[LAYERS - 1].block.y);
+    tail = slice<AXIS=1, START=C + 1, STOP=C + 1 + F, STEP=1>(x=encoded.y);
+    head = chronos_projection<FFN=FFN, OUTPUT=K * P>(x=tail.y);
+    cut = unflatten<AXIS=2, FACTOR=K>(x=head.y);
+    grouped = swap_axis<AXIS0=1, AXIS1=2>(x=cut.y);
+    steps = flatten<AXIS=2>(x=grouped.y);
+    flattened = flatten<AXIS=1>(x=steps.y);
+    absolute = chronos_unscale(x=flattened.y, mean=stats.mean, scale=scale.y);
+    restored = unflatten<AXIS=1, FACTOR=K>(x=absolute.y, y=forecasts);
+}
