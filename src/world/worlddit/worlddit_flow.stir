@@ -1,0 +1,129 @@
+from worlddit_context import worlddit_norm, worlddit_projection;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from torch.masked_multihead_attention import masked_multihead_attention;
+from torch.nn_ops import layer_norm;
+from torch.creation_ops import arange;
+from torch.quantile_ops import cat_three, full_vector;
+from torch.binary_ops import add, mul, div;
+from torch.unary_ops import sin, cos, exp, silu;
+from torch.shape_ops import cat, expand, flatten, slice, unflatten, unsqueeze;
+
+module worlddit_time<N, D>(in time[N], out y[N, D]) {
+    const log_scale[];
+    even = arange<N=D / 2>();
+    scaled = mul(a=log_scale, b=even.y);
+    exponent = div(a=scaled.y, b=D / 2 - 1);
+    frequency = exp(x=exponent.y);
+    column = unsqueeze<AXIS=1>(x=time);
+    angles = mul(a=column.y, b=frequency.y);
+    phase = mul(a=angles.y, b=1000);
+    sine = sin(x=phase.y);
+    cosine = cos(x=phase.y);
+    embedding = cat<AXIS=1>(a=sine.y, b=cosine.y);
+    up = biased_fc<OUTPUT=4 * D>(x=embedding.y);
+    activated = silu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y, y=y);
+}
+
+module worlddit_modulate<B, Q, D>(
+    in x[B, Q, D], in shift[B, Q, D], in scale[B, Q, D], out y[B, Q, D]) {
+    const epsilon[];
+    norm = layer_norm(x=x, epsilon=epsilon);
+    factor = add(a=scale, b=1);
+    scaled = mul(a=norm.y, b=factor.y);
+    result = add(a=scaled.y, b=shift, y=y);
+}
+
+module worlddit_block<B, D>(
+    in tokens[B, 141, D], in modulation[B, 141, D], in mask[141, 141], out y[B, 141, D]) {
+    const input_weight[3 * D, D];
+    const input_bias[3 * D];
+    const output_weight[D, D];
+    const output_bias[D];
+    active = silu(x=modulation);
+    signals = biased_fc<OUTPUT=6 * D>(x=active.y);
+    attention_shift = slice<AXIS=2, START=0, STOP=D, STEP=1>(x=signals.y);
+    attention_scale = slice<AXIS=2, START=D, STOP=2 * D, STEP=1>(x=signals.y);
+    attention_gate = slice<AXIS=2, START=2 * D, STOP=3 * D, STEP=1>(x=signals.y);
+    mlp_shift = slice<AXIS=2, START=3 * D, STOP=4 * D, STEP=1>(x=signals.y);
+    mlp_scale = slice<AXIS=2, START=4 * D, STOP=5 * D, STEP=1>(x=signals.y);
+    mlp_gate = slice<AXIS=2, START=5 * D, STOP=6 * D, STEP=1>(x=signals.y);
+    qkv = worlddit_modulate(x=tokens, shift=attention_shift.y, scale=attention_scale.y);
+    attention = masked_multihead_attention<HEADS=16>(
+        x=qkv.y, mask=mask, input_weight=input_weight, input_bias=input_bias,
+        output_weight=output_weight, output_bias=output_bias);
+    weighted = mul(a=attention_gate.y, b=attention.y);
+    attended = add(a=tokens, b=weighted.y);
+    features = worlddit_modulate(x=attended.y, shift=mlp_shift.y, scale=mlp_scale.y);
+    mlp = vision_mlp<FFN=4 * D, APPROXIMATE=1>(x=features.y);
+    correction = mul(a=mlp_gate.y, b=mlp.y);
+    residual = add(a=attended.y, b=correction.y, y=y);
+}
+
+// Each of three frames has 36 context, seven action and four register tokens.
+module worlddit_flow<B, D>(in context[B, 3, 36, D], in action[B, 3, 7, 7],
+    in time[], out updated[B, 3, 7, 7]) {
+    const context_type[1, 1, D];
+    const action_type[1, 1, D];
+    const register_type[1, 1, D];
+    const registers[1, 4, D];
+    const action_pos[1, 7, D];
+    const step_pos[1, 3, 1, D];
+    const mask[141, 141];
+
+    normalized = worlddit_norm(x=context);
+    projected = worlddit_projection<OUTPUT=D>(x=normalized.y);
+    typed = add(a=projected.y, b=context_type);
+    context_steps = expand<AXIS=2, SIZE=36>(x=step_pos);
+    encoded = add(a=typed.y, b=context_steps.y);
+
+    first = unsqueeze<AXIS=0>(x=time);
+    times = expand<AXIS=0, SIZE=B * 3>(x=first.y);
+    zeros = full_vector<B=B * 3>(value=0);
+    fixed = worlddit_time<D=D>(time=zeros.y);
+    fixed_frames = unflatten<AXIS=0, FACTOR=B>(x=fixed.y);
+    fixed_row = unsqueeze<AXIS=2>(x=fixed_frames.y);
+    fixed_context = expand<AXIS=2, SIZE=36>(x=fixed_row.y);
+    context_mod = add(a=fixed_context.y, b=context_type);
+
+    variable = worlddit_time<D=D>(time=times.y);
+    variable_row = unsqueeze<AXIS=1>(x=variable.y);
+    action_time = expand<AXIS=1, SIZE=7>(x=variable_row.y);
+    flattened = flatten<AXIS=0>(x=action);
+    tokenizer_up = biased_fc<OUTPUT=4 * D>(x=flattened.y);
+    active = silu(x=tokenizer_up.y);
+    tokenizer_down = biased_fc<OUTPUT=D>(x=active.y);
+    positioned = add(a=tokenizer_down.y, b=action_pos);
+    targets = add(a=positioned.y, b=action_type);
+    timed = add(a=targets.y, b=action_time.y);
+    grouped = unflatten<AXIS=0, FACTOR=B>(x=timed.y);
+    action_steps = expand<AXIS=2, SIZE=7>(x=step_pos);
+    commands = add(a=grouped.y, b=action_steps.y);
+    action_signal = add(a=action_time.y, b=action_type);
+    action_mod = unflatten<AXIS=0, FACTOR=B>(x=action_signal.y);
+
+    examples = expand<AXIS=0, SIZE=B * 3>(x=registers);
+    frames = unflatten<AXIS=0, FACTOR=B>(x=examples.y);
+    register_features = add(a=frames.y, b=register_type);
+    register_steps = expand<AXIS=2, SIZE=4>(x=step_pos);
+    memory = add(a=register_features.y, b=register_steps.y);
+    fixed_registers = expand<AXIS=2, SIZE=4>(x=fixed_row.y);
+    register_mod = add(a=fixed_registers.y, b=register_type);
+
+    tokens = cat_three<AXIS=2>(a=encoded.y, b=commands.y, c=memory.y);
+    sequence = flatten<AXIS=1>(x=tokens.y);
+    combined = cat_three<AXIS=2>(a=context_mod.y, b=action_mod.y, c=register_mod.y);
+    modulation = flatten<AXIS=1>(x=combined.y);
+    FOR layers[i in 0:4] {
+        block = worlddit_block(tokens=i == 0 ? sequence.y : layers[i - 1].block.y,
+            modulation=modulation.y, mask=mask);
+    }
+    norm = vision_norm(x=layers[3].block.y);
+    result = unflatten<AXIS=1, FACTOR=3>(x=norm.y);
+    selected = slice<AXIS=2, START=36, STOP=43, STEP=1>(x=result.y);
+    decoder_up = worlddit_projection<OUTPUT=4 * D>(x=selected.y);
+    activation = silu(x=decoder_up.y);
+    velocity = worlddit_projection<OUTPUT=7>(x=activation.y);
+    delta = div(a=velocity.y, b=20);
+    next = add(a=action, b=delta.y, y=updated);
+}

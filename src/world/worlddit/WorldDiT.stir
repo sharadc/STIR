@@ -1,0 +1,12 @@
+from worlddit_context import worlddit_context;
+from worlddit_flow import worlddit_flow;
+
+module worlddit_prepare<B>(in primary[B, 3, 197, 768], in wrist[B, 3, 197, 768],
+    in state[B, 3, 8], in text[B, 3, 512], out context[B, 3, 36, 1024]) {
+    model = worlddit_context<D=1024>(primary=primary, wrist=wrist, state=state, text=text, context=context);
+}
+
+module worlddit_action_step<B>(in context[B, 3, 36, 1024], in action[B, 3, 7, 7],
+    in time[], out updated[B, 3, 7, 7]) {
+    model = worlddit_flow<D=1024>(context=context, action=action, time=time, updated=updated);
+}

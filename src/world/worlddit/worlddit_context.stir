@@ -1,0 +1,97 @@
+from vision.common.transformer_ops import biased_fc, vision_norm, normalization_parameters, projection_parameters;
+from llm.t5.t5 import fc;
+from torch.nn_ops import linear, layer_norm, softmax;
+from torch.binary_ops import add, mul, sub;
+from torch.unary_ops import gelu;
+from torch.reduction_ops import amax;
+from torch.shape_ops import cat, expand, flatten, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.linalg_ops import matmul;
+
+module worlddit_norm<B, S, T, D>(in x[B, S, T, D], out y[B, S, T, D]) {
+    const parameters: normalization_parameters<D>;
+    const epsilon[];
+    result = layer_norm(x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon, y=y);
+}
+
+module worlddit_projection<B, S, T, D, OUTPUT>(in x[B, S, T, D], out y[B, S, T, OUTPUT]) {
+    const parameters: projection_parameters<OUTPUT, D>;
+    result = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module worlddit_resampler_layer<N>(in patches[N, 196, 768], in latents[N, 16, 768], out y[N, 16, 768]) {
+    const scale[];
+    media = vision_norm(x=patches);
+    norm = vision_norm(x=latents);
+    queries = fc<OUTPUT=512>(x=norm.y);
+    combined = cat<AXIS=1>(a=media.y, b=norm.y);
+    pair = fc<OUTPUT=1024>(x=combined.y);
+    kv = split<AXIS=2, FIRST=512>(x=pair.y);
+    q = unflatten<AXIS=2, FACTOR=8>(x=queries.y);
+    k = unflatten<AXIS=2, FACTOR=8>(x=kv.first);
+    v = unflatten<AXIS=2, FACTOR=8>(x=kv.second);
+    qh = swap_axis<AXIS0=1, AXIS1=2>(x=q.y);
+    kh = swap_axis<AXIS0=1, AXIS1=2>(x=k.y);
+    vh = swap_axis<AXIS0=1, AXIS1=2>(x=v.y);
+    scaled = mul(a=qh.y, b=scale);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=kh.y);
+    scores = matmul(a=scaled.y, b=columns.y);
+    high = amax<AXIS=3, KEEPDIM=1>(x=scores.y);
+    shifted = sub(a=scores.y, b=high.y);
+    weights = softmax<AXIS=3>(x=shifted.y);
+    mixed = matmul(a=weights.y, b=vh.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    packed = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT=768>(x=packed.y);
+    attended = add(a=output.y, b=latents);
+    mlp_norm = vision_norm(x=attended.y);
+    up = fc<OUTPUT=3072>(x=mlp_norm.y);
+    active = gelu<APPROXIMATE=0>(x=up.y);
+    down = fc<OUTPUT=768>(x=active.y);
+    residual = add(a=down.y, b=attended.y, y=y);
+}
+
+module worlddit_camera<B, D>(
+    in images[B, 3, 197, 768], out regions[B, 3, 16, D], out summary[B, 3, 1, D]) {
+    const initial[16, 768];
+    frames = flatten<AXIS=0>(x=images);
+    cls = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=frames.y);
+    patches = slice<AXIS=1, START=1, STOP=197, STEP=1>(x=frames.y);
+    row = unsqueeze<AXIS=0>(x=initial);
+    latents = expand<AXIS=0, SIZE=B * 3>(x=row.y);
+    FOR layers[i in 0:3] {
+        block = worlddit_resampler_layer(patches=patches.y,
+            latents=i == 0 ? latents.y : layers[i - 1].block.y);
+    }
+    norm = vision_norm(x=layers[2].block.y);
+    patch_head = biased_fc<OUTPUT=D>(x=norm.y);
+    cls_head = biased_fc<OUTPUT=D>(x=cls.y);
+    grouped = unflatten<AXIS=0, FACTOR=B>(x=patch_head.y, y=regions);
+    global = unflatten<AXIS=0, FACTOR=B>(x=cls_head.y, y=summary);
+}
+
+// The external image and text encoders are frozen. The two views share one resampler.
+module worlddit_context<B, D>(in primary[B, 3, 197, 768], in wrist[B, 3, 197, 768],
+    in state[B, 3, 8], in text[B, 3, 512], out context[B, 3, 36, D]) {
+    const steps[1, 3, 1, D];
+    prompt = flatten<AXIS=0>(x=text);
+    text_head = biased_fc<OUTPUT=D>(x=prompt.y);
+    text_frames = unflatten<AXIS=0, FACTOR=B>(x=text_head.y);
+    instruction = unsqueeze<AXIS=2>(x=text_frames.y);
+    states = flatten<AXIS=0>(x=state);
+    parts = split<AXIS=1, FIRST=6>(x=states.y);
+    arm = biased_fc<OUTPUT=D>(x=parts.first);
+    grip = biased_fc<OUTPUT=D>(x=parts.second);
+    joints = cat<AXIS=1>(a=arm.y, b=grip.y);
+    state_head = biased_fc<OUTPUT=D>(x=joints.y);
+    state_frames = unflatten<AXIS=0, FACTOR=B>(x=state_head.y);
+    proprioception = unsqueeze<AXIS=2>(x=state_frames.y);
+    front = worlddit_camera<D=D>(images=primary);
+    hand = worlddit_camera<D=D>(images=wrist);
+    views = cat<AXIS=2>(a=front.regions, b=hand.regions);
+    summaries = cat<AXIS=2>(a=front.summary, b=hand.summary);
+    prefix = cat<AXIS=2>(a=instruction.y, b=proprioception.y);
+    patches = cat<AXIS=2>(a=prefix.y, b=views.y);
+    joined = cat<AXIS=2>(a=patches.y, b=summaries.y);
+    positioned = add(a=joined.y, b=steps);
+    norm = worlddit_norm(x=positioned.y, y=context);
+}

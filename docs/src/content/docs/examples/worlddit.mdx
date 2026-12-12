@@ -1,0 +1,59 @@
+---
+title: WorldDiT
+description: Turn three prepared LIBERO observations into a seven-step prediction with the WorldDiT sampler.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+[WorldDiT](https://huggingface.co/bageldotcom/worlddit) uses a three-frame
+observation window. Prepare one context per window, then reuse it for
+20 sampling steps. The same two entries serve `libero_10`, `libero_goal`,
+`libero_object` and `libero_spatial`. Bind the same suite on both calls.
+Set `B` to the number of independent windows, at least one.
+
+## Prepare the context
+
+Call `worlddit_prepare` with all three observations in chronological
+order, oldest first. Each frame needs two sequences from the frozen MAE
+encoder and one pooled vector from the frozen CLIP text encoder. These
+encoders and the simulator's observation processing run outside the entry.
+Use BF16 for the prepared features and state in the BF16 binding.
+
+| Input | Layout | Preparation |
+| --- | --- | --- |
+| `primary` | `[B, 3, 197, 768]` | Flip the agent-view image vertically. Apply the release's image processor and MAE encoder. Keep the class token followed by 196 patch tokens. |
+| `wrist` | `[B, 3, 197, 768]` | Use the wrist view without that flip. Keep the same token layout. |
+| `state` | `[B, 3, 8]` | Concatenate three position values, the three values returned by the evaluator's `orientation` function and two gripper positions. |
+| `text` | `[B, 3, 512]` | Encode the instruction with CLIP for each frame. Pass the projected vector before L2 normalization. |
+
+The output `context[B, 3, 36, 1024]` contains one instruction token,
+one state token, 16 regions per view and the two class features for each
+frame. Preserve the frame order when passing it to the sampler.
+
+<EntryInterfaces usage="prepare-the-context" />
+
+## Advance the action sample
+
+Call `worlddit_action_step` with the prepared `context`, the current
+sample `action[B, 3, 7, 7]` and scalar `time[]`. The last two axes
+are the prediction horizon and seven action components. A single time
+applies to the entire batch. Start from independent standard normal
+noise in the same dtype as the context.
+
+| Call | `time` | `action` | Result |
+| --- | --- | --- | --- |
+| First | `0` | Initial noise | Save `updated` |
+| Second | `1 / 20` | First `updated` | Replace the sample with this `updated` |
+| Remaining 18 | `i / 20` for `i` from 2 through 19 | Previous `updated` | Continue with the same context |
+
+The call includes the Euler update. Use `updated[B, 3, 7, 7]` directly
+on the next step. The reference constructs 21 evenly spaced FP32 times
+from zero through one and casts the first 20 to the sample dtype.
+
+Take `updated[:, 2, :, :]` after the final step to get seven predictions
+for the newest frame. The [LIBERO evaluator](https://huggingface.co/bageldotcom/worlddit/blob/main/eval.py)
+ensembles overlapping predictions outside the model. For a new window,
+retain the latest two observations, append the new frame and prepare the
+context again. Start the sampler with fresh noise.
+
+<EntryInterfaces usage="advance-the-action-sample" />
