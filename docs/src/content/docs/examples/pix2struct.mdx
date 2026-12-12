@@ -1,0 +1,91 @@
+---
+title: Pix2Struct, MatCha and DePlot
+description: Turn prepared image patches into text, then keep generating from the decoder's self-attention and cross-attention caches.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Read image patches
+
+Use `pix2struct_base` or `pix2struct_large` according to the checkpoint
+below. Set positive `B` for the image count, `E` for the padded number
+of patches per image, and `Q` for the number of decoder input tokens.
+The checkpoint's image processor supplies the patch budget. Each row
+must have at least one real patch.
+
+| Google checkpoint | Entry size | Default `E` | Image header |
+| --- | --- | ---: | --- |
+| `deplot` | Base | 2,048 | Render the chart extraction instruction |
+| `pix2struct-docvqa-base`, `pix2struct-chartqa-base`, `pix2struct-ocrvqa-base`, `pix2struct-infographics-vqa-base` | Base | 2,048 | Render the question |
+| `pix2struct-docvqa-large`, `pix2struct-ocrvqa-large`, `pix2struct-infographics-vqa-large`, `pix2struct-ai2d-large` | Large | 4,096 | Render the question |
+| `pix2struct-screen2words-base` | Base | 2,048 | Use the screen captioning prompt |
+| `pix2struct-screen2words-large` | Large | 4,096 | Use the screen captioning prompt |
+| `matcha-chartqa`, `matcha-plotqa-v1` | Base | 2,048 | Render the chart question |
+| `matcha-plotqa-v2` | Base | Caller supplied | Use the PlotQA image processor and question |
+| `matcha-base`, `matcha-chart2text-pew`, `matcha-chart2text-statista` | Base | 2,048 | Use the task's chart prompt |
+| `pix2struct-ai2d-base` | Base | 2,048 | Render the question |
+| `pix2struct-widget-captioning-base` | Base | 2,048 | Use the checkpoint's visual prompt |
+| `pix2struct-widget-captioning-large` | Large | 4,096 | Use the checkpoint's visual prompt |
+| `pix2struct-base` | Base | 2,048 | No rendered question required |
+
+Use the checkpoint’s own tokenizer and generation settings even when
+several releases share a STIR entry. The PlotQA v2 mirror omits its
+image processor, so choose `E` from the prepared tensor.
+
+Prepare the image before the call. A rendered question becomes part
+of the image. Use the checkpoint's normalization over the whole RGB
+image and resize to fit the patch budget. For each row-major 16 × 16
+patch, prepend its one-based grid row and column to 768 pixel values
+in row, column, RGB order. Right-pad with zero rows.
+
+| Input | Type and layout | Caller convention |
+| --- | --- | --- |
+| `patches` | BF16 `[B,E,770]` | The first two values index 4,096-entry position tables. Keep coordinates below 4,096 and exactly representable when casting to BF16. |
+| `encoder_mask` | Boolean `[B,E]` | True for a real patch and false for padding. |
+| `decoder_ids` | int64 `[B,Q]` | Start with token 0. Valid IDs range from 0 through 50,243. |
+| `decoder_bias` | BF16 `[B,1,Q,Q]` | Use zero for visible keys and the most negative finite BF16 value for future keys, subject to the exception below. |
+
+Read BF16 `logits[B,Q,50244]` and `encoded[B,E,D]`. Choose the next
+token from the last row of logits. The output also includes two
+key/value pairs. Save both pairs, together with the patch mask.
+
+| Size | Hidden width `D` | Layers `L` | Heads `H` | Head width |
+| --- | ---: | ---: | ---: | ---: |
+| Base | 768 | 12 | 12 | 64 |
+| Large | 1,536 | 18 | 24 | 64 |
+
+### Widget captioning Base
+
+This checkpoint sets `text_config.is_decoder` to false. To match its
+native unpadded call, supply an all-zero decoder bias for the prompt
+and continuation. In a multi-token call, a token can see later tokens
+in that call. Use one generated token per continuation for sequential
+generation. The Large checkpoint uses the causal bias above.
+
+<EntryInterfaces usage="read-image-patches" />
+
+## Generate more tokens
+
+Use `pix2struct_base_decode` or `pix2struct_large_decode` with the same
+size, batch order and `E`. Pass the original `encoder_mask`. Set `Q` to
+the number of new tokens and the scalar int64 extent `past` to the
+cached decoder length shared by the batch. Pass `decoder_ids[B,Q]`
+and extend `decoder_bias` to `[B,1,Q,past + Q]`. Make the entire past
+visible and apply the checkpoint's rule within the new chunk.
+
+Supply each pair as BF16 keys and values in layer, batch, head,
+sequence, channel order. Both inputs and outputs use this layout.
+
+| Prior output → next input | Shape on input | Update |
+| --- | --- | --- |
+| `self_cache` → `past_cache` | `[L,B,H,past,64]` | Append `Q` decoder positions |
+| `cross_cache` → `context_cache` | `[L,B,H,E,64]` | Preserve image keys and values |
+
+For example, start a Base prompt with `B=1, E=2048, Q=1` and
+`decoder_ids=[[0]]`. Feed the chosen token into `pix2struct_base_decode`
+with `past=1, Q=1`, both cache pairs and a two-column bias. The
+result includes BF16 `logits[1,1,50244]` and a self cache of length
+2. Repeat with `past=2`. Stop at the end token (1) or your generation
+limit. Start a new image with empty history.
+
+<EntryInterfaces usage="generate-more-tokens" />

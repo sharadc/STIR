@@ -1,0 +1,37 @@
+from pix2struct import pix2struct_prefill;
+from llm.t5.flan_t5 import flan_t5_decode;
+from llm.t5.t5 import layer_cache;
+
+module pix2struct_large<B, E, Q>(
+    in patches[B, E, 770],
+    in encoder_mask[B, E],
+    in decoder_ids[B, Q],
+    in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, 50244],
+    out encoded[B, E, 1536],
+    out self_cache: layer_cache<18, B, 24, Q, 64>,
+    out cross_cache: layer_cache<18, B, 24, E, 64>
+) {
+    model = pix2struct_prefill<PATCH=768, SLOTS=4096,
+        VOCAB=50244, D=1536, FFN=3968, H=24, HD=64, EL=18, DL=18, BUCKETS=32>(
+        patches=patches, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        logits=logits, encoded=encoded, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module pix2struct_large_decode<B, E, Q>(
+    in extent past[],
+    in encoder_mask[B, E],
+    in decoder_ids[B, Q],
+    in decoder_bias[B, 1, Q, (past + Q)],
+    in past_cache: layer_cache<18, B, 24, past, 64>,
+    in context_cache: layer_cache<18, B, 24, E, 64>,
+    out logits[B, Q, 50244],
+    out self_cache: layer_cache<18, B, 24, (past + Q), 64>,
+    out cross_cache: layer_cache<18, B, 24, E, 64>
+) {
+    model = flan_t5_decode<
+        VOCAB=50244, D=1536, FFN=3968, H=24, HD=64, DL=18, BUCKETS=32, APPROXIMATE=1>(
+        past=past, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache, logits=logits, self_cache=self_cache,
+        cross_cache=cross_cache);
+}

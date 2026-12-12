@@ -1,0 +1,62 @@
+from llm.t5.t5 import layer_cache, t5_norm, t5_products, padding_scores, t5_attention_output, t5_mlp,
+    t5_embedding, t5_decoder, fc;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add;
+from torch.nn_ops import embedding;
+from torch.shape_ops import select, slice;
+from torch.tensor_primitives import to_index;
+
+module pix2struct_embeddings<B, E, D, PATCH, SLOTS>(
+    in patches[B, E, PATCH + 2], out y[B, E, D]) {
+    const row_table[SLOTS, D];
+    const column_table[SLOTS, D];
+    row = select<AXIS=2, INDEX=0>(x=patches);
+    column = select<AXIS=2, INDEX=1>(x=patches);
+    row_ids = to_index(x=row.y);
+    column_ids = to_index(x=column.y);
+    pixels = slice<AXIS=2, START=2, STOP=PATCH + 2, STEP=1>(x=patches);
+    projected = biased_fc<OUTPUT=D>(x=pixels.y);
+    rows = embedding(indices=row_ids.y, weight=row_table);
+    columns = embedding(indices=column_ids.y, weight=column_table);
+    vertical = add(a=projected.y, b=rows.y);
+    horizontal = add(a=vertical.y, b=columns.y, y=y);
+}
+
+module pix2struct_attention<B, E, D, H, HD>(in x[B, E, D], in mask[B, E], out y[B, E, D]) {
+    products = t5_products<H=H, HD=HD>(x=x, source=x);
+    masked = padding_scores(x=products.scores, mask=mask);
+    result = t5_attention_output<D=D>(length=E, scores=masked.y, values=products.cache.values, y=y);
+}
+
+module pix2struct_block<B, E, D, FFN, H, HD>(in x[B, E, D], in mask[B, E], out y[B, E, D]) {
+    attention_norm = t5_norm(x=x);
+    attention = pix2struct_attention<H=H, HD=HD>(x=attention_norm.y, mask=mask);
+    residual = add(a=attention.y, b=x);
+    mlp_norm = t5_norm(x=residual.y);
+    mlp = t5_mlp<FFN=FFN, APPROXIMATE=1>(x=mlp_norm.y);
+    output = add(a=mlp.y, b=residual.y, y=y);
+}
+
+module pix2struct_encoder<B, E, D, FFN, H, HD, L>(in x[B, E, D], in mask[B, E], out y[B, E, D]) {
+    FOR layers[i in 0:L] {
+        block = pix2struct_block<FFN=FFN, H=H, HD=HD>(
+            x=(i == 0 ? x : layers[i - 1].block.y), mask=mask);
+    }
+    final_norm = t5_norm(x=layers[L - 1].block.y, y=y);
+}
+
+module pix2struct_prefill<B, E, Q, PATCH, SLOTS, VOCAB, D, FFN, H, HD, EL, DL, BUCKETS>(
+    in patches[B, E, PATCH + 2], in encoder_mask[B, E],
+    in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB], out encoded[B, E, D],
+    out self_cache: layer_cache<DL, B, H, Q, HD>,
+    out cross_cache: layer_cache<DL, B, H, E, HD>) {
+    projected = pix2struct_embeddings<D=D, PATCH=PATCH, SLOTS=SLOTS>(patches=patches);
+    encoder = pix2struct_encoder<FFN=FFN, H=H, HD=HD, L=EL>(
+        x=projected.y, mask=encoder_mask, y=encoded);
+    decoder_tokens = t5_embedding<VOCAB=VOCAB, D=D>(ids=decoder_ids);
+    decoder = t5_decoder<FFN=FFN, H=H, HD=HD, L=DL, BUCKETS=BUCKETS, APPROXIMATE=1>(
+        x=decoder_tokens.y, encoded=encoded, bias=decoder_bias, mask=encoder_mask,
+        cache=self_cache, cross_cache=cross_cache);
+    head = fc<OUTPUT=VOCAB>(x=decoder.y, y=logits);
+}
