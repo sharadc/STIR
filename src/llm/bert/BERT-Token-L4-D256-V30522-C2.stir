@@ -1,0 +1,8 @@
+from bert_token_classifier import bert_token_classifier;
+
+module bert_token_l4_d256_v30522_c2<B, Q>(in ids[B, Q], in positions[B, Q], in types[B, Q],
+    in mask[B, Q], out logits[B, Q, 2]) {
+    model = bert_token_classifier<VOCAB=30522, POSITIONS=512, TYPES=2,
+        D=256, FFN=1024, HEADS=4, LAYERS=4, LABELS=2>(
+        ids=ids, positions=positions, types=types, mask=mask, logits=logits);
+}

@@ -1,0 +1,8 @@
+from bert_native_heads import bert_sequence_classifier;
+
+module bert_sequence_l2_d128_v30522_c2<B, Q>(in ids[B, Q], in positions[B, Q], in types[B, Q],
+    in mask[B, Q], out logits[B, 2]) {
+    model = bert_sequence_classifier<VOCAB=30522, POSITIONS=512, TYPES=2,
+        D=128, FFN=512, HEADS=2, LAYERS=2, LABELS=2>(
+        ids=ids, positions=positions, types=types, mask=mask, logits=logits);
+}
