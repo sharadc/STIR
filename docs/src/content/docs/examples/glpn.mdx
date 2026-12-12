@@ -1,0 +1,26 @@
+---
+title: GLPN monocular depth
+description: Convert one RGB image per batch row into a dense depth estimate with the GLPN encoder and decoder.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Estimate depth
+
+Call `glpn_b4<B,H,W>` for GLPN NYU, KITTI or a mapped DIODE fine-tune.
+`B` is the positive image count. Set `H` and `W` to the processed image
+height and width. Each must be a positive multiple of 32 so that the
+decoder's twofold upsampling matches every encoder skip connection.
+
+Supply `pixels[B,3,H,W]` in BF16 with RGB channels. Resize each axis
+down to a multiple of 32 and divide the original 8-bit values by 255.
+Keep images with different processed dimensions in separate calls.
+For example, a 481 × 641 input uses `H=480, W=640`. One such image
+gives `pixels[1,3,480,640]`.
+
+Read `depth[B,H,W]` in BF16. Each output cell is the sigmoid prediction
+multiplied by the checkpoint's `max_depth`. The mapped configurations all
+use 10, including `vinvino02/glpn-kitti`. Resize the resulting plane to
+the original image dimensions if needed. No state passes between images.
+
+<EntryInterfaces usage="estimate-depth" />

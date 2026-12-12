@@ -1,0 +1,138 @@
+from vision.segformer.segformer_ops import segformer_mlp, convolution_extent;
+from vision.common.transformer_ops import vision_norm, biased_fc;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.resnet.resnet_ops import inference_batch_norm;
+from torch.binary_ops import add, div, mul;
+from torch.linalg_ops import matmul;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import softmax;
+from torch.scaled_resize_primitives import bilinear2d_scale;
+from torch.shape_ops import cat, flatten, select, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import relu, sigmoid;
+
+module glpn_attention<B, D, HEIGHT, WIDTH, HEADS, SR>(
+    in x[B, HEIGHT * WIDTH, D], out y[B, HEIGHT * WIDTH, D]) {
+    const divisor[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    IF (SR > 1) {
+        channel_rows = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+        image = unflatten<AXIS=2, FACTOR=HEIGHT>(x=channel_rows.y);
+        reduction = spatial_conv<OUTPUT=D, KERNEL=SR, STRIDE=SR, PADDING=0, GROUPS=1>(x=image.y);
+        flat_reduction = flatten<AXIS=2>(x=reduction.y);
+        reduced_rows = swap_axis<AXIS0=1, AXIS1=2>(x=flat_reduction.y);
+        reduction_norm = vision_norm(x=reduced_rows.y, y=source);
+    }
+    else {
+        source = x;
+    }
+    key = biased_fc<OUTPUT=D>(x=source);
+    value = biased_fc<OUTPUT=D>(x=source);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = div(a=product.y, b=divisor);
+    probabilities = softmax<AXIS=3>(x=scaled.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    ordered = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=ordered.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module glpn_block<B, D, HEIGHT, WIDTH, FFN, HEADS, SR>(in x[B, HEIGHT * WIDTH, D],
+    out y[B, HEIGHT * WIDTH, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = glpn_attention<HEIGHT=HEIGHT, WIDTH=WIDTH, HEADS=HEADS, SR=SR>(
+        x=attention_norm.y);
+    residual = add(a=attention.y, b=x);
+    mlp_norm = vision_norm(x=residual.y);
+    mlp = segformer_mlp<HEIGHT=HEIGHT, WIDTH=WIDTH, FFN=FFN>(x=mlp_norm.y);
+    output = add(a=mlp.y, b=residual.y, y=y);
+}
+
+module glpn_stage<B, C, H, W, D, FFN, HEADS, DEPTH, SR, PATCH, STRIDE>(
+    in x[B, C, H, W], out y[B, D, convolution_extent(H, PATCH, STRIDE),
+        convolution_extent(W, PATCH, STRIDE)]) {
+    patches = spatial_conv<
+        OUTPUT=D, KERNEL=PATCH, STRIDE=STRIDE, PADDING=floor_div(PATCH, 2), GROUPS=1>(
+        x=x);
+    patch_flatten = flatten<AXIS=2>(x=patches.y);
+    patch_rows = swap_axis<AXIS0=1, AXIS1=2>(x=patch_flatten.y);
+    patch_norm = vision_norm(x=patch_rows.y);
+    FOR layers[j in 0:DEPTH] {
+        block = glpn_block<
+            HEIGHT=convolution_extent(H, PATCH, STRIDE), WIDTH=convolution_extent(W, PATCH, STRIDE),
+            FFN=FFN, HEADS=HEADS, SR=SR>(
+            x=j == 0 ? patch_norm.y : layers[j - 1].block.y);
+    }
+    final_norm = vision_norm(x=layers[DEPTH - 1].block.y);
+    channel_rows = swap_axis<AXIS0=1, AXIS1=2>(x=final_norm.y);
+    grid = unflatten<AXIS=2, FACTOR=convolution_extent(H, PATCH, STRIDE)>(x=channel_rows.y);
+    packed = contiguous(x=grid.y, y=y);
+}
+
+module glpn_expand<B, C, H, W>(in x[B, C, H, W], out y[B, C, H * 2, W * 2]) {
+    up = bilinear2d_scale<H_NUM=2, H_DEN=1, W_NUM=2, W_DEN=1>(x=x, y=y);
+}
+
+module glpn_combine<B, C, H, W, D>(in x[B, C, H, W], out y[B, D, H, W]) {
+    conv = spatial_conv<OUTPUT=D, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=x);
+    norm = inference_batch_norm(x=conv.y);
+    activated = relu(x=norm.y, y=y);
+}
+
+module glpn_fusion<B, D, H, W>(
+    in local[B, D, H, W], in global_features[B, D, H, W], out y[B, D, H, W]) {
+    paired = cat<AXIS=1>(a=local, b=global_features);
+    first = glpn_combine<D=D>(x=paired.y);
+    second = glpn_combine<D=exact_div(D, 2)>(x=first.y);
+    scores = spatial_conv<OUTPUT=2, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=second.y);
+    weights = sigmoid(x=scores.y);
+    a = select<AXIS=1, INDEX=0>(x=weights.y);
+    b = select<AXIS=1, INDEX=1>(x=weights.y);
+    detail = unsqueeze<AXIS=1>(x=a.y);
+    context = unsqueeze<AXIS=1>(x=b.y);
+    left = mul(a=local, b=detail.y);
+    right = mul(a=global_features, b=context.y);
+    blend = add(a=left.y, b=right.y, y=y);
+}
+
+module glpn_depth<B, H, W, DECODER, static PLAN>(
+    in pixels[B, 3, H, W], out depth[B, H, W]) {
+    const maximum[];
+    FOR stages[i in 0:len(PLAN)] {
+        stage = glpn_stage<
+            D=PLAN[i].width, FFN=PLAN[i].ffn, HEADS=PLAN[i].heads, DEPTH=PLAN[i].depth,
+            SR=PLAN[i].sr, PATCH=PLAN[i].patch, STRIDE=PLAN[i].stride>(
+            x=i == 0 ? pixels : stages[i - 1].stage.y);
+    }
+    FOR decoder[j in 0:len(PLAN)] {
+        static LEVEL = len(PLAN) - 1 - j;
+        IF (PLAN[LEVEL].width == DECODER) {
+            local = stages[LEVEL].stage.y;
+        }
+        else {
+            project = spatial_conv<OUTPUT=DECODER, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(
+                x=stages[LEVEL].stage.y, y=local);
+        }
+        IF (j == 0) {
+            features = local;
+        }
+        else {
+            fusion = glpn_fusion(local=local, global_features=decoder[j - 1].expand.y, y=features);
+        }
+        expand = glpn_expand(x=features);
+    }
+    full = glpn_expand(x=decoder[len(PLAN) - 1].expand.y);
+    hidden = spatial_conv<OUTPUT=DECODER, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=full.y);
+    active = relu(x=hidden.y);
+    output = spatial_conv<OUTPUT=1, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=active.y);
+    estimate = sigmoid(x=output.y);
+    scaled = mul(a=estimate.y, b=maximum);
+    plane = squeeze<AXIS=1>(x=scaled.y, y=depth);
+}
