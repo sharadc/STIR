@@ -1,0 +1,8 @@
+from detr import detr_detection;
+
+module detr_resnet_50<B, H, W>(in pixels[B, 3, H, W], in mask[B, H, W],
+    out logits[B, 100, 92], out boxes[B, 100, 4]) {
+    model = detr_detection<WIDTH=64, D=256, HEADS=8, FFN=2048, L=6, Q=100, LABELS=91,
+        DEPTHS=[{count: 3}, {count: 4}, {count: 6}, {count: 3}]>(
+        pixels=pixels, mask=mask, logits=logits, boxes=boxes);
+}

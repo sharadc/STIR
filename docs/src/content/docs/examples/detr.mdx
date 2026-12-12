@@ -1,0 +1,50 @@
+---
+title: DETR object detection
+description: Prepare image batches for DETR and turn each query's scores and normalized box into an object detection.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Detect objects
+
+Choose the checkpoint's module. Each call returns 100 candidate
+regions per image, with one extra class for a query that found no
+object. The entries share the same input and box layout.
+
+| STIR module | Backbone | Score columns | Labels before the final no-object column |
+| --- | --- | ---: | --- |
+| `detr_resnet_50` | ResNet-50 | 92 | 91 COCO label slots, including unused IDs |
+| `detr_resnet_101` | ResNet-101 | 92 | The same COCO slots |
+| `detr_document_tables` | ResNet-50 | 3 | Both foreground IDs map to table |
+| `detr_engineering_drawings` | ResNet-50 | 6 | Bar scale, color stamp, detail labels, north sign and background |
+
+Resize the image with bilinear interpolation while keeping its aspect
+ratio. For the engineering drawing model, fit within 480 × 480.
+For the other three entries, aim for an 800-pixel short edge and
+limit the long edge to 1,333 pixels.
+
+Scale RGB to 0–1, subtract `[0.485, 0.456, 0.406]` and divide by
+`[0.229, 0.224, 0.225]` channel by channel. Zero-pad the normalized
+images on the bottom and right to make a rectangular batch. Set
+`B` to the number of images, `H` to the padded height and `W` to
+the padded width. All three sizes must be positive. The encoder
+uses `ceil(H / 32) × ceil(W / 32)` spatial positions per image.
+
+| Port | Shape and dtype | Meaning |
+| --- | --- | --- |
+| `pixels` | `[B, 3, H, W]` BF16 | Normalized RGB images, channels first |
+| `mask` | `[B, H, W]` Boolean | True for real pixels, false for padding. Use all true for an unpadded batch. |
+| `logits` | `[B, 100, columns]` BF16 | Raw scores for the classes in the table, followed by no object |
+| `boxes` | `[B, 100, 4]` BF16 | Center x, center y, width and height relative to the unpadded image |
+
+Apply softmax over the score columns and take the best foreground
+score for each query. Keep the corresponding box if its score clears
+your threshold. For engineering drawings, the checkpoint's own
+background label is distinct from the extra no-object slot.
+
+For example, on an original image 1,000 pixels wide and 600 high,
+the normalized box `[0.5, 0.5, 0.4, 0.2]` spans x coordinates
+300–700 and y coordinates 240–360. Use the original dimensions
+of each image for that conversion. Each call is independent.
+
+<EntryInterfaces usage="detect-objects" />
