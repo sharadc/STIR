@@ -1,0 +1,13 @@
+from "StoriesLM-v2.stir" import storieslm_v2_mlm;
+
+static LAYERS = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}
+];
+
+module modernbert_masked_7l_256d_v50368<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, 50368]) {
+    model = storieslm_v2_mlm<
+        VOCAB=50368, D=256, H=4, F=384, RADIUS=64, PLAN=LAYERS>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}

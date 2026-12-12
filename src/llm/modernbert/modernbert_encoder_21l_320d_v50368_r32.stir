@@ -1,0 +1,15 @@
+from llm.granite.embedding.modernbert_encoder import modernbert_encoder;
+
+static LAYERS = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 1}, {local: 0}, {local: 1},
+    {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 1}, {local: 0}, {local: 1},
+    {local: 1}, {local: 1}, {local: 0}
+];
+
+module modernbert_encoder_21l_320d_v50368_r32<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out tokens[B, Q, 320]) {
+    model = modernbert_encoder<
+        VOCAB=50368, D=320, H=8, F=480, RADIUS=32, SILU=0, PLAN=LAYERS>(
+        ids=ids, valid=valid, positions=positions, tokens=tokens);
+}

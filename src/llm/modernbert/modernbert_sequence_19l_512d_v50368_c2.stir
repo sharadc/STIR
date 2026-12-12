@@ -1,0 +1,15 @@
+from modernbert_sequence_classifier import modernbert_mean_classifier;
+
+static LAYERS = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}
+];
+
+module modernbert_sequence_19l_512d_v50368_c2<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, 2]) {
+    model = modernbert_mean_classifier<
+        VOCAB=50368, D=512, H=8, F=768, RADIUS=64, LABELS=2, PLAN=LAYERS>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}

@@ -1,6 +1,6 @@
 ---
-title: AlphaEdge mmBERT
-description: Encode tokenized text with the native ModernBERT encoder.
+title: ModernBERT and mmBERT
+description: Get token features, label tokens, classify text and predict masked words with ModernBERT and mmBERT.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -36,7 +36,7 @@ normalization required for your application after the encoder call.
 
 Use the same INT64 token IDs, validity mask and rotary positions described
 in [Usage](#usage). Set positive elaboration sizes `B` and `Q`, with `Q`
-at most 8,192. Supply token IDs from the selected checkpoint's tokenizer.
+at most 8,192 or the lower limit in the table. Supply token IDs from the selected checkpoint's tokenizer.
 Use 1 for valid tokens and 0 for padding. Each row needs at least one
 valid token.
 
@@ -53,6 +53,21 @@ no carried state.
 | ProseLens ModernBERT Large | 50,368 | `human`, `ai` |
 | Guardrails v1 | 50,368 | `safe`, `unsafe` |
 | ModernLogBERT GCE | 50,384 | `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL` |
+
+For the following classifiers, tokenize sequence pairs with the checkpoint's
+pair format. For natural language inference, pass the premise first.
+The two Tasksource NLI models accept at most 2,048 token slots, including
+special tokens and padding. Their rotary position IDs run from 0 to 2,047.
+
+| Checkpoint | Maximum `Q` | Vocabulary | Pad ID | Columns in order |
+| --- | ---: | ---: | ---: | --- |
+| `allenai/false-negative-filter` | 8,192 | 50,368 | 50,283 | `remove`, `retain` |
+| `Horizon-Labs/hallucination-guard-base` | 8,192 | 256,000 | 0 | `UNSUPPORTED`, `SUPPORTED` |
+| `Horizon-Labs/multilingual-zeroshot-base` | 8,192 | 256,000 | 0 | `not_entailment`, `entailment` |
+| `marin-community/atlantic-cc-modernbert` | 8,192 | 50,368 | 50,283 | `not_useful`, `useful` |
+| `NousResearch/Minos-v1` | 8,192 | 50,368 | 50,283 | `Non-refusal`, `Refusal` |
+| `tasksource/ModernBERT-base-nli` | 2,048 | 50,368 | 50,283 | `entailment`, `neutral`, `contradiction` |
+| `tasksource/ModernBERT-large-nli` | 2,048 | 50,368 | 50,283 | `entailment`, `neutral`, `contradiction` |
 
 <EntryInterfaces usage="sequence-classification" />
 
@@ -79,6 +94,19 @@ output slots can have scores. Each call is independent.
 | OpenMed PII Italian NomicMed | 50,283 | 50,368 | 76 |
 | Tamil POS mmBERT | 0 | 256,000 | 14 |
 | `EuroEval/mmBERT-small-multi-wiki-qa-synthetic-hallucinations-with-ragtruth-be` | 0 | 256,000 | 2 |
+| `hfvladkon/bert_token_classification_detector` | 50,283 | 50,368 | 5 |
+| `OpenMed/OpenMed-NER-ChemicalDetect-ModernMed-149M` | 50,283 | 50,368 | 3 |
+| `OpenMed/OpenMed-NER-ChemicalDetect-ModernMed-395M` | 50,283 | 50,368 | 3 |
+| `OpenMed/OpenMed-NER-GenomeDetect-ModernMed-149M` | 50,283 | 50,368 | 3 |
+| `OpenMed/OpenMed-NER-GenomeDetect-ModernMed-395M` | 50,283 | 50,368 | 3 |
+| `OpenMed/OpenMed-NER-PharmaDetect-ModernClinical-149M` | 50,283 | 50,368 | 3 |
+| `OpenMed/OpenMed-NER-SpeciesDetect-ModernMed-149M` | 50,283 | 50,368 | 3 |
+| `Wismut/nym-pii-multilingual` | 0 | 256,000 | 81 |
+
+Read the checkpoint’s `id2label` in numerical order before mapping scores
+to spans. The `hfvladkon` detector uses a local radius of 128 slots.
+The other token classifiers in this group use 64. The checkpoint selects
+the window during elaboration.
 
 <EntryInterfaces usage="token-classification" />
 
@@ -164,15 +192,26 @@ output slots can have scores. Each call is independent.
 
 ## Masked language modeling
 
-Use the [ModernBERT token, validity and rotary-position convention](#usage). Set positive `B` and `Q` from 1 to 8,192. Supply INT64 `ids[B,Q]` with pad ID 0, `valid[B,Q]` with 1 for visible keys and 0 for padding, and `positions[B,Q]` from 0 to 8,191. Replace tokens to predict with the checkpoint tokenizer’s mask ID and keep those slots visible. Use at least one visible key per row.
+Use the [ModernBERT token, validity and rotary-position convention](#usage). Set positive `B` and `Q` from 1 to 8,192. Supply INT64 `ids[B,Q]` with the checkpoint’s pad ID, `valid[B,Q]` with 1 for visible keys and 0 for padding, and `positions[B,Q]` from 0 to 8,191. Replace tokens to predict with the checkpoint tokenizer’s mask ID and keep those slots visible. Use at least one visible key per row.
 
 Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token slot has a logit vector. Select masked positions for token prediction. Each call is independent.
 
-| Checkpoint | Vocabulary |
-| --- | ---: |
-| Impresso Multilingual mmBERT | 256,000 |
+| Checkpoint | Vocabulary | Pad ID |
+| --- | ---: | ---: |
+| Impresso Multilingual mmBERT | 256,000 | 0 |
+| `answerdotai/ModernBERT-base` | 50,368 | 50,283 |
+| `answerdotai/ModernBERT-large` | 50,368 | 50,283 |
+| `boun-tabilab/TabiBERT` | 50,176 | 0 |
+| `jhu-clsp/ettin-encoder-17m` | 50,368 | 50,283 |
+| `jhu-clsp/mmBERT-base` | 256,000 | 0 |
+| `jhu-clsp/mmBERT-small` | 256,000 | 0 |
+| `sbintuitions/modernbert-ja-310m` | 102,400 | 3 |
 
 Impresso’s tokenizer mask ID is 4. The local and full rotary bases both use theta 160,000.
+
+For `jhu-clsp/ettin-encoder-17m`, use at most 7,999 slots per row,
+with positions from 0 to 7,998. Both Johns Hopkins mmBERT entries
+support 8,192 slots and use mask ID 4.
 
 <EntryInterfaces usage="masked-language-modeling" />
 
@@ -197,7 +236,38 @@ Read BF16 `tokens[B,Q,D]` in batch, token, feature order. Select valid tokens wi
 | `aneuwirth/tars` | 8,192 | 8,191 | 1,024 | 50,283 |
 | `nanovdr/ColNanoVDR-Q-Ettin150M-ColQwen35-320-ML` | 7,999 | 7,998 | 768 | 50,283 |
 | `alphaedge-ai/mmBERT-small-guj-32768` | 8,192 | 8,191 | 384 | 0 |
+| `MTSAIR/RuModernBertSmall` | 8,192 | 8,191 | 320 | 0 |
+| `Seznam/html-lm` | 8,192 | 8,191 | 768 | 50,283 |
+
+`RuModernBertSmall` uses a local radius of 32 tokens and a 50,368-token
+vocabulary. `html-lm` uses 64 and 57,226 respectively. Each entry returns
+one vector per input position.
 
 The published SciEmbed sentence pipeline truncates at 512 tokens. The bare encoder supports the longer limit shown above.
 
 <EntryInterfaces usage="bare-token-encoders" />
+
+## Rerank a query and document
+
+Use `modernbert_score_8l_384d_v256000` for `hindsight-ai/hs-rerank-1`.
+Set `B` to the positive number of query–document pairs and `Q` to
+their padded width, up to 8,192 slots including special tokens. For
+one query and ten candidate documents, use `B=10` and repeat the query
+in each pair.
+
+Tokenize the query first and the document second with the checkpoint's
+pair template. Pass three int64 arrays of shape `[B,Q]`.
+
+- `ids` holds token IDs in the range 0 through 255,999. Keep the
+  classification token (ID 1) in slot zero and right-pad with ID 0.
+- `valid` is 1 at real tokens including the classification token and
+  separators, and 0 at padding.
+- `positions` counts from zero in each row, without restarting at the
+  document boundary.
+
+The head scores the first token and returns one raw BF16 relevance
+logit in `logits[B,1]` per pair. Sort in descending order. Apply a
+sigmoid to each logit for the bounded score returned by the default
+cross-encoder interface. Each batch is independent.
+
+<EntryInterfaces usage="rerank-a-query-and-document" />

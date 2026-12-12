@@ -1,0 +1,16 @@
+from "StoriesLM-v2.stir" import storieslm_v2_mlm;
+
+static LAYERS = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}
+];
+
+module modernbert_masked_25l_768d_v102400<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, 102400]) {
+    model = storieslm_v2_mlm<
+        VOCAB=102400, D=768, H=12, F=3072, RADIUS=64, PLAN=LAYERS>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}

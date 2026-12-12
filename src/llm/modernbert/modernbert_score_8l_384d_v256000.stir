@@ -1,0 +1,13 @@
+from modernbert_first_score import modernbert_first_score;
+
+static LAYERS = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}
+];
+
+module modernbert_score_8l_384d_v256000<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, 1]) {
+    model = modernbert_first_score<
+        VOCAB=256000, D=384, H=6, F=1152, RADIUS=64, PLAN=LAYERS>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}
