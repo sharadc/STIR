@@ -34,6 +34,30 @@
     "VIDEO_FRAMES": {"description": "Supply the frame records for VIDEO_GRID. Use [] when no video is present.", "fields": {"stop": "Cumulative video patch count through this frame."}, "example": "[{stop: 24}, {stop: 48}]"}
   },
   "entries": {
+    "musicgen_(?:stereo_)?(?:small|medium|large)_prompt": {
+      "S": {
+        "values": "Positive sample count",
+        "description": "S from 1 through 3 requires extra zeros before the first reflection. At S=4 or more the first layer reflects the signal directly. Downsampling rounds incomplete frames up to the next 640-sample boundary."
+      }
+    },
+    "musicgen_(?:stereo_)?(?:small|medium|large)_waveform": {
+      "T": {
+        "values": "Positive frame count",
+        "description": "T from 1 through 3 extends the input before the first reflection. T of at least 4 uses the original input directly. Each frame adds 640 samples."
+      }
+    },
+    "musicgen_(?:stereo_)?(?:small|medium|large)_prefill": {
+      "Q": {
+        "values": "1 through 2,048",
+        "description": "Use Q=1 for the initial column with text only. Larger values include an audio prefix in the initial self-attention cache."
+      }
+    },
+    "musicgen_(?:stereo_)?(?:small|medium|large)_decode": {
+      "Q": {
+        "values": "1 through 2,048 minus past",
+        "description": "Use Q=1 for one new delayed column. Larger Q appends that many known columns to the cache."
+      }
+    },
     "timesfm_3_0": {
       "N": {"values": "Positive patch count", "description": "N=1 starts a single patch. Each additional patch adds one running-statistics update and one forecast. Include any future covariate patches in N."},
       "V": {"values": "1 through 32", "description": "V=1 forecasts one series. Larger values mix requested series and any covariates at the same patch index."}

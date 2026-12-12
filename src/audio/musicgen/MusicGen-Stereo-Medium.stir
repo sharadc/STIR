@@ -1,0 +1,34 @@
+from musicgen import musicgen_prefill, musicgen_decode;
+from musicgen_codec import musicgen_prompt, musicgen_waveform;
+from llm.t5.t5 import layer_cache;
+
+module musicgen_stereo_medium_prefill<B, E, Q>(
+    in ids[B, E], in encoder_mask[B, E], in codes[B, 8, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B * 8, Q, 2048], out self_cache: layer_cache<48, B, 24, Q, 64>,
+    out cross_cache: layer_cache<48, B, 24, E, 64>) {
+    model = musicgen_prefill<K=8, V=2048, LIMIT=2048, D=1536, H=24, FFN=6144, L=48,
+        VOCAB=32128, TD=768, TF=3072, TH=12, HD=64, EL=12, BUCKETS=32>(
+        ids=ids, encoder_mask=encoder_mask, codes=codes, decoder_bias=decoder_bias,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module musicgen_stereo_medium_decode<B, E, Q>(
+    in extent past[], in encoder_mask[B, E], in codes[B, 8, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<48, B, 24, past, 64>,
+    in context_cache: layer_cache<48, B, 24, E, 64>,
+    out logits[B * 8, Q, 2048], out self_cache: layer_cache<48, B, 24, past + Q, 64>,
+    out cross_cache: layer_cache<48, B, 24, E, 64>) {
+    model = musicgen_decode<K=8, V=2048, LIMIT=2048, D=1536, H=24, FFN=6144, L=48>(
+        past=past, encoder_mask=encoder_mask, codes=codes, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module musicgen_stereo_medium_prompt<B, S>(
+    in waveform[B, 1, S], in mask[B, 1, S], out codes[B, 4, floor_div(S + 639, 640)]) {
+    model = musicgen_prompt<FILTERS=64, D=128, V=2048>(waveform=waveform, mask=mask, codes=codes);
+}
+
+module musicgen_stereo_medium_waveform<B, T>(in codes[B, 4, T], out waveform[B, 1, 640 * T]) {
+    model = musicgen_waveform<FILTERS=64, D=128, V=2048>(codes=codes, waveform=waveform);
+}

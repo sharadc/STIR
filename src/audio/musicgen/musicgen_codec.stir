@@ -1,0 +1,91 @@
+from audio.encodec.codec_ops import codec_lstm, codec_quantizer, maximum, codec_frames;
+from torch.audio_primitives import weight_norm;
+from torch.codec_primitives import elu, reflect_pad1d, conv_transpose1d;
+from torch.nn_ops import conv1d, embedding;
+from torch.binary_ops import add, mul;
+from torch.shape_ops import pad, slice, select, swap_axis;
+
+// MusicGen uses centered, noncausal convolutions in its 32 kHz audio codec.
+module musicgen_convolution<B, CI, T, CO, KERNEL, STRIDE>(
+    in x[B, CI, T], out y[B, CO, codec_frames(T, STRIDE)]) {
+    const v[CO, CI, KERNEL];
+    const g[CO, 1, 1];
+    const bias[CO];
+    static HALF = floor_div(KERNEL - STRIDE, 2);
+    static LEFT = KERNEL - STRIDE - HALF;
+    static RIGHT = HALF + codec_frames(T, STRIDE) * STRIDE - T;
+    static EXTRA = T <= maximum(LEFT, RIGHT) ? maximum(LEFT, RIGHT) - T + 1 : 0;
+    extended = pad<AXIS=2, LEFT=0, RIGHT=EXTRA>(x=x, value=0);
+    reflected = reflect_pad1d<LEFT=LEFT, RIGHT=RIGHT>(x=extended.y);
+    retained = slice<AXIS=2, START=0, STOP=T + LEFT + RIGHT, STEP=1>(x=reflected.y);
+    weight = weight_norm<AXIS=0>(v=v, g=g);
+    convolution = conv1d<STRIDE=STRIDE, PADDING=0, DILATION=1, GROUPS=1>(
+        x=retained.y, weight=weight.y, bias=bias, y=y);
+}
+
+module musicgen_upsample<B, CI, T, CO, STRIDE>(in x[B, CI, T], out y[B, CO, T * STRIDE]) {
+    const v[CI, CO, 2 * STRIDE];
+    const g[CI, 1, 1];
+    const bias[CO];
+    static LEFT = STRIDE - floor_div(STRIDE, 2);
+    weight = weight_norm<AXIS=0>(v=v, g=g);
+    convolution = conv_transpose1d<
+        STRIDE=STRIDE, PADDING=0, DILATION=1, OUTPUT_PADDING=0, GROUPS=1>(
+        x=x, weight=weight.y, bias=bias);
+    trim = slice<AXIS=2, START=LEFT, STOP=LEFT + T * STRIDE, STEP=1>(x=convolution.y, y=y);
+}
+
+module musicgen_residual<B, D, T>(in x[B, D, T], out y[B, D, T]) {
+    first_elu = elu(x=x);
+    first = musicgen_convolution<CO=exact_div(D, 2), KERNEL=3, STRIDE=1>(x=first_elu.y);
+    second_elu = elu(x=first.y);
+    second = musicgen_convolution<CO=D, KERNEL=1, STRIDE=1>(x=second_elu.y);
+    residual = add(a=x, b=second.y, y=y);
+}
+
+module musicgen_reduce<B, D, T, R>(in x[B, D, T], out y) {
+    block = musicgen_residual(x=x);
+    activated = elu(x=block.y);
+    down = musicgen_convolution<CO=2 * D, KERNEL=2 * R, STRIDE=R>(x=activated.y, y=y);
+}
+
+module musicgen_expand<B, D, T, R>(in x[B, D, T], out y) {
+    activated = elu(x=x);
+    up = musicgen_upsample<CO=exact_div(D, 2), STRIDE=R>(x=activated.y);
+    block = musicgen_residual(x=up.y, y=y);
+}
+
+module musicgen_prompt<B, S, FILTERS, D, V>(
+    in waveform[B, 1, S], in mask[B, 1, S], out codes) {
+    samples = mul(a=mask, b=waveform);
+    first = musicgen_convolution<CO=FILTERS, KERNEL=7, STRIDE=1>(x=samples.y);
+    stage1 = musicgen_reduce<R=4>(x=first.y);
+    stage2 = musicgen_reduce<R=4>(x=stage1.y);
+    stage3 = musicgen_reduce<R=5>(x=stage2.y);
+    stage4 = musicgen_reduce<R=8>(x=stage3.y);
+    recurrence = codec_lstm<LAYERS=2>(x=stage4.y);
+    activated = elu(x=recurrence.y);
+    last = musicgen_convolution<CO=D, KERNEL=7, STRIDE=1>(x=activated.y);
+    quantizer = codec_quantizer<ENTRIES=V, QUANTIZERS=4>(x=last.y, codes=codes);
+}
+
+module musicgen_waveform<B, T, FILTERS, D, V>(
+    in codes[B, 4, T], out waveform[B, 1, T * 640]) {
+    const zero[];
+    channel_first = swap_axis<AXIS0=0, AXIS1=1>(x=codes);
+    FOR books[i in 0:4] {
+        const embed[V, D];
+        indices = select<AXIS=0, INDEX=i>(x=channel_first.y);
+        vectors = embedding(indices=indices.y, weight=embed);
+        channels = swap_axis<AXIS0=1, AXIS1=2>(x=vectors.y);
+        decoded = add(a=i == 0 ? zero : books[i - 1].decoded.y, b=channels.y);
+    }
+    first = musicgen_convolution<CO=16 * FILTERS, KERNEL=7, STRIDE=1>(x=books[3].decoded.y);
+    recurrence = codec_lstm<LAYERS=2>(x=first.y);
+    stage1 = musicgen_expand<R=8>(x=recurrence.y);
+    stage2 = musicgen_expand<R=5>(x=stage1.y);
+    stage3 = musicgen_expand<R=4>(x=stage2.y);
+    stage4 = musicgen_expand<R=4>(x=stage3.y);
+    activated = elu(x=stage4.y);
+    last = musicgen_convolution<CO=1, KERNEL=7, STRIDE=1>(x=activated.y, y=waveform);
+}

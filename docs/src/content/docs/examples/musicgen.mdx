@@ -1,0 +1,140 @@
+---
+title: MusicGen
+description: Generate delayed audio codes from text, carry attention state and synthesize mono or stereo music at 32 kHz.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Start from text or encode a short audio prompt first. Call the decoder
+once per new column of audio codes, then remove the codebook delays
+before waveform synthesis.
+
+Pick the module prefix for the checkpoint. For example, Medium uses
+`musicgen_medium_prefill`, `musicgen_medium_decode`,
+`musicgen_medium_prompt` and `musicgen_medium_waveform`.
+Use one checkpoint's bindings throughout a sequence.
+
+| Module prefix | Channels | Codebooks K | Layers L | Heads H |
+| --- | ---: | ---: | ---: | ---: |
+| `musicgen_small` | 1 | 4 | 24 | 16 |
+| `musicgen_medium` | 1 | 4 | 48 | 24 |
+| `musicgen_large` | 1 | 4 | 48 | 32 |
+| `musicgen_stereo_small` | 2 | 8 | 24 | 16 |
+| `musicgen_stereo_medium` | 2 | 8 | 48 | 24 |
+| `musicgen_stereo_large` | 2 | 8 | 48 | 32 |
+
+## Start a music sequence
+
+Call the selected `_prefill` module. Set positive sizes `B` for
+the batch, `E` for the padded T5 text width and `Q` for the number of
+delayed audio columns. The decoder position table has 2,048 rows.
+Include the initial column and any prompt in that limit.
+
+| Input | What to pass |
+| --- | --- |
+| `ids[B, E]` | int64 T5 token IDs from 0 to 32,127, including the end token. Right-pad with 0 |
+| `encoder_mask[B, E]` | Boolean, true for real tokens including the end token |
+| `codes[B, K, Q]` | int64 delayed codebook rows. Use 2,048 for the start token and positions reserved by the delay pattern |
+| `decoder_bias[B, 1, Q, Q]` | BF16 additive causal bias. Use zero on and below the diagonal and the lowest finite BF16 value above it |
+
+For text alone, set `Q=1` and fill the column with 2,048. The logits
+predict the **next** column. With an audio prompt, supply the delayed
+columns already known in every row. Keep a copy of the delayed prefix
+so you can fill any remaining known prompt positions as you generate.
+
+The BF16 outputs are `logits[B * K, Q, 2048]` and two key/value pairs.
+Row `b * K + k` contains the scores for codebook `k` of example `b`.
+Choose tokens from 0 through 2,047. Apply delay constraints and sampling
+outside the module. The input sentinel 2,048 has no output logit.
+
+| State | Shape of both keys and values | Use on the next call |
+| --- | --- | --- |
+| `self_cache` | `[L, B, H, Q, 64]` | Pass as `past_cache` |
+| `cross_cache` | `[L, B, H, E, 64]` | Pass as `context_cache` with the same text mask |
+
+### Arrange the codebooks
+
+For mono, the four rows have delays of 0, 1, 2 and 3 columns. In this
+example `–` means 2,048 and `a0` is codebook 0 for frame `a`.
+Three frames require seven columns, including the initial one.
+
+| Book | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | – | a0 | b0 | c0 | – | – | – |
+| 1 | – | – | a1 | b1 | c1 | – | – |
+| 2 | – | – | – | a2 | b2 | c2 | – |
+| 3 | – | – | – | – | a3 | b3 | c3 |
+
+For stereo, interleave left and right codebooks. Rows 0 and 1 both
+have zero delay, rows 2 and 3 have one, and so on. Preserve this
+order when flattening the batch and codebook axes of the logits.
+
+<EntryInterfaces usage="start-a-music-sequence" />
+
+## Continue a music sequence
+
+Call the matching `_decode` module. Keep `B` and `E` unchanged.
+Set `Q=1` for one new delayed column or set `Q` to a positive chunk
+width for several known columns. Supply the existing cache length as
+one int64 scalar `past` shared by the batch. Keep `past + Q` at most
+2,048. The length counts positions already processed by the decoder.
+
+Pass the original Boolean `encoder_mask[B, E]`, int64 `codes[B, K, Q]`
+for new positions only, and BF16 `decoder_bias[B, 1, Q, past + Q]`.
+Query `i` can see key positions 0 through `past + i` inclusive.
+Supply both keys and values of `past_cache[L, B, H, past, 64]` and
+`context_cache[L, B, H, E, 64]`. The output logits follow the same
+convention as prefill. Self-attention appends `Q` rows. Cross-attention
+returns the original state unchanged.
+
+| Call | Sizes and inputs | What to keep |
+| --- | --- | --- |
+| 1. Prefill | `Q=1`, text, all-start codes and a zero bias | Both caches, the text mask and the first predicted column |
+| 2. Decode | `past=1`, `Q=1`, both first-call caches, the mask, the new column and a two-key bias | Use the returned self and cross caches with `past=2`. Save the predicted codes for the next column |
+
+Changing the text or checkpoint starts a new prefill. After the final
+prediction, undo each row's delay and remove reserved positions. Keep
+four real codebook indices for each completed frame and channel.
+
+<EntryInterfaces usage="continue-a-music-sequence" />
+
+## Encode an audio prompt
+
+Use `_prompt` for an optional 32 kHz mono prompt. Set `B` to the
+positive batch size and `S` to the positive padded sample count.
+Pass BF16 `waveform[B, 1, S]` as floating-point PCM, normally in
+the range −1 to 1, and Boolean `mask[B, 1, S]` with true on valid
+samples. Masked samples are zeroed. Padding still contributes to the
+output width.
+
+The int64 result `codes[B, 4, ceil(S / 640)]` has no codebook delay.
+For example, 32,000 samples give 50 frames. Centered convolutions
+round partial frames up and extend very short signals with zeros
+before reflection. In the first convolution this extension applies
+when `S` is 1, 2 or 3. At each downsampling step the current length
+and stride determine the right padding for the last frame.
+
+For stereo generation from the same mono prompt, duplicate each row
+as an adjacent left and right pair. Add the start column and use the
+[delay pattern](#arrange-the-codebooks) before prefill. The prompt
+encoder carries no state between calls.
+
+<EntryInterfaces usage="encode-an-audio-prompt" />
+
+## Synthesize a waveform
+
+Call `_waveform` with a positive batch size `B` and `T` complete frames.
+Pass int64 `codes[B, 4, T]` for **one channel** with all four indices in
+0–2,047. Use aligned frames with no start or delay symbols. The result
+is BF16 `waveform[B, 1, 640 * T]` at 32 kHz. For stereo, decode the even
+rows together for the left channel and the odd rows together for the
+right channel. Join the two results on the channel axis.
+
+At `T=1`, `2` or `3` the decoder extends the first convolution's input
+before reflecting its edges. From `T=4` it can reflect the input
+directly. Supply the complete sequence for the desired audio span.
+There is no state handoff between waveform calls. To reconstruct a
+prompt whose length was not a multiple of 640, trim to its original
+sample count.
+
+<EntryInterfaces usage="synthesize-a-waveform" />

@@ -1,0 +1,206 @@
+from llm.t5.t5 import attention_cache, layer_cache, t5_head_projection, t5_embedding, t5_encoder, padding_scores, fc;
+from llm.t5.t5_scaled import t5_relu_mlp;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.nn_ops import softmax;
+from torch.selection_ops import index_select;
+from torch.unary_ops import gelu;
+from torch.shape_ops import unsqueeze, select, cat, swap_axis, flatten;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+
+// Codebooks already include the caller's delay pattern and start tokens.
+module musicgen_inputs<B, K, Q, V, LIMIT, D>(
+    in extent past[], in codes[B, K, Q], out y[B, Q, D]) {
+    const positions[LIMIT, D];
+    FOR books[i in 0:K] {
+        code = select<AXIS=1, INDEX=i>(x=codes);
+        lookup = t5_embedding<VOCAB=V + 1, D=D>(ids=code.y);
+        active = add(a=i == 0 ? 0 : books[i - 1].active.y, b=lookup.y);
+    }
+    sequence = arange<N=Q>();
+    times = add(a=sequence.y, b=past);
+    position = index_select<AXIS=0>(x=positions, indices=times.y);
+    tokens = add(a=books[K - 1].active.y, b=position.y, y=y);
+}
+
+module musicgen_heads<B, Q, D, K, V>(in x[B, Q, D], out logits[B * K, Q, V]) {
+    norm = vision_norm(x=x);
+    FOR heads[i in 0:K] {
+        projection = fc<OUTPUT=V>(x=norm.y);
+        row = unsqueeze<AXIS=1>(x=projection.y);
+        IF (i == 0) {
+            all = row.y;
+        }
+        else {
+            joined = cat<AXIS=1>(a=heads[i - 1].all, b=row.y, y=all);
+        }
+    }
+    grouped = flatten<AXIS=0>(x=heads[K - 1].all, y=logits);
+}
+
+module musicgen_scores<B, Q, D, H>(in extent total[], in x[B, Q, D],
+    in keys[B, H, total, exact_div(D, H)], out y[B, H, Q, total]) {
+    const scale[];
+    query = t5_head_projection<H=H, HD=exact_div(D, H)>(x=x);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
+    product = matmul(a=query.y, b=transposed.y);
+    scaled = mul(a=product.y, b=scale, y=y);
+}
+
+module musicgen_mix<B, Q, H, HD>(
+    in extent total[], in scores[B, H, Q, total], in values[B, H, total, HD], out y[B, Q, H * HD]) {
+    probabilities = softmax<AXIS=3>(x=scores);
+    weighted = matmul(a=probabilities.y, b=values);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=weighted.y);
+    packed = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=packed.y);
+    output = fc<OUTPUT=H * HD>(x=merged.y, y=y);
+}
+
+module musicgen_cross<B, E, Q, D, H>(in x[B, Q, D], in mask[B, E],
+    in cache: attention_cache<B, H, E, exact_div(D, H)>, out y[B, Q, D]) {
+    scores = musicgen_scores<H=H>(total=E, x=x, keys=cache.keys);
+    masked = padding_scores(x=scores.y, mask=mask);
+    result = musicgen_mix(total=E, scores=masked.y, values=cache.values, y=y);
+}
+
+module musicgen_context<B, E, Q, D, H>(in x[B, Q, D], in source[B, E, D], in mask[B, E],
+    out cache: attention_cache<B, H, E, exact_div(D, H)>, out y[B, Q, D]) {
+    key = t5_head_projection<H=H, HD=exact_div(D, H)>(x=source, y=cache.keys);
+    value = t5_head_projection<H=H, HD=exact_div(D, H)>(x=source, y=cache.values);
+    attention = musicgen_cross<H=H>(x=x, mask=mask, cache=cache, y=y);
+}
+
+module musicgen_causal<B, Q, D, H>(in x[B, Q, D], in bias[B, 1, Q, Q],
+    out cache: attention_cache<B, H, Q, exact_div(D, H)>, out y[B, Q, D]) {
+    key = t5_head_projection<H=H, HD=exact_div(D, H)>(x=x, y=cache.keys);
+    value = t5_head_projection<H=H, HD=exact_div(D, H)>(x=x, y=cache.values);
+    scores = musicgen_scores<H=H>(total=Q, x=x, keys=cache.keys);
+    masked = add(a=scores.y, b=bias);
+    result = musicgen_mix(total=Q, scores=masked.y, values=cache.values, y=y);
+}
+
+module musicgen_cached<B, Q, D, H>(in extent past[], in x[B, Q, D], in bias[B, 1, Q, past + Q],
+    in prefix: attention_cache<B, H, past, exact_div(D, H)>,
+    out cache: attention_cache<B, H, past + Q, exact_div(D, H)>, out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    key = t5_head_projection<H=H, HD=exact_div(D, H)>(x=x);
+    value = t5_head_projection<H=H, HD=exact_div(D, H)>(x=x);
+    keys = cat<AXIS=2>(a=prefix.keys, b=key.y, y=cache.keys);
+    values = cat<AXIS=2>(a=prefix.values, b=value.y, y=cache.values);
+    scores = musicgen_scores<H=H>(total=total.y, x=x, keys=cache.keys);
+    masked = add(a=scores.y, b=bias);
+    result = musicgen_mix(total=total.y, scores=masked.y, values=cache.values, y=y);
+}
+
+module musicgen_decoder_block<B, E, Q, D, H, FFN>(in x[B, Q, D], in encoded[B, E, D],
+    in bias[B, 1, Q, Q], in mask[B, E], out y[B, Q, D],
+    out cache: attention_cache<B, H, Q, exact_div(D, H)>,
+    out cross_cache: attention_cache<B, H, E, exact_div(D, H)>) {
+    self_norm = vision_norm(x=x);
+    self_attention = musicgen_causal<H=H>(x=self_norm.y, bias=bias, cache=cache);
+    residual = add(a=x, b=self_attention.y);
+    cross_norm = vision_norm(x=residual.y);
+    cross = musicgen_context<H=H>(x=cross_norm.y, source=encoded, mask=mask, cache=cross_cache);
+    context = add(a=residual.y, b=cross.y);
+    mlp_norm = vision_norm(x=context.y);
+    up = fc<OUTPUT=FFN>(x=mlp_norm.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = fc<OUTPUT=D>(x=activated.y);
+    output = add(a=context.y, b=down.y, y=y);
+}
+
+module musicgen_cached_block<B, E, Q, D, H, FFN>(in extent past[], in x[B, Q, D],
+    in bias[B, 1, Q, past + Q], in mask[B, E],
+    in past_cache: attention_cache<B, H, past, exact_div(D, H)>,
+    in context_cache: attention_cache<B, H, E, exact_div(D, H)>,
+    out y[B, Q, D], out cache: attention_cache<B, H, past + Q, exact_div(D, H)>) {
+    self_norm = vision_norm(x=x);
+    self_attention = musicgen_cached<H=H>(past=past, x=self_norm.y, bias=bias, prefix=past_cache, cache=cache);
+    residual = add(a=x, b=self_attention.y);
+    cross_norm = vision_norm(x=residual.y);
+    cross = musicgen_cross<H=H>(x=cross_norm.y, mask=mask, cache=context_cache);
+    context = add(a=residual.y, b=cross.y);
+    mlp_norm = vision_norm(x=context.y);
+    up = fc<OUTPUT=FFN>(x=mlp_norm.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = fc<OUTPUT=D>(x=activated.y);
+    output = add(a=context.y, b=down.y, y=y);
+}
+
+module musicgen_prefill<B, E, Q, K, V, LIMIT, D, H, FFN, L, VOCAB, TD, TF, TH, HD, EL, BUCKETS>(
+    in ids[B, E], in encoder_mask[B, E], in codes[B, K, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B * K, Q, V], out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    encoder_tokens = t5_embedding<VOCAB=VOCAB, D=TD>(ids=ids);
+    encoder = t5_encoder<FFN=TF, H=TH, HD=HD, L=EL, BUCKETS=BUCKETS, APPROXIMATE=0>(
+        x=encoder_tokens.y, mask=encoder_mask);
+    FOR (i in 0:EL) {
+        replace encoder.layers[i].block.mlp with t5_relu_mlp<FFN=TF>;
+    }
+    projection = biased_fc<OUTPUT=D>(x=encoder.y);
+    valid = unsqueeze<AXIS=2>(x=encoder_mask);
+    memory = mul(a=projection.y, b=valid.y, y=encoded);
+    target = musicgen_inputs<V=V, LIMIT=LIMIT, D=D>(past=0, codes=codes);
+    FOR decoder[i in 0:L] {
+        block = musicgen_decoder_block<H=H, FFN=FFN>(
+            x=i == 0 ? target.y : decoder[i - 1].block.y, encoded=encoded, mask=encoder_mask, bias=decoder_bias);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        context_key = unsqueeze<AXIS=0>(x=block.cross_cache.keys);
+        context_value = unsqueeze<AXIS=0>(x=block.cross_cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+            cross_keys = context_key.y;
+            cross_values = context_value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+            append_cross_key = cat<AXIS=0>(a=decoder[i - 1].cross_keys, b=context_key.y, y=cross_keys);
+            append_cross_value = cat<AXIS=0>(a=decoder[i - 1].cross_values, b=context_value.y, y=cross_values);
+        }
+    }
+    result = musicgen_heads<K=K, V=V>(x=decoder[L - 1].block.y, logits=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = decoder[L - 1].cross_keys;
+    cross_cache.values = decoder[L - 1].cross_values;
+}
+
+module musicgen_decode<B, E, Q, K, V, LIMIT, D, H, FFN, L>(
+    in extent past[], in encoder_mask[B, E], in codes[B, K, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<L, B, H, past, exact_div(D, H)>,
+    in context_cache: layer_cache<L, B, H, E, exact_div(D, H)>,
+    out logits[B * K, Q, V], out self_cache: layer_cache<L, B, H, past + Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    target = musicgen_inputs<V=V, LIMIT=LIMIT, D=D>(past=past, codes=codes);
+    FOR decoder[i in 0:L] {
+        prefix_k = select<AXIS=0, INDEX=i>(x=past_cache.keys);
+        prefix_v = select<AXIS=0, INDEX=i>(x=past_cache.values);
+        context_k = select<AXIS=0, INDEX=i>(x=context_cache.keys);
+        context_v = select<AXIS=0, INDEX=i>(x=context_cache.values);
+        block = musicgen_cached_block<H=H, FFN=FFN>(past=past,
+            x=i == 0 ? target.y : decoder[i - 1].block.y, mask=encoder_mask, bias=decoder_bias,
+            past_cache.keys=prefix_k.y, past_cache.values=prefix_v.y,
+            context_cache.keys=context_k.y, context_cache.values=context_v.y);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    result = musicgen_heads<K=K, V=V>(x=decoder[L - 1].block.y, logits=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = context_cache.keys;
+    cross_cache.values = context_cache.values;
+}
