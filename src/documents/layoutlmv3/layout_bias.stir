@@ -1,0 +1,61 @@
+from torch.tensor_primitives import to_index;
+from torch.nn_ops import embedding;
+from torch.binary_ops import gt, lt, sub, add, mul, div, minimum;
+from torch.unary_ops import abs, log;
+from torch.creation_ops import full_like;
+from torch.selection_ops import where;
+from torch.shape_ops import unsqueeze, swap_axis, select;
+
+module document_bucket<B, Q, K>(in relative[B, Q, K], out y[B, Q, K]) {
+    const half_buckets[];
+    const maximum_exact[];
+    const logarithmic_scale[];
+    const logarithmic_buckets[];
+    const maximum_bucket[];
+    positive = gt(a=relative, b=0);
+    positive_int = to_index(x=positive.y);
+    direction = mul(a=positive_int.y, b=half_buckets);
+    initial_direction = add(a=0, b=direction.y);
+    magnitude = abs(x=relative);
+    small = lt(a=magnitude.y, b=maximum_exact);
+    ratio = div(a=magnitude.y, b=maximum_exact);
+    logarithm = log(x=ratio.y);
+    relative_log = div(a=logarithm.y, b=logarithmic_scale);
+    extrapolated = mul(a=relative_log.y, b=logarithmic_buckets);
+    large = to_index(x=extrapolated.y);
+    shifted = add(a=maximum_exact, b=large.y);
+    maximum = full_like(x=shifted.y, value=maximum_bucket);
+    clipped = minimum(a=shifted.y, b=maximum.y);
+    distance = where(condition=small.y, a=magnitude.y, b=clipped.y);
+    combined = add(a=initial_direction.y, b=distance.y, y=y);
+}
+
+module document_relative<B, Q, HEADS, BUCKETS>(in positions[B, Q], out y[B, HEADS, Q, Q]) {
+    const weight[HEADS, BUCKETS];
+    keys = unsqueeze<AXIS=1>(x=positions);
+    queries = unsqueeze<AXIS=2>(x=positions);
+    distance = sub(a=keys.y, b=queries.y);
+    bucket = document_bucket(relative=distance.y);
+    table = swap_axis<AXIS0=0, AXIS1=1>(x=weight);
+    selected = embedding(indices=bucket.y, weight=table.y);
+    heads = swap_axis<AXIS0=1, AXIS1=3>(x=selected.y);
+    rows = swap_axis<AXIS0=2, AXIS1=3>(x=heads.y, y=y);
+}
+
+module document_bias<B, Q, HEADS, RELATIVE_BUCKETS, SPATIAL_BUCKETS, SPATIAL>(
+    in positions[B, Q], in boxes[B, Q, 4], out y[B, HEADS, Q, Q]) {
+    one_dimensional = document_relative<HEADS=HEADS, BUCKETS=RELATIVE_BUCKETS>(positions=positions);
+    IF (SPATIAL > 0) {
+        horizontal_position = select<AXIS=2, INDEX=0>(x=boxes);
+        vertical_position = select<AXIS=2, INDEX=3>(x=boxes);
+        horizontal = document_relative<HEADS=HEADS, BUCKETS=SPATIAL_BUCKETS>(
+            positions=horizontal_position.y);
+        vertical = document_relative<HEADS=HEADS, BUCKETS=SPATIAL_BUCKETS>(
+            positions=vertical_position.y);
+        spatial = add(a=horizontal.y, b=vertical.y);
+        combined = add(a=one_dimensional.y, b=spatial.y, y=y);
+    }
+    else {
+        y = one_dimensional.y;
+    }
+}

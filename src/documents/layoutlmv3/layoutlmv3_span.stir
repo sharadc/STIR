@@ -1,0 +1,27 @@
+from layoutlmv3 import layoutlmv3_joint, visual_tokens;
+from vision.common.transformer_ops import biased_fc;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import split, squeeze;
+from torch.unary_ops import tanh;
+
+module layoutlmv3_span<B, Q, C, IMAGE, PATCH, VOCAB, POSITIONS, SPATIAL_POSITIONS,
+    D, COORDINATE, SHAPE, FFN, HEADS, LAYERS, RELATIVE_BUCKETS, SPATIAL_BUCKETS>(
+    in ids[B, Q], in boxes[B, Q, 4], in mask[B, Q], in pixels[B, C, IMAGE, IMAGE],
+    out start_logits[B, Q + visual_tokens(IMAGE, PATCH)],
+    out end_logits[B, Q + visual_tokens(IMAGE, PATCH)]) {
+    types = full_like(x=ids, value=0);
+    encoder = layoutlmv3_joint<
+        PATCH=PATCH, VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=1, SPATIAL_POSITIONS=SPATIAL_POSITIONS,
+        D=D, COORDINATE=COORDINATE, SHAPE=SHAPE, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS,
+        RELATIVE_BUCKETS=RELATIVE_BUCKETS, SPATIAL_BUCKETS=SPATIAL_BUCKETS, SPATIAL=1>(
+        ids=ids, types=types.y, boxes=boxes, mask=mask, pixels=pixels);
+    features = biased_fc<OUTPUT=D>(x=encoder.encoded);
+    activated = tanh(x=features.y);
+    scores = biased_fc<OUTPUT=2>(x=activated.y);
+    channels = split<AXIS=2, FIRST=1>(x=scores.y);
+    start = squeeze<AXIS=2>(x=channels.first);
+    end = squeeze<AXIS=2>(x=channels.second);
+    starts = contiguous(x=start.y, y=start_logits);
+    ends = contiguous(x=end.y, y=end_logits);
+}

@@ -1,0 +1,47 @@
+from layout_embeddings import document_text, document_image, document_visual_boxes;
+from layout_bias import document_bias;
+from layout_attention import document_block;
+from torch.tensor_primitives import to_mask;
+from llm.bert.bert_ops import bert_padding;
+from vision.common.transformer_ops import vision_norm;
+from torch.prompt_primitives import full;
+from torch.creation_ops import arange;
+from torch.shape_ops import cat, unsqueeze, expand, repeat;
+
+paramfn visual_tokens(IMAGE, PATCH) = exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH) + 1;
+
+module layoutlmv3_joint<B, Q, C, IMAGE, PATCH, VOCAB, POSITIONS, TYPES, SPATIAL_POSITIONS,
+    D, COORDINATE, SHAPE, FFN, HEADS, LAYERS, RELATIVE_BUCKETS, SPATIAL_BUCKETS, SPATIAL>(
+    in ids[B, Q], in types[B, Q], in boxes[B, Q, 4], in mask[B, Q],
+    in pixels[B, C, IMAGE, IMAGE], out encoded[B, Q + visual_tokens(IMAGE, PATCH), D]) {
+    text = document_text<
+        VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, SPATIAL_POSITIONS=SPATIAL_POSITIONS, D=D,
+        COORDINATE=COORDINATE, SHAPE=SHAPE>(
+        ids=ids, types=types, boxes=boxes);
+    image = document_image<PATCH=PATCH, D=D>(pixels=pixels);
+    combined = cat<AXIS=1>(a=text.y, b=image.y);
+    normalization = vision_norm(x=combined.y);
+    visual_mask = full<A0=B, A1=visual_tokens(IMAGE, PATCH)>(value=1);
+    combined_mask = cat<AXIS=1>(a=mask, b=visual_mask.y);
+    logical_mask = to_mask(x=combined_mask.y);
+    padding = bert_padding(mask=logical_mask.y);
+    text_indices = arange<N=Q>();
+    text_row = unsqueeze<AXIS=0>(x=text_indices.y);
+    text_positions = expand<AXIS=0, SIZE=B>(x=text_row.y);
+    image_indices = arange<N=visual_tokens(IMAGE, PATCH)>();
+    image_row = unsqueeze<AXIS=0>(x=image_indices.y);
+    image_positions = repeat<REPEATS=(B, 1)>(x=image_row.y);
+    positions = cat<AXIS=1>(a=text_positions.y, b=image_positions.y);
+    visual_boxes = document_visual_boxes<B=B, N=visual_tokens(IMAGE, PATCH)>();
+    combined_boxes = cat<AXIS=1>(a=boxes, b=visual_boxes.y);
+    bias = document_bias<
+        HEADS=HEADS, RELATIVE_BUCKETS=RELATIVE_BUCKETS, SPATIAL_BUCKETS=SPATIAL_BUCKETS,
+        SPATIAL=SPATIAL>(
+        positions=positions.y, boxes=combined_boxes.y);
+    FOR layers[i in 0:LAYERS] {
+        block = document_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? normalization.y : layers[i - 1].block.y, relative=bias.y, mask=padding.bias,
+            all_valid=padding.all_valid);
+    }
+    encoded = layers[LAYERS - 1].block.y;
+}

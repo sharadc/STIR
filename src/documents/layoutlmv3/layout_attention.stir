@@ -1,0 +1,56 @@
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.binary_ops import add, sub, div, mul;
+from torch.unary_ops import gelu;
+from torch.reduction_ops import amax;
+from torch.nn_ops import softmax;
+from torch.shape_ops import unflatten, flatten, swap_axis, unsqueeze;
+from torch.linalg_ops import matmul;
+
+module document_attention<B, Q, D, HEADS>(in x[B, Q, D], in relative[B, HEADS, Q, Q],
+    in mask[B, 1, Q, Q], in all_valid[], out y[B, Q, D]) {
+    const scale[];
+    const relaxation[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    scaled_query = div(a=q.y, b=scale);
+    transposed_key = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    scores = matmul(a=scaled_query.y, b=transposed_key.y);
+    relative_scaled = div(a=relative, b=scale);
+    biased = add(a=scores.y, b=relative_scaled.y);
+    if (all_valid) {
+        masked = biased.y;
+    }
+    else {
+        additive = add(a=biased.y, b=mask, y=masked);
+    }
+    relaxed = div(a=masked, b=relaxation);
+    maximum = amax<AXIS=3, KEEPDIM=0>(x=relaxed.y);
+    maximum_column = unsqueeze<AXIS=3>(x=maximum.y);
+    centered = sub(a=relaxed.y, b=maximum_column.y);
+    restored = mul(a=centered.y, b=relaxation);
+    probabilities = softmax<AXIS=3>(x=restored.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module document_block<B, Q, D, FFN, HEADS>(in x[B, Q, D], in relative[B, HEADS, Q, Q],
+    in mask[B, 1, Q, Q], in all_valid[], out y[B, Q, D]) {
+    attention = document_attention<HEADS=HEADS>(
+        x=x, relative=relative, mask=mask, all_valid=all_valid);
+    residual = add(a=attention.y, b=x);
+    attention_norm = vision_norm(x=residual.y);
+    up = biased_fc<OUTPUT=FFN>(x=attention_norm.y);
+    activation = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y);
+    combined = add(a=down.y, b=attention_norm.y);
+    normalization = vision_norm(x=combined.y, y=y);
+}

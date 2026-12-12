@@ -1,6 +1,6 @@
 ---
-title: LayoutLM
-description: Answer questions about a document using recognized words and their positions on the page.
+title: LayoutLM and LayoutLMv3
+description: Find answer spans from words, page coordinates and optional page images with LayoutLM and LayoutLMv3.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -38,3 +38,31 @@ the stored word indices to recover the text. For long pages, score
 overlapping windows separately. Each call is independent.
 
 <EntryInterfaces usage="score-answer-spans" />
+
+## Score answer spans with page pixels
+
+Call `layoutlmv3_document_qa<B, Q>` for the LayoutLMv3 document QA
+checkpoints. Use a positive batch size `B` and a padded length
+`Q` from 1 through 512, including question tokens and separators.
+Pair the question with OCR words in reading order and keep a mapping
+from each document subword to its word and character offsets.
+
+| Port | Type and shape | Values |
+| --- | --- | --- |
+| `ids` | int64 `[B,Q]` | Token IDs from 0 through 50,264. Pad on the right with 1. |
+| `boxes` | int64 `[B,Q,4]` | Left, top, right and bottom scaled to 0–1,000 against the full page. Repeat each word’s box across its subwords. Use four zeros for question, special and padding tokens. |
+| `mask` | Boolean `[B,Q]` | True for text and special tokens, false for padding. The model adds the image positions internally. |
+| `pixels` | BF16 `[B,3,224,224]` | RGB image of the same page. Resize to 224 × 224. For standard LayoutLMv3 preprocessing, divide by 255, subtract 0.5 and divide by 0.5 in each channel. |
+
+The model supplies the single segment ID. Read BF16
+`start_logits[B,Q+197]` and `end_logits[B,Q+197]`.
+The first `Q` columns align with the padded text. The last 197
+cover the image token and its 14 × 14 patch grid. Select a start
+and an inclusive end only among the document tokens in the first
+`Q` columns. With `Q=512`, each output has 709 columns and the
+last possible text index is 511.
+
+Each call is independent. For a long page, reuse the page pixels
+and the original page coordinates with each new text window.
+
+<EntryInterfaces usage="score-answer-spans-with-page-pixels" />
