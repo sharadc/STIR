@@ -68,12 +68,45 @@ checkpoint disables caching by default in its native configuration.
 When using the cached entry, explicitly pass the two returned caches
 and update `past` as described above.
 
+The same STIR entry can serve several language pairs. Select the weights
+and both tokenizers by checkpoint ID, even when the STIR name mentions
+a different language. For example, English to French and French to English
+use `marian_fr_en_prefill` and `marian_fr_en_decode` with different
+checkpoint resources. A cache belongs to one checkpoint and one source.
+Start a new prefill whenever either changes.
+
+For `ROMANCE-en` and `mul-en`, prepare the source in a language supported
+by that checkpoint. Both return English target logits. The language choice
+belongs to text preparation. There is no language-ID input port.
+
 | Translation | Vocabulary | Start and pad ID | Stop ID | Heads | Position limit | Native cache default |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | French to English (`Helsinki-NLP/opus-mt-fr-en`) | 59,514 | 59,513 | 0 | 8 | 512 | Enabled |
 | Turkish to English (`Helsinki-NLP/opus-mt-tc-big-tr-en`) | 57,060 | 57,059 | 43,741 | 16 | 1,024 | Enabled |
 | English to Portuguese (`Helsinki-NLP/opus-mt-tc-big-en-pt`) | 54,776 | 54,775 | 44,670 | 16 | 1,024 | Enabled |
 | English to Rohingya (`linguardia/opus-mt-en-rhg`) | 64,111 | 64,109 | 0 | 8 | 512 | Disabled |
+| Arabic to English (`Helsinki-NLP/opus-mt-ar-en`) | 62,834 | 62,833 | 0 | 8 | 512 | Enabled |
+| Basque to Spanish (`Helsinki-NLP/opus-mt-eu-es`) | 58,060 | 58,059 | 0 | 8 | 512 | Enabled |
+| Chinese to English (`Helsinki-NLP/opus-mt-zh-en`) | 65,001 | 65,000 | 0 | 8 | 512 | Enabled |
+| Dutch to English (`Helsinki-NLP/opus-mt-nl-en`) | 67,028 | 67,027 | 0 | 8 | 512 | Enabled |
+| English to Chinese (`Helsinki-NLP/opus-mt-en-zh`) | 65,001 | 65,000 | 0 | 8 | 512 | Enabled |
+| English to French (`Helsinki-NLP/opus-mt-en-fr`) | 59,514 | 59,513 | 0 | 8 | 512 | Enabled |
+| English to German (`Helsinki-NLP/opus-mt-en-de`) | 58,101 | 58,100 | 0 | 8 | 512 | Enabled |
+| English to Italian (`Helsinki-NLP/opus-mt-en-it`) | 80,035 | 80,034 | 0 | 8 | 512 | Enabled |
+| English to Russian (`Helsinki-NLP/opus-mt-en-ru`) | 62,518 | 62,517 | 0 | 8 | 512 | Enabled |
+| English to Spanish (`Helsinki-NLP/opus-mt-en-es`) | 65,001 | 65,000 | 0 | 8 | 512 | Enabled |
+| English to Vietnamese (`Helsinki-NLP/opus-mt-en-vi`) | 53,685 | 53,684 | 0 | 8 | 512 | Enabled |
+| French to Spanish (`Helsinki-NLP/opus-mt-fr-es`) | 74,822 | 74,821 | 0 | 8 | 512 | Enabled |
+| German to English (`Helsinki-NLP/opus-mt-de-en`) | 58,101 | 58,100 | 0 | 8 | 512 | Enabled |
+| Italian to English (`Helsinki-NLP/opus-mt-it-en`) | 80,379 | 80,378 | 0 | 8 | 512 | Enabled |
+| Italian to Spanish (`Helsinki-NLP/opus-mt-it-es`) | 59,031 | 59,030 | 0 | 8 | 512 | Enabled |
+| Japanese to English (`Helsinki-NLP/opus-mt-ja-en`) | 60,716 | 60,715 | 0 | 8 | 512 | Enabled |
+| Korean to English (`Helsinki-NLP/opus-mt-ko-en`) | 65,001 | 65,000 | 0 | 8 | 512 | Enabled |
+| Multiple languages to English (`Helsinki-NLP/opus-mt-mul-en`) | 64,172 | 64,171 | 0 | 8 | 512 | Enabled |
+| Romance languages to English (`Helsinki-NLP/opus-mt-ROMANCE-en`) | 65,001 | 65,000 | 0 | 8 | 512 | Enabled |
+| Russian to English (`Helsinki-NLP/opus-mt-ru-en`) | 62,518 | 62,517 | 0 | 8 | 512 | Enabled |
+| Spanish to English (`Helsinki-NLP/opus-mt-es-en`) | 65,001 | 65,000 | 0 | 8 | 512 | Enabled |
+| Swedish to English (`Helsinki-NLP/opus-mt-sv-en`) | 56,434 | 56,433 | 0 | 8 | 512 | Enabled |
 
 ## Checkpoints
 
