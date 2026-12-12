@@ -1,0 +1,31 @@
+from timesfm3_context import timesfm3_context;
+from timesfm3_mixer import timesfm3_layer, timesfm3_projection;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import linear;
+from torch.shape_ops import unflatten;
+from torch.unary_ops import clamp, relu;
+
+module timesfm3_forward<B, V, N, P, D, H, HD, FFN, LAYERS, K>(
+    in values[B, V, N, P], in masks[B, V, N, P], in target[B, V, N],
+    out forecasts[B, V, N, 2 * P, K]) {
+    const lower[];
+    const upper[];
+    const weight[2 * P * K, D];
+    const bias[2 * P * K];
+    context = timesfm3_context(
+        values=values, masks=masks, target=target, lower=lower, upper=upper);
+    hidden = timesfm3_projection<OUTPUT=D>(x=context.features);
+    activation = relu(x=hidden.y);
+    projected = timesfm3_projection<OUTPUT=D>(x=activation.y);
+    shortcut = timesfm3_projection<OUTPUT=D>(x=context.features);
+    inputs = add(a=projected.y, b=shortcut.y);
+    FOR layers[i in 0:LAYERS] {
+        block = timesfm3_layer<H=H, HD=HD, FFN=FFN>(
+            x=i == 0 ? inputs.y : layers[i - 1].block.y, leading=context.leading);
+    }
+    head = linear(x=layers[LAYERS - 1].block.y, weight=weight, bias=bias);
+    rescaled = mul(a=head.y, b=context.scale);
+    restored = add(a=rescaled.y, b=context.mean);
+    bounded = clamp(x=restored.y, minimum=lower, maximum=upper);
+    predictions = unflatten<AXIS=3, FACTOR=2 * P>(x=bounded.y, y=forecasts);
+}

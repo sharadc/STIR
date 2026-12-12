@@ -1,6 +1,6 @@
 ---
 title: TimesFM
-description: Forecast a point estimate and nine quantiles for each of the next 128 time steps with TimesFM 2.0.
+description: Choose the univariate TimesFM 2.0 entry or forecast related series with known covariates in TimesFM 3.0.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -37,3 +37,43 @@ frequency code for each series. This call covers one forecast window
 without optional trend decomposition or output clipping.
 
 <EntryInterfaces usage="forecast-128-steps" />
+
+## Forecast multiple series
+
+Call `timesfm_3_0` for one forward pass of Google TimesFM 3.0.
+It predicts nine quantiles for the next 64 samples after **each** patch.
+Use this entry for a single series, a group of related series, or a group
+with known covariates such as a calendar signal.
+
+Set `B` to the number of independent groups and `V` to the number of
+aligned series in each group, including covariates. Use 1 through 32
+series. Set `N` to the number of consecutive 32-sample patches. The
+reference forecaster keeps at most 15,360 history samples (480 patches).
+Start with at least one history patch. Add up to two patches if you need
+to supply known future covariates.
+
+| Input | Type and shape | What to pass |
+| --- | --- | --- |
+| `values` | FP32 `[B,V,N,32]` | Equally spaced observations, oldest first. Right-align the history to a patch boundary. Fill missing samples and unused slots with zero. |
+| `masks` | Boolean `[B,V,N,32]` | True for missing samples, left padding and unknown future values. False means observed. |
+| `target` | Boolean `[B,V,N]` | True for a series whose future must stay hidden. Use false to expose known covariates from the following two patches. Repeat the flag across each series. |
+
+Read FP32 `forecasts[B,V,N,64,9]` in the input units. The last axis runs
+from the 10th to the 90th percentile in steps of ten. Index 4 is the
+median. The model computes running statistics separately for each
+series. Each additional patch extends those statistics. With no future
+patches, read the target series at patch index `N-1`.
+
+For example, to forecast demand from 96 observations and a calendar
+known 64 steps ahead, set `B=1, V=2, N=5`. Put demand in series 0,
+set `target[0,0,:]` true and mask demand in patches 3 and 4. Put the
+calendar in series 1 across all five patches, with both flags false.
+Read `forecasts[0,0,2,:,4]` for the next 64 median demand estimates.
+Index 2 is the final history patch.
+
+The call carries no cache. To advance the forecast, rebuild the inputs
+at the next history boundary. The entry returns the native forward
+quantiles before the high-level forecaster's detrending, iterative
+refinement and stitching across forecast horizons.
+
+<EntryInterfaces usage="forecast-multiple-series" />

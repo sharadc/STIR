@@ -1,0 +1,9 @@
+from timesfm3 import timesfm3_forward;
+
+// Each prefix yields nine quantiles for the next 64 observations.
+module timesfm_3_0<B, V, N>(
+    in values[B, V, N, 32], in masks[B, V, N, 32], in target[B, V, N],
+    out forecasts[B, V, N, 64, 9]) {
+    model = timesfm3_forward<P=32, D=1280, H=16, HD=80, FFN=1280, LAYERS=20, K=9>(
+        values=values, masks=masks, target=target, forecasts=forecasts);
+}

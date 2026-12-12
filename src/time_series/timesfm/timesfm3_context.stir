@@ -1,0 +1,164 @@
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, sub, mul, div, pow, bitwise_or, eq, lt, ge, floor_divide;
+from torch.creation_ops import arange;
+from torch.patch_sequence_ops import cumprod, roll_axis, zero_matrix, zeros_like, zero_slices;
+from torch.reduction_ops import all, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, select, select_scatter, slice, unsqueeze;
+from torch.tensor_primitives import to_index, to_mask;
+from torch.unary_ops import bitwise_not, clamp, nan_to_num, sqrt;
+
+// Merge one patch into the preceding prefix. Counts exclude missing observations.
+// Keep the population standard deviation so each prefix can undo its own scaling.
+module timesfm3_update<B, V, P>(
+    in values[B, V, P], in masks[B, V, P],
+    in count[B, V], in mean[B, V], in deviation[B, V],
+    out next_count[B, V], out next_mean[B, V], out next_deviation[B, V]) {
+    valid = bitwise_not(x=masks);
+    weights = to_float(x=valid.y);
+    samples = sum<AXIS=2, KEEPDIM=0>(x=weights.y);
+    zeros = zeros_like(x=values);
+    observed = where(condition=valid.y, a=values, b=zeros.y);
+    total = sum<AXIS=2, KEEPDIM=0>(x=observed.y);
+    empty = eq(a=samples.y, b=0);
+    zero = zeros_like(x=total.y);
+    average = div(a=total.y, b=samples.y);
+    center = where(condition=empty.y, a=zero.y, b=average.y);
+    column = unsqueeze<AXIS=2>(x=center.y);
+    centered = sub(a=values, b=column.y);
+    residual = pow(a=centered.y, b=2);
+    error = where(condition=valid.y, a=residual.y, b=zeros.y);
+    energy = sum<AXIS=2, KEEPDIM=0>(x=error.y);
+    local_var = div(a=energy.y, b=samples.y);
+    safe_var = where(condition=empty.y, a=zero.y, b=local_var.y);
+    spread = sqrt(x=safe_var.y);
+
+    size = add(a=count, b=samples.y, y=next_count);
+    old_sum = mul(a=count, b=mean);
+    new_sum = mul(a=center.y, b=samples.y);
+    combined = add(a=old_sum.y, b=new_sum.y);
+    weighted = div(a=combined.y, b=size.y);
+    missing = eq(a=size.y, b=0);
+    start = zeros_like(x=mean);
+    mu = where(condition=missing.y, a=start.y, b=weighted.y, y=next_mean);
+    old_weight = mul(a=count, b=deviation);
+    old_energy = mul(a=old_weight.y, b=deviation);
+    new_weight = mul(a=samples.y, b=spread.y);
+    new_energy = mul(a=new_weight.y, b=spread.y);
+    within = add(a=old_energy.y, b=new_energy.y);
+    old_delta = sub(a=mean, b=mu.y);
+    old_shift = mul(a=count, b=old_delta.y);
+    old_extra = mul(a=old_shift.y, b=old_delta.y);
+    first = add(a=within.y, b=old_extra.y);
+    new_delta = sub(a=center.y, b=mu.y);
+    new_shift = mul(a=samples.y, b=new_delta.y);
+    new_extra = mul(a=new_shift.y, b=new_delta.y);
+    second = add(a=first.y, b=new_extra.y);
+    pooled = div(a=second.y, b=size.y);
+    initial = zeros_like(x=deviation);
+    variance = where(condition=missing.y, a=initial.y, b=pooled.y);
+    sigma = sqrt(x=variance.y, y=next_deviation);
+}
+
+module timesfm3_prefixes<B, V, N, P>(
+    in values[B, V, N, P], in masks[B, V, N, P],
+    out means[B, V, N], out deviations[B, V, N]) {
+    initial = zero_matrix<R=B, C=V>();
+    // One segment per row. The native running-statistics scan never resets mid-row.
+    starts = zero_matrix<R=B, C=N>();
+    FOR patches[i in 0:N] {
+        boundary = select<AXIS=1, INDEX=i>(x=starts.y);
+        reset = unsqueeze<AXIS=1>(x=boundary.y);
+        count = where(condition=reset.y, a=initial.y, b=i == 0 ? initial.y : patches[i - 1].stats.next_count);
+        mean = where(condition=reset.y, a=initial.y, b=i == 0 ? initial.y : patches[i - 1].stats.next_mean);
+        deviation = where(condition=reset.y, a=initial.y, b=i == 0 ? initial.y : patches[i - 1].stats.next_deviation);
+        data = select<AXIS=2, INDEX=i>(x=values);
+        missing = select<AXIS=2, INDEX=i>(x=masks);
+        stats = timesfm3_update(values=data.y, masks=missing.y,
+            count=count.y, mean=mean.y, deviation=deviation.y);
+        mu = unsqueeze<AXIS=2>(x=stats.next_mean);
+        sigma = unsqueeze<AXIS=2>(x=stats.next_deviation);
+        IF (i == 0) {
+            centers = mu.y;
+            scales = sigma.y;
+        }
+        else {
+            append_mean = cat<AXIS=2>(a=patches[i - 1].centers, b=mu.y, y=centers);
+            append_deviation = cat<AXIS=2>(a=patches[i - 1].scales, b=sigma.y, y=scales);
+        }
+    }
+    means = patches[N - 1].centers;
+    deviations = patches[N - 1].scales;
+}
+
+// Functional form of a three-slot rolling buffer, preserving the native write order.
+module timesfm3_roll<B, V, N, P>(in x[B, V, N, P], out y[B, V, N, 2 * P]) {
+    storage = zero_slices<SLOTS=3>(x=x);
+    start = select_scatter<AXIS=3, INDEX=0>(x=storage.y, src=x);
+    FOR rolls[i in 0:2] {
+        previous = select<AXIS=3, INDEX=i>(x=i == 0 ? start.y : rolls[i - 1].updated.y);
+        next_patch = roll_axis<AXIS=2, SHIFT=-1>(x=previous.y);
+        updated = select_scatter<AXIS=3, INDEX=i + 1>(
+            x=i == 0 ? start.y : rolls[i - 1].updated.y, src=next_patch.y);
+    }
+    after = slice<AXIS=3, START=1, STOP=3, STEP=1>(x=rolls[1].updated.y);
+    joined = flatten<AXIS=3>(x=after.y, y=y);
+}
+
+// The two following patches supply only known future covariates.
+// Mask wraparound slots and every future value of a target.
+module timesfm3_future<B, V, N, P>(
+    in values[B, V, N, P], in masks[B, V, N, P], in target[B, V, N],
+    out future[B, V, N, 2 * P], out unavailable[B, V, N, 2 * P]) {
+    next_two = timesfm3_roll(x=values, y=future);
+    shifted = timesfm3_roll(x=masks);
+    targets = unsqueeze<AXIS=3>(x=target);
+    hidden = bitwise_or(a=shifted.y, b=targets.y);
+    patches = arange<N=N>();
+    rows = unsqueeze<AXIS=1>(x=patches.y);
+    start = add(a=rows.y, b=1);
+    steps = arange<N=2 * P>();
+    columns = unsqueeze<AXIS=0>(x=steps.y);
+    offsets = floor_divide(a=columns.y, b=P);
+    source = add(a=start.y, b=offsets.y);
+    wrapped = ge(a=source.y, b=N);
+    by_series = unsqueeze<AXIS=0>(x=wrapped.y);
+    by_batch = unsqueeze<AXIS=0>(x=by_series.y);
+    exclude = bitwise_or(a=hidden.y, b=by_batch.y, y=unavailable);
+}
+
+module timesfm3_standardize<B, V, N, W>(
+    in values[B, V, N, W], in masks[B, V, N, W], in mean[B, V, N, 1], in scale[B, V, N, 1],
+    out y[B, V, N, W]) {
+    const tolerance[];
+    const fill[];
+    const one[];
+    small = lt(a=scale, b=tolerance);
+    divisor = where(condition=small.y, a=one, b=scale);
+    centered = sub(a=values, b=mean);
+    normalized = div(a=centered.y, b=divisor.y);
+    padded = where(condition=masks, a=fill, b=normalized.y, y=y);
+}
+
+module timesfm3_context<B, V, N, P>(
+    in values[B, V, N, P], in masks[B, V, N, P], in target[B, V, N],
+    in lower[], in upper[], out features[B, V, N, 6 * P], out leading[B, V, N],
+    out mean[B, V, N, 1], out scale[B, V, N, 1]) {
+    finite = nan_to_num(x=values);
+    bounded = clamp(x=finite.y, minimum=lower, maximum=upper);
+    prefixes = timesfm3_prefixes(values=bounded.y, masks=masks);
+    centers = unsqueeze<AXIS=3>(x=prefixes.means, y=mean);
+    scales = unsqueeze<AXIS=3>(x=prefixes.deviations, y=scale);
+    next_two = timesfm3_future(values=bounded.y, masks=masks, target=target);
+    history = timesfm3_standardize(values=bounded.y, masks=masks, mean=centers.y, scale=scales.y);
+    future = timesfm3_standardize(
+        values=next_two.future, masks=next_two.unavailable, mean=centers.y, scale=scales.y);
+    data = cat<AXIS=3>(a=history.y, b=future.y);
+    missing = cat<AXIS=3>(a=masks, b=next_two.unavailable);
+    flags = to_float(x=missing.y);
+    joined = cat<AXIS=3>(a=data.y, b=flags.y, y=features);
+    empty = all<AXIS=3, KEEPDIM=0>(x=missing.y);
+    bits = to_index(x=empty.y);
+    prefix = cumprod<AXIS=2>(x=bits.y);
+    leading_mask = to_mask(x=prefix.y, y=leading);
+}

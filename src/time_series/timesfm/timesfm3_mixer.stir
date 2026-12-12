@@ -1,0 +1,138 @@
+from llm.t5.t5 import fc;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, sub, div, mul, ge, bitwise_and;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import rms_norm, linear;
+from torch.patch_sequence_ops import cumprod, scaled_masked_sdpa, zeros_like;
+from torch.reduction_ops import sum;
+from torch.shape_ops import cat, chunk, expand, flatten, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import bitwise_not, cos, relu, sin, softplus;
+
+module timesfm3_projection<B, V, N, INPUT, OUTPUT>(
+    in x[B, V, N, INPUT], out y[B, V, N, OUTPUT]) {
+    const weight[OUTPUT, INPUT];
+    projected = linear(x=x, weight=weight, y=y);
+}
+
+module timesfm3_norm<B, V, N, D>(in x[B, V, N, D], out y[B, V, N, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module timesfm3_rotate<B, N, H, HD>(
+    in x[B, N, H, HD], in positions[B, N], in timescale[exact_div(HD, 2)],
+    out y[B, N, H, HD]) {
+    column = unsqueeze<AXIS=2>(x=positions);
+    rows = unsqueeze<AXIS=3>(x=column.y);
+    indices = to_float(x=rows.y);
+    angles = div(a=indices.y, b=timescale);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    halves = chunk<AXIS=3>(x=x);
+    ac = mul(a=halves.left, b=cosine.y);
+    bs = mul(a=halves.right, b=sine.y);
+    bc = mul(a=halves.right, b=cosine.y);
+    asine = mul(a=halves.left, b=sine.y);
+    real = sub(a=ac.y, b=bs.y);
+    imag = add(a=bc.y, b=asine.y);
+    result = cat<AXIS=3>(a=real.y, b=imag.y, y=y);
+}
+
+// Time attention uses rotary positions and causal rows.
+// Variate attention mixes all visible series at the same patch index.
+module timesfm3_attention<B, N, D, H, HD, static TEMPORAL>(
+    in x[B, N, D], in leading[B, N], out y[B, N, D]) {
+    const gain[HD];
+    const reciprocal[];
+    const scale[];
+    q = fc<OUTPUT=D>(x=x);
+    k = fc<OUTPUT=D>(x=x);
+    v = fc<OUTPUT=D>(x=x);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    keys = unflatten<AXIS=2, FACTOR=H>(x=k.y);
+    values = unflatten<AXIS=2, FACTOR=H>(x=v.y);
+    flags = to_index(x=leading);
+    prefix = cumprod<AXIS=1>(x=flags.y);
+    count = sum<AXIS=1, KEEPDIM=0>(x=prefix.y);
+    origin = zeros_like(x=count.y);
+    IF (TEMPORAL) {
+        const timescale[exact_div(HD, 2)];
+        offsets = zeros_like(x=count.y);
+        index = arange<N=N>();
+        row = unsqueeze<AXIS=0>(x=index.y);
+        column = unsqueeze<AXIS=1>(x=offsets.y);
+        positions = add(a=row.y, b=column.y);
+        rotated_q = timesfm3_rotate(x=queries.y, positions=positions.y, timescale=timescale, y=query);
+        rotated_k = timesfm3_rotate(x=keys.y, positions=positions.y, timescale=timescale, y=key);
+    }
+    else {
+        query = queries.y;
+        key = keys.y;
+    }
+    q_norm = timesfm3_norm(x=query);
+    k_norm = timesfm3_norm(x=key);
+    magnitude = softplus(x=gain);
+    expanded = mul(a=q_norm.y, b=reciprocal);
+    divided = div(a=expanded.y, b=scale);
+    adjusted = mul(a=divided.y, b=magnitude.y);
+    q_heads = swap_axis<AXIS0=1, AXIS1=2>(x=adjusted.y);
+    k_heads = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v_heads = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+
+    col_ids = arange<N=N>();
+    start = unsqueeze<AXIS=1>(x=origin.y);
+    bounds = ge(a=col_ids.y, b=start.y);
+    per_head = unsqueeze<AXIS=1>(x=bounds.y);
+    per_row = unsqueeze<AXIS=1>(x=per_head.y);
+    IF (TEMPORAL) {
+        row_ids = arange<N=N>();
+        endpoints = unsqueeze<AXIS=1>(x=row_ids.y);
+        causal = ge(a=endpoints.y, b=col_ids.y);
+        past = bitwise_and(a=causal.y, b=per_row.y, y=allowed);
+    }
+    else {
+        allowed = per_row.y;
+    }
+    mask_column = unsqueeze<AXIS=1>(x=leading);
+    mask_grid = unsqueeze<AXIS=2>(x=mask_column.y);
+    present = bitwise_not(x=mask_grid.y);
+    visible = bitwise_and(a=allowed, b=present.y);
+    mask = expand<AXIS=1, SIZE=H>(x=visible.y);
+    mixed = scaled_masked_sdpa(query=q_heads.y, key=k_heads.y, value=v_heads.y, visible=mask.y, scale=scale);
+    by_patch = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    ordered = contiguous(x=by_patch.y);
+    joined = flatten<AXIS=2>(x=ordered.y);
+    output = fc<OUTPUT=D>(x=joined.y, y=y);
+}
+
+module timesfm3_layer<B, V, N, D, H, HD, FFN>(
+    in x[B, V, N, D], in leading[B, V, N], out y[B, V, N, D]) {
+    pre_time = timesfm3_norm(x=x);
+    series = flatten<AXIS=0>(x=pre_time.y);
+    hidden_time = flatten<AXIS=0>(x=leading);
+    time = timesfm3_attention<H=H, HD=HD, TEMPORAL=1>(x=series.y, leading=hidden_time.y);
+    restored_time = unflatten<AXIS=0, FACTOR=B>(x=time.y);
+    post_time = timesfm3_norm(x=restored_time.y);
+    temporal = add(a=post_time.y, b=x);
+
+    pre_var = timesfm3_norm(x=temporal.y);
+    by_patch = swap_axis<AXIS0=1, AXIS1=2>(x=pre_var.y);
+    patches = flatten<AXIS=0>(x=by_patch.y);
+    by_index = swap_axis<AXIS0=1, AXIS1=2>(x=leading);
+    hidden_var = flatten<AXIS=0>(x=by_index.y);
+    variate = timesfm3_attention<H=H, HD=HD, TEMPORAL=0>(x=patches.y, leading=hidden_var.y);
+    restored_var = unflatten<AXIS=0, FACTOR=B>(x=variate.y);
+    by_series = swap_axis<AXIS0=1, AXIS1=2>(x=restored_var.y);
+    post_var = timesfm3_norm(x=by_series.y);
+    combined = add(a=post_var.y, b=temporal.y);
+
+    pre_ff = timesfm3_norm(x=combined.y);
+    up = timesfm3_projection<OUTPUT=FFN>(x=pre_ff.y);
+    activated = relu(x=up.y);
+    down = timesfm3_projection<OUTPUT=D>(x=activated.y);
+    post_ff = timesfm3_norm(x=down.y);
+    result = add(a=post_ff.y, b=combined.y, y=y);
+}

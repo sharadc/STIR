@@ -1,0 +1,18 @@
+// Fixed-axis cyclic shift. Positive shifts move elements to higher indices.
+generic primitive module roll_axis<static AXIS, static SHIFT>(in x&, out y&x.dim);
+
+// Cumulative product along one axis, including the current element.
+generic primitive module cumprod<static AXIS>(in x&, out y&x.dim);
+
+primitive module zero_matrix<R, C>(out y[R, C]);
+// Insert a slot axis before the last dimension, using the element type of x.
+primitive module zero_slices<B, V, N, P, SLOTS>(
+    in x[B, V, N, P], out y[B, V, N, SLOTS, P]);
+
+generic primitive module zeros_like(in x&, out y&x.dim);
+
+// Scaled dot-product attention with an explicit logit multiplier.
+// True keys are visible. R is 1 for a shared row, or Q for a per-query mask.
+primitive module scaled_masked_sdpa<B, H, Q, K, R, D>(
+    in query[B, H, Q, D], in key[B, H, K, D], in value[B, H, K, D],
+    in visible[B, H, R, K], in scale[], out y[B, H, Q, D]);
