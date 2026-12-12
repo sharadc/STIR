@@ -8,18 +8,26 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 ## Classify a video clip
 
 Elaborate the selected entry with `<B>`, a positive count of independent
-clips. Pass BF16 `pixel_values[B, frames, 3, 224, 224]` in chronological
+clips. Pass BF16 `pixel_values[B, frames, 3, R, R]` in chronological
 frame order with RGB channels. Use the checkpoint's frame count so the
 input matches its learned temporal position table. Its spatial position
 table covers 16 × 16 pixel patches.
 
-| Checkpoint | Frames | Labels |
-| --- | ---: | ---: |
-| UCF101 Baseline | 8 | 101 |
-| TimesNet UCF101 | 32 | 101 |
-| Cricket V2.0 and V5.0 | 8 | 10 |
-| HMDB51 | 8 | 51 |
-| RetFormer HMDB51 | 32 | 51 |
+| Checkpoint | Frames | Side R | Labels |
+| --- | ---: | ---: | ---: |
+| Meta Base Kinetics-400 / Kinetics-600 / Something-Something V2 | 8 | 224 | 400 / 600 / 174 |
+| Meta HR Kinetics-400 / Kinetics-600 / Something-Something V2 | 16 | 448 | 400 / 600 / 174 |
+| UCF101 Baseline | 8 | 224 | 101 |
+| TimesNet UCF101 | 32 | 224 | 101 |
+| Cricket V2.0 and V5.0 | 8 | 224 | 10 |
+| HMDB51 | 8 | 224 | 51 |
+| RetFormer HMDB51 | 32 | 224 | 51 |
+
+For the six Meta checkpoints, resize the shorter edge to `R`,
+center crop to `R × R`, divide by 255 and normalize each RGB channel
+with mean 0.45 and standard deviation 0.225. For example,
+`timesformer_hr_kinetics600<B=2>` takes `[2,16,3,448,448]` and
+returns `[2,600]`.
 
 For the Cricket release processors, resize the shorter edge to
 224, center crop to 224 × 224, and rescale RGB to `[0, 1]` before applying

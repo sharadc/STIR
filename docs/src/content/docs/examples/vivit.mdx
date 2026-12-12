@@ -7,18 +7,24 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Classify a video clip
 
-Elaborate `vivit_ucf101_subset<B>` with a positive batch size. Supply
+Elaborate the selected module with a positive batch size `B`. Supply
 32 frames of height and width 224 for each clip. The released
 position table follows the training grid. The model groups two
 consecutive frames and each 16 × 16 region into one tubelet.
 
 Pass normalized `pixel_values[B, 32, 3, 224, 224]` in BF16, with
-frames in chronological order and channels in RGB order. For the
-released processor, resize the shorter edge to 224, center crop to
-224 × 224, rescale by 1/127.5 and subtract 1, then normalize each
-channel with mean 0.5 and standard deviation 0.5.
+frames in chronological order and channels in RGB order. Resize the shorter edge to the size
+below and center crop to 224 × 224. Convert pixel values from
+`[0, 255]` to `[-1, 1]` by dividing by 127.5 and subtracting one.
+Apply the extra normalization only for processors that enable it.
 
-The classifier attends over the clip and returns BF16 `logits[B, 10]`
+| Checkpoint | Module | Resize | Extra normalization | Labels |
+| --- | --- | ---: | --- | ---: |
+| `google/vivit-b-16x2` | `vivit_b_16x2_kinetics400` | 256 | None | 400 |
+| `google/vivit-b-16x2-kinetics400` | `vivit_b_16x2_kinetics400` | 224 | Subtract 0.5, then divide by 0.5 | 400 |
+| UCF101 subset | `vivit_ucf101_subset` | 224 | Subtract 0.5, then divide by 0.5 | 10 |
+
+The classifier attends over the clip and returns BF16 `logits[B, labels]`
 from its class token. Use the released label table to interpret the
 columns. Each batch row is an independent clip. Run the same entry
 again with another clip to score the next sample.
