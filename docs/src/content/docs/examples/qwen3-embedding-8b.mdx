@@ -1,0 +1,36 @@
+---
+title: Qwen3 Embedding 8B
+description: Encode queries and documents as unit vectors with Qwen3 Embedding 8B, Octen or RDR.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+Use `qwen3_embedding_8b<B,Q>` for one batch of queries or passages.
+Set `B` to the number of sequences and `Q` to the common padded width.
+Include any task prefix and end token in `Q`. Keep the sequence within
+40,960 positions.
+
+| INT64 input | What to pass |
+| --- | --- |
+| `ids[B,Q]` | Token IDs from the selected checkpoint, each below 151,665 |
+| `attention_mask[B,Q]` | 1 for tokens and 0 for padding. Left and right padding both work. Include a valid token in each row. |
+| `positions[B,Q]` | Zero-based rotary positions, in token order, between 0 and 40,959 |
+
+The encoder applies causal attention and selects the final valid token
+in each row. For example, a mask of `[1,1,1,0,0]` selects column 2.
+Read BF16 `embedding[B,4096]`. Rows are L2-normalized, so use a dot
+product for cosine similarity. The next batch needs no saved state.
+
+| Checkpoint | Prompt convention |
+| --- | --- |
+| Qwen3 Embedding 8B | Apply the configured query instruction. The default document prefix is empty. |
+| Octen Embedding 8B | Apply its query instruction and preserve the configured leading space on documents. |
+| UKPLab RDR 8B | Select the `multihop_root` instruction when retrieving the first supporting document. The document prefix is empty. |
+
+Use matching weights for both sides of a retrieval index. The shared
+STIR module describes the computation. Each release supplies its own
+tokenizer, prompt settings and weights.
+
+<EntryInterfaces />

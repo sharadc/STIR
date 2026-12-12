@@ -1,5 +1,5 @@
 ---
-title: Microsoft Harrier 0.6B
+title: Microsoft Harrier 0.6B and SPECTER3 Base
 description: Encode a tokenized query or document as a 1,024-dimensional text embedding.
 ---
 
@@ -12,5 +12,12 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 The 28-layer Qwen3 backbone applies causal attention to the complete prompt. The entry point selects the last valid token and returns its L2-normalized hidden state. Each row produces one vector of width 1,024.
 
 Apply the publisher's task prompt and tokenizer before calling the model. Use the same entry point for queries and documents.
+
+Ai2 SPECTER3 Base uses this same entry with its own weights. Both
+checkpoints use a 151,936-row token table. Set `B` to the number of
+rows and `Q` to their padded width. Pass INT64 `ids`, `attention_mask`
+and `positions`. Keep SPECTER3 Base positions in `0–32,767` and use
+its empty query and document prefixes. Read BF16 `embedding[B,1024]`.
+The next batch is independent.
 
 <EntryInterfaces />

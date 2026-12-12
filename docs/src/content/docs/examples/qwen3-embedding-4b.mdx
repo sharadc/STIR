@@ -13,4 +13,17 @@ The model applies causal attention over the input and returns the L2-normalized 
 
 Apply the publisher's query instructions and tokenizer before calling the model. The same entry point encodes instructed queries and documents.
 
+Set `B` to the number of sequences and `Q` to the padded token count.
+Supply all three inputs as INT64. Positions are zero-based, below
+40,960. Read BF16 `embedding[B,2560]`. There is no cache.
+
+| Weights | Input preparation |
+| --- | --- |
+| Qwen3 Embedding 4B | Use the task instruction for a query and the document text for a passage. |
+| Ai2 SPECTER3 Large | Both configured prefixes are empty. Use the checkpoint's document format. |
+| Diver Retriever 4B | The provided retrieval recipe instructs queries and leaves the document prefix empty. |
+
+Keep both sides of a search on the same checkpoint, even when two
+checkpoints use the same tensor dimensions.
+
 <EntryInterfaces />

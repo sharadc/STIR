@@ -1,0 +1,7 @@
+from "Qwen3-Embedding-4B.stir" import qwen3_text_embedding;
+
+module qwen3_embedding_8b<B, Q>(in ids[B, Q], in attention_mask[B, Q], in positions[B, Q],
+    out embedding[B, 4096]) {
+    encoder = qwen3_text_embedding<VOCAB=151665, D=4096, FFN=12288, H=32, KV=8, HD=128, LAYERS=36>(
+        ids=ids, attention_mask=attention_mask, positions=positions, embedding=embedding);
+}
