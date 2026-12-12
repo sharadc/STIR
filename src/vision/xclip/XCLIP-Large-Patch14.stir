@@ -1,0 +1,19 @@
+from xclip_grid import xclip_video_grid, xclip_text_grid, xclip_score_grid;
+
+module xclip_large_patch14_video<B>(
+    in pixels[B, 8, 3, 224, 224], out video_features[B, 768], out patch_features[B, 256, 768]) {
+    model = xclip_video_grid<F=8, C=3, SIDE=224, PATCH=14, D=1024, H=16, FFN=4096, L=24, M=768, MH=8, MF=3072>(
+        pixels=pixels, video_features=video_features, patch_features=patch_features);
+}
+
+module xclip_large_patch14_text<K, Q>(
+    in ids[K, Q], in positions[K, Q], in mask[K, Q], out text_features[K, 768]) {
+    model = xclip_text_grid<VOCAB=49408, LIMIT=77, D=768, H=12, FFN=3072, L=12, M=768>(
+        ids=ids, positions=positions, mask=mask, text_features=text_features);
+}
+
+module xclip_large_patch14_score<B, K>(
+    in video_features[B, 768], in patch_features[B, 256, 768], in text_features[K, 768], out logits[B, K]) {
+    model = xclip_score_grid<M=768, P=256, H=8, L=2>(
+        video_features=video_features, patch_features=patch_features, text_features=text_features, logits=logits);
+}
