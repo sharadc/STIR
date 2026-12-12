@@ -1,0 +1,10 @@
+from wan import wan_text_video;
+
+module wan2_1_t2v_14b<B, F, H, W>(
+    in latent[B, 16, F, 2 * H, 2 * W], in timestep[B], in text[B, 512, 4096],
+    out velocity[B, 16, F, 2 * H, 2 * W]) {
+    model = wan_text_video<B=B, F=F, H=H, W=W,
+        CI=16, CO=16, TEXT=4096, M=512, FREQ=256, D=5120,
+        HEADS=40, FFN=13824, LAYERS=40, LIMIT=1024>(
+        latent=latent, timestep=timestep, text=text, velocity=velocity);
+}

@@ -1,0 +1,10 @@
+from wan import wan_joint_video;
+
+module wan2_2_ti2v_5b<B, F, H, W>(
+    in latent[B, 48, F, 2 * H, 2 * W], in timestep[B, F * H * W], in text[B, 512, 4096],
+    out velocity[B, 48, F, 2 * H, 2 * W]) {
+    model = wan_joint_video<B=B, F=F, H=H, W=W,
+        CI=48, CO=48, TEXT=4096, M=512, FREQ=256, D=3072,
+        HEADS=24, FFN=14336, LAYERS=30, LIMIT=1024>(
+        latent=latent, timestep=timestep, text=text, velocity=velocity);
+}

@@ -1,0 +1,91 @@
+---
+title: Wan video generation
+description: Run one Wan 2.1 or 2.2 transformer step on a video latent with a text prompt and optional frame conditioning.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+These entries predict the velocity of a video latent at one diffusion
+step. The caller runs the text encoder, image encoder when needed, video
+autoencoder and scheduler. Use the same checkpoint's scaling, prompt
+format and timestep schedule throughout a generation.
+
+All five modules use the following positive sizes. `F`, `H` and `W`
+each index a rotary table with 1,024 rows, so keep each at most 1,024.
+
+| Size | Meaning |
+| --- | --- |
+| `B` | Number of videos in this call |
+| `F` | Latent frame count after temporal compression |
+| `H`, `W` | Rows and columns of spatial patches. Each patch covers a 2 by 2 tile of the latent. |
+
+Pass `text[B,512,4096]` as BF16 UMT5 hidden rows in prompt order.
+Zero-fill the unused tail to 512 rows. The transformer attends over all
+512 slots. Latents and velocities are BF16, in batch, channel, frame,
+height, width order. In particular, a latent with 40 rows and 72 columns
+uses `H=20, W=36`. The timestep input is FP32.
+
+For two successive calls, use the scheduler to turn the velocity at
+`t₀` and the current noisy latent into the next latent. Supply that
+latent at `t₁` with the same prompt and frame conditioning. If using
+classifier-free guidance, combine the conditional and unconditional
+predictions before each scheduler update. Retain any history required
+by the scheduler. The transformer has no KV cache across steps.
+
+## Denoise text-to-video latents
+
+Choose `wan2_1_t2v_1_3b` or `wan2_1_t2v_14b` for the corresponding Wan
+2.1 weights. Supply `latent[B,16,F,2*H,2*W]`, the text rows and
+`timestep[B]`. The timestep for each video applies to every patch in
+that video. Read `velocity[B,16,F,2*H,2*W]` and advance the scheduler.
+
+<EntryInterfaces usage="denoise-text-to-video-latents" />
+
+## Condition on one or two frames
+
+Use a single `timestep[B]` value per video and the same text layout as
+above. Wan 2.1 image conditioning needs both the image representation
+and a wider input latent.
+
+| Checkpoint | Module | BF16 `images` |
+| --- | --- | --- |
+| I2V 14B, 480p or 720p | `wan2_1_i2v_14b` | `[B,257,1280]` for the first frame |
+| FLF2V 14B, 720p | `wan2_1_flf2v_14b` | `[2*B,257,1280]` with the first and last frame adjacent for each video |
+
+Use the 257 CLIP vision rows per image, including the class token.
+For two videos with first and last frames, pass the rows in video 0
+first, video 0 last, video 1 first, video 1 last order. The two-frame
+module adds learned positions across each 514-row pair.
+
+Concatenate three tensors on the channel axis to make
+`latent[B,36,F,2*H,2*W]`. Channels 0–15 hold the current noisy sample.
+Channels 16–19 hold the frame mask, with 1 for known frames and 0
+elsewhere. Repeat the first mask four times, then group the remaining
+frames in fours and move the four slots to the channel axis.
+Channels 20–35 hold the encoded conditioning video with the unknown
+frames zero-filled before encoding.
+
+The returned `velocity[B,16,F,2*H,2*W]` updates only the noisy sample.
+Append the same 20 conditioning channels again on the next call. The
+480p and 720p releases share an entry. Choose the weights and latent
+resolution for the desired release.
+
+<EntryInterfaces usage="condition-on-one-or-two-frames" />
+
+## Set one timestep per patch
+
+`wan2_2_ti2v_5b` takes `latent[B,48,F,2*H,2*W]` and the text rows.
+It returns `velocity` with the same shape as the latent. Supply
+`timestep[B,F*H*W]` in frame, row, column order with the column
+varying fastest.
+
+| Mode | Latent | Timestep row |
+| --- | --- | --- |
+| Text to video | Current noisy sample | Repeat the current scheduler timestep for every patch |
+| Image to video | Put the encoded starting image at latent frame 0 and use the current sample elsewhere | Set the first `H*W` slots to zero and the rest to the current timestep |
+
+For the image-conditioned call, restore the starting latent and its
+zero timesteps at each step. Image conditioning uses these latent
+patches directly. There is no separate CLIP port on this entry.
+
+<EntryInterfaces usage="set-one-timestep-per-patch" />

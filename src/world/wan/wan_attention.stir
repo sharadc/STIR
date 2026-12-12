@@ -1,0 +1,113 @@
+from torch.binary_ops import add, sub, mul;
+from torch.creation_ops import full_like;
+from torch.nn_ops import rms_norm;
+from torch.shape_ops import cat, expand, flatten, select, slice, slice_scatter, swap_axis, unflatten, unsqueeze;
+from torch.vae_primitives import sdpa;
+from vision.common.transformer_ops import biased_fc;
+
+// Each pair of rotary coordinates belongs to one grid axis. Temporal
+// coordinates come first, then height and width, with width varying fastest.
+module wan_rotary_grid<F, H, W, LIMIT, K>(in table[LIMIT, K], out grid[1, F * H * W, 1, K]) {
+    static SPACE = 2 * floor_div(K, 6);
+    static TIME = K - 2 * SPACE;
+    time_columns = slice<AXIS=1, START=0, STOP=TIME, STEP=1>(x=table);
+    height_columns = slice<AXIS=1, START=TIME, STOP=TIME + SPACE, STEP=1>(x=table);
+    width_columns = slice<AXIS=1, START=TIME + SPACE, STOP=K, STEP=1>(x=table);
+    t = slice<AXIS=0, START=0, STOP=F, STEP=1>(x=time_columns.y);
+    h = slice<AXIS=0, START=0, STOP=H, STEP=1>(x=height_columns.y);
+    w = slice<AXIS=0, START=0, STOP=W, STEP=1>(x=width_columns.y);
+
+    t_row = unsqueeze<AXIS=1>(x=t.y);
+    t_cell = unsqueeze<AXIS=2>(x=t_row.y);
+    t_height = expand<AXIS=1, SIZE=H>(x=t_cell.y);
+    frames = expand<AXIS=2, SIZE=W>(x=t_height.y);
+    h_row = unsqueeze<AXIS=0>(x=h.y);
+    h_cell = unsqueeze<AXIS=2>(x=h_row.y);
+    h_frames = expand<AXIS=0, SIZE=F>(x=h_cell.y);
+    rows = expand<AXIS=2, SIZE=W>(x=h_frames.y);
+    w_row = unsqueeze<AXIS=0>(x=w.y);
+    w_cell = unsqueeze<AXIS=0>(x=w_row.y);
+    w_frames = expand<AXIS=0, SIZE=F>(x=w_cell.y);
+    columns = expand<AXIS=1, SIZE=H>(x=w_frames.y);
+
+    vertical = cat<AXIS=3>(a=frames.y, b=rows.y);
+    joined = cat<AXIS=3>(a=vertical.y, b=columns.y);
+    spatial = flatten<AXIS=1>(x=joined.y);
+    sequence = flatten<AXIS=0>(x=spatial.y);
+    batch = unsqueeze<AXIS=0>(x=sequence.y);
+    heads = unsqueeze<AXIS=2>(x=batch.y, y=grid);
+}
+
+module wan_rotary<B, N, HEADS, K>(in x[B, N, HEADS, K], in cosine[1, N, 1, K],
+    in sine[1, N, 1, K], out y[B, N, HEADS, K]) {
+    pairs = unflatten<AXIS=3, FACTOR=exact_div(K, 2)>(x=x);
+    even = select<AXIS=4, INDEX=0>(x=pairs.y);
+    odd = select<AXIS=4, INDEX=1>(x=pairs.y);
+    c = slice<AXIS=3, START=0, STOP=K, STEP=2>(x=cosine);
+    s = slice<AXIS=3, START=1, STOP=K, STEP=2>(x=sine);
+    ec = mul(a=even.y, b=c.y);
+    os = mul(a=odd.y, b=s.y);
+    es = mul(a=even.y, b=s.y);
+    oc = mul(a=odd.y, b=c.y);
+    real_part = sub(a=ec.y, b=os.y);
+    imaginary = add(a=es.y, b=oc.y);
+    base = full_like(x=x, value=0);
+    first = slice_scatter<AXIS=3, START=0, STOP=K, STEP=2>(x=base.y, src=real_part.y);
+    second = slice_scatter<AXIS=3, START=1, STOP=K, STEP=2>(x=first.y, src=imaginary.y, y=y);
+}
+
+module wan_head_norm<B, N, D, HEADS>(in x[B, N, D], out y[B, N, HEADS, exact_div(D, HEADS)]) {
+    const scale[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=scale, epsilon=epsilon);
+    heads = unflatten<AXIS=2, FACTOR=HEADS>(x=normalized.y, y=y);
+}
+
+module wan_attention_sum<B, Q, S, HEADS, K>(in query[B, Q, HEADS, K],
+    in key[B, S, HEADS, K], in value[B, S, HEADS, K], out y[B, Q, HEADS * K]) {
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value);
+    attended = sdpa<CAUSAL=0>(query=q.y, key=k.y, value=v.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=sequence.y, y=y);
+}
+
+module wan_self_attention<B, N, D, HEADS>(in x[B, N, D], in cosine[1, N, 1, exact_div(D, HEADS)],
+    in sine[1, N, 1, exact_div(D, HEADS)], out y[B, N, D]) {
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    q = wan_head_norm<HEADS=HEADS>(x=query.y);
+    k = wan_head_norm<HEADS=HEADS>(x=key.y);
+    v = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    rotated_q = wan_rotary(x=q.y, cosine=cosine, sine=sine);
+    rotated_k = wan_rotary(x=k.y, cosine=cosine, sine=sine);
+    attended = wan_attention_sum(query=rotated_q.y, key=rotated_k.y, value=v.y);
+    projected = biased_fc<OUTPUT=D>(x=attended.y, y=y);
+}
+
+module wan_cross_attention<B, N, S, D, HEADS, IMAGE>(in x[B, N, D], in context[B, S, D], out y[B, N, D]) {
+    query = biased_fc<OUTPUT=D>(x=x);
+    q = wan_head_norm<HEADS=HEADS>(x=query.y);
+    text = slice<AXIS=1, START=IMAGE, STOP=S, STEP=1>(x=context);
+    key = biased_fc<OUTPUT=D>(x=text.y);
+    value = biased_fc<OUTPUT=D>(x=text.y);
+    k = wan_head_norm<HEADS=HEADS>(x=key.y);
+    v = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    language = wan_attention_sum(query=q.y, key=k.y, value=v.y);
+
+    IF (IMAGE > 0) {
+        visual = slice<AXIS=1, START=0, STOP=IMAGE, STEP=1>(x=context);
+        image_key = biased_fc<OUTPUT=D>(x=visual.y);
+        image_value = biased_fc<OUTPUT=D>(x=visual.y);
+        ik = wan_head_norm<HEADS=HEADS>(x=image_key.y);
+        iv = unflatten<AXIS=2, FACTOR=HEADS>(x=image_value.y);
+        vision = wan_attention_sum(query=q.y, key=ik.y, value=iv.y);
+        summed = add(a=language.y, b=vision.y, y=combined);
+    }
+    else {
+        combined = language.y;
+    }
+    projected = biased_fc<OUTPUT=D>(x=combined, y=y);
+}
