@@ -1,0 +1,81 @@
+from llm.bart.bart import bart_language_head;
+from llm.marian.marian import marian_embedding;
+from llm.m2m_100.m2m import m2m_encoder_block, m2m_decoder_block, m2m_cached_block;
+from llm.t5.t5 import layer_cache;
+from vision.common.transformer_ops import vision_norm;
+from torch.shape_ops import cat, select, unsqueeze;
+
+module pegasus_prefill<B, E, Q, D, VOCAB, LIMIT, H, FFN, L>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB], out encoded[B, E, D],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    source = marian_embedding<D=D, VOCAB=VOCAB, MAX_T=LIMIT>(ids=ids, past=0);
+    FOR encoder[i in 0:L] {
+        block = m2m_encoder_block<H=H, FFN=FFN>(
+            x=i == 0 ? source.y : encoder[i - 1].block.y, mask=encoder_mask);
+    }
+    encoder_norm = vision_norm(x=encoder[L - 1].block.y, y=encoded);
+    target = marian_embedding<D=D, VOCAB=VOCAB, MAX_T=LIMIT>(ids=decoder_ids, past=0);
+    FOR decoder[i in 0:L] {
+        block = m2m_decoder_block<H=H, FFN=FFN>(
+            x=i == 0 ? target.y : decoder[i - 1].block.y, encoded=encoded, mask=encoder_mask, bias=decoder_bias);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        context_key = unsqueeze<AXIS=0>(x=block.cross_cache.keys);
+        context_value = unsqueeze<AXIS=0>(x=block.cross_cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+            cross_keys = context_key.y;
+            cross_values = context_value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+            append_cross_key = cat<AXIS=0>(a=decoder[i - 1].cross_keys, b=context_key.y, y=cross_keys);
+            append_cross_value = cat<AXIS=0>(a=decoder[i - 1].cross_values, b=context_value.y, y=cross_values);
+        }
+    }
+    decoder_norm = vision_norm(x=decoder[L - 1].block.y);
+    head = bart_language_head<VOCAB=VOCAB>(x=decoder_norm.y, y=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = decoder[L - 1].cross_keys;
+    cross_cache.values = decoder[L - 1].cross_values;
+}
+
+module pegasus_decode<B, E, Q, D, VOCAB, LIMIT, H, FFN, L>(
+    in extent past[], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<L, B, H, past, exact_div(D, H)>,
+    in context_cache: layer_cache<L, B, H, E, exact_div(D, H)>,
+    out logits[B, Q, VOCAB], out self_cache: layer_cache<L, B, H, past + Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    target = marian_embedding<D=D, VOCAB=VOCAB, MAX_T=LIMIT>(ids=decoder_ids, past=past);
+    FOR decoder[i in 0:L] {
+        prefix_k = select<AXIS=0, INDEX=i>(x=past_cache.keys);
+        prefix_v = select<AXIS=0, INDEX=i>(x=past_cache.values);
+        context_k = select<AXIS=0, INDEX=i>(x=context_cache.keys);
+        context_v = select<AXIS=0, INDEX=i>(x=context_cache.values);
+        block = m2m_cached_block<H=H, FFN=FFN>(past=past,
+            x=i == 0 ? target.y : decoder[i - 1].block.y, mask=encoder_mask, bias=decoder_bias,
+            past_cache.keys=prefix_k.y, past_cache.values=prefix_v.y,
+            context_cache.keys=context_k.y, context_cache.values=context_v.y);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    decoder_norm = vision_norm(x=decoder[L - 1].block.y);
+    head = bart_language_head<VOCAB=VOCAB>(x=decoder_norm.y, y=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = context_cache.keys;
+    cross_cache.values = context_cache.values;
+}

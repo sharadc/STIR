@@ -1,0 +1,70 @@
+---
+title: PEGASUS summarization
+description: Encode source text, obtain summary logits and carry the attention state through token and chunk updates.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the tokenizer and resources for your checkpoint. Each module below
+has a companion named with the suffix `_decode`. Both use the same
+vocabulary, layer count and position limit.
+
+| Checkpoint | First call | Vocabulary V | Width D | Layers L | Heads H | Position limit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `google/pegasus-xsum` and `Einmalumdiewelt/PegasusXSUM_GNAD` | `pegasus_xsum` | 96,103 | 1,024 | 16 | 16 | 512 |
+| `google/pegasus-large`, `google/pegasus-cnn_dailymail`, `google/pegasus-multi_news` and `tuner007/pegasus_summarizer` | `pegasus_large` | 96,103 | 1,024 | 16 | 16 | 1,024 |
+| `IDEA-CCNL/Randeng-Pegasus-523M-Summary-Chinese` | `randeng_pegasus_523m` | 50,000 | 1,024 | 16 | 16 | 1,024 |
+| `IDEA-CCNL/Randeng-Pegasus-238M-Summary-Chinese` | `randeng_pegasus_238m` | 50,000 | 768 | 12 | 12 | 1,024 |
+
+## Start a summary
+
+At elaboration, set positive `B` for the batch size, `E` for the padded
+source width and `Q` for the number of target slots in this call. Each
+sequence has its own position budget. Keep `E` and the total consumed
+target width within the table limit. Frozen sinusoidal positions advance
+once per slot, including masked slots.
+
+| Input | What to pass |
+| --- | --- |
+| `ids[B,E]` | int64 source IDs in the range 0 through `V - 1`, right padded with 0 |
+| `encoder_mask[B,E]` | Boolean true on every visible source token, with at least one per row |
+| `decoder_ids[B,Q]` | int64 summary prefix starting with 0, or just that one ID to begin |
+| `decoder_bias[B,1,Q,Q]` | BF16 additive mask with zero on allowed keys and the smallest finite BF16 value on future and padded keys |
+
+**Keep the initial 0 visible** even though 0 is also the padding ID.
+When `Q=1`, use a zero bias. Read BF16 `logits[B,Q,V]`, choose the next
+ID from each row’s last visible slot, and stop on ID 1. The caller
+applies sampling, beam search or a shorter generation limit.
+
+The entry also returns BF16 `encoded[B,E,D]`, `self_cache` and
+`cross_cache`. Each cache has `keys` and `values` in layer, batch, head,
+sequence, channel order. The self cache has shape `[L,B,H,Q,64]` and
+the cross cache has shape `[L,B,H,E,64]`.
+
+<EntryInterfaces usage="start-a-summary" />
+
+## Continue a summary
+
+Use the corresponding `_decode` module. Keep `B`, `E`, the original
+`encoder_mask` and row order. Supply the preceding target width as the
+runtime int64 scalar `past`. It is shared by the batch. Bind `past_cache`
+to the previous `self_cache` and `context_cache` to the previous
+`cross_cache`. The source does not need to be encoded again.
+
+| Call | Elaboration | Inputs for this step | Returned state |
+| --- | --- | --- | --- |
+| One token | `Q=1` | The new ID per row and bias `[B,1,1,past+1]` | Self width `past + 1` |
+| Chunk | `Q>1` | `Q` new IDs per row and bias `[B,1,Q,past+Q]` | Self width `past + Q` |
+
+Keep `past + Q` within the position limit. Pass int64 `decoder_ids[B,Q]`.
+For row `i` of the BF16 bias, keep valid keys through column `past + i`
+inclusive and mask later columns. The updated logits have shape `[B,Q,V]`.
+The cross cache keeps its source width `E`.
+
+For example, call `pegasus_xsum` with `B=1, E=48, Q=1` and decoder
+start ID 0. Save both caches. Call `pegasus_xsum_decode` with the ID
+chosen from `logits[0,0]`, `past=1`, `Q=1` and the saved caches. Carry
+the two-position self cache and 48-position cross cache into the next
+call with `past=2`. Begin a new source with the first entry.
+
+<EntryInterfaces usage="continue-a-summary" />
