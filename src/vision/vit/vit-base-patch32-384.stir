@@ -1,0 +1,8 @@
+from vit import vit_classifier;
+
+module vit_base_patch32_384<B, H, W>(
+    in pixels[B, 3, H, W], in mask[B, 1 + floor_div(H, 32) * floor_div(W, 32)],
+    out logits[B, 1000]) {
+    model = vit_classifier<D=768, FFN=3072, HEADS=12, LAYERS=12, PATCH=32, IMAGE=384, CLASSES=1000>(
+        pixels=pixels, mask=mask, logits=logits);
+}

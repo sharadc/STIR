@@ -1,0 +1,72 @@
+---
+title: Vision Transformer and DeiT
+description: Classify RGB images or extract patch and pooled features with ViT and non-distilled DeiT checkpoints.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Prepare images
+
+Set `B` to the positive batch size and `H`, `W` to the height and width
+of the processed images in pixels. Each side must contain at least one
+complete patch. Supply BF16 `pixels[B, 3, H, W]` in RGB order. Follow the
+checkpoint's processor. For the Google and Meta entries, rescale bytes to
+[0, 1], then subtract 0.5 and divide by 0.5 in each channel.
+
+For patch side `P`, the token count is
+`N = 1 + floor(H / P) * floor(W / P)`. The encoder drops incomplete
+patches at the bottom and right. It uses the learned positions directly
+for square inputs with the original patch grid. For every other shape it
+resizes the spatial positions by bicubic interpolation, preserving the
+class position.
+
+Pass a Boolean `mask[B, N]`. The first column is the class token and the
+remaining columns follow the patch grid in row order. Use all true to
+attend to the whole image, or set a patch to false to hide it as an
+attention key. Keep the class token visible. Masked positions still
+produce output rows. Each call is independent.
+
+## Classification
+
+Use the [image inputs](#prepare-images) above. The classification head
+reads the final normalized class token and returns BF16 `logits[B, classes]`
+in checkpoint label order. For example, for two 224 × 224 images and a
+16-pixel patch, call `vit_base_patch16_224<B=2, H=224, W=224>` with
+`pixels[2, 3, 224, 224]` and `mask[2, 197]`. Read `logits[2, 1000]`.
+
+| Checkpoint | Native side | Patch side | Classes |
+| --- | ---: | ---: | ---: |
+| `google/vit-base-patch16-224` | 224 | 16 | 1,000 |
+| `google/vit-base-patch16-384` | 384 | 16 | 1,000 |
+| `google/vit-base-patch32-384` | 384 | 32 | 1,000 |
+| `google/vit-large-patch16-224` | 224 | 16 | 1,000 |
+| `google/vit-large-patch16-384` | 384 | 16 | 1,000 |
+| `google/vit-large-patch32-384` | 384 | 32 | 1,000 |
+| `facebook/deit-base-patch16-224` | 224 | 16 | 1,000 |
+| `facebook/deit-base-patch16-384` | 384 | 16 | 1,000 |
+| `facebook/deit-small-patch16-224` | 224 | 16 | 1,000 |
+| `facebook/deit-tiny-patch16-224` | 224 | 16 | 1,000 |
+| `WinKawaks/vit-small-patch16-224` | 224 | 16 | 1,000 |
+| `nateraw/food` | 224 | 16 | 101 |
+| `patcdaniel/UCSCPhytoViT83` | 224 | 16 | 83 |
+| `amunchet/rorshark-vit-base` | 224 | 16 | 2 |
+
+<EntryInterfaces usage="classification" />
+
+## Feature extraction
+
+Use the [same pixels and visibility mask](#prepare-images). Read
+`encoded[B, N, D]` for the normalized class and patch features.
+`pooled[B, D]` is the class token after the learned projection and
+tanh. Both outputs use BF16. For a 224 × 224 image with patch side 32,
+the encoder returns one class row followed by 49 patch rows.
+
+| Checkpoint | Native side | Patch side | Width D |
+| --- | ---: | ---: | ---: |
+| `google/vit-base-patch16-224-in21k` | 224 | 16 | 768 |
+| `google/vit-base-patch32-224-in21k` | 224 | 32 | 768 |
+| `google/vit-huge-patch14-224-in21k` | 224 | 14 | 1,280 |
+| `google/vit-large-patch16-224-in21k` | 224 | 16 | 1,024 |
+| `google/vit-large-patch32-224-in21k` | 224 | 32 | 1,024 |
+
+<EntryInterfaces usage="feature-extraction" />

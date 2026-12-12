@@ -1,0 +1,8 @@
+from vit import vit_classifier;
+
+module deit_small_patch16_224<B, H, W>(
+    in pixels[B, 3, H, W], in mask[B, 1 + floor_div(H, 16) * floor_div(W, 16)],
+    out logits[B, 1000]) {
+    model = vit_classifier<D=384, FFN=1536, HEADS=6, LAYERS=12, PATCH=16, IMAGE=224, CLASSES=1000>(
+        pixels=pixels, mask=mask, logits=logits);
+}

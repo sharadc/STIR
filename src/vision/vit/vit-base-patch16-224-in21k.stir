@@ -1,0 +1,8 @@
+from vit import vit_features;
+
+module vit_base_patch16_224_in21k<B, H, W>(
+    in pixels[B, 3, H, W], in mask[B, 1 + floor_div(H, 16) * floor_div(W, 16)],
+    out encoded[B, 1 + floor_div(H, 16) * floor_div(W, 16), 768], out pooled[B, 768]) {
+    model = vit_features<D=768, FFN=3072, HEADS=12, LAYERS=12, PATCH=16, IMAGE=224, POOLED=768>(
+        pixels=pixels, mask=mask, encoded=encoded, pooled=pooled);
+}
