@@ -1,0 +1,126 @@
+---
+title: Janus and Janus-Pro
+description: Pass image features into a Janus prompt, continue a conversation, or generate and render 576 image codes.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the checkpoint prefix in the table with the suffix for each call. For
+example, `janus_pro_7b_vision` returns features for `janus_pro_7b_prompt`.
+Keep the weights, tokenizer and chat template from one checkpoint together.
+
+| Checkpoint | Module prefix | Chat template | Feature width D | Layers | Heads H |
+| --- | --- | --- | ---: | ---: | ---: |
+| [Janus-Pro-7B](https://huggingface.co/deepseek-ai/Janus-Pro-7B) | `janus_pro_7b` | `deepseek` | 4096 | 30 | 32 |
+| [Janus-Pro-1B](https://huggingface.co/deepseek-ai/Janus-Pro-1B) | `janus_pro_1b` | `deepseek` | 2048 | 24 | 16 |
+| [Janus-1.3B](https://huggingface.co/deepseek-ai/Janus-1.3B) | `janus_1_3b` | `deepseek_old` | 2048 | 24 | 16 |
+
+For image understanding, call `_vision`, then `_prompt`, then `_text`.
+For image generation, call `_image_start`, repeat `_image_step` and finish
+with `_pixels`. The two routes use different image representations.
+
+### Decoder state
+
+Elaborate `B` for the number of sequences and `Q` for the number of **new**
+positions per sequence. Pass `past[B]` as an integer extent giving the
+prefix length of each sequence. Start at zero and keep each row within
+16,384 positions including new tokens. Use unpadded inputs of equal new
+length. The public entries take no padding mask.
+
+Across decoder calls carry the keys and values of every layer under
+`model.decoder.layers[i].block.attention.cache`. The BF16 state uses
+`[B, past, H, 128]` with the time axis sized by each row's prefix. Preserve
+row order and move each pair to the same layer of the next module. Each
+call appends its new keys and values. Increase each prefix length by the
+number of positions consumed. Reset both the lengths and the cache when
+starting an independent request.
+
+## Encode images
+
+Set `I` to the positive total number of images in the batch. Feed
+`_vision` BF16 RGB `pixels[I, 3, 384, 384]` from the checkpoint processor.
+For byte-valued channels the normalization is `(value / 255 - 0.5) / 0.5`.
+Keep the BF16 output `features[I, 576, D]` in prompt order. Each image
+contributes a 24 by 24 grid in row-major order. This call has no cache.
+
+<EntryInterfaces usage="encode-images" />
+
+## Insert image features
+
+Elaborate `_prompt` with `I` from the vision call and `B` and `Q` from
+the expanded prompt. Pass `past[B]`, the BF16 `features`, int64
+`token_ids[B, Q]` in `0..102399`, and Boolean `image_slots[B, Q]`.
+Use the [checkpoint processor](https://github.com/deepseek-ai/Janus/blob/main/janus/models/processing_vlm.py)
+to expand each image placeholder. Mark exactly 576 positions per image
+as true, leaving both image delimiters false. The module replaces those
+positions with feature vectors in batch order, then token order. Keep
+even the placeholder IDs within the embedding table.
+
+The output is BF16 `logits[B, Q, 102400]`. Choose the next text token
+from the last row of each sequence. For example, a single 600-position
+prompt with one image uses `B=1, I=1, Q=600, past=[0]`. Carry the updated
+state into `_text` with `Q=1, past=[600]` and the chosen token.
+
+<EntryInterfaces usage="insert-image-features" />
+
+## Continue text
+
+Use `_text` with int64 `token_ids[B, Q]` in `0..102399` and `past[B]`.
+It returns BF16 `logits[B, Q, 102400]` and updates the decoder state.
+
+| Call | Settings and input | State for the next call |
+| --- | --- | --- |
+| Text-only prompt | Positive `Q`, zero prefixes and the full text prompt | Each prefix grows to `Q` |
+| One token | `Q=1` and the selected token | Each prefix grows by one |
+| More text | `Q>1` and only the new chunk | Each prefix grows by `Q` |
+
+After the 600-position example, the first token call returns caches of
+length 601. Pass those caches, `past=[601]` and the next selected token
+to a second `Q=1` call.
+
+<EntryInterfaces usage="continue-text" />
+
+## Start an image
+
+Give `_image_start` a text prompt ending in the beginning-of-image marker.
+Set `Q` to the complete token count, `past` to zeros and `B` to the number
+of prompt rows. Pass int64 `token_ids[B, Q]` in `0..102399`. Reserve 575
+more decoder positions after the prompt. Read the first code from the
+BF16 scores `logits[B, 16384]` using your sampler.
+
+For the [publisher's guidance procedure](https://github.com/deepseek-ai/Janus/blob/main/generation_inference.py),
+pair each prompt with an unconditional row immediately after it. Keep
+the first and last tokens of that row and fill its interior with the
+processor's pad ID. These IDs are attended. For one image use `B=2`.
+Combine the rows as `unconditional + scale * (conditional - unconditional)`
+before sampling one code per pair. A 20-token prompt produces a cache
+of length 20 for each row. Pass both caches and `past=[20, 20]` to
+`_image_step` with the same sampled code in both rows.
+
+<EntryInterfaces usage="start-an-image" />
+
+## Predict the next code
+
+Set `B` to the same row count as `_image_start`. The step has a fixed
+width of one. Feed `past[B]`, the previous decoder state and int64
+`image_ids[B, 1]` in `0..16383`. Use the returned BF16
+`logits[B, 16384]` to select the next code. Continue applying the same
+guidance rule when using pairs.
+
+For example, starting with `past=[20, 20]`, consume code 1 and select
+code 2. Reuse the returned keys and values, set `past=[21, 21]` and
+consume code 2 to select code 3. Keep all sampled codes in generation
+order. After 575 step calls the first code and the 575 new codes
+complete the grid. The last code goes directly into the renderer.
+
+<EntryInterfaces usage="predict-the-next-code" />
+
+## Render image codes
+
+Set `B` to the number of images after collapsing any guidance pairs.
+Give `_pixels` int64 `image_ids[B, 576]` in `0..16383` in row-major
+order. It returns BF16 RGB `pixels[B, 384, 384, 3]` with channels last.
+For display, convert to float, map `(pixels + 1) * 127.5`, clip to
+`[0, 255]` and convert to bytes. The renderer needs no decoder state.
+
+<EntryInterfaces usage="render-image-codes" />

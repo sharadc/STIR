@@ -1,0 +1,81 @@
+from multimodal.siglip.siglip_vision import siglip_vision;
+from vision.common.transformer_ops import biased_fc;
+from llm.llama.llama_decoder import llama_block;
+from llm.llama.ops import rms_norm, rope_tables;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import flatten, unflatten, select, unsqueeze;
+from torch.unary_ops import gelu;
+
+module janus_aligner<B, N, INPUT, D>(in x[B, N, INPUT], out y[B, N, D]) {
+    up = biased_fc<OUTPUT=D>(x=x);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y, y=y);
+}
+
+module janus_vision<B, SIZE, PATCH, VD, VH, VF, VL, D>(
+    in pixels[B, 3, SIZE, SIZE],
+    out features[B, exact_div(SIZE, PATCH) * exact_div(SIZE, PATCH), D]) {
+    tower = siglip_vision<D=VD, FFN=VF, HEADS=VH, PATCH=PATCH, LAYERS=VL, APPROXIMATE=0>(pixel_values=pixels);
+    aligner = janus_aligner<D=D>(x=tower.features, y=features);
+}
+
+module janus_backbone<B, Q, D, FF, H, L, LIMIT>(
+    in extent past[B], in x[B, Q, D], out hidden[B, Q, D]) {
+    const inv_freq[exact_div(exact_div(D, H), 2)];
+    tables = rope_tables<Q=Q, D=exact_div(D, H)>(past=past, inv_freq=inv_freq);
+    rows = flatten<AXIS=0>(x=x);
+    FOR layers[i in 0:L] {
+        block = llama_block<FFN_DIM=FF, QUERY_HEADS=H, MAX_T=LIMIT>(
+            x=i == 0 ? rows.y : layers[i - 1].block.y, past=past, rope=tables.rope);
+    }
+    norm = rms_norm(x=layers[L - 1].block.y);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=norm.y, y=hidden);
+}
+
+module janus_text<B, Q, D, FF, H, L, LIMIT, VOCAB>(
+    in extent past[B], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const tokens[VOCAB, D];
+    const vocabulary[VOCAB, D];
+    text = embedding(indices=token_ids, weight=tokens);
+    decoder = janus_backbone<FF=FF, H=H, L=L, LIMIT=LIMIT>(past=past, x=text.y);
+    result = linear(x=decoder.hidden, weight=vocabulary, y=logits);
+}
+
+module janus_prompt<B, Q, I, N, D, FF, H, L, LIMIT, VOCAB>(
+    in extent past[B], in token_ids[B, Q], in image_slots[B, Q],
+    in features[I, N, D], out logits[B, Q, VOCAB]) {
+    const tokens[VOCAB, D];
+    const vocabulary[VOCAB, D];
+    text = embedding(indices=token_ids, weight=tokens);
+    rows = flatten<AXIS=0>(x=features);
+    expanded = unsqueeze<AXIS=2>(x=image_slots);
+    merged = masked_scatter(x=text.y, mask=expanded.y, source=rows.y);
+    decoder = janus_backbone<FF=FF, H=H, L=L, LIMIT=LIMIT>(past=past, x=merged.y);
+    result = linear(x=decoder.hidden, weight=vocabulary, y=logits);
+}
+
+module janus_code_head<B, Q, D, CODES>(in x[B, Q, D], out logits[B, CODES]) {
+    latest = select<AXIS=1, INDEX=Q - 1>(x=x);
+    up = biased_fc<OUTPUT=D>(x=latest.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=CODES>(x=activated.y, y=logits);
+}
+
+// Start an image from a text prompt, then feed one sampled code per call.
+module janus_image_start<B, Q, D, FF, H, L, LIMIT, VOCAB, CODES>(
+    in extent past[B], in token_ids[B, Q], out logits[B, CODES]) {
+    const tokens[VOCAB, D];
+    text = embedding(indices=token_ids, weight=tokens);
+    decoder = janus_backbone<FF=FF, H=H, L=L, LIMIT=LIMIT>(past=past, x=text.y);
+    head = janus_code_head<CODES=CODES>(x=decoder.hidden, logits=logits);
+}
+
+module janus_image_step<B, D, FF, H, L, LIMIT, CODE_DIM, CODES>(
+    in extent past[B], in image_ids[B, 1], out logits[B, CODES]) {
+    const codebook[CODES, CODE_DIM];
+    codes = embedding(indices=image_ids, weight=codebook);
+    aligner = janus_aligner<D=D>(x=codes.y);
+    decoder = janus_backbone<FF=FF, H=H, L=L, LIMIT=LIMIT>(past=past, x=aligner.y);
+    head = janus_code_head<CODES=CODES>(x=decoder.hidden, logits=logits);
+}

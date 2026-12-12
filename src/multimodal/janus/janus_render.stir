@@ -1,0 +1,93 @@
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.flux2.vae_ops import vae_norm;
+from torch.vae_primitives import nearest_scale2d;
+from torch.unary_ops import sigmoid, clamp_min;
+from torch.binary_ops import add, div, mul;
+from torch.linalg_ops import bmm;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import norm;
+from torch.shape_ops import expand, flatten, unflatten, permute, swap_axis;
+from torch.layout_primitives import contiguous;
+
+// The released decoder multiplies by the rounded sigmoid after each normalization.
+module janus_swish<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    normalized = vae_norm<GROUPS=32>(x=x);
+    gate = sigmoid(x=normalized.y);
+    activated = mul(a=normalized.y, b=gate.y, y=y);
+}
+
+module janus_residual<B, C, H, W, OUT>(in x[B, C, H, W], out y[B, OUT, H, W]) {
+    first = janus_swish(x=x);
+    conv1 = spatial_conv<OUTPUT=OUT, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=first.y);
+    second = janus_swish(x=conv1.y);
+    conv2 = spatial_conv<OUTPUT=OUT, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=second.y);
+    IF (C == OUT) {
+        skip = x;
+    } else {
+        shortcut = spatial_conv<OUTPUT=OUT, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=x, y=skip);
+    }
+    result = add(a=skip, b=conv2.y, y=y);
+}
+
+module janus_spatial_attention<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const scale[];
+    normalization = vae_norm<GROUPS=32>(x=x);
+    q = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=normalization.y);
+    k = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=normalization.y);
+    v = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=normalization.y);
+    rows = flatten<AXIS=2>(x=q.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=rows.y);
+    key = flatten<AXIS=2>(x=k.y);
+    value = flatten<AXIS=2>(x=v.y);
+    scores = bmm(a=query.y, b=key.y);
+    scaled = mul(a=scores.y, b=scale);
+    probability = softmax<AXIS=2>(x=scaled.y);
+    weights = swap_axis<AXIS0=1, AXIS1=2>(x=probability.y);
+    mixed = bmm(a=value.y, b=weights.y);
+    grid = unflatten<AXIS=2, FACTOR=H>(x=mixed.y);
+    output = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=grid.y);
+    result = add(a=x, b=output.y, y=y);
+}
+
+module janus_level<B, C, H, W, OUT, ATTEND, UP>(in x[B, C, H, W], out y) {
+    FOR blocks[j in 0:3] {
+        residual = janus_residual<OUT=OUT>(x=j == 0 ? x : blocks[j - 1].hidden);
+        IF (ATTEND) {
+            attention = janus_spatial_attention(x=residual.y, y=hidden);
+        } else {
+            hidden = residual.y;
+        }
+    }
+    IF (UP) {
+        larger = nearest_scale2d<FACTOR=2>(x=blocks[2].hidden);
+        conv = spatial_conv<OUTPUT=OUT, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=larger.y, y=y);
+    } else {
+        y = blocks[2].hidden;
+    }
+}
+
+module janus_pixels<B, SIDE, CHANNELS, Z, CODE_DIM, CODES>(
+    in image_ids[B, SIDE * SIDE], out pixels[B, 16 * SIDE, 16 * SIDE, 3]) {
+    const codebook[CODES, CODE_DIM];
+    const epsilon[];
+    vectors = embedding(indices=image_ids, weight=codebook);
+    length = norm<AXIS=2, KEEPDIM=1>(x=vectors.y);
+    bound = clamp_min(x=length.y, minimum=epsilon);
+    divisor = expand<AXIS=2, SIZE=CODE_DIM>(x=bound.y);
+    unit = div(a=vectors.y, b=divisor.y);
+    cells = unflatten<AXIS=1, FACTOR=SIDE>(x=unit.y);
+    channels = permute<ORDER=(0, 3, 1, 2)>(x=cells.y);
+    grid = contiguous(x=channels.y);
+    post = spatial_conv<OUTPUT=Z, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=grid.y);
+    first = spatial_conv<OUTPUT=4 * CHANNELS, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=post.y);
+    before = janus_residual<OUT=4 * CHANNELS>(x=first.y);
+    middle = janus_spatial_attention(x=before.y);
+    after = janus_residual<OUT=4 * CHANNELS>(x=middle.y);
+    FOR levels[i in 0:5] {
+        level = janus_level<OUT=CHANNELS * (i == 0 ? 4 : (i <= 2 ? 2 : 1)), ATTEND=(i == 0 ? 1 : 0), UP=(i == 4 ? 0 : 1)>(
+            x=i == 0 ? after.y : levels[i - 1].level.y);
+    }
+    last = janus_swish(x=levels[4].level.y);
+    rgb = spatial_conv<OUTPUT=3, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=last.y);
+    result = permute<ORDER=(0, 2, 3, 1)>(x=rgb.y, y=pixels);
+}

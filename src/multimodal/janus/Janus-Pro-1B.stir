@@ -1,0 +1,37 @@
+from janus import janus_vision, janus_prompt, janus_text, janus_image_start, janus_image_step;
+from janus_render import janus_pixels;
+
+module janus_pro_1b_vision<I>(in pixels[I, 3, 384, 384], out features[I, 576, 2048]) {
+    model = janus_vision<SIZE=384, PATCH=16, VD=1024, VH=16, VF=4096, VL=24, D=2048>(
+        pixels=pixels, features=features);
+}
+
+module janus_pro_1b_prompt<B, Q, I>(
+    in extent past[B], in token_ids[B, Q], in image_slots[B, Q],
+    in features[I, 576, 2048], out logits[B, Q, 102400]) {
+    model = janus_prompt<N=576, D=2048, FF=5632, H=16, L=24, LIMIT=16384, VOCAB=102400>(
+        past=past, token_ids=token_ids, image_slots=image_slots, features=features, logits=logits);
+}
+
+module janus_pro_1b_text<B, Q>(
+    in extent past[B], in token_ids[B, Q], out logits[B, Q, 102400]) {
+    model = janus_text<D=2048, FF=5632, H=16, L=24, LIMIT=16384, VOCAB=102400>(
+        past=past, token_ids=token_ids, logits=logits);
+}
+
+module janus_pro_1b_image_start<B, Q>(
+    in extent past[B], in token_ids[B, Q], out logits[B, 16384]) {
+    model = janus_image_start<D=2048, FF=5632, H=16, L=24, LIMIT=16384, VOCAB=102400, CODES=16384>(
+        past=past, token_ids=token_ids, logits=logits);
+}
+
+module janus_pro_1b_image_step<B>(
+    in extent past[B], in image_ids[B, 1], out logits[B, 16384]) {
+    model = janus_image_step<D=2048, FF=5632, H=16, L=24, LIMIT=16384, CODE_DIM=8, CODES=16384>(
+        past=past, image_ids=image_ids, logits=logits);
+}
+
+module janus_pro_1b_pixels<B>(in image_ids[B, 576], out pixels[B, 384, 384, 3]) {
+    model = janus_pixels<SIDE=24, CHANNELS=128, Z=256, CODE_DIM=8, CODES=16384>(
+        image_ids=image_ids, pixels=pixels);
+}
