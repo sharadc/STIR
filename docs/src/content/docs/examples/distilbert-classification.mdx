@@ -1,6 +1,6 @@
 ---
 title: DistilBERT
-description: Call DistilBERT classifiers, span scorers, and masked language models.
+description: Use DistilBERT for sequence and token classification, question answering and masked token prediction.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -10,7 +10,7 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 The entry takes a batch of tokenized sequences and returns one score
 per class for each sequence. Set `B` to the positive batch size and `Q`
 to the padded sequence width, from 1 to 512. The model fixes six layers,
-12 heads of width 64, and a 30,522-entry vocabulary.
+12 heads of width 64 and 512 positions. The default vocabulary has 30,522 tokens. Use the multilingual vocabulary where indicated.
 
 | Port | Dtype and shape | What to pass or read |
 | --- | --- | --- |
@@ -44,6 +44,20 @@ the selected checkpoint’s published tokenizer and its class order.
 | Emotion DistilBERT (Estelle) | LABEL_0, LABEL_1, LABEL_2, LABEL_3, LABEL_4, LABEL_5 |
 | Emotion DistilBERT (ktysu1026) | sadness, joy, love, anger, fear, surprise |
 
+### More sequence classifiers
+
+| Checkpoint | Vocabulary | Class labels in logit order |
+| --- | ---: | --- |
+| `distilbert/distilbert-base-uncased-finetuned-sst-2-english` | 30,522 | NEGATIVE, POSITIVE |
+| `lxyuan/distilbert-base-multilingual-cased-sentiments-student` | 119,547 | positive, neutral, negative |
+| `cybersectony/phishing-email-detection-distilbert_v2.4.1` | 30,522 | LABEL_0, LABEL_1, LABEL_2, LABEL_3 |
+| `ptouch/phishing-distilbert-cyber207` | 30,522 | LABEL_0, LABEL_1 |
+| `tabularisai/multilingual-sentiment-analysis` | 119,547 | Very Negative, Negative, Neutral, Positive, Very Positive |
+| `bhadresh-savani/distilbert-base-uncased-emotion` | 30,522 | sadness, joy, love, anger, fear, surprise |
+| `typeform/distilbert-base-uncased-mnli` | 30,522 | ENTAILMENT, NEUTRAL, CONTRADICTION |
+| `martin-ha/toxic-comment-model` | 30,522 | non-toxic, toxic |
+| `Seethal/sentiment_analysis_generic_dataset` | 30,522 | LABEL_0, LABEL_1, LABEL_2 |
+
 <EntryInterfaces />
 
 ## Masked language modeling
@@ -57,6 +71,16 @@ Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token sl
 | SPLADE Ecommerce DistilBERT logits | 30,522 |
 | IMDb DistilBERT masked LM (bnewmiller) | 30,522 |
 | IMDb DistilBERT masked LM (KhaledAalnobani) | 30,522 |
+| `distilbert/distilbert-base-uncased` | 30,522 |
+| `distilbert/distilbert-base-multilingual-cased` | 119,547 |
+| `distilbert/distilbert-base-cased` | 28,996 |
+| `rIsHu009/distilbert-imdb-mlm-accelerate` | 30,522 |
+| `line-corporation/line-distilbert-base-japanese` | 32,768 |
+
+`medicalai/ClinicalBERT` shares the multilingual cased entry. Use its
+own tokenizer and parameters. LINE's Japanese model initializes its
+position table with sinusoids. Pass the same integer position indices
+and let the model look up the corresponding rows.
 
 For SPLADE Ecommerce, consume the native token-by-vocabulary logits before the publisher’s downstream SPLADE activation, vocabulary pooling, and sparse-vector construction.
 
@@ -71,5 +95,33 @@ Read BF16 `start_logits[B,Q]` and `end_logits[B,Q]`. Keep candidate spans inside
 | Checkpoint | Maximum tokens |
 | --- | ---: |
 | XRe03 DistilBERT QA | 512 |
+| `distilbert/distilbert-base-cased-distilled-squad` | 512 |
+| `distilbert/distilbert-base-uncased-distilled-squad` | 512 |
+
+The cased SQuAD model uses 28,996 token IDs. The uncased model uses
+30,522. Use its matching tokenizer for both the question and the passage.
 
 <EntryInterfaces usage="span-question-answering" />
+
+## Token classification
+
+Set positive `B` and choose `Q` from 1 through 512, including special
+tokens and padding. Pass int64 `ids[B,Q]` from the checkpoint tokenizer
+and int64 `positions[B,Q]` numbered from zero in each sequence. Set
+boolean `mask[B,Q]` to true on valid keys and false on padding. Keep
+at least one key visible in each row.
+
+Read BF16 `logits[B,Q,C]` in the checkpoint’s `id2label` order. Select the
+highest score for each token you want to label. Ignore padding and
+special tokens, then use tokenizer offsets to map the chosen labels
+to spans in the original text. Each call is independent.
+
+| Checkpoint | Vocabulary | Labels C |
+| --- | ---: | ---: |
+| `OpenMed/OpenMed-NER-BloodCancerDetect-TinyMed-65M` | 28,996 | 3 |
+| `OpenMed/OpenMed-NER-PathologyDetect-TinyMed-135M` | 119,547 | 3 |
+| `d4data/biomedical-ner-all` | 30,522 | 84 |
+| `Davlan/distilbert-base-multilingual-cased-ner-hrl` | 119,547 | 9 |
+| `dslim/distilbert-NER` | 28,996 | 9 |
+
+<EntryInterfaces usage="token-classification" />

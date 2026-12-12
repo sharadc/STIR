@@ -1,0 +1,9 @@
+from distilbert_token_heads import distilbert_token_encoder;
+from llm.bert.bert_ops import bert_linear;
+
+module distilbert_tagging<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, LABELS>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, Q, LABELS]) {
+    encoder = distilbert_token_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, D=D,
+        FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(ids=ids, positions=positions, mask=mask);
+    output = bert_linear<OUTPUT=LABELS>(x=encoder.tokens_out, y=logits);
+}
