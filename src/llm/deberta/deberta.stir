@@ -1,0 +1,172 @@
+from torch.binary_ops import add, sub, mul, div, bitwise_and, gt, lt, le;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import bmm;
+from torch.nn_ops import embedding, layer_norm, linear, softmax;
+from torch.relative_position_ops import ceil, masked_fill;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import expand, flatten, repeat, select, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index, to_mask;
+from torch.unary_ops import abs, bitwise_not, clamp, gelu, log, neg, sign, sqrt;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+
+// Near positions retain their signed distance. Distant positions use logarithmic buckets.
+module deberta_relative<Q, BUCKETS>(out offsets[1, Q, Q]) {
+    static MID = exact_div(BUCKETS, 2);
+    const base[];
+    positions = arange<N=Q>();
+    rows = unsqueeze<AXIS=1>(x=positions.y);
+    columns = unsqueeze<AXIS=0>(x=positions.y);
+    distance = sub(a=rows.y, b=columns.y);
+    direction = sign(x=distance.y);
+    upper = lt(a=distance.y, b=MID);
+    lower = gt(a=distance.y, b=0 - MID);
+    near = bitwise_and(a=upper.y, b=lower.y);
+    absolute = abs(x=distance.y);
+    safe = where(condition=near.y, a=MID - 1, b=absolute.y);
+    relative = div(a=safe.y, b=MID);
+    numerator = log(x=relative.y);
+    denominator = log(x=base);
+    fraction = div(a=numerator.y, b=denominator.y);
+    span = mul(a=fraction.y, b=MID - 1);
+    rounded = ceil(x=span.y);
+    bucket = add(a=rounded.y, b=MID);
+    signed = mul(a=bucket.y, b=direction.y);
+    exact = le(a=safe.y, b=MID);
+    chosen = where(condition=exact.y, a=distance.y, b=signed.y);
+    indices = to_index(x=chosen.y);
+    shared = unsqueeze<AXIS=0>(x=indices.y, y=offsets);
+}
+
+module deberta_heads<B, Q, H, HD>(in x[B, Q, H * HD], out y[B * H, Q, HD]) {
+    rows = unflatten<AXIS=2, FACTOR=H>(x=x);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=rows.y);
+    packed = contiguous(x=heads.y);
+    batches = flatten<AXIS=0>(x=packed.y, y=y);
+}
+
+module deberta_attention<B, Q, D, H, BUCKETS>(
+    in x[B, Q, D], in mask[B, 1, Q, Q], in relative[2 * BUCKETS, D],
+    in offsets[1, Q, Q], out y[B, Q, D]) {
+    static HD = exact_div(D, H);
+    const q_weight[D, D];
+    const q_bias[D];
+    const k_weight[D, D];
+    const k_bias[D];
+    const width[];
+    const minimum[];
+
+    q = linear(x=x, weight=q_weight, bias=q_bias);
+    k = linear(x=x, weight=k_weight, bias=k_bias);
+    v = biased_fc<OUTPUT=D>(x=x);
+    query = deberta_heads<H=H, HD=HD>(x=q.y);
+    key = deberta_heads<H=H, HD=HD>(x=k.y);
+    value = deberta_heads<H=H, HD=HD>(x=v.y);
+    channels = mul(a=width, b=3);
+    scale = sqrt(x=channels.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=key.y);
+    scaled = div(a=transposed.y, b=scale.y);
+    content = bmm(a=query.y, b=scaled.y);
+
+    // Position keys and queries reuse the two content projections.
+    shared = unsqueeze<AXIS=0>(x=relative);
+    rq = linear(x=shared.y, weight=q_weight, bias=q_bias);
+    rk = linear(x=shared.y, weight=k_weight, bias=k_bias);
+    rh = deberta_heads<H=H, HD=HD>(x=rq.y);
+    kh = deberta_heads<H=H, HD=HD>(x=rk.y);
+    repeated_q = repeat<REPEATS=(B, 1, 1)>(x=rh.y);
+    repeated_k = repeat<REPEATS=(B, 1, 1)>(x=kh.y);
+    pos_q = swap_axis<AXIS0=1, AXIS1=2>(x=repeated_q.y);
+    pos_k = swap_axis<AXIS0=1, AXIS1=2>(x=repeated_k.y);
+    c2p = bmm(a=query.y, b=pos_k.y);
+    p2c = bmm(a=key.y, b=pos_q.y);
+
+    c2p_offset = add(a=offsets, b=BUCKETS);
+    c2p_clamped = clamp(x=c2p_offset.y, minimum=0, maximum=2 * BUCKETS - 1);
+    c2p_rows = expand<AXIS=0, SIZE=B * H>(x=c2p_clamped.y);
+    c2p_read = gather<AXIS=2>(x=c2p.y, indices=c2p_rows.y);
+    c2p_scale = sqrt(x=channels.y);
+    c2p_scores = div(a=c2p_read.y, b=c2p_scale.y);
+    first = add(a=c2p_scores.y, b=0);
+    opposite = neg(x=offsets);
+    p2c_offset = add(a=opposite.y, b=BUCKETS);
+    p2c_clamped = clamp(x=p2c_offset.y, minimum=0, maximum=2 * BUCKETS - 1);
+    p2c_rows = expand<AXIS=0, SIZE=B * H>(x=p2c_clamped.y);
+    p2c_read = gather<AXIS=2>(x=p2c.y, indices=p2c_rows.y);
+    p2c_transposed = swap_axis<AXIS0=1, AXIS1=2>(x=p2c_read.y);
+    p2c_scale = sqrt(x=channels.y);
+    p2c_scores = div(a=p2c_transposed.y, b=p2c_scale.y);
+    bias = add(a=first.y, b=p2c_scores.y);
+    sum = add(a=content.y, b=bias.y);
+    grid = unflatten<AXIS=0, FACTOR=B>(x=sum.y);
+    visible = to_mask(x=mask);
+    hidden = bitwise_not(x=visible.y);
+    logits = masked_fill(x=grid.y, mask=hidden.y, value=minimum);
+    probs = softmax<AXIS=3>(x=logits.y);
+    flat = flatten<AXIS=0>(x=probs.y);
+    context = bmm(a=flat.y, b=value.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=context.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=rows.y);
+    packed = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=packed.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module deberta_encoder<B, Q, VOCAB, D, FFN, H, LAYERS, BUCKETS>(
+    in ids[B, Q], in valid[B, Q], out tokens[B, Q, D]) {
+    const table[VOCAB, D];
+    const positions[2 * BUCKETS, D];
+    const relative_weight[D];
+    const relative_bias[D];
+    const relative_epsilon[];
+    lookup = embedding(indices=ids, weight=table);
+    norm = vision_norm(x=lookup.y);
+    keep = unsqueeze<AXIS=2>(x=valid);
+    input_states = mul(a=norm.y, b=keep.y);
+    outer = unsqueeze<AXIS=1>(x=valid);
+    keys = unsqueeze<AXIS=2>(x=outer.y);
+    queries = unsqueeze<AXIS=3>(x=outer.y);
+    pairs = mul(a=keys.y, b=queries.y);
+    relative = layer_norm(x=positions, weight=relative_weight, bias=relative_bias, epsilon=relative_epsilon);
+    buckets = deberta_relative<Q=Q, BUCKETS=BUCKETS>();
+    FOR layers[i in 0:LAYERS] {
+        x = i == 0 ? input_states.y : layers[i - 1].output_norm.y;
+        attention = deberta_attention<H=H, BUCKETS=BUCKETS>(
+            x=x, mask=pairs.y, relative=relative.y, offsets=buckets.offsets);
+        attended = add(a=attention.y, b=x);
+        attention_norm = vision_norm(x=attended.y);
+        feed_forward = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=attention_norm.y);
+        residual = add(a=feed_forward.y, b=attention_norm.y);
+        output_norm = vision_norm(x=residual.y);
+    }
+    tokens = layers[LAYERS - 1].output_norm.y;
+}
+
+module deberta_sequence<B, Q, VOCAB, D, FFN, H, LAYERS, BUCKETS, LABELS>(
+    in ids[B, Q], in valid[B, Q], out logits[B, LABELS]) {
+    encoder = deberta_encoder<VOCAB=VOCAB, D=D, FFN=FFN, H=H, LAYERS=LAYERS, BUCKETS=BUCKETS>(
+        ids=ids, valid=valid);
+    first = select<AXIS=1, INDEX=0>(x=encoder.tokens);
+    pooler = biased_fc<OUTPUT=D>(x=first.y);
+    activated = gelu<APPROXIMATE=0>(x=pooler.y);
+    classifier = biased_fc<OUTPUT=LABELS>(x=activated.y, y=logits);
+}
+
+module deberta_token<B, Q, VOCAB, D, FFN, H, LAYERS, BUCKETS, LABELS>(
+    in ids[B, Q], in valid[B, Q], out logits[B, Q, LABELS]) {
+    encoder = deberta_encoder<VOCAB=VOCAB, D=D, FFN=FFN, H=H, LAYERS=LAYERS, BUCKETS=BUCKETS>(
+        ids=ids, valid=valid);
+    classifier = biased_fc<OUTPUT=LABELS>(x=encoder.tokens, y=logits);
+}
+
+module deberta_span<B, Q, VOCAB, D, FFN, H, LAYERS, BUCKETS>(
+    in ids[B, Q], in valid[B, Q], out start_logits[B, Q], out end_logits[B, Q]) {
+    encoder = deberta_encoder<VOCAB=VOCAB, D=D, FFN=FFN, H=H, LAYERS=LAYERS, BUCKETS=BUCKETS>(
+        ids=ids, valid=valid);
+    scorer = biased_fc<OUTPUT=2>(x=encoder.tokens);
+    pair = split<AXIS=2, FIRST=1>(x=scorer.y);
+    start = squeeze<AXIS=2>(x=pair.first);
+    end = squeeze<AXIS=2>(x=pair.second);
+    start_scores = contiguous(x=start.y, y=start_logits);
+    end_scores = contiguous(x=end.y, y=end_logits);
+}

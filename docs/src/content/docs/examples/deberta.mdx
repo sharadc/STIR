@@ -1,0 +1,106 @@
+---
+title: DeBERTa
+description: Score sentence pairs, label tokens, extract answers and read hidden states with DeBERTa and mDeBERTa.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Prepare a batch
+
+Choose the entry for the task and use that checkpoint’s tokenizer and
+label order. Set `B` to the positive number of examples and `Q` to the
+padded sequence length, including special tokens. Choose a positive
+`Q` up to the limit for that checkpoint. Each entry takes two int64
+tensors of shape `[B,Q]`.
+
+- Put token indices in `ids`. Include the start and separator tokens
+  returned by the tokenizer. Right-pad with ID 0.
+- Put a 1 in `valid` for each real token, including the special tokens,
+  and a 0 for padding. Keep the first token valid in each row.
+
+The encoder derives relative positions from the token order and builds a
+pairwise attention mask from `valid`. It needs no position IDs or token
+type IDs. All outputs are BF16 and each call is independent.
+
+## Classify a sequence or pair
+
+For one text per example, use the tokenizer’s single-sequence format.
+For natural language inference, pass the premise first and the hypothesis
+second in a single tokenized pair. The classifier pools the first token
+and returns `logits[B,C]`, where `C` is the number of labels. The table
+lists columns starting at index 0.
+
+For example, the three-way Cross-Encoder checkpoints put entailment in
+column 1. The three-way Moritz Laurer checkpoints put it in column 0.
+To compare candidate labels, construct one hypothesis per candidate
+and read that checkpoint’s entailment score for each pair.
+
+| Checkpoint | Vocabulary | Maximum Q | Labels in logit order |
+| --- | ---: | ---: | --- |
+| `cross-encoder/nli-deberta-v3-base` | 128,100 | 512 | `contradiction`, `entailment`, `neutral` |
+| `cross-encoder/nli-deberta-v3-large` | 128,100 | 512 | `contradiction`, `entailment`, `neutral` |
+| `cross-encoder/nli-deberta-v3-small` | 128,100 | 512 | `contradiction`, `entailment`, `neutral` |
+| `cross-encoder/nli-deberta-v3-xsmall` | 128,100 | 512 | `contradiction`, `entailment`, `neutral` |
+| `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli` | 128,100 | 512 | `entailment`, `neutral`, `contradiction` |
+| `MoritzLaurer/deberta-v3-base-zeroshot-v2.0`, `MoritzLaurer/deberta-v3-base-zeroshot-v1.1-all-33`, `MoritzLaurer/deberta-v3-base-zeroshot-v1` | 128,100 | 512 | `entailment`, `not_entailment` |
+| `MoritzLaurer/DeBERTa-v3-large-mnli-fever-anli-ling-wanli` | 128,100 | 512 | `entailment`, `neutral`, `contradiction` |
+| `MoritzLaurer/deberta-v3-large-zeroshot-v2.0`, `MoritzLaurer/deberta-v3-large-zeroshot-v1.1-all-33` | 128,100 | 512 | `entailment`, `not_entailment` |
+| `MoritzLaurer/DeBERTa-v3-xsmall-mnli-fever-anli-ling-binary` | 128,100 | 512 | `entailment`, `not_entailment` |
+| `MoritzLaurer/deberta-v3-xsmall-zeroshot-v1.1-all-33` | 128,100 | 512 | `entailment`, `not_entailment` |
+| `MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7`, `MoritzLaurer/mDeBERTa-v3-base-mnli-xnli` | 251,000 | 512 | `entailment`, `neutral`, `contradiction` |
+| `protectai/deberta-v3-base-prompt-injection-v2` | 128,100 | 512 | `SAFE`, `INJECTION` |
+| `Raffix/routing_module_action_question_conversation_move_hack_debertav3_nli` | 128,100 | 512 | `entailment`, `not_entailment` |
+| `sileod/deberta-v3-base-tasksource-nli` | 128,100 | 512 | `entailment`, `neutral`, `contradiction` |
+| `sileod/deberta-v3-large-tasksource-nli` | 128,100 | 512 | `entailment`, `neutral`, `contradiction` |
+| `tasksource/deberta-small-long-nli` | 128,100 | 1,680 | `entailment`, `neutral`, `contradiction` |
+
+<EntryInterfaces usage="classify-a-sequence-or-pair" />
+
+## Label the input tokens
+
+Prepare a batch of single texts and keep the tokenizer offsets. Read
+`logits[B,Q,C]` using the selected checkpoint’s `id2label` mapping. Skip
+padding and special tokens, then use offsets to map predicted labels
+back to character spans. A shared classifier shape does not imply a
+shared set of entity names.
+
+| Checkpoint | Vocabulary | Maximum Q | Labels C |
+| --- | ---: | ---: | --- |
+| `blaze999/Medical-NER` | 128,100 | 512 | 83 |
+| `iiiorg/piiranha-v1-detect-personal-information` | 251,000 | 512 | 18 |
+| `OpenMed/OpenMed-NER-AnatomyDetect-SuperClinical-434M` | 128,100 | 512 | 3 |
+| `OpenMed/OpenMed-NER-DiseaseDetect-SuperClinical-434M` | 128,100 | 512 | 3 |
+| `OpenMed/OpenMed-NER-DNADetect-SuperClinical-434M` | 128,100 | 512 | 11 |
+| `OpenMed/OpenMed-NER-PharmaDetect-SuperClinical-434M` | 128,100 | 512 | 3 |
+| `OpenMed/OpenMed-NER-ProteinDetect-SuperClinical-141M` | 128,100 | 512 | 11 |
+
+<EntryInterfaces usage="label-the-input-tokens" />
+
+## Score answer spans
+
+Tokenize a question and passage as a pair in that order. Keep the
+passage offsets. Read `start_logits[B,Q]` and `end_logits[B,Q]`.
+Choose a start and an inclusive end from the passage with end at or
+after start. Use the sum of the two logits to rank candidate spans.
+For a no-answer decision, compare against the start and end scores at
+the first token using the checkpoint’s threshold.
+
+| Checkpoint | Vocabulary | Maximum Q |
+| --- | ---: | ---: |
+| `deepset/deberta-v3-base-squad2` | 128,100 | 512 |
+| `deepset/deberta-v3-large-squad2` | 128,100 | 512 |
+| `timpal0l/mdeberta-v3-base-squad2` | 251,000 | 512 |
+
+<EntryInterfaces usage="score-answer-spans" />
+
+## Encode tokens
+
+Use a single text or a pair with the matching Italian tokenizer. Read
+`tokens[B,Q,D]` for the final contextual vectors. Use `valid` when
+selecting or pooling rows. Padding positions need not contain zeros.
+
+| Checkpoint | Vocabulary | Maximum Q | Width D |
+| --- | ---: | ---: | --- |
+| `osiria/deberta-base-italian` | 50,256 | 512 | 768 |
+
+<EntryInterfaces usage="encode-tokens" />
