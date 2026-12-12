@@ -1,6 +1,6 @@
 ---
-title: Nanbeige 4.2 3B
-description: Run both decoder passes with shared weights and separate KV caches.
+title: Nanbeige 4.2 and 4.3
+description: Run the two-pass Nanbeige decoder with a retained cache or a complete token prefix.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -8,12 +8,16 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/nanbeige/Nanbeige-4.2-3B.stir?raw';
 
+Both checkpoints run 22 physical layers twice, sharing their weights. Each pass ends with RMS normalization. The second pass receives the normalized output of the first and produces the hidden states for the vocabulary projection.
+
+| Checkpoint | How to call the decoder | Context limit |
+| --- | --- | ---: |
+| Nanbeige 4.2 3B | [Supply the current chunk and retain both passes’ caches](#usage) | 262,144 |
+| Nanbeige 4.3 3B | [Supply the complete prefix on every call](#full-prefix-decoding) | 524,288 |
+
 ## Usage
 
-Call `nanbeige_4_2_3b<B, Q>` once per prompt or continuation chunk. Each
-call runs the same 22 physical decoder layers twice. Both passes share the
-layer weights. A shared RMSNorm ends each pass, and the normalized output
-of the second pass feeds the vocabulary projection.
+Call `nanbeige_4_2_3b<B, Q>` once per prompt or continuation chunk. Set `B` to the positive batch size and `Q` to the number of new tokens per row. Supply `token_ids` and the scalar extent `past` as INT64. Both passes run automatically.
 
 <Code code={model} lang="stir" title="Nanbeige-4.2-3B.stir" />
 
@@ -33,6 +37,19 @@ after each call. Keep `past + Q` within 262,144 positions.
 For a five-token prompt, call with `Q=5` and `past=0`. To append three
 tokens, pass the resulting snapshots with `Q=3` and `past=5`. The next
 single-token call uses `Q=1` and `past=8`.
+
+## Full prefix decoding
+
+Call `nanbeige_4_3_3b<B, Q>` for the released eager forward with `use_cache=false`. Set `B` to the positive batch size and `Q` to the total number of tokens per row, from 1 through 524,288. Use equal-length, unpadded sequences. The entry generates the causal mask and positions from 0 through `Q - 1` and runs both passes.
+
+| Port | What to pass or read |
+| --- | --- |
+| `token_ids[B, Q]` INT64 input | All tokens from the start of each sequence, with IDs from 0 through 166,143. |
+| `logits[B, Q, 166144]` FP32 output | One vocabulary score vector per position. Select the next token from the last position of each row. |
+
+For example, start with `B=1, Q=5` and pass five prompt tokens. Append the chosen token to the original five, then call with `B=1, Q=6` and all six IDs. Keep the token history in the caller. This entry has no KV state, prefix-length port, or pass selector. A call with `Q=1` starts a one-token sequence.
+
+<EntryInterfaces usage="full-prefix-decoding" />
 
 ## Standalone attention component
 

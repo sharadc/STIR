@@ -1,0 +1,93 @@
+from nanbeige_decoder import nanbeige_weights, nanbeige_apply_rotary, nanbeige_rotary;
+from torch.binary_ops import add, div, le, mul;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, rms_norm, softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import expand, flatten, repeat_interleave, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import silu;
+
+module nanbeige_prefix_positions<B, Q>(out indices[Q], out bias[B, 1, Q, Q]) {
+    const zero[];
+    const minimum[];
+    positions = arange<N=Q>(y=indices);
+    column = unsqueeze<AXIS=1>(x=indices);
+    visible = le(a=indices, b=column.y);
+    masked = where(condition=visible.y, a=zero, b=minimum);
+    head = unsqueeze<AXIS=0>(x=masked.y);
+    row = unsqueeze<AXIS=0>(x=head.y);
+    batches = expand<AXIS=0, SIZE=B>(x=row.y, y=bias);
+}
+
+module nanbeige_prefix_layer<B, Q, D, F, H, KV, HD>(
+    in x[B, Q, D], in indices[Q], in bias[B, 1, Q, Q],
+    in weights: nanbeige_weights<D, F, H, KV, HD>, in epsilon[], in scale[], out y[B, Q, D]) {
+    attention_norm = rms_norm(x=x, weight=weights.attention_norm, epsilon=epsilon);
+    query = linear(x=attention_norm.y, weight=weights.query);
+    key = linear(x=attention_norm.y, weight=weights.key);
+    value = linear(x=attention_norm.y, weight=weights.value);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotary = nanbeige_rotary<HD=HD>(indices=indices, inverse_frequency=weights.inverse_frequency);
+    q_rope = nanbeige_apply_rotary(x=q.y, cosine=rotary.cosine, sine=rotary.sine);
+    k_rope = nanbeige_apply_rotary(x=k.y, cosine=rotary.cosine, sine=rotary.sine);
+    repeated_keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=k_rope.y);
+    repeated_values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=repeated_keys.y);
+    dot = matmul(a=q_rope.y, b=transposed.y);
+    scaled = div(a=dot.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=repeated_values.y);
+    swap = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    rows = contiguous(x=swap.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    attention = linear(x=merged.y, weight=weights.attention_output);
+    attention_residual = add(a=x, b=attention.y);
+
+    ffn_norm = rms_norm(x=attention_residual.y, weight=weights.ffn_norm, epsilon=epsilon);
+    gate = linear(x=ffn_norm.y, weight=weights.gate);
+    up = linear(x=ffn_norm.y, weight=weights.up);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    down = linear(x=product.y, weight=weights.down);
+    residual = add(a=attention_residual.y, b=down.y, y=y);
+}
+
+// Both passes share each physical layer and final norm. Recompute the full prefix on each call.
+module nanbeige_prefix<B, Q, D, F, H, KV, HD, LAYERS, LOOPS, VOCAB>(
+    in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const embedding_weight[VOCAB, D];
+    const output_weight[VOCAB, D];
+    const final_norm[D];
+    const epsilon[];
+    const scale[];
+
+    positions = nanbeige_prefix_positions<B=B, Q=Q>();
+    embedded = embedding(indices=token_ids, weight=embedding_weight);
+
+    FOR layers[i in 0:LAYERS] {
+        const weights: nanbeige_weights<D, F, H, KV, HD>;
+    }
+    FOR passes[loop in 0:LOOPS] {
+        IF (loop == 0) {
+            first = embedded.y;
+        }
+        else {
+            first = passes[loop - 1].normalized.y;
+        }
+        FOR visits[i in 0:LAYERS] {
+            block = nanbeige_prefix_layer<D=D, F=F, H=H, KV=KV, HD=HD>(
+                x=i == 0 ? first : visits[i - 1].block.y,
+                indices=positions.indices, bias=positions.bias,
+                weights=layers[i].weights, epsilon=epsilon, scale=scale);
+        }
+        normalized = rms_norm(x=visits[LAYERS - 1].block.y, weight=final_norm, epsilon=epsilon);
+    }
+    output = linear(x=passes[LOOPS - 1].normalized.y, weight=output_weight, y=logits);
+}
