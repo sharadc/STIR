@@ -1,6 +1,6 @@
 ---
-title: SigLIP image classifiers
-description: Call the stock SigLIP image classifier entries with normalized RGB pixels.
+title: SigLIP classification and retrieval
+description: Classify images or compare images and texts with SigLIP and SigLIP 2.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -53,3 +53,55 @@ to the logits when your application needs pair probabilities.
 | `siglip2-giant-opt-patch16-384-eng-32768` | 384 × 384 | 32,768 | 64 | 1,536 |
 
 <EntryInterfaces usage="alphaedge-retrieval" />
+
+## Pair images and texts
+
+Use the paired forward call for image retrieval or zero-shot classification.
+For example, compare two images against three captions with `I=2` and
+`T=3`. Set the positive token count `Q` to the padded text length, at most
+the position limit in the table. To follow the pretrained pooling convention,
+pad to that limit. Text pooling always reads position `Q - 1`.
+
+- Pass `pixel_values[I,3,H,H]` as BF16 RGB in channel-first order. Use the
+  checkpoint processor to resize the image, rescale bytes to 0–1 and normalize
+  each channel with mean 0.5 and standard deviation 0.5. HierGeo resizes the
+  short side to 512 and takes a square center crop.
+- Pass the checkpoint tokenizer’s int64 `ids[T,Q]` and zero-based int64
+  `positions[T,Q]`. Keep the IDs within the vocabulary. The SO400M
+  patch-14 model at 224 pixels has only 16 text positions.
+- Supply BF16 `text_bias[T,1,Q,Q]`. Use zero for an allowed key and the
+  smallest finite BF16 value for a blocked key. Each query sees all unblocked
+  keys in its text. For a fully visible sequence, pass zeros throughout.
+
+Read the normalized embeddings `image_embeddings[I,D]` and
+`text_embeddings[T,D]`. The scaled and biased scores `logits_per_image[I,T]`
+and `logits_per_text[T,I]` are transposes. The two-image example returns
+a 2 × 3 score matrix and its 3 × 2 transpose. Apply sigmoid to each score
+independently for pair probabilities. `image_hidden[I,N,D]` contains patch
+rows, and `text_hidden[T,Q,D]` retains all token rows. Calls carry no state.
+
+Only whole patches contribute. At 384 pixels with 14-pixel patches, the
+encoder uses 27 patches per side and discards the bottom six rows and the
+rightmost six columns. Still pass the complete 384 × 384 image.
+
+| Checkpoint | Side H | Patch | Rows N | Vocabulary | Max Q | Width D |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `HierGeo-SigLIP2-L-16-512` | 512 | 16 | 1,024 | 256,000 | 64 | 1,024 |
+| `medsiglip-448` | 448 | 14 | 1,024 | 32,000 | 64 | 1,152 |
+| `siglip-base-patch16-224` | 224 | 16 | 196 | 32,000 | 64 | 768 |
+| `siglip-base-patch16-256-multilingual` | 256 | 16 | 256 | 250,000 | 64 | 768 |
+| `siglip-base-patch16-256` | 256 | 16 | 256 | 32,000 | 64 | 768 |
+| `siglip-base-patch16-384` | 384 | 16 | 576 | 32,000 | 64 | 768 |
+| `siglip-so400m-patch14-224` | 224 | 14 | 256 | 32,000 | 16 | 1,152 |
+| `siglip-so400m-patch14-384` | 384 | 14 | 729 | 32,000 | 64 | 1,152 |
+| `siglip2-base-patch16-224` | 224 | 16 | 196 | 256,000 | 64 | 768 |
+| `siglip2-base-patch16-256` | 256 | 16 | 256 | 256,000 | 64 | 768 |
+| `siglip2-base-patch16-384` | 384 | 16 | 576 | 256,000 | 64 | 768 |
+| `siglip2-base-patch16-512` | 512 | 16 | 1,024 | 256,000 | 64 | 768 |
+| `siglip2-large-patch16-256` | 256 | 16 | 256 | 256,000 | 64 | 1,024 |
+| `siglip2-so400m-patch14-384` | 384 | 14 | 729 | 256,000 | 64 | 1,152 |
+| `siglip2-so400m-patch16-256` | 256 | 16 | 256 | 256,000 | 64 | 1,152 |
+| `siglip2-so400m-patch16-384` | 384 | 16 | 576 | 256,000 | 64 | 1,152 |
+| `siglip2-so400m-patch16-512` | 512 | 16 | 1,024 | 256,000 | 64 | 1,152 |
+
+<EntryInterfaces usage="pair-images-and-texts" />

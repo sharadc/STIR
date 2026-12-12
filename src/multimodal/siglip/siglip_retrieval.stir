@@ -1,0 +1,31 @@
+from siglip_dual_encoder import siglip_dual_encoder;
+from vision_ops import patch_embedding, position_embedding, vision_block, vision_norm;
+from torch.binary_ops import add;
+
+module siglip_complete_patches<B, C, H, W, D, FFN, HEADS, PATCH, LAYERS, APPROXIMATE>(
+    in pixel_values[B, C, H, W], out features) {
+    patches = patch_embedding<D=D, PATCH=PATCH>(x=pixel_values);
+    positions = position_embedding<N=floor_div(H, PATCH) * floor_div(W, PATCH), D=D>();
+    embedded = add(a=patches.y, b=positions.y);
+    FOR layers[i in 0:LAYERS] {
+        block = vision_block<FFN=FFN, HEADS=HEADS, APPROXIMATE=APPROXIMATE>(
+            x=i == 0 ? embedded.y : layers[i - 1].block.y);
+    }
+    post_layernorm = vision_norm(x=layers[LAYERS - 1].block.y, y=features);
+}
+
+module siglip_retrieval<I, T, Q, C, H, W, VD, VFFN, VH, PATCH, VL, VAPPROX,
+                            VOCAB, POSITIONS, TD, TFFN, TH, TL, TAPPROX>(
+    in pixel_values[I, C, H, W], in ids[T, Q], in positions[T, Q], in text_bias[T, 1, Q, Q],
+    out image_embeddings[I, VD], out text_embeddings[T, VD],
+    out logits_per_image[I, T], out logits_per_text[T, I], out image_hidden, out text_hidden) {
+    encoder = siglip_dual_encoder<
+        VD=VD, VFFN=VFFN, VH=VH, PATCH=PATCH, VL=VL, VAPPROX=VAPPROX, VOCAB=VOCAB,
+        POSITIONS=POSITIONS, TD=TD, TFFN=TFFN, TH=TH, TL=TL, TAPPROX=TAPPROX>(
+        pixel_values=pixel_values, ids=ids, positions=positions, text_bias=text_bias,
+        image_embeddings=image_embeddings, text_embeddings=text_embeddings, logits_per_image=logits_per_image,
+        logits_per_text=logits_per_text, image_hidden=image_hidden, text_hidden=text_hidden);
+    // The strided convolution drops incomplete patches along the right and bottom edges.
+    replace encoder.vision with siglip_complete_patches<
+        D=VD, FFN=VFFN, HEADS=VH, PATCH=PATCH, LAYERS=VL, APPROXIMATE=VAPPROX>;
+}

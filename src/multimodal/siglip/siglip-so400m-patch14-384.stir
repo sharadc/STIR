@@ -1,0 +1,13 @@
+from siglip_retrieval import siglip_retrieval;
+
+module siglip_so400m_patch14_384<I, T, Q>(
+    in pixel_values[I, 3, 384, 384], in ids[T, Q], in positions[T, Q], in text_bias[T, 1, Q, Q],
+    out image_embeddings, out text_embeddings, out logits_per_image, out logits_per_text,
+    out image_hidden, out text_hidden) {
+    model = siglip_retrieval<
+        VD=1152, VFFN=4304, VH=16, PATCH=14, VL=27, VAPPROX=1,
+        VOCAB=32000, POSITIONS=64, TD=1152, TFFN=4304, TH=16, TL=27, TAPPROX=1>(
+        pixel_values=pixel_values, ids=ids, positions=positions, text_bias=text_bias,
+        image_embeddings=image_embeddings, text_embeddings=text_embeddings, logits_per_image=logits_per_image,
+        logits_per_text=logits_per_text, image_hidden=image_hidden, text_hidden=text_hidden);
+}
