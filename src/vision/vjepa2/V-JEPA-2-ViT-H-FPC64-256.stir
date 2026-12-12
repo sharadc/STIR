@@ -1,0 +1,14 @@
+from vjepa2 import vjepa2_encoder, vjepa2_predictor, vjepa2_tokens;
+
+module vjepa2_vith_fpc64_256<B, T>(
+    in pixels[B, T, 3, 256, 256], out tokens[B, vjepa2_tokens(T, 16), 1280]) {
+    model = vjepa2_encoder<SIDE=256, PATCH=16, D=1280, H=16, FFN=5120, L=32>(
+        pixels=pixels, tokens=tokens);
+}
+
+module vjepa2_vith_fpc64_256_predict<B, N, K, Q>(
+    in tokens[B, N, 1280], in context_ids[B, K], in target_ids[B, Q],
+    out predictions[B, Q, 1280]) {
+    model = vjepa2_predictor<D=1280, PD=384, H=12, FFN=1536, L=12, GRID=16, MASKS=10>(
+        tokens=tokens, context_ids=context_ids, target_ids=target_ids, predictions=predictions);
+}

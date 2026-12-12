@@ -1,0 +1,88 @@
+---
+title: V-JEPA 2
+description: Extract patch features from video, predict features at selected positions or classify a clip.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+The pretrained entries encode frames and predict hidden features in
+two separate calls. The fine-tuned entries classify a clip directly.
+All use frames before channels on the input port.
+
+## Encode images or video
+
+Pick the entry for the checkpoint. Set `B` to the positive batch size
+and `T` to the number of frames in each example. Pass BF16
+`pixels[B,T,3,S,S]` in chronological order with RGB channels.
+The pretrained checkpoints use 64 frames per clip by default.
+
+| Encoder | Crop side S | Patch rows G | Token width D |
+| --- | ---: | ---: | ---: |
+| `vjepa2_vitl_fpc64_256` | 256 | 16 | 1,024 |
+| `vjepa2_vith_fpc64_256` | 256 | 16 | 1,280 |
+| `vjepa2_vitg_fpc64_256` | 256 | 16 | 1,408 |
+| `vjepa2_vitg_fpc64_384` | 384 | 24 | 1,408 |
+
+Resize each frame with bilinear interpolation to a short side of 292
+for a 256 crop or 438 for a 384 crop. Center-crop to a square. Divide
+8-bit values by 255, subtract RGB means `[0.485, 0.456, 0.406]` and
+divide by `[0.229, 0.224, 0.225]`.
+
+| T | How frames are grouped | Output rows N per sample |
+| --- | --- | --- |
+| 1 | The encoder repeats the image to make one pair. | `G × G` |
+| 2 or more | The encoder takes consecutive pairs and drops any unpaired last frame. | `floor(T/2) × G × G` |
+
+The result is BF16 `tokens[B,N,D]`. Each row describes a 16 × 16
+patch across one frame pair. Rows run left to right, then top to
+bottom, then advance to the next pair. Use these tokens directly
+or pass the whole tensor to the matching predictor. There is no cache.
+
+<EntryInterfaces usage="encode-images-or-video" />
+
+## Predict masked features
+
+Use the encoder name followed by `_predict`. Keep the encoder’s `B`
+and set `N` to its full output length. Set `K` and `Q` to the positive
+counts of context and target rows per sample.
+
+| Port | Type and shape | What to supply |
+| --- | --- | --- |
+| `tokens` | BF16 `[B,N,D]` | Full encoder output in its original order |
+| `context_ids` | int64 `[B,K]` | Zero-based row indices to read for each sample |
+| `target_ids` | int64 `[B,Q]` | Zero-based row indices to predict in the desired output order |
+
+Use indices from 0 through `N − 1`. For masked prediction choose distinct
+context and target positions with no overlap. The entry gathers context
+features, inserts learned mask vectors for targets and returns BF16
+`predictions[B,Q,D]` in the supplied target order.
+
+For example, `vjepa2_vitl_fpc64_256<B=1,T=4>` gives `tokens[1,512,1024]`.
+Pass that tensor to `vjepa2_vitl_fpc64_256_predict<B=1,N=512,K=256,Q=2>`
+with context positions 0 through 255 and `target_ids=[[511,256]]`.
+The first result predicts the last patch of the second frame pair.
+The second predicts its first patch. You can reuse the same encoder
+output with other selections. The predictor holds no state between calls.
+
+<EntryInterfaces usage="predict-masked-features" />
+
+## Classify a video
+
+Call the classifier with positive `B` and `T`. Pass BF16
+`pixels[B,T,3,S,S]` using the [same RGB preprocessing and frame pairing](#encode-images-or-video)
+as the encoder. Use the clip length below for the checkpoint’s usual
+sampling. At `T=1` the image is repeated. From two frames on, the
+classifier uses complete pairs and ignores an unpaired last frame.
+
+| Classifier | Crop side S | Usual T | Classes C |
+| --- | ---: | ---: | ---: |
+| `vjepa2_vitl_fpc16_256_ssv2` | 256 | 16 | 174 |
+| `vjepa2_vitg_fpc64_384_ssv2` | 384 | 64 | 174 |
+| `vjepa2_vitl_fpc32_256_diving48` | 256 | 32 | 48 |
+| `vjepa2_vitg_fpc32_384_diving48` | 384 | 32 | 48 |
+
+Read BF16 `logits[B,C]`, one score per class in the checkpoint’s label
+order. The largest score selects the class. Apply softmax across
+classes if you need probabilities. Each clip is independent.
+
+<EntryInterfaces usage="classify-a-video" />
