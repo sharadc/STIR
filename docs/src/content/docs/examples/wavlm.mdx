@@ -27,6 +27,20 @@ Pass BF16 `waveform[B, T]` in batch, sample order. Resample to
 16 kHz mono and apply the selected checkpoint's waveform normalization.
 Use this entry when every row has `T` valid samples.
 
+### Roblox Voice Safety Classifier
+
+Use `wavlm_base_classify_6` for the
+[publisher’s inference settings](https://huggingface.co/Roblox/voice-safety-classifier/blob/main/inference.py).
+Use mono audio at 16 kHz without a second mean or variance normalization.
+Keep a clip of up to 15 seconds at its own length. For longer recordings,
+use consecutive 240,000-sample windows and zero-pad the last window.
+The publisher passes these windows without a sample mask.
+
+Apply sigmoid independently to each column of `logits[B,6]`.
+The [checkpoint guide](https://huggingface.co/Roblox/voice-safety-classifier#model-description)
+lists the columns as `Profanity`, `DatingAndSexting`, `Racist`,
+`Bullying`, `Other` and `NoViolation`. More than one may apply.
+
 <EntryInterfaces usage="call-without-a-sample-mask" />
 
 ## Call with a sample mask
@@ -48,7 +62,7 @@ clip's scores. Run a new window with its own waveform and mask.
 ## Checkpoint settings
 
 Use the checkpoint's own label vocabulary. The default mask column
-records whether the mirrored feature extractor emits a sample mask.
+records whether the checkpoint processor or published inference example supplies a mask.
 
 | Checkpoint | Labels | Normalize waveform | Default sample mask |
 | --- | ---: | --- | --- |
@@ -65,3 +79,4 @@ records whether the mirrored feature extractor emits a sample mask.
 | WavLM IEMOCAP | 4 | false | true |
 | WavLM Optimized Speech Emotion Recognition | 8 | false | true |
 | WavLM GTZAN by gouri100 | 10 | true | true |
+| Roblox Voice Safety Classifier | 6 | false | false |
