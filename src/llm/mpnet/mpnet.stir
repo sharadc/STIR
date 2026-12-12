@@ -1,0 +1,52 @@
+from llm.bert.bert_ops import bert_norm, sequence_embedding;
+from llm.bert.bert_sentence import bert_masked_mean, bert_unit_vector;
+from llm.bart.bart import bart_post_norm, bart_ffn;
+from llm.bart.bart_attention import bart_heads, bart_mix;
+from llm.t5.t5 import padding_scores, relative_bias;
+from torch.binary_ops import add, div;
+from torch.linalg_ops import matmul;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import expand, select, swap_axis;
+
+module mpnet_layer<B, Q, D, H, FFN>(
+    in x[B, Q, D], in mask[B, Q], in bias[B, H, Q, Q], out y[B, Q, D]) {
+    const divisor[];
+    query = bart_heads<H=H>(x=x);
+    key = bart_heads<H=H>(x=x);
+    value = bart_heads<H=H>(x=x);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=key.y);
+    product = matmul(a=query.y, b=transposed.y);
+    scaled = div(a=product.y, b=divisor);
+    scores = add(a=scaled.y, b=bias);
+    masked = padding_scores(x=scores.y, mask=mask);
+    mixed = bart_mix<H=H, HD=exact_div(D, H)>(total=Q, scores=masked.y, values=value.y);
+    attention = bart_post_norm(x=mixed.y, update=x);
+    ffn = bart_ffn<FFN=FFN>(x=attention.y, y=y);
+}
+
+module mpnet_sentence<B, Q, VOCAB, POSITIONS, D, HEADS, FFN, LAYERS, BUCKETS, FIRST, UNIT>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out embedding[B, D]) {
+    words = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    absolute = sequence_embedding<ROWS=POSITIONS, D=D>(ids=positions);
+    combined = add(a=words.y, b=absolute.y);
+    inputs = bert_norm(x=combined.y);
+    relative = relative_bias<Q=Q, H=HEADS, BIDIRECTIONAL=1, BUCKETS=BUCKETS>(past=0, length=Q);
+    expanded = expand<AXIS=0, SIZE=B>(x=relative.y);
+    bias = contiguous(x=expanded.y);
+    FOR layers[i in 0:LAYERS] {
+        block = mpnet_layer<H=HEADS, FFN=FFN>(
+            x=i == 0 ? inputs.y : layers[i - 1].block.y, mask=mask, bias=bias.y);
+    }
+    IF (FIRST) {
+        first = select<AXIS=1, INDEX=0>(x=layers[LAYERS - 1].block.y, y=pooled);
+    }
+    else {
+        mean = bert_masked_mean(hidden=layers[LAYERS - 1].block.y, mask=mask, y=pooled);
+    }
+    IF (UNIT) {
+        normalize = bert_unit_vector(x=pooled, y=embedding);
+    }
+    else {
+        embedding = pooled;
+    }
+}

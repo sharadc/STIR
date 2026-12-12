@@ -1,0 +1,40 @@
+---
+title: MPNet sentence embeddings
+description: Encode a padded batch with MPNet and select the pooling and normalization used by each Sentence Transformers checkpoint.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode a sentence
+
+Choose the entry by checkpoint. Use the same checkpoint and pooling
+rule for both sides of a retrieval query.
+
+| Checkpoint | STIR module | Maximum Q | Output |
+| --- | --- | ---: | --- |
+| all-mpnet-base-v2 | `mpnet_mean_unit` | 384 | L2-normalized mean, FP32 |
+| paraphrase-mpnet-base-v2 | `mpnet_mean_raw` | 512 | Mean, FP32 |
+| nli-mpnet-base-v2 | `mpnet_mean_raw` | 75 | Mean, FP32 |
+| multi-qa-mpnet-base-dot-v1 | `mpnet_first_raw` | 512 | First token, BF16 |
+
+Set `B` to the positive batch size and `Q` to the padded token count
+including special tokens. Tokenize each sentence with its checkpoint.
+Truncate to the limit above, reserving space for the start and end tokens.
+
+All three inputs have shape `[B, Q]`, with sequences in rows.
+
+- Pass int64 `ids` in the range 0 through 30,526. Start each row with
+  ID 0, end the sentence with ID 2 and pad on the right with ID 1.
+- Set the boolean `mask` to true for real tokens including the start and
+  end tokens. Set it to false for padding.
+- Give visible tokens consecutive int64 `positions` starting at 2 in each
+  row. Use 1 for padding. For example, `[0, 321, 2, 1]` has mask
+  `[true, true, true, false]` and positions `[2, 3, 4, 1]`.
+  The encoder computes the relative attention bias internally.
+
+The result `embedding[B, 768]` has one vector per sentence. Mean pooling
+includes both special tokens and excludes padding. For the dot-product
+checkpoint, compare the first-token vectors directly using their dot
+product. Each batch is independent and has no state to carry forward.
+
+<EntryInterfaces usage="encode-a-sentence" />
