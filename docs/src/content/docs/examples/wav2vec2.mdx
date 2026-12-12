@@ -85,6 +85,36 @@ before padding.
 | `Discidius/Speech-Emotion-Classification` | 8 | No | Yes |
 | `Sayantan090/audio-fake-detector` | 2 | No | Yes |
 | `Vansh180/deepfake-audio-wav2vec2` | 2 | No | Yes |
+| `alefiury/wav2vec2-large-xlsr-53-gender-recognition-librispeech` | 2 | Yes | Yes |
+| `anantoj/wav2vec2-xls-r-300m-adult-child-cls` | 2 | Yes | Yes |
+| `bookbot/distil-wav2vec2-adult-child-cls-37m` | 2 | No | Yes |
+| `dima806/english_accents_classification` | 5 | No | Yes |
+| `dima806/music_genres_classification` | 10 | No | Yes |
+| `facebook/mms-lid-1024` | 1,024 | Yes | Yes |
+| `facebook/mms-lid-126` | 126 | Yes | Yes |
+| `facebook/mms-lid-256` | 256 | Yes | Yes |
+| `facebook/mms-lid-4017` | 4,017 | Yes | Yes |
+| `garystafford/wav2vec2-deepfake-voice-detector` | 2 | Yes | Yes |
+| `jakeBland/wav2vec-vm-finetune` | 2 | Yes | Yes |
+| `justin1983/wav2vec2-base-finetuned-amd` | 4 | No | Yes |
+| `onecxi/open-vakgyata` | 10 | Yes | Yes |
+| `prithivMLmods/Common-Voice-Gender-Detection` | 2 | No | Yes |
+| `superb/wav2vec2-base-superb-er` | 4 | Yes | No |
+| `superb/wav2vec2-base-superb-ks` | 12 | Yes | No |
+| `superb/wav2vec2-base-superb-sid` | 1,251 | Yes | No |
+
+The three SUPERB entries combine the initial encoder state with each
+layer's output using the learned layer weights. Pass the sample mask
+even on a full batch. Keep the processor's raw waveform scale for
+these releases.
+
+For language identification, use the MMS checkpoint’s own language
+list. The 126-, 256-, 1,024- and 4,017-class releases have different label
+maps. All use the sample mask, including for full-length batches.
+For the group-normalized Base and Distil classifiers, use a batch of
+equal-length clips when possible. Their first normalization spans time,
+so adding padding can change the normalized values even if the
+attention mask hides padded feature frames.
 
 Use each release’s `id2label` map in numeric index order. The Sayantan detector returns FAKE then REAL. The Vansh detector returns real then fake.
 
@@ -162,3 +192,56 @@ attention keys. Compute the output frame count using each row's valid
 sample length in place of `T` and keep only those frames when decoding.
 
 <EntryInterfaces usage="score-a-right-padded-waveform-batch" />
+
+## Score XLSR frames
+
+Use the unmasked entry below for a full-length waveform in each row.
+Set `B` to the positive batch size and `T` to the number of mono 16 kHz
+samples per recording, with `T ≥ 400`. Normalize each recording to zero
+mean and unit variance with the associated processor. Pass BF16
+`waveform[B,T]` and read BF16 `logits[B,F,V]` in the checkpoint's token
+order. Here `F = 1 + floor((T - 400) / 320)`. An additional frame appears
+at 720 samples and every 320 samples after that.
+
+| Checkpoint | Unmasked entry | Tokens V | Blank ID |
+| --- | --- | ---: | ---: |
+| `facebook/wav2vec2-xlsr-53-espeak-cv-ft` | `xlsr_24l_ctc_392` | 392 | 0 |
+| `jonatasgrosman/wav2vec2-large-xlsr-53-arabic` | `xlsr_24l_ctc_51` | 51 | 0 |
+| `jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn` | `xlsr_24l_ctc_3503` | 3,503 | 0 |
+| `jonatasgrosman/wav2vec2-large-xlsr-53-english` | `xlsr_24l_ctc_33` | 33 | 0 |
+| `jonatasgrosman/wav2vec2-large-xlsr-53-japanese` | `xlsr_24l_ctc_2341` | 2,341 | 0 |
+| `jonatasgrosman/wav2vec2-large-xlsr-53-polish` | `xlsr_24l_ctc_40` | 40 | 0 |
+| `jonatasgrosman/wav2vec2-large-xlsr-53-portuguese` | `xlsr_24l_ctc_46` | 46 | 0 |
+| `jonatasgrosman/wav2vec2-large-xlsr-53-russian` | `xlsr_24l_ctc_39` | 39 | 0 |
+| `kresnik/wav2vec2-large-xlsr-korean` | `xlsr_24l_ctc_1205` | 1,205 | 1,204 |
+| `MahmoudAshraf/mms-300m-1130-forced-aligner` | `xlsr_24l_ctc_31` | 31 | 0 |
+
+`jonatasgrosman/wav2vec2-large-xlsr-53-dutch` shares the 39-column
+entry with the Russian release. Use the Dutch token map for Dutch
+speech. `facebook/wav2vec2-lv-60-espeak-cv-ft` shares the 392-column
+phone entry with `facebook/wav2vec2-xlsr-53-espeak-cv-ft`. Both
+return phone scores.
+
+For greedy CTC decoding, merge adjacent repeats before removing
+blank tokens. For forced alignment, pass frame log-probabilities
+and the tokenized transcript to a separate alignment algorithm.
+The STIR entry returns scores and carries no state.
+
+<EntryInterfaces usage="score-xlsr-frames" />
+
+### Score XLSR frames with padding
+
+Append `_padded` to the [entry name](#score-xlsr-frames) for the
+processor’s sample-mask path. Use the same `B`, `T` and normalized BF16
+`waveform[B,T]`. Right-pad shorter rows with zeros after normalization.
+Pass int64 `mask[B,T]` with one per real sample followed by zeros.
+Each row must have at least 400 real samples. A full-length row uses
+all ones.
+
+Read BF16 `logits[B,F,V]` and keep the valid prefix in each row.
+For a row with `n` valid samples, use only `1 + floor((n - 400) / 320)`
+frames. For example, with `T = 1,360` a 720-sample recording has two
+valid frames out of four. Decode or align each valid prefix independently.
+No state passes between calls.
+
+<EntryInterfaces usage="score-xlsr-frames-with-padding" />

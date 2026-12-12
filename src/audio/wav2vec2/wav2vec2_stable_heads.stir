@@ -1,0 +1,90 @@
+from wav2vec2_ops import waveform_positions;
+from wav2vec2_padding import waveform_padding, waveform_padded_attention;
+from wav2vec2_sequence_classifier import wav2vec2_valid_pool;
+from vision.common.attention_ops import vision_attention;
+from vision.common.transformer_ops import vision_norm, vision_mlp, biased_fc;
+from torch.binary_ops import add;
+from torch.nn_ops import conv1d;
+from torch.reduction_ops import mean;
+from torch.shape_ops import swap_axis, unsqueeze;
+from torch.unary_ops import gelu, relu;
+
+module wav2vec2_stable_features<B, T, F, D, static PLAN>(in waveform[B, T], out y[B, F, D]) {
+    channels = unsqueeze<AXIS=1>(x=waveform);
+    FOR features[i in 0:len(PLAN)] {
+        const weight[PLAN[i].width, i == 0 ? 1 : PLAN[i - 1].width, PLAN[i].kernel];
+        const bias[PLAN[i].width];
+        convolution = conv1d<STRIDE=PLAN[i].stride, PADDING=0, DILATION=1, GROUPS=1>(
+            x=i == 0 ? channels.y : features[i - 1].activation.y, weight=weight, bias=bias);
+        time_rows = swap_axis<AXIS0=1, AXIS1=2>(x=convolution.y);
+        normalization = vision_norm(x=time_rows.y);
+        channel_rows = swap_axis<AXIS0=1, AXIS1=2>(x=normalization.y);
+        activation = gelu<APPROXIMATE=0>(x=channel_rows.y);
+    }
+    extracted = swap_axis<AXIS0=1, AXIS1=2>(x=features[len(PLAN) - 1].activation.y);
+    feature_norm = vision_norm(x=extracted.y);
+    projection = biased_fc<OUTPUT=D>(x=feature_norm.y, y=y);
+}
+
+module wav2vec2_stable_ffn<B, F, D, FFN, ADAPTER>(in x[B, F, D], out y[B, F, D]) {
+    final_norm = vision_norm(x=x);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=final_norm.y);
+    residual = add(a=x, b=mlp.y);
+    IF (ADAPTER > 0) {
+        norm = vision_norm(x=residual.y);
+        down = biased_fc<OUTPUT=ADAPTER>(x=norm.y);
+        active = relu(x=down.y);
+        up = biased_fc<OUTPUT=D>(x=active.y);
+        adapted = add(a=residual.y, b=up.y, y=y);
+    }
+    else {
+        y = residual.y;
+    }
+}
+
+module wav2vec2_stable_head<B, T, D, FFN, H, L, ADAPTER, PROJECTOR, OUTPUT,
+    POSITION_KERNEL, GROUPS, static PLAN>(in waveform[B, T], out logits) {
+    features = wav2vec2_stable_features<F=1 + floor_div(T - 400, 320), D=D, PLAN=PLAN>(waveform=waveform);
+    positions = waveform_positions<KERNEL=POSITION_KERNEL, GROUPS=GROUPS>(x=features.y);
+    positioned = add(a=features.y, b=positions.y);
+    FOR layers[i in 0:L] {
+        x = i == 0 ? positioned.y : layers[i - 1].block.y;
+        attention_norm = vision_norm(x=x);
+        attention = vision_attention<HEADS=H>(x=attention_norm.y);
+        residual = add(a=x, b=attention.y);
+        block = wav2vec2_stable_ffn<FFN=FFN, ADAPTER=ADAPTER>(x=residual.y);
+    }
+    encoder_norm = vision_norm(x=layers[L - 1].block.y);
+    IF (PROJECTOR > 0) {
+        head_projection = biased_fc<OUTPUT=PROJECTOR>(x=encoder_norm.y);
+        pooled = mean<AXIS=1, KEEPDIM=0>(x=head_projection.y);
+        classifier = biased_fc<OUTPUT=OUTPUT>(x=pooled.y, y=logits);
+    }
+    else {
+        classifier = biased_fc<OUTPUT=OUTPUT>(x=encoder_norm.y, y=logits);
+    }
+}
+
+module wav2vec2_stable_padded_head<B, T, D, FFN, H, L, ADAPTER, PROJECTOR, OUTPUT,
+    POSITION_KERNEL, GROUPS, static PLAN>(in waveform[B, T], in mask[B, T], out logits) {
+    features = wav2vec2_stable_features<F=1 + floor_div(T - 400, 320), D=D, PLAN=PLAN>(waveform=waveform);
+    padding = waveform_padding<PLAN=PLAN>(mask=mask, x=features.y);
+    positions = waveform_positions<KERNEL=POSITION_KERNEL, GROUPS=GROUPS>(x=padding.y);
+    positioned = add(a=padding.y, b=positions.y);
+    FOR layers[i in 0:L] {
+        x = i == 0 ? positioned.y : layers[i - 1].block.y;
+        attention_norm = vision_norm(x=x);
+        attention = waveform_padded_attention<H=H>(x=attention_norm.y, bias=padding.bias, all_valid=padding.all_valid);
+        residual = add(a=x, b=attention.y);
+        block = wav2vec2_stable_ffn<FFN=FFN, ADAPTER=ADAPTER>(x=residual.y);
+    }
+    encoder_norm = vision_norm(x=layers[L - 1].block.y);
+    IF (PROJECTOR > 0) {
+        head_projection = biased_fc<OUTPUT=PROJECTOR>(x=encoder_norm.y);
+        pooled = wav2vec2_valid_pool<PLAN=PLAN>(mask=mask, x=head_projection.y);
+        classifier = biased_fc<OUTPUT=OUTPUT>(x=pooled.y, y=logits);
+    }
+    else {
+        classifier = biased_fc<OUTPUT=OUTPUT>(x=encoder_norm.y, y=logits);
+    }
+}

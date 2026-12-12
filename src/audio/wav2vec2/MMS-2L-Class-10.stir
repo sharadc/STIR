@@ -1,0 +1,23 @@
+from wav2vec2_stable_heads import wav2vec2_stable_head, wav2vec2_stable_padded_head;
+
+static FEATURES = [
+    {width: 512, kernel: 10, stride: 5, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 2, stride: 2, norm: 2},
+    {width: 512, kernel: 2, stride: 2, norm: 2}
+];
+
+module mms_2l_class_10<B, T>(in waveform[B, T], out logits[B, 10]) {
+    model = wav2vec2_stable_head<D=1280, FFN=5120, H=16, L=2, ADAPTER=16, PROJECTOR=1024,
+        OUTPUT=10, POSITION_KERNEL=128, GROUPS=16, PLAN=FEATURES>(
+        waveform=waveform, logits=logits);
+}
+
+module mms_2l_class_10_padded<B, T>(in waveform[B, T], in mask[B, T], out logits[B, 10]) {
+    model = wav2vec2_stable_padded_head<D=1280, FFN=5120, H=16, L=2, ADAPTER=16, PROJECTOR=1024,
+        OUTPUT=10, POSITION_KERNEL=128, GROUPS=16, PLAN=FEATURES>(
+        waveform=waveform, mask=mask, logits=logits);
+}

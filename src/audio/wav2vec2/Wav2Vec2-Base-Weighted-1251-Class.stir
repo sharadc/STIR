@@ -1,0 +1,13 @@
+from wav2vec2_sequence_classifier import wav2vec2_sequence_classifier, wav2vec2_padded_sequence_classifier;
+
+module wav2vec2_base_weighted_classify_1251<B, T>(in waveform[B, T], out logits[B, 1251]) {
+    model = wav2vec2_sequence_classifier<D=768, FFN=3072, H=12, L=12, PROJECTOR=256,
+        LABELS=1251, POSITION_KERNEL=128, GROUPS=16, WEIGHTED=1>(
+        waveform=waveform, logits=logits);
+}
+
+module wav2vec2_base_weighted_classify_1251_padded<B, T>(in waveform[B, T], in mask[B, T], out logits[B, 1251]) {
+    model = wav2vec2_padded_sequence_classifier<D=768, FFN=3072, H=12, L=12, PROJECTOR=256,
+        LABELS=1251, POSITION_KERNEL=128, GROUPS=16, WEIGHTED=1>(
+        waveform=waveform, mask=mask, logits=logits);
+}

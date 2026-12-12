@@ -1,0 +1,23 @@
+from wav2vec2_stable_heads import wav2vec2_stable_head, wav2vec2_stable_padded_head;
+
+static FEATURES = [
+    {width: 512, kernel: 10, stride: 5, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 2, stride: 2, norm: 2},
+    {width: 512, kernel: 2, stride: 2, norm: 2}
+];
+
+module xlsr_24l_ctc_392<B, T>(in waveform[B, T], out logits[B, 1 + floor_div(T - 400, 320), 392]) {
+    model = wav2vec2_stable_head<D=1024, FFN=4096, H=16, L=24, ADAPTER=0, PROJECTOR=0,
+        OUTPUT=392, POSITION_KERNEL=128, GROUPS=16, PLAN=FEATURES>(
+        waveform=waveform, logits=logits);
+}
+
+module xlsr_24l_ctc_392_padded<B, T>(in waveform[B, T], in mask[B, T], out logits[B, 1 + floor_div(T - 400, 320), 392]) {
+    model = wav2vec2_stable_padded_head<D=1024, FFN=4096, H=16, L=24, ADAPTER=0, PROJECTOR=0,
+        OUTPUT=392, POSITION_KERNEL=128, GROUPS=16, PLAN=FEATURES>(
+        waveform=waveform, mask=mask, logits=logits);
+}
