@@ -3,6 +3,8 @@ title: Audio Spectrogram Transformer
 description: Classify a fixed window of log-Mel features with an AST checkpoint.
 ---
 
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
 ## Classify a spectrogram
 
 Set `B` to the positive number of recordings and `T` to the released
@@ -118,3 +120,24 @@ processor mask flag. The model classifies each clip independently.
 | AST Music Genre 10 | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
 | Usha AST Music Genre | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
 | Tong AST GTZAN | `ast_base_classify_10` | 1024 | 10 | -4.2677393 | 4.5689974 |
+
+## AudioSet event detection
+
+Use one 16 kHz mono clip per row. Set `B` to the positive batch size and
+`T=1024` to match the learned positions. Pass the checkpoint feature
+extractor's BF16 `mel[B,1024,128]` in time-major order within each clip.
+It pads or truncates the log-Mel frames and normalizes them with
+`(x + 4.2677393) / (2 × 4.5689974)`. Apply normalization only once.
+
+The BF16 result `logits[B,527]` gives one raw score per AudioSet event.
+Apply sigmoid independently to each label and look up its name in the
+checkpoint’s `id2label` map. Several events can occur in one clip. Each
+window is independent and carries no state into the next call.
+
+| Checkpoint | Layers | Frequency and time stride |
+| --- | ---: | ---: |
+| `MIT/ast-finetuned-audioset-10-10-0.4593` | 12 | 10 |
+| `MIT/ast-finetuned-audioset-14-14-0.443` | 12 | 14 |
+| `bookbot/distil-ast-audioset` | 6 | 10 |
+
+<EntryInterfaces usage="audioset-event-detection" />
