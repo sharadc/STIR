@@ -1,0 +1,105 @@
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from vision.swin.swin_ops import swin_merging;
+from vision.swin.swin_windows import window_partition, window_reverse, shifted_window_mask, round_up;
+from torch.layout_primitives import roll, contiguous;
+from torch.binary_ops import add, div;
+from torch.selection_ops import index_select;
+from torch.shape_ops import flatten, unflatten, swap_axis, unsqueeze, permute, pad, slice;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+
+// Add the relative bias before the shifted-window mask to preserve BF16 rounding.
+module swin_relative_scores<WINDOW, HEADS>(out y[1, HEADS, WINDOW * WINDOW, WINDOW * WINDOW]) {
+    const table[(2 * WINDOW - 1) * (2 * WINDOW - 1), HEADS];
+    const indices[WINDOW * WINDOW, WINDOW * WINDOW];
+    offsets = flatten<AXIS=0>(x=indices);
+    entries = index_select<AXIS=0>(x=table, indices=offsets.y);
+    scores = unflatten<AXIS=0, FACTOR=WINDOW * WINDOW>(x=entries.y);
+    heads = permute<ORDER=(2, 0, 1)>(x=scores.y);
+    ordered = contiguous(x=heads.y);
+    batch = unsqueeze<AXIS=0>(x=ordered.y, y=y);
+}
+
+module swin_sequential_attention<T, D, B, H, W, WINDOW, HEADS, SHIFT>(
+    in x[T, WINDOW * WINDOW, D], out y[T, WINDOW * WINDOW, D]) {
+    const divisor[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = div(a=product.y, b=divisor);
+    relative = swin_relative_scores<WINDOW=WINDOW, HEADS=HEADS>();
+    shifted = add(a=scaled.y, b=relative.y);
+    IF (SHIFT > 0) {
+        mask = shifted_window_mask<H=round_up(H, WINDOW), W=round_up(W, WINDOW), WINDOW=WINDOW, SHIFT=SHIFT>();
+        head_axis = unsqueeze<AXIS=1>(x=mask.y);
+        batch_axis = unsqueeze<AXIS=0>(x=head_axis.y);
+        grouped = unflatten<AXIS=0, FACTOR=B>(x=shifted.y);
+        masked = add(a=grouped.y, b=batch_axis.y);
+        scores = flatten<AXIS=0>(x=masked.y);
+        ready = scores.y;
+    } else {
+        ready = shifted.y;
+    }
+    probability = softmax<AXIS=3>(x=ready);
+    attended = matmul(a=probability.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module swin_sequential_block<B, H, W, D, WINDOW, HEADS, SHIFT>(in x[B, H, W, D], out y[B, H, W, D]) {
+    sequence = flatten<AXIS=1>(x=x);
+    attention_norm = vision_norm(x=sequence.y);
+    image = unflatten<AXIS=1, FACTOR=H>(x=attention_norm.y);
+    IF (W % WINDOW > 0) {
+        columns = pad<AXIS=2, LEFT=0, RIGHT=round_up(W, WINDOW) - W>(x=image.y, value=0, y=wide);
+    } else {
+        wide = image.y;
+    }
+    IF (H % WINDOW > 0) {
+        rows = pad<AXIS=1, LEFT=0, RIGHT=round_up(H, WINDOW) - H>(x=wide, value=0, y=padded);
+    } else {
+        padded = wide;
+    }
+    IF (SHIFT > 0) {
+        shift = roll<AXIS0=1, AXIS1=2, SHIFT0=0 - SHIFT, SHIFT1=0 - SHIFT>(x=padded, y=shifted);
+    } else {
+        shifted = padded;
+    }
+    windows = window_partition<WINDOW=WINDOW>(x=shifted);
+    attention = swin_sequential_attention<B=B, H=round_up(H, WINDOW), W=round_up(W, WINDOW), WINDOW=WINDOW, HEADS=HEADS, SHIFT=SHIFT>(x=windows.y);
+    restored = window_reverse<B=B, H=round_up(H, WINDOW), W=round_up(W, WINDOW), WINDOW=WINDOW>(x=attention.y);
+    IF (SHIFT > 0) {
+        unshift = roll<AXIS0=1, AXIS1=2, SHIFT0=SHIFT, SHIFT1=SHIFT>(x=restored.y, y=unshifted);
+    } else {
+        unshifted = restored.y;
+    }
+    height = slice<AXIS=1, START=0, STOP=H, STEP=1>(x=unshifted);
+    width = slice<AXIS=2, START=0, STOP=W, STEP=1>(x=height.y);
+    tokens = flatten<AXIS=1>(x=width.y);
+    residual = add(a=sequence.y, b=tokens.y);
+    mlp_norm = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=4 * D, APPROXIMATE=0>(x=mlp_norm.y);
+    output = add(a=residual.y, b=mlp.y);
+    grid = unflatten<AXIS=1, FACTOR=H>(x=output.y, y=y);
+}
+
+module swin_sequential_stage<B, H, W, D, WINDOW, HEADS, DEPTH, DOWNSAMPLE>(in x[B, H, W, D], out y) {
+    FOR blocks[j in 0:DEPTH] {
+        block = swin_sequential_block<WINDOW=WINDOW, HEADS=HEADS, SHIFT=(minimum(H, W) <= WINDOW ? 0 : j % 2 * floor_div(WINDOW, 2))>(
+            x=j == 0 ? x : blocks[j - 1].block.y);
+    }
+    IF (DOWNSAMPLE > 0) {
+        downsample = swin_merging(x=blocks[DEPTH - 1].block.y, y=y);
+    } else {
+        y = blocks[DEPTH - 1].block.y;
+    }
+}

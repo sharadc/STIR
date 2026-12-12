@@ -1,0 +1,89 @@
+---
+title: CLAP
+description: Encode audio clips and text prompts for zero-shot classification or retrieval, then compute both directions of the CLAP similarity matrix.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Choose one checkpoint for all calls. The table gives the module prefix.
+For example, use `clap_htsat_fused_audio` for the one-view path of
+[CLAP HTSAT Fused](https://huggingface.co/laion/clap-htsat-fused).
+
+| Release | Prefix | Audio feature policy | Audio tower width |
+| --- | --- | --- | ---: |
+| HTSAT Fused | `clap_htsat_fused` | Route each row by `is_longer` | 768 |
+| HTSAT Unfused | `clap_htsat_unfused` | One view | 768 |
+| Larger CLAP General or Music | `larger_clap` | One view | 1024 |
+
+Run the audio and text encoders independently, then call `_compare`.
+All entries are stateless. You can reuse the normalized 512-wide BF16
+vectors for later comparisons with the same checkpoint.
+
+## Encode one view
+
+Use the checkpoint feature extractor on mono audio at 48 kHz. Its default
+10-second input has 480,000 samples. With a 480-sample hop, centered
+analysis produces 1,001 frames of 64 mel bands. For short clips use the
+processor's repeat-and-pad convention. For the unfused releases use its
+`rand_trunc` policy. Feed mel features directly, with no extra normalization.
+
+Elaborate `B` for the positive number of clips sent to `_audio`. Pass BF16
+`features[B, 1, 1001, 64]` in batch, view, time, frequency order. For a
+fused checkpoint, keep only view zero of each row whose `is_longer` flag
+is false. The result is `audio[B, 512]`. Each row is a unit vector.
+
+<EntryInterfaces usage="encode-one-view" />
+
+## Combine four views
+
+Only HTSAT Fused exposes `clap_htsat_fused_fusion`. Use the extractor's
+`fusion` setting. Follow the Boolean `is_longer` flag per row, even in a
+batch of short recordings. The processor can select a row for fusion
+when all recordings are short.
+
+| Processor flag | Entry | BF16 input and result |
+| --- | --- | --- |
+| False | `clap_htsat_fused_audio` | View zero, `[B, 1, 1001, 64]` to `[B, 512]` |
+| True | `clap_htsat_fused_fusion` | All four views, `[B, 4, 1001, 64]` to `[B, 512]` |
+
+For true rows pass `features` with the full clip first, then the front,
+middle and back crops in processor order. The module combines them
+before window attention. Split a mixed batch by flag, set `B` to each
+nonempty group's row count and restore the original order of the returned
+`audio` vectors. For flags `[true, false, true]`, put the two fusion results
+in rows 0 and 2 and the one-view result in row 1.
+
+<EntryInterfaces usage="combine-four-views" />
+
+## Encode text
+
+Set `B` to the number of candidate prompts and `Q` to the padded width
+from 1 through 512, including the tokenizer's boundary tokens. Put the
+start token at position zero in each row. Use right padding. Give `_text`
+three tensors of shape `[B, Q]`.
+
+- `ids` holds int64 token IDs in `0..50264`. The pad ID is 1.
+- `positions` holds int64 position IDs. Pads use 1. Real tokens count
+  from 2, ignoring pads. For `ids=[0, 42, 2, 1]` use `[2, 3, 4, 1]`.
+- `mask` is Boolean with true for visible keys and false for padding.
+  A hidden non-pad key still counts toward the position numbers.
+
+The output `text[B, 512]` contains one unit vector per prompt.
+
+<EntryInterfaces usage="encode-text" />
+
+## Compare audio and text
+
+Set `A` to the number of clips and `B` to the number of prompts. Both
+counts must be positive and can differ. Pass the two encoders' BF16
+outputs as `audio[A, 512]` and `text[B, 512]`.
+
+- `by_audio[A, B]` scores prompts for each recording.
+- `by_text[B, A]` scores recordings for each prompt.
+
+Both outputs are BF16 logits. Each direction has its own learned scale.
+For a three-clip batch and five labels, elaborate `A=3, B=5` and take the
+largest value in each row of `by_audio` to select a label. For text-to-audio
+retrieval, rank each row of `by_text` instead.
+
+<EntryInterfaces usage="compare-audio-and-text" />

@@ -1,0 +1,128 @@
+from vision.swin.swin_sequential import swin_sequential_stage;
+from vision.resnet.resnet_ops import inference_batch_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from llm.bert.bert_text import bert_encoder_with_pooler;
+from torch.creation_ops import full_like;
+from torch.cnn_primitives import adaptive_avg_pool2d, conv2d;
+from torch.interpolation.aligned_bicubic import aligned_bicubic2d;
+from torch.shape_ops import flatten, unflatten, swap_axis, permute, slice, pad, unsqueeze;
+from torch.binary_ops import add, sub, div, mul;
+from torch.unary_ops import relu, sigmoid, exp;
+from torch.reduction_ops import norm;
+from torch.linalg_ops import matmul;
+from torch.layout_primitives import contiguous, adaptive_avg_pool1d;
+
+module clap_project<B, D, OUT>(in x[B, D], out y[B, OUT]) {
+    first = biased_fc<OUTPUT=OUT>(x=x);
+    active = relu(x=first.y);
+    second = biased_fc<OUTPUT=OUT>(x=active.y);
+    length = norm<AXIS=1, KEEPDIM=1>(x=second.y);
+    normalized = div(a=second.y, b=length.y, y=y);
+}
+
+module clap_text<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, OUT>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out text[B, OUT]) {
+    types = full_like(x=ids, value=0);
+    tower = bert_encoder_with_pooler<
+        VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=1, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, types=types.y, mask=mask);
+    project = clap_project<OUT=OUT>(x=tower.pooler_output, y=text);
+}
+
+module clap_compare<A, B, OUT>(
+    in audio[A, OUT], in text[B, OUT], out by_audio[A, B], out by_text[B, A]) {
+    const audio_scale[];
+    const text_scale[];
+    a = exp(x=audio_scale);
+    t = exp(x=text_scale);
+    prompts = swap_axis<AXIS0=0, AXIS1=1>(x=text);
+    clips = swap_axis<AXIS0=0, AXIS1=1>(x=audio);
+    row_scores = matmul(a=audio, b=prompts.y);
+    column_scores = matmul(a=text, b=clips.y);
+    audio_logits = mul(a=row_scores.y, b=a.y, y=by_audio);
+    text_logits = mul(a=column_scores.y, b=t.y, y=by_text);
+}
+
+module clap_gate<B, D, S>(in x[B, D, S, S], out y[B, D, S, S]) {
+    reduce = spatial_conv<OUTPUT=exact_div(D, 4), KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=x);
+    first = inference_batch_norm(x=reduce.y);
+    active = relu(x=first.y);
+    expand = spatial_conv<OUTPUT=D, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=active.y);
+    second = inference_batch_norm(x=expand.y, y=y);
+}
+
+module clap_fusion<B, D, S>(in whole[B, D, S, S], in crops[B, D, S, S], out y[B, D, S, S]) {
+    combined = add(a=whole, b=crops);
+    local = clap_gate(x=combined.y);
+    summary = adaptive_avg_pool2d<OH=1, OW=1>(x=combined.y);
+    pooled = clap_gate(x=summary.y);
+    gate = add(a=local.y, b=pooled.y);
+    weight = sigmoid(x=gate.y);
+    complement = sub(a=1, b=weight.y);
+    doubled = mul(a=whole, b=2);
+    doubled_crops = mul(a=crops, b=2);
+    weighted = mul(a=doubled.y, b=weight.y);
+    other = mul(a=doubled_crops.y, b=complement.y);
+    result = add(a=weighted.y, b=other.y, y=y);
+}
+
+module clap_crops<B, S, D>(in x[B, 3, S, S], out y[B, D, exact_div(S, 4), exact_div(S, 4)]) {
+    const weight[D, 1, 4, 12];
+    const bias[D];
+    batch = flatten<AXIS=0>(x=x);
+    channel = unsqueeze<AXIS=1>(x=batch.y);
+    local = conv2d<SH=4, SW=12, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(x=channel.y, weight=weight, bias=bias);
+    images = unflatten<AXIS=0, FACTOR=B>(x=local.y);
+    along_time = permute<ORDER=(0, 2, 3, 1, 4)>(x=images.y);
+    columns = flatten<AXIS=3>(x=along_time.y);
+    padded = pad<AXIS=3, LEFT=0, RIGHT=exact_div(S, 4) - 3 * floor_div(S, 12)>(
+        x=columns.y, value=0, y=y);
+}
+
+// A fused batch contains the global view followed by three local crops.
+module clap_patches<B, V, T, F, S, D>(in features[B, V, T, F], out grid[B, exact_div(S, 4), exact_div(S, 4), D]) {
+    bands = swap_axis<AXIS0=1, AXIS1=3>(x=features);
+    normalize = inference_batch_norm(x=bands.y);
+    frames = swap_axis<AXIS0=1, AXIS1=3>(x=normalize.y);
+    resized = aligned_bicubic2d<OH=S * exact_div(S, F), OW=F>(x=frames.y);
+    chunks = unflatten<AXIS=2, FACTOR=exact_div(S, F)>(x=resized.y);
+    time_last = swap_axis<AXIS0=3, AXIS1=4>(x=chunks.y);
+    planes = contiguous(x=time_last.y);
+    folded = flatten<AXIS=2>(x=planes.y);
+    full = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=folded.y);
+    whole = spatial_conv<OUTPUT=D, KERNEL=4, STRIDE=4, PADDING=0, GROUPS=1>(x=full.y);
+    IF (V == 4) {
+        local = slice<AXIS=1, START=1, STOP=4, STEP=1>(x=folded.y);
+        crops = clap_crops<D=D>(x=local.y);
+        fusion = clap_fusion(whole=whole.y, crops=crops.y, y=patched);
+    } else {
+        patched = whole.y;
+    }
+    flat = flatten<AXIS=2>(x=patched);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=flat.y);
+    norm = vision_norm(x=rows.y);
+    patches = unflatten<AXIS=1, FACTOR=exact_div(S, 4)>(x=norm.y, y=grid);
+}
+
+module clap_audio<B, V, T, F, S, D, WINDOW, OUT, static PLAN>(
+    in features[B, V, T, F], out audio[B, OUT]) {
+    patches = clap_patches<S=S, D=D>(features=features);
+    FOR stages[i in 0:len(PLAN)] {
+        stage = swin_sequential_stage<WINDOW=WINDOW, HEADS=PLAN[i].heads, DEPTH=PLAN[i].depth,
+            DOWNSAMPLE=len(PLAN) - 1 - i>(x=i == 0 ? patches.grid : stages[i - 1].stage.y);
+    }
+    flat = flatten<AXIS=1>(x=stages[len(PLAN) - 1].stage.y);
+    normalized = vision_norm(x=flat.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y);
+    packed = contiguous(x=channels.y);
+    offsets = unflatten<AXIS=2, FACTOR=exact_div(S, 32)>(x=packed.y);
+    groups = unflatten<AXIS=2, FACTOR=exact_div(S, F)>(x=offsets.y);
+    reordered = swap_axis<AXIS0=2, AXIS1=3>(x=groups.y);
+    dense = contiguous(x=reordered.y);
+    times = flatten<AXIS=3>(x=dense.y);
+    locations = flatten<AXIS=2>(x=times.y);
+    pooled = adaptive_avg_pool1d<OUTPUT=1>(x=locations.y);
+    vector = flatten<AXIS=1>(x=pooled.y);
+    project = clap_project<OUT=OUT>(x=vector.y, y=audio);
+}

@@ -1,0 +1,18 @@
+from clap import clap_audio, clap_text, clap_compare;
+
+module larger_clap_audio<B>(in features[B, 1, 1001, 64], out audio[B, 512]) {
+    model = clap_audio<S=256, D=128, WINDOW=8, OUT=512,
+        PLAN=[{heads: 4, depth: 2}, {heads: 8, depth: 2}, {heads: 16, depth: 12}, {heads: 32, depth: 2}]>(
+        features=features, audio=audio);
+}
+
+module larger_clap_text<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out text[B, 512]) {
+    model = clap_text<VOCAB=50265, POSITIONS=514, D=768, FFN=3072, HEADS=12, LAYERS=12, OUT=512>(
+        ids=ids, positions=positions, mask=mask, text=text);
+}
+
+module larger_clap_compare<A, B>(
+    in audio[A, 512], in text[B, 512], out by_audio[A, B], out by_text[B, A]) {
+    model = clap_compare<OUT=512>(audio=audio, text=text, by_audio=by_audio, by_text=by_text);
+}
