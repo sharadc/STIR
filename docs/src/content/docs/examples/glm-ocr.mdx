@@ -1,0 +1,89 @@
+---
+title: GLM-OCR
+description: Encode document images, read a prompt and continue with cached keys and values.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use these three entries for image-to-text inference with `zai-org/GLM-OCR`.
+They cover the 16 language layers used by the standard generation path.
+The checkpoint's auxiliary next-token predictor is outside these calls.
+
+## Encode image patches
+
+Call `glm_ocr_vision` once for the images in a batch, in prompt order.
+Let `h` and `w` be the height and width of each resized image in 14-pixel
+patches. Both must be positive and even. Set `P` to the sum of `h × w`
+over all images. Supply int64 extents `segments` (image count) and
+`boundaries[segments + 1]` (cumulative patch counts from 0 to `P`).
+Each image attends only within its own interval.
+
+Use the checkpoint image processor's resized RGB inputs, with each
+dimension a multiple of 28. For 8-bit channels, divide by 255, subtract
+`[0.48145466, 0.4578275, 0.40821073]` and divide by
+`[0.26862954, 0.26130258, 0.27577711]` in RGB order.
+
+* Pack `pixels[P, 1176]` as BF16. Flatten each normalized patch in
+  channel, temporal copy, row, column order (`3 × 2 × 14 × 14`).
+  Repeat the same still image for both temporal copies.
+* Visit the 2 × 2 groups of patches in row-major order. Within a group,
+  visit top left, top right, bottom left and bottom right. Pass each
+  patch's zero-based row and column in int64 `positions[P, 2]`.
+  Restart coordinates at the top left of each image.
+* Keep the BF16 `features[P / 4, 1536]` for the prompt. Each row
+  represents one group. The encoder keeps no state.
+
+<EntryInterfaces usage="encode-image-patches" />
+
+## Read an image prompt
+
+Call `glm_ocr_image_prefill` with `past = 0` and empty key and value
+tensors. Choose positive `B` for the number of prompts and `Q` for their
+common unpadded token count. Set `N = P / 4` to the total number of
+feature rows, including every image in the batch. Use the encoder's
+`features[N, 1536]` directly.
+
+Pass int64 `token_ids[B, Q]` from the checkpoint tokenizer (IDs 0 through
+59,391). Between image start 59,256 and image end 59,257, put one image
+placeholder 59,280 per feature row. The module replaces placeholders in
+batch then token order. The total must equal `N`. Use the checkpoint
+processor's prompt template to include instructions and special tokens.
+
+Supply int64 `position_ids[3, B, Q]` in time, height, width order.
+Start each sequence at 0. Ordinary text and image delimiters advance
+all axes together by one. If an image starts at position `p`, its merged
+row `r` and column `c` use `[p, p + r, p + c]`. Resume the following text
+at `p + max(h / 2, w / 2)`. For both decoder entries, pass a BF16
+additive causal `bias[B, 1, Q, past + Q]`. Use zero for visible keys
+through the current token and the most negative finite BF16 value for
+future keys. Keep `past + Q` at or below 131,072.
+
+| Set `LAST_ONLY` | BF16 logits | Cache update |
+| --- | --- | --- |
+| 0 | `[B, Q, 59392]` for every input token | Append all `Q` positions |
+| 1 | `[B, 1, 59392]` for just the last token | Append all `Q` positions |
+
+Save all 16 pairs of keys and values, each BF16 `[B, 8, Q, 128]`,
+and int64 `rope_delta[B, 1]`. Each row's offset is its largest
+rotary position plus one minus `Q`. It can differ across prompts.
+
+<EntryInterfaces usage="read-an-image-prompt" />
+
+## Continue from the cache
+
+Call `glm_ocr_continue` with the same batch and row order. Set the
+scalar extent `past` to the number of cached tokens per row. Pass the
+previous keys and values `[B, 8, past, 128]`, the original `rope_delta`,
+new text `token_ids[B, Q]` and the extended causal bias. Choose
+`LAST_ONLY` as above. The decoder adds each row's offset to its
+absolute token positions. No image features are needed again.
+
+| Example call | Settings | Handoff |
+| --- | --- | --- |
+| Image prefill | `B=1, Q=11, N=6, LAST_ONLY=1`, `past=0` | A 4 × 6 patch grid gives six merged tokens. With five text or delimiter tokens the cache length is 11 and the offset is −3. |
+| Decode | `B=1, Q=1, LAST_ONLY=1`, `past=11` | Feed the chosen token at rotary position 8. Save the 12-token cache and keep the same offset. |
+| Append text | `B=1, Q=3, LAST_ONLY=0`, `past=12` | Read three rows of logits. Save the 15-token cache and keep the offset. |
+
+For a new document, start with empty caches and compute a fresh offset.
+
+<EntryInterfaces usage="continue-from-the-cache" />

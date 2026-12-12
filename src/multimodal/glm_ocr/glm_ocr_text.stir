@@ -1,0 +1,122 @@
+from llm.cohere.ops import apply_rope;
+from llm.deepseek.v4_ops import norm, fc;
+from llm.gemma3.gemma3_ops import scaled_scores;
+from llm.granite_swa.ops import shared_ffn;
+from multimodal.glm4v.glm4v_media import glm4v_media_rotary;
+from multimodal.glm4v.glm4v_text import glm4v_text_repeat_kv;
+from torch.binary_ops import add, eq, sub;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import amax;
+from torch.shape_ops import cat, expand, flatten, slice, swap_axis, unflatten, unsqueeze;
+
+bundle rope_tensors<B, Q, HD> {
+    cosine[B, Q, HD];
+    sine[B, Q, HD];
+}
+
+module glm_ocr_attention<B, Q, D, H, KV, HD, MAX_T>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    state keys[B, KV, (past:MAX_T), HD];
+    state values[B, KV, (past:MAX_T), HD];
+    query = fc<OUTPUT_DIM=H * HD>(x=x);
+    key = fc<OUTPUT_DIM=KV * HD>(x=x);
+    value = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    q_rotary = apply_rope(x=q.y, rope=rope);
+    k_rotary = apply_rope(x=k.y, rope=rope);
+    append_keys = cat<AXIS=2>(a=keys, b=k_rotary.y, y=next(keys));
+    append_values = cat<AXIS=2>(a=values, b=v.y, y=next(values));
+    grouped_keys = glm4v_text_repeat_kv<GROUP=exact_div(H, KV)>(total=total.y, x=next(keys));
+    grouped_values = glm4v_text_repeat_kv<GROUP=exact_div(H, KV)>(total=total.y, x=next(values));
+    scores = scaled_scores(total=total.y, q=q_rotary.y, k=grouped_keys.y);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=grouped_values.y);
+    context_rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    dense_rows = contiguous(x=context_rows.y);
+    merged = flatten<AXIS=2>(x=dense_rows.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module glm_ocr_layer<B, Q, D, FFN, H, KV, HD, MAX_T>(
+    in extent past[], in x[B, Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    input_norm = norm(x=x);
+    attention = glm_ocr_attention<H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+        past=past, x=input_norm.y, rope=rope, bias=bias);
+    norm_self = norm(x=attention.y);
+    residual = add(a=x, b=norm_self.y);
+    norm_ffn = norm(x=residual.y);
+    ffn = shared_ffn<FFN_DIM=FFN>(x=norm_ffn.y);
+    norm_output = norm(x=ffn.y);
+    output = add(a=residual.y, b=norm_output.y, y=y);
+}
+
+module glm_ocr_decoder<B, Q, D, FFN, H, KV, HD, T_SECTION, H_SECTION, W_SECTION,
+    LAYERS, VOCAB, MAX_T, LAST_ONLY>(
+    in extent past[], in x[B, Q, D], in positions[3, B, Q], in bias[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    frequencies = glm4v_media_rotary<R=HD, T_SECTION=T_SECTION, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = glm_ocr_layer<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=MAX_T>(
+            past=past, x=(i == 0 ? x : layers[i - 1].block.y), rope=frequencies.rope, bias=bias);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    IF (LAST_ONLY == 1) {
+        selected = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=final_norm.y);
+        head_input = selected.y;
+    }
+    else {
+        head_input = final_norm.y;
+    }
+    result = fc<OUTPUT_DIM=VOCAB>(x=head_input, y=logits);
+}
+
+module glm_ocr_prefill<B, Q, D, FFN, H, KV, HD, T_SECTION, H_SECTION, W_SECTION,
+    LAYERS, VOCAB, MAX_T, LAST_ONLY, N>(
+    in extent past[], in token_ids[B, Q], in position_ids[3, B, Q], in bias[B, 1, Q, past + Q],
+    in features[N, D],
+    out logits[B, (LAST_ONLY ? 1 : Q), VOCAB], out rope_delta[B, 1]) {
+    const token_weight[VOCAB, D];
+    const image_token_id[];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    mask = eq(a=token_ids, b=image_token_id);
+    rows = unsqueeze<AXIS=2>(x=mask.y);
+    inserted = masked_scatter(x=embedded.y, mask=rows.y, source=features);
+    decoder = glm_ocr_decoder<FFN=FFN, H=H, KV=KV, HD=HD, T_SECTION=T_SECTION, H_SECTION=H_SECTION,
+        W_SECTION=W_SECTION, LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T, LAST_ONLY=LAST_ONLY>(
+        past=past, x=inserted.y, positions=position_ids, bias=bias, logits=logits);
+    maximum = amax<AXIS=(0, 2), KEEPDIM=0>(x=position_ids);
+    end = add(a=maximum.y, b=1);
+    shift = sub(a=end.y, b=Q);
+    delta = unsqueeze<AXIS=1>(x=shift.y, y=rope_delta);
+}
+
+module glm_ocr_cached<B, Q, D, FFN, H, KV, HD, T_SECTION, H_SECTION, W_SECTION,
+    LAYERS, VOCAB, MAX_T, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in rope_delta[B, 1], in bias[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    columns = arange<N=Q>();
+    absolute = add(a=columns.y, b=past);
+    row = unsqueeze<AXIS=0>(x=absolute.y);
+    shifted = add(a=row.y, b=rope_delta);
+    axis = unsqueeze<AXIS=0>(x=shifted.y);
+    positions = expand<AXIS=0, SIZE=3>(x=axis.y);
+    decoder = glm_ocr_decoder<FFN=FFN, H=H, KV=KV, HD=HD, T_SECTION=T_SECTION, H_SECTION=H_SECTION,
+        W_SECTION=W_SECTION, LAYERS=LAYERS, VOCAB=VOCAB, MAX_T=MAX_T, LAST_ONLY=LAST_ONLY>(
+        past=past, x=embedded.y, positions=positions.y, bias=bias, logits=logits);
+}

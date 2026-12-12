@@ -1,0 +1,28 @@
+from glm_ocr_vision import glm_ocr_patches;
+from glm_ocr_text import glm_ocr_prefill, glm_ocr_cached;
+
+module glm_ocr_vision<P>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[P, 1176], in positions[P, 2], out features[exact_div(P, 4), 1536]) {
+    model = glm_ocr_patches<N=P, C=3, TP=2, PATCH=14, D=1024, H=16, LAYERS=24, M=2,
+        OUT=1536, FFN=4096>(segments=segments, boundaries=boundaries,
+        pixels=pixels, positions=positions, features=features);
+}
+
+module glm_ocr_image_prefill<B, Q, N, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in position_ids[3, B, Q],
+    in bias[B, 1, Q, past + Q], in features[N, 1536],
+    out logits[B, (LAST_ONLY ? 1 : Q), 59392], out rope_delta[B, 1]) {
+    model = glm_ocr_prefill<D=1536, FFN=4608, H=16, KV=8, HD=128, T_SECTION=16, H_SECTION=24,
+        W_SECTION=24, LAYERS=16, VOCAB=59392, MAX_T=131072, LAST_ONLY=LAST_ONLY>(past=past,
+        token_ids=token_ids, position_ids=position_ids, bias=bias, features=features,
+        logits=logits, rope_delta=rope_delta);
+}
+
+module glm_ocr_continue<B, Q, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], in rope_delta[B, 1], in bias[B, 1, Q, past + Q],
+    out logits[B, (LAST_ONLY ? 1 : Q), 59392]) {
+    model = glm_ocr_cached<D=1536, FFN=4608, H=16, KV=8, HD=128, T_SECTION=16, H_SECTION=24,
+        W_SECTION=24, LAYERS=16, VOCAB=59392, MAX_T=131072, LAST_ONLY=LAST_ONLY>(past=past,
+        token_ids=token_ids, rope_delta=rope_delta, bias=bias, logits=logits);
+}
