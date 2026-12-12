@@ -1,0 +1,90 @@
+---
+title: Qwen Audio Jev
+description: Encode one or two recordings and score a question with Qwen Audio Jev Base or Tiny.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Qwen Audio Jev has two calls. Encode the recordings first, then insert
+their features into a tokenized question. Each question returns three
+kinds of scores in a single pass.
+
+| Release | Encoder | Decision module | Mel frames per token | Width |
+| --- | --- | --- | ---: | ---: |
+| [Base](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev) | `qwen_audio_3_1_jev_audio` | `qwen_audio_3_1_jev_decide` | 8 | 2,048 |
+| [Tiny](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) | `qwen_audio_3_1_jev_tiny_audio` | `qwen_audio_3_1_jev_tiny_decide` | 16 | 1,024 |
+
+## Encode audio windows
+
+Start with mono 16 kHz audio. Extract the checkpoint's 128-channel
+Whisper log-mel features separately for each recording. Use the Jev
+feature extractor with the release's FP32 Slaney filters. Split each
+feature sequence into nonoverlapping windows of up to 6,000 frames.
+
+Group windows by increasing length, preserving their recording and start
+offsets. The reference starts a new group after 48 windows or when the next
+window is more than 200 frames longer than the last one. Set `B` to the
+group size (1 to 48) and `T` to its longest window (1 to 6,000 frames).
+
+| Port | Meaning |
+| --- | --- |
+| `speech[B, T, 128]` | BF16 mel features, time before channel, right-padded with zeros |
+| `lengths[B]` | Integer frame counts before padding, one per window |
+| `features[B, R, width]` | BF16 vectors in time order. Divide `T` by the frames per token in the table and round up to get `R` |
+| `counts[B]` | Valid output lengths, computed by rounding up each window's own frame count in the same way |
+
+Both encoders reduce time by four before the adaptor. Base uses
+bidirectional attention with a local convolution. Tiny sees four
+reduced steps at a time, including earlier blocks. The adaptor zero-fills
+a partial final group. For 35 and 14 frames the valid lengths are 5 and 2
+on Base, or 3 and 1 on Tiny.
+
+Keep just the first `counts[b]` vectors from each window. Reassemble each
+recording by start offset, then concatenate the recordings in prompt order.
+Keep those vectors and span lengths if the next question uses the same
+recordings and checkpoint. Each window starts with a fresh encoder.
+
+<EntryInterfaces usage="encode-audio-windows" />
+
+## Score a decision
+
+Use the checkpoint's question formatter for one unpadded request with
+one or two recordings. The system turn describes the question, criteria
+and attachment roles. In the user turn each recording occupies one run
+of zero placeholders between the audio delimiters. The final decision
+marker belongs after all attachments.
+
+Set `Q` to the total number of tokens including the placeholders and
+markers. Respect the combined 2,048-token prompt limit. Set `N` to the
+positive number of audio vectors across all recordings. Each vector
+occupies one placeholder, so `N` must be smaller than `Q`.
+
+| Input | Meaning |
+| --- | --- |
+| `ids[1, Q]` | Integer token IDs in the checkpoint vocabulary. Use zero inside each audio span |
+| `slots[1, Q]` | Boolean true exactly at the `N` placeholder positions. Compute this from the spans, since zero can also be a text token |
+| `audio[N, width]` | Packed BF16 vectors from the matching encoder, in the order of the true slots |
+| `positions` | Integer token indices to score, starting at zero |
+
+| Call | Positions and sizes | Returned rows |
+| --- | --- | --- |
+| Base, complete question | Pass `positions[1]` containing `Q − 1` | One |
+| Tiny, complete question | Set `M = 1` and pass the same final position | One |
+| Tiny, several decisions | Set `M` to the positive number of decisions and pass `positions[M]` in strictly increasing order, each less than `Q` | One per position, in order |
+
+All four outputs use BF16. Let `R` be the number of returned rows.
+
+| Output | How to read each row |
+| --- | --- |
+| `choice[R, 64]` | Take the first 2 to 64 logits corresponding to the supplied candidates and softmax in FP32 |
+| `noul[R]` | Apply sigmoid in FP32 to get the probability that the proposition is true |
+| `score[R, 10]` | Keep the first 2 to 10 ordered levels, apply softmax in FP32 and take the probability-weighted level |
+| `states[R, width]` | Decoder features at the requested positions |
+
+For Tiny, one prepared prefix can contain multiple streaming decision
+positions. For a later prefix, pass all of its tokens, audio slots and
+vectors again. Use the publisher's streaming formatter to place the
+decision markers. The returned `states` are readouts. There is no KV
+cache to supply on the next call.
+
+<EntryInterfaces usage="score-a-decision" />

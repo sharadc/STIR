@@ -1,0 +1,221 @@
+from llm.llama.ops import default_rope_frequencies, rope_tensors;
+from llm.granite.embedding.modernbert_encoder import modernbert_rope;
+from llm.qwen3_5.ops import fc, ffn;
+from llm.qwen3.ops import head_rms_norm;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from world.lewam.lewam_blocks import lewam_masked_sdpa;
+from audio.aurora_tts.aurora_tts_ops import masked_fill;
+from torch.audio_sequence_ops import key_masked_sdpa, masked_zero;
+from torch.nn_ops import conv1d, rms_norm, softmax;
+from torch.binary_ops import add, bitwise_and, div, floor_divide, le, lt, mul, sub;
+from torch.creation_ops import arange;
+from torch.quantile_ops import infinity;
+from torch.shape_ops import cat, chunk, flatten, pad, repeat_interleave, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, gelu, neg, relu;
+from torch.linalg_ops import matmul;
+
+module jev_downsample<B, C, T, D>(in x[B, C, T], out y[B, D, floor_div(T + 1, 2)]) {
+    const weight[D, C, 3];
+    const bias[D];
+    convolution = conv1d<STRIDE=2, PADDING=1, DILATION=1, GROUPS=1>(x=x, weight=weight, bias=bias);
+    activated = gelu<APPROXIMATE=0>(x=convolution.y, y=y);
+}
+
+module jev_valid<B, T>(in lengths[B], out valid[B, T], out keys[B, 1, 1, T]) {
+    sequence = arange<N=T>();
+    columns = unsqueeze<AXIS=0>(x=sequence.y);
+    rows = unsqueeze<AXIS=1>(x=lengths);
+    active = lt(a=columns.y, b=rows.y, y=valid);
+    headed = unsqueeze<AXIS=1>(x=active.y);
+    slots = unsqueeze<AXIS=2>(x=headed.y, y=keys);
+}
+
+// All windows share the same local time origin.
+module jev_rotate<B, T, H, HD>(in x[B, H, T, HD], in tables: rope_tensors<1, T, HD>,
+    out y[B, H, T, HD]) {
+    cosine = unsqueeze<AXIS=1>(x=tables.cosine);
+    sine = unsqueeze<AXIS=1>(x=tables.sine);
+    halves = chunk<AXIS=3>(x=x);
+    inverted = neg(x=halves.right);
+    swapped = cat<AXIS=3>(a=inverted.y, b=halves.left);
+    first = mul(a=x, b=cosine.y);
+    second = mul(a=swapped.y, b=sine.y);
+    rotated = add(a=first.y, b=second.y, y=y);
+}
+
+module jev_memory<B, T, D, K>(in x[B, T, D], in valid[B, T], out y[B, T, D]) {
+    const weight[D, 1, K];
+    const zero[];
+    static R = exact_div(K - 1, 2);
+    mask = unsqueeze<AXIS=2>(x=valid);
+    active = mul(a=x, b=mask.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=active.y);
+    padded = pad<AXIS=2, LEFT=R, RIGHT=R>(x=channels.y, value=zero);
+    memory = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=D>(x=padded.y, weight=weight);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=memory.y);
+    residual = add(a=sequence.y, b=active.y);
+    masked = mul(a=residual.y, b=mask.y, y=y);
+}
+
+module jev_encoder_layer<B, T, D, H, HD, K>(
+    in x[B, T, D], in valid[B, T], in keys[B, 1, 1, T], in tables: rope_tensors<1, T, HD>,
+    out y[B, T, D]) {
+    normalized = vision_norm(x=x);
+    q = biased_fc<OUTPUT=D>(x=normalized.y);
+    k = fc<OUTPUT_DIM=D>(x=normalized.y);
+    v = biased_fc<OUTPUT=D>(x=normalized.y);
+    memory = jev_memory<K=K>(x=v.y, valid=valid);
+    qh = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    kh = unflatten<AXIS=2, FACTOR=H>(x=k.y);
+    vh = unflatten<AXIS=2, FACTOR=H>(x=v.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=qh.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=kh.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=vh.y);
+    queries = jev_rotate(x=query.y, tables=tables);
+    rotated = jev_rotate(x=key.y, tables=tables);
+    attention = key_masked_sdpa(query=queries.y, key=rotated.y, value=value.y, key_mask=keys);
+    missing = bitwise_not(x=keys);
+    invalid = swap_axis<AXIS0=2, AXIS1=3>(x=missing.y);
+    masked = masked_zero(x=attention.y, mask=invalid.y);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=masked.y);
+    packed = flatten<AXIS=2>(x=heads.y);
+    projected = biased_fc<OUTPUT=D>(x=packed.y);
+    combined = add(a=projected.y, b=memory.y);
+    residual = add(a=x, b=combined.y);
+    mlp_input = vision_norm(x=residual.y);
+    up = biased_fc<OUTPUT=4 * D>(x=mlp_input.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    result = add(a=residual.y, b=down.y, y=y);
+}
+
+module jev_adaptor_layer<B, T, D, H>(in x[B, T, D], in keys[B, 1, 1, T], out y[B, T, D]) {
+    const divisor[];
+    negative_infinity = infinity<NEGATIVE=1>();
+    normalized = vision_norm(x=x);
+    q = biased_fc<OUTPUT=D>(x=normalized.y);
+    k = biased_fc<OUTPUT=D>(x=normalized.y);
+    v = biased_fc<OUTPUT=D>(x=normalized.y);
+    qh = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    kh = unflatten<AXIS=2, FACTOR=H>(x=k.y);
+    vh = unflatten<AXIS=2, FACTOR=H>(x=v.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=qh.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=kh.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=vh.y);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=key.y);
+    dot = matmul(a=query.y, b=columns.y);
+    scores = div(a=dot.y, b=divisor);
+    invalid = bitwise_not(x=keys);
+    blocked = masked_fill(x=scores.y, mask=invalid.y, value=negative_infinity.y);
+    prob = softmax<AXIS=3>(x=blocked.y);
+    active = masked_zero(x=prob.y, mask=invalid.y);
+    attention = matmul(a=active.y, b=value.y);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    packed = flatten<AXIS=2>(x=heads.y);
+    projected = biased_fc<OUTPUT=D>(x=packed.y);
+    residual = add(a=x, b=projected.y);
+    mlp_input = vision_norm(x=residual.y);
+    up = biased_fc<OUTPUT=exact_div(D, 4)>(x=mlp_input.y);
+    activated = relu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    result = add(a=residual.y, b=down.y, y=y);
+}
+
+module jev_rms<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module jev_tiny_layer<B, T, D, H, KV, HD, F>(
+    in x[B, T, D], in mask[B, 1, T, T], in tables: rope_tensors<1, T, HD>, out y[B, T, D]) {
+    normalized = jev_rms(x=x);
+    q = fc<OUTPUT_DIM=H * HD>(x=normalized.y);
+    k = fc<OUTPUT_DIM=KV * HD>(x=normalized.y);
+    v = fc<OUTPUT_DIM=KV * HD>(x=normalized.y);
+    qh = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    kh = unflatten<AXIS=2, FACTOR=KV>(x=k.y);
+    vh = unflatten<AXIS=2, FACTOR=KV>(x=v.y);
+    qnorm = head_rms_norm(x=qh.y);
+    knorm = head_rms_norm(x=kh.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=qnorm.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=knorm.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=vh.y);
+    queries = jev_rotate(x=query.y, tables=tables);
+    rotated = jev_rotate(x=key.y, tables=tables);
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=rotated.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=value.y);
+    attention = lewam_masked_sdpa(query=queries.y, key=keys.y, value=values.y, mask=mask);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    packed = flatten<AXIS=2>(x=heads.y);
+    projected = fc<OUTPUT_DIM=D>(x=packed.y);
+    residual = add(a=x, b=projected.y);
+    mlp_input = jev_rms(x=residual.y);
+    mlp = ffn<FFN_DIM=F>(x=mlp_input.y);
+    result = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module jev_audio_windows<B, T, C, D, H, KV, HD, F, K, BLOCK, L, DOWN, A, O, AH, AL, TINY>(
+    in speech[B, T, 128], in lengths[B], out features[B, floor_div(T + 4 * DOWN - 1, 4 * DOWN), O],
+    out counts[B]) {
+    static N = floor_div(T + 3, 4);
+    static M = floor_div(N + DOWN - 1, DOWN);
+    const zero[];
+
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=speech);
+    first = jev_downsample<D=C>(x=channels.y);
+    second = jev_downsample<D=D>(x=first.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=second.y);
+    round_first = add(a=lengths, b=1);
+    half = floor_divide(a=round_first.y, b=2);
+    round_second = add(a=half.y, b=1);
+    steps = floor_divide(a=round_second.y, b=2);
+    mask = jev_valid<T=N>(lengths=steps.y);
+    positions = arange<N=N>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = modernbert_rope<HD=HD>(positions=row.y, inv_freq=frequencies.inv_freq);
+    IF (TINY > 0) {
+        // Keys in the current four-step block and all earlier blocks are visible.
+        blocks = floor_divide(a=positions.y, b=BLOCK);
+        columns = unsqueeze<AXIS=0>(x=blocks.y);
+        rows = unsqueeze<AXIS=1>(x=blocks.y);
+        causal = le(a=columns.y, b=rows.y);
+        allowed = bitwise_and(a=mask.keys, b=causal.y);
+        FOR layers[i in 0:L] {
+            block = jev_tiny_layer<H=H, KV=KV, F=F>(x=i == 0 ? sequence.y : layers[i - 1].block.y,
+                mask=allowed.y, tables=tables.rope);
+        }
+        last = jev_rms(x=layers[L - 1].block.y);
+        unused = bitwise_not(x=mask.valid);
+        padding = unsqueeze<AXIS=2>(x=unused.y);
+        hidden = masked_zero(x=last.y, mask=padding.y, y=encoded);
+    }
+    else {
+        FOR layers[i in 0:L] {
+            block = jev_encoder_layer<H=H, K=K>(x=i == 0 ? sequence.y : layers[i - 1].block.y,
+                valid=mask.valid, keys=mask.keys, tables=tables.rope);
+        }
+        last = vision_norm(x=layers[L - 1].block.y, y=encoded);
+    }
+    // Fold consecutive groups of DOWN frames with zero fill in the final group.
+    filled = pad<AXIS=1, LEFT=0, RIGHT=M * DOWN - N>(x=encoded, value=zero);
+    chunks = unflatten<AXIS=1, FACTOR=M>(x=filled.y);
+    packed = flatten<AXIS=2>(x=chunks.y);
+    projected = biased_fc<OUTPUT=A>(x=packed.y);
+    activated = relu(x=projected.y);
+    rounded = add(a=steps.y, b=DOWN);
+    expanded = sub(a=rounded.y, b=1);
+    retained = floor_divide(a=expanded.y, b=DOWN, y=counts);
+    IF (AL > 0) {
+        mapped = biased_fc<OUTPUT=O>(x=activated.y);
+        valid = jev_valid<T=M>(lengths=counts);
+        FOR adaptor[i in 0:AL] {
+            block = jev_adaptor_layer<H=AH>(x=i == 0 ? mapped.y : adaptor[i - 1].block.y,
+                keys=valid.keys, y=i == AL - 1 ? features : hidden_adaptor);
+        }
+    }
+    else {
+        mapped = biased_fc<OUTPUT=O>(x=activated.y, y=features);
+    }
+}

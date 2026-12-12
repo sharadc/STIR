@@ -1,0 +1,111 @@
+from llm.qwen3_5.ops import fc, ffn, unit_norm, qwen3_5_moe, partial_rope, rope_tensors_3;
+from multimodal.qwen3_5.qwen35_multimodal import multimodal_rope, qwen35_embeddings;
+from multimodal.singvl.singvl_decision import cold_prompt_delta;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, le, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.nn_ops import softmax;
+from torch.selection_ops import index_select, where;
+from torch.shape_ops import chunk, expand, flatten, repeat_interleave, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+module jev_causal_attention<Q, D, H, KV, HD, ROPE_DIM>(
+    in mask[Q, Q], in x[1, Q, D], in rope: rope_tensors_3<1, Q, ROPE_DIM>, out y[1, Q, D]) {
+    const scale[];
+    q_projection = fc<OUTPUT_DIM=H * HD * 2>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_parts = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    query_gate = chunk<AXIS=3>(x=q_parts.y);
+    gate = flatten<AXIS=2>(x=query_gate.right);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = unit_norm(x=query_gate.left);
+    k_norm = unit_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    query = partial_rope(x=q.y, rope=rope);
+    key = partial_rope(x=k.y, rope=rope);
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=key.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    dot = matmul(a=query.y, b=columns.y);
+    scores = mul(a=dot.y, b=scale);
+    masked = add(a=scores.y, b=mask);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    activation = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=activation.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module jev_text_layer<Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK,
+    FULL, EXPERTS, TOP_K, SHARED>(
+    in mask[Q, Q], in x[1, Q, D], in rope: rope_tensors_3<1, Q, ROPE_DIM>, out y[1, Q, D]) {
+    attention_norm = unit_norm(x=x);
+    IF (FULL) {
+        mixer = jev_causal_attention<H=H, KV=KV, HD=HD>(
+            mask=mask, x=attention_norm.y, rope=rope, y=mixed);
+    }
+    else {
+        linear_attention = cold_prompt_delta<KH=KH, VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK>(
+            x=attention_norm.y, y=mixed);
+    }
+    residual = add(a=x, b=mixed);
+    ffn_norm = unit_norm(x=residual.y);
+    IF (EXPERTS > 0) {
+        mlp = qwen3_5_moe<MOE_DIM=FFN, SHARED_DIM=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K>(
+            x=ffn_norm.y, y=projected);
+    }
+    else {
+        mlp = ffn<FFN_DIM=FFN>(x=ffn_norm.y, y=projected);
+    }
+    result = add(a=residual.y, b=projected, y=y);
+}
+
+module jev_text_decoder<Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK,
+    LAYERS, GROUP, MROPE_H, MROPE_W, EXPERTS, TOP_K, SHARED>(in x[1, Q, D], out hidden[1, Q, D]) {
+    const zero[];
+    const minimum[];
+    time = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=time.y);
+    column = unsqueeze<AXIS=1>(x=time.y);
+    visible = le(a=row.y, b=column.y);
+    mask = where(condition=visible.y, a=zero, b=minimum);
+    batch = unsqueeze<AXIS=0>(x=row.y);
+    planes = expand<AXIS=0, SIZE=3>(x=batch.y);
+    tables = multimodal_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=planes.y);
+    FOR layers[i in 0:LAYERS] {
+        block = jev_text_layer<FFN=FFN, H=H, KV=KV, HD=HD, KH=KH, VH=VH, KD=KD, VD=VD,
+            KERNEL=KERNEL, CHUNK=CHUNK, FULL=((i + 1) % GROUP == 0 ? 1 : 0),
+            EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED>(x=i == 0 ? x : layers[i - 1].block.y,
+            mask=mask.y, rope=tables.rope);
+    }
+    final_norm = unit_norm(x=layers[LAYERS - 1].block.y, y=hidden);
+}
+
+// Replace the contiguous spans for each attachment in prompt order.
+// The language model never produces a vocabulary projection.
+module jev_decision<Q, N, M, VOCAB, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL, CHUNK,
+    LAYERS, GROUP, MROPE_H, MROPE_W, EXPERTS, TOP_K, SHARED, CHOICES, LEVELS>(
+    in ids[1, Q], in slots[1, Q], in audio[N, D], in positions[M],
+    out choice[M, CHOICES], out noul[M], out score[M, LEVELS], out states[M, D]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    mask = unsqueeze<AXIS=2>(x=slots);
+    merged = masked_scatter(x=embedded.y, mask=mask.y, source=audio);
+    decoder = jev_text_decoder<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH,
+        VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, LAYERS=LAYERS, GROUP=GROUP,
+        MROPE_H=MROPE_H, MROPE_W=MROPE_W, EXPERTS=EXPERTS, TOP_K=TOP_K, SHARED=SHARED>(
+        x=merged.y);
+    sequence = squeeze<AXIS=0>(x=decoder.hidden);
+    selected = index_select<AXIS=0>(x=sequence.y, indices=positions, y=states);
+    choices = biased_fc<OUTPUT=CHOICES>(x=states, y=choice);
+    ordinal = biased_fc<OUTPUT=LEVELS>(x=states, y=score);
+    binary = biased_fc<OUTPUT=1>(x=states);
+    truth = squeeze<AXIS=1>(x=binary.y, y=noul);
+}

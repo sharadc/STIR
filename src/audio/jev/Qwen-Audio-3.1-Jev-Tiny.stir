@@ -1,0 +1,22 @@
+from jev_decision import jev_decision;
+from jev_audio import jev_audio_windows;
+
+module qwen_audio_3_1_jev_tiny_audio<B, T>(
+    in speech[B, T, 128], in lengths[B], out features[B, floor_div(T + 15, 16), 1024],
+    out counts[B]) {
+    model = jev_audio_windows<
+        C=1280, D=1536, H=16, KV=8, HD=128, F=4608,
+        K=31, BLOCK=4, L=5, DOWN=4, A=2048, O=1024,
+        AH=8, AL=0, TINY=1>(speech=speech, lengths=lengths, features=features, counts=counts);
+}
+
+module qwen_audio_3_1_jev_tiny_decide<Q, N, M>(
+    in ids[1, Q], in slots[1, Q], in audio[N, 1024], in positions[M],
+    out choice[M, 64], out noul[M], out score[M, 10], out states[M, 1024]) {
+    model = jev_decision<
+        VOCAB=248320, D=1024, FFN=3584, H=8, KV=2, HD=256,
+        ROPE_DIM=64, KH=16, VH=16, KD=128, VD=128, KERNEL=4,
+        CHUNK=64, LAYERS=24, GROUP=4, MROPE_H=11, MROPE_W=10, EXPERTS=0,
+        TOP_K=0, SHARED=0, CHOICES=64, LEVELS=10>(ids=ids, slots=slots, audio=audio, positions=positions,
+        choice=choice, noul=noul, score=score, states=states);
+}
