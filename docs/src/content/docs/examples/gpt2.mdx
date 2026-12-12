@@ -15,6 +15,46 @@ Choose `B` and `Q` as the batch size and the number of new tokens per sequence. 
 
 Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
 
+### Checkpoint limits
+
+Set `B` and `Q` to positive integers. Pack an equal number of new tokens in
+each row, using `int64` IDs from 0 through `VOCAB - 1`. For each row `b`,
+keep `0 ≤ past[b]` and `past[b] + Q` within the position limit, including
+any special tokens. Use BF16 for the logits and the layer key and value
+states. Prefill, continuation chunks and single-token decoding share one
+interface.
+
+| Checkpoint | Vocabulary `VOCAB` | Position limit |
+| --- | ---: | ---: |
+| `0x7o/fialka-13B-v4` | 50,272 | 2,048 |
+| `0x7o/nanoFialka-v1` | 50,264 | 2,048 |
+| `ai-forever/mGPT` | 100,000 | 2,048 |
+| `ai-forever/rugpt3large_based_on_gpt2` | 50,257 | 2,048 |
+| `anirvankrishna/TaskB_Full_Finetune` | 50,257 | 1,024 |
+| `distilbert/distilgpt2` | 50,257 | 1,024 |
+| `DrNicefellow/GPT-2-Large-115k-steps` | 50,257 | 512 |
+| `DrNicefellow/gpt2-final` | 50,257 | 512 |
+| `EleutherAI/gpt-2-wikitext-chunks-epsroot-0-bs64` | 50,257 | 1,024 |
+| `IlyaGusev/rugpt3medium_sum_gazeta` | 50,257 | 2,048 |
+| `MBZUAI/LaMini-GPT-1.5B` | 50,258 | 1,024 |
+| `MBZUAI/LaMini-GPT-124M` | 50,258 | 1,024 |
+| `MBZUAI/LaMini-GPT-774M` | 50,258 | 1,024 |
+| `microsoft/CodeGPT-small-java` | 52,000 | 1,024 |
+| `microsoft/CodeGPT-small-py` | 50,001 | 1,024 |
+| `microsoft/CodeGPT-small-py-adaptedGPT2` | 50,260 | 1,024 |
+| `microsoft/DialoGPT-large` | 50,257 | 1,024 |
+| `nbrahme/IndusQ` | 32,300 | 1,024 |
+| `nicholasKluge/Aira-2-355M` | 50,261 | 1,024 |
+| `nicholasKluge/Aira-2-774M` | 50,261 | 1,024 |
+| `openai-community/gpt2` | 50,257 | 1,024 |
+| `openai-community/gpt2-large` | 50,257 | 1,024 |
+| `openai-community/gpt2-medium` | 50,257 | 1,024 |
+| `openai-community/gpt2-xl` | 50,257 | 1,024 |
+| `psyche/kogpt` | 32,002 | 2,048 |
+| `shahzebnaveed/codeparrot-ds` | 50,000 | 1,024 |
+| `skt/ko-gpt-trinity-1.2B-v0.5` | 51,200 | 1,024 |
+| `skt/kogpt2-base-v2` | 51,200 | 1,024 |
+
 ### TaskB Full Fine-Tune
 
 This checkpoint uses the GPT-2 Medium entry with 50,257 token IDs and

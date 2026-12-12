@@ -66,6 +66,8 @@ redaction are downstream operations.
 
 ## Additional decoder checkpoints
 
+For the 0.6B reranker, use the [pair scoring procedure](#score-a-query-and-document).
+
 Use the same text inputs and cache handoff documented above. Supply token
 IDs from the selected checkpoint’s tokenizer. The vocabulary fixes the last
 dimension of the BF16 logits. Each caller tracks the processed positions
@@ -90,10 +92,34 @@ when passing the cache to the next call.
 | `Antinimus/Qim-4B` | 151,936 | 262,144 |
 | `ghanaopenai/ghana-voice-base` | 66,938 | 4,096 |
 | `AIArchiveInfo/Qwen3-Reranker-4B` | 151,669 | 40,960 |
+| `nvidia/Nemotron-Labs-Agent-Context-Aware-Rerank-4B` | 151,669 | 40,960 |
 | `ACE-Music/acestep-5Hz-lm-0.6B` | 217,204 | 40,960 |
 | `aarochu/halo-ci-diagnosis-qwen3-4b` | 151,936 | 262,144 |
 | `JingwenGu/qwen3-1.7b-sft-from-4b-final-ckpt-rollouts-halfA-step300` | 151,936 | 32,768 |
 | `ai3inc/opentoolsearch-rerank-0.6b` | 151,669 | 40,960 |
 | `hq-bench/coreb-code-reranker` | 151,669 | 40,960 |
+
+### Score a query and document
+
+For Qwen3-Reranker 0.6B and 4B and NVIDIA’s agent-context reranker, format
+one query and candidate document per sequence with the checkpoint tokenizer,
+instruction and answer prompt. Include the agent context in the NVIDIA
+prompt. Keep the formatted input within 32,768 tokens for these rerankers.
+The larger position limit in the tables describes the decoder storage.
+
+For a fresh pair, set `B=1`, `Q` to the number of prompt tokens and
+`past=[0]`. Start with empty key and value states. To batch pairs, group
+equal-length prompts and flatten their unpadded `int64` token IDs in batch
+order. For a long prompt split across calls, carry the layer states and
+advance each `past[b]` by the number of tokens just submitted. Start with
+empty history again for an independent pair.
+
+Read the last prompt row for each sequence from the BF16 output
+`logits[B * Q, 151669]`. For zero-based sequence `b` this is row
+`b * Q + Q - 1` of the final call. Use the checkpoint’s IDs for `yes` and
+`no` (9,693 and 2,152 respectively for NVIDIA). Subtract the `no` logit
+from the `yes` logit in FP32 and sort candidates by descending score. For
+a score between zero and one, apply sigmoid to the difference. These
+scoring steps run in the caller.
 
 <EntryInterfaces usage="additional-2026-decoder-checkpoints" />
