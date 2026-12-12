@@ -1,6 +1,6 @@
 ---
 title: T5
-description: Text-to-text prefill and cached decoding with the T5 family.
+description: Run T5 for text generation, translation, summarization and Chronos time-series forecasting.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -54,3 +54,110 @@ Carry both returned caches and set `past=4` for the next decode.
 Token selection and stopping at EOS happen in the caller.
 
 <EntryInterfaces usage="call-flan_t5_small_decode" />
+
+## T5 prefill
+
+For the original T5 models, Italian IT5 and MADLAD-400, select a checkpoint
+below. Set positive `B` (batch size), `E` (encoder width in tokens, including
+padding) and `Q` (decoder prefix width). The table gives the number of
+layers `L` per stack, heads `H`, channels per head `K`, encoder width `D`
+and vocabulary size `V`.
+
+| Checkpoint | Entry | L | H | K | D | V |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Google T5 Small and Falconsai summarizers | `t5_small` | 6 | 8 | 64 | 512 | 32,128 |
+| Google T5 Base | `t5_base` | 12 | 12 | 64 | 768 | 32,128 |
+| Google T5 Large | `t5_large` | 24 | 16 | 64 | 1,024 | 32,128 |
+| Google T5 3B | `t5_3b` | 24 | 32 | 128 | 1,024 | 32,128 |
+| ARTeLab IT5 summarizers | `it5_base` | 12 | 12 | 64 | 768 | 32,103 |
+| Google MADLAD-400 3B MT | `madlad_400_3b_mt` | 32 | 16 | 128 | 1,024 | 256,000 |
+| Google MADLAD-400 10B MT | `madlad_400_10b_mt` | 32 | 32 | 128 | 2,048 | 256,000 |
+
+Use the checkpoint tokenizer. For Google T5, start the input with the task
+instruction, such as `translate English to German: `. Use `summarize: ` for
+Falconsai. For MADLAD-400, prefix the text with the target language, such
+as `<2de>` for German. Its padding and EOS IDs are 1 and 2. The other
+entries in the table use 0 and 1 respectively. Start the decoder at ID 0
+for all of them.
+
+Pass INT64 `ids[B,E]`, Boolean `encoder_mask[B,E]` with true for each
+visible key, INT64 `decoder_ids[B,Q]` and a BF16 causal
+`decoder_bias[B,1,Q,Q]`. Set positions on or below the diagonal to zero
+and future positions to the minimum finite BF16 value.
+
+Read BF16 `encoded[B,E,D]` and `logits[B,Q,V]`. Select a token from the
+last logit row. Keep both BF16 key/value pairs for the
+[continuation](#t5-continuation). The `self_cache` tensors each have shape
+`[L,B,H,Q,K]` and the `cross_cache` tensors each have shape `[L,B,H,E,K]`.
+The projection already includes the output scaling for original T5.
+IT5 and MADLAD-400 use an independent output weight.
+
+<EntryInterfaces usage="t5-prefill" />
+
+## T5 continuation
+
+Use the module with the same name plus `_decode`. Keep `B`, `E` and the
+original Boolean encoder mask. Set `Q` to the number of new decoder
+tokens per sequence. Supply INT64 `decoder_ids[B,Q]` and scalar runtime
+extent `past` equal to the previous decoder length, shared across the
+batch. Use BF16 `decoder_bias[B,1,Q,past+Q]`. Row `i` allows keys through
+`past+i` with bias zero and blocks later keys with the minimum BF16 value.
+
+| Call | Sizes and state to supply | State to retain |
+| --- | --- | --- |
+| Prefill | `B=2, E=24, Q=3` with no previous cache | Self length 3 and cross length 24 |
+| One token | `Q=1, past=3` and the two prefill caches | Self length 4 and cross length 24 |
+| Two more tokens | `Q=2, past=4` and the two returned caches | Self length 6 and cross length 24 |
+
+At each step pass `self_cache.keys` and `.values` as `past_cache` and
+`cross_cache.keys` and `.values` as `context_cache`. Each self tensor
+grows on axis 3 from `past` to `past+Q`. The cross tensors retain the
+source length and values. Read new BF16 `logits[B,Q,V]` and carry the
+returned caches. Start a fresh prefill when the source changes.
+
+<EntryInterfaces usage="t5-continuation" />
+
+## Chronos prefill
+
+Chronos predicts time-series tokens. Use the checkpoint’s
+[MeanScaleUniformBins tokenizer](https://github.com/amazon-science/chronos-forecasting/blob/main/src/chronos/chronos.py)
+on the most recent 512 observations per series, or on all available
+observations if shorter. Left-pad unequal histories with missing values.
+Keep the scale of each series for decoding. The scale is the mean absolute
+observed value, with 1 as the fallback when the mean is missing or zero.
+
+| Amazon checkpoint | Entry | Layers | Heads | Encoder width |
+| --- | --- | ---: | ---: | ---: |
+| Chronos T5 Tiny | `chronos_t5_tiny` | 4 | 4 | 256 |
+| Chronos T5 Mini | `chronos_t5_mini` | 4 | 8 | 384 |
+| Chronos T5 Small | `chronos_t5_small` | 6 | 8 | 512 |
+| Chronos T5 Base | `chronos_t5_base` | 12 | 12 | 768 |
+| Chronos T5 Large | `chronos_t5_large` | 24 | 16 | 1,024 |
+
+Use the [T5 prefill ports](#t5-prefill) with `B` series, `E` equal to the
+tokenized history width including the final EOS, and `Q=1`. An input of 512
+observations has `E=513`. Each missing observation becomes ID 0 with
+`encoder_mask=false`. The final EOS is ID 1 and remains visible. Use a
+single decoder start ID 0 per series and a zero bias of shape `[B,1,1,1]`.
+
+The BF16 output includes the encoded history and `logits[B,1,4096]`.
+Retain both caches in the T5 layout above with 64 channels per head.
+Select a forecast token for each series before continuing.
+
+<EntryInterfaces usage="chronos-prefill" />
+
+## Chronos continuation
+
+Follow the [T5 cache handoff](#t5-continuation) for the corresponding
+`_decode` module. For the second forecast point pass the first sampled token
+as `decoder_ids[B,1]` with `Q=1, past=1`, both prefill caches, the original
+encoder mask and zero bias `[B,1,1,2]`. Read the next 4,096 logits per series
+and carry the updated self cache and unchanged cross cache. The following
+step uses `past=2`. Keep different sampled trajectories in separate rows.
+
+The default horizon is 64 steps. For each predicted ID, the tokenizer
+uses `clamp(id - 3, 0, 4092)` to index 4,093 equally spaced centers from
+−15 to 15, then multiplies by that series’ saved scale. Decode each
+trajectory before taking forecast quantiles across samples.
+
+<EntryInterfaces usage="chronos-continuation" />

@@ -1,0 +1,26 @@
+from t5_scaled import t5_scaled_prefill, t5_scaled_decode;
+from t5 import layer_cache;
+
+module chronos_t5_large<B, E, Q>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, 4096], out encoded[B, E, 1024],
+    out self_cache: layer_cache<24, B, 16, Q, 64>,
+    out cross_cache: layer_cache<24, B, 16, E, 64>) {
+    model = t5_scaled_prefill<
+        VOCAB=4096, D=1024, FFN=4096, H=16, HD=64, EL=24, DL=24, BUCKETS=32>(
+        ids=ids, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        logits=logits, encoded=encoded, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module chronos_t5_large_decode<B, E, Q>(
+    in extent past[], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, (past + Q)],
+    in past_cache: layer_cache<24, B, 16, past, 64>,
+    in context_cache: layer_cache<24, B, 16, E, 64>,
+    out logits[B, Q, 4096], out self_cache: layer_cache<24, B, 16, (past + Q), 64>,
+    out cross_cache: layer_cache<24, B, 16, E, 64>) {
+    model = t5_scaled_decode<
+        VOCAB=4096, D=1024, FFN=4096, H=16, HD=64, DL=24, BUCKETS=32>(
+        past=past, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache, logits=logits, self_cache=self_cache,
+        cross_cache=cross_cache);
+}

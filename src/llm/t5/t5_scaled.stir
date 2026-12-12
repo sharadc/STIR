@@ -1,0 +1,54 @@
+from t5 import layer_cache, fc, t5_embedding, t5_encoder, t5_decoder, t5_cached_decoder;
+from torch.unary_ops import relu;
+from torch.binary_ops import mul;
+
+module t5_relu_mlp<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    up = fc<OUTPUT=FFN>(x=x);
+    activated = relu(x=up.y);
+    down = fc<OUTPUT=D>(x=activated.y, y=y);
+}
+
+// Original T5 shares the input embeddings and vocabulary projection.
+// The logits projection sees the final decoder output scaled by 1 / sqrt(D).
+module t5_scaled_prefill<B, E, Q, VOCAB, D, FFN, H, HD, EL, DL, BUCKETS>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB], out encoded[B, E, D],
+    out self_cache: layer_cache<DL, B, H, Q, HD>,
+    out cross_cache: layer_cache<DL, B, H, E, HD>) {
+    const scale[];
+    encoder_tokens = t5_embedding<VOCAB=VOCAB, D=D>(ids=ids);
+    encoder = t5_encoder<FFN=FFN, H=H, HD=HD, L=EL, BUCKETS=BUCKETS, APPROXIMATE=0>(
+        x=encoder_tokens.y, mask=encoder_mask, y=encoded);
+    FOR (i in 0:EL) {
+        replace encoder.layers[i].block.mlp with t5_relu_mlp<FFN=FFN>;
+    }
+    decoder_tokens = t5_embedding<VOCAB=VOCAB, D=D>(ids=decoder_ids);
+    decoder = t5_decoder<FFN=FFN, H=H, HD=HD, L=DL, BUCKETS=BUCKETS, APPROXIMATE=0>(
+        x=decoder_tokens.y, encoded=encoded, bias=decoder_bias, mask=encoder_mask,
+        cache=self_cache, cross_cache=cross_cache);
+    FOR (i in 0:DL) {
+        replace decoder.layers[i].block.mlp with t5_relu_mlp<FFN=FFN>;
+    }
+    scaled = mul(a=decoder.y, b=scale);
+    head = fc<OUTPUT=VOCAB>(x=scaled.y, y=logits);
+}
+
+module t5_scaled_decode<B, E, Q, VOCAB, D, FFN, H, HD, DL, BUCKETS>(
+    in extent past[], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, (past + Q)],
+    in past_cache: layer_cache<DL, B, H, past, HD>,
+    in context_cache: layer_cache<DL, B, H, E, HD>,
+    out logits[B, Q, VOCAB], out self_cache: layer_cache<DL, B, H, (past + Q), HD>,
+    out cross_cache: layer_cache<DL, B, H, E, HD>) {
+    const scale[];
+    decoder_tokens = t5_embedding<VOCAB=VOCAB, D=D>(ids=decoder_ids);
+    decoder = t5_cached_decoder<FFN=FFN, H=H, HD=HD, L=DL, BUCKETS=BUCKETS, APPROXIMATE=0>(
+        past=past, x=decoder_tokens.y, bias=decoder_bias, mask=encoder_mask, past_cache=past_cache,
+        context_cache=context_cache, cache=self_cache);
+    FOR (i in 0:DL) {
+        replace decoder.layers[i].block.mlp with t5_relu_mlp<FFN=FFN>;
+    }
+    scaled = mul(a=decoder.y, b=scale);
+    head = fc<OUTPUT=VOCAB>(x=scaled.y, y=logits);
+    cross_cache.keys = context_cache.keys;
+    cross_cache.values = context_cache.values;
+}
