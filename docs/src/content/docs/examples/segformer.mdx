@@ -1,6 +1,6 @@
 ---
-title: SegFormer B0 semantic segmentation
-description: ADE20K semantic segmentation with NVIDIA SegFormer B0.
+title: SegFormer semantic segmentation
+description: Produce per-pixel labels with SegFormer models for scenes, clothing, faces, tree cover and plant health.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -19,3 +19,35 @@ a convolution and a per-pixel classifier.
 Set `B`, `H`, and `W` to the batch size and the input height and width. Supply the checkpoint processor’s RGB tensor as `[batch, channel, height, width]`. Use the checkpoint’s image resize and normalization. Each call processes the supplied image batch independently.
 
 <EntryInterfaces />
+
+## Segment an image
+
+Select the entry by checkpoint. Set `B` to the positive batch size, then set
+`H` and `W` to the processed height and width. Use the checkpoint’s usual
+size below to reproduce its input geometry.
+
+| Checkpoint | Module | Height × width | Classes |
+| --- | --- | --- | ---: |
+| restor/tcd-segformer-mit-b0 | `segformer_b0_classes_2` | 512 × 512 | 2 |
+| mattmdjaga/segformer_b2_clothes | `segformer_b2_classes_18` | 512 × 512 | 18 |
+| sayeed99/segformer_b3_clothes | `segformer_b3_classes_18` | 512 × 512 | 18 |
+| sayeed99/segformer-b3-fashion | `segformer_b3_classes_47` | 512 × 512 | 47 |
+| fashn-ai/fashn-human-parser | `segformer_b4_classes_18` | 576 × 384 | 18 |
+| aungthuhein-dev/plantdoctor-segformer-b4 | `segformer_b4_classes_117` | 512 × 512 | 117 |
+| matei-dorian/segformer-b5-finetuned-human-parsing | `segformer_b5_classes_18` | 512 × 512 | 18 |
+| jonathandinu/face-parsing | `segformer_b5_classes_19` | 512 × 512 | 19 |
+
+Pass BF16 RGB `pixels[B,3,H,W]`. Scale the channels to 0–1, subtract
+`[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]` in RGB order.
+Each axis needs at least 29 pixels so the first stage has at least eight
+cells for key and value reduction. When both axes are 29–32 pixels, the
+last stage has just one cell and projects it in one biased linear operation.
+Larger grids add the bias after the matrix product.
+
+The BF16 output is `logits[B,classes,ceil(H/4),ceil(W/4)]`. For example,
+the 576 × 384 human parser produces `[B,18,144,96]`. Bilinearly resize each
+image’s logits to the original height and width with `align_corners=false`
+before taking the argmax across classes. Look up the resulting IDs in the
+checkpoint’s `id2label` table. Calls are independent and carry no state.
+
+<EntryInterfaces usage="segment-an-image" />

@@ -1,0 +1,13 @@
+from segformer import segformer_segmentation;
+
+module segformer_b5_classes_18<B, H, W>(in pixels[B, 3, H, W],
+    out logits[B, 18, floor_div(H + 3, 4), floor_div(W + 3, 4)]) {
+    model = segformer_segmentation<
+        DECODER=768, CLASSES=18,
+        PLAN=[
+            {width: 64, ffn: 256, heads: 1, depth: 3, sr: 8, patch: 7, stride: 4},
+            {width: 128, ffn: 512, heads: 2, depth: 6, sr: 4, patch: 3, stride: 2},
+            {width: 320, ffn: 1280, heads: 5, depth: 40, sr: 2, patch: 3, stride: 2},
+            {width: 512, ffn: 2048, heads: 8, depth: 3, sr: 1, patch: 3, stride: 2}
+        ]>(pixels=pixels, logits=logits);
+}
