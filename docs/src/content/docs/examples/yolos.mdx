@@ -1,0 +1,44 @@
+---
+title: YOLOS object detection
+description: Find objects in RGB images and turn YOLOS class logits and normalized boxes into labelled detections.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Detect objects
+
+Choose the module for your checkpoint. Set positive `B` to the number of
+images, and set `H` and `W` to their processed pixel dimensions. Group
+images of the same processed size in one batch. There is no padding mask.
+
+| Checkpoint | Module | Target short edge | Long edge limit | Learned grid |
+| --- | --- | ---: | ---: | --- |
+| hustvl/yolos-tiny | `yolos_tiny` | 512 | 1,333 | 50 × 83 |
+| hustvl/yolos-small | `yolos_small` | 800 | 1,333 | 32 × 54 |
+
+Use the checkpoint image processor. It preserves aspect ratio during
+resizing, then rounds each dimension down to a multiple of 16. For a
+custom size use at least 16 pixels on each axis. Only complete 16 × 16
+patches participate. The model interpolates patch positions to this grid
+and preserves the positions of the detection tokens. Small also applies
+position tables between transformer blocks.
+
+Pass BF16 `pixels[B,3,H,W]` in RGB order. Scale each channel to 0–1, subtract
+`[0.485,0.456,0.406]`, then divide by `[0.229,0.224,0.225]`.
+Each call returns 100 detection rows per image and carries no state.
+
+1. For BF16 `logits[B,100,92]`, compute a softmax in FP32 over all 92
+   columns. Exclude column 91 (no object) when taking the maximum. Filter
+   by confidence and look up the winning class in the checkpoint’s
+   `id2label` table.
+2. Select the same rows of BF16 `boxes[B,100,4]`. Each row contains
+   `(center_x, center_y, width, height)` in normalized coordinates.
+   Subtract and add half the size to obtain the two corners. Scale
+   horizontal coordinates by the original image width and vertical
+   coordinates by its original height.
+
+For example, a box `(0.5,0.5,0.25,0.5)` in a 640 × 480 source image
+spans pixels `(240,120)` to `(400,360)`. Both the score and the box must
+come from the same query row.
+
+<EntryInterfaces usage="detect-objects" />

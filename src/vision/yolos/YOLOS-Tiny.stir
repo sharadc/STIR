@@ -1,0 +1,7 @@
+from yolos import yolos_detector;
+
+module yolos_tiny<B, H, W>(in pixels[B, 3, H, W], out logits[B, 100, 92], out boxes[B, 100, 4]) {
+    model = yolos_detector<
+        D=192, PATCH=16, BH=50, BW=83, LAYERS=12, HEADS=3,
+        FFN=768, N=100, CLASSES=91, MID=0>(pixels=pixels, logits=logits, boxes=boxes);
+}
