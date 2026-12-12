@@ -1,0 +1,59 @@
+---
+title: Laya
+description: Score typed questions and decide whether to act or escalate with Laya.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score options and choose an action
+
+Use one row per question, even when several questions refer to the same
+state. Both models read the entire row in a single call.
+
+| Module | Tokenizer | Default token limit | Question and option budget | Vocabulary |
+| --- | --- | ---: | ---: | ---: |
+| `laya_decision` | [English](https://huggingface.co/convaiinnovations/laya) | 512 | 192 | 50,368 |
+| `laya_multilingual_decision` | [Multilingual](https://huggingface.co/convaiinnovations/laya-multilingual) | 1,024 | 256 | 256,000 |
+
+Set `B` to the positive row count and `Q` to the longest tokenized
+row after truncation, including special tokens. Right-pad shorter
+rows. The default limits above come from the release settings. The
+multilingual model supports an explicit longer input budget up to
+8,192 tokens. Set `K` to the largest option count in the batch, with
+a minimum width of two because the action head reads the top two scores.
+Make sure each option marker survives truncation.
+
+Use the checkpoint tokenizer to assemble
+`[CLS] type question: instructions [SEP] [MASK] option 0 [MASK] option 1 … [SEP] state [SEP]`.
+Replace `type` with the question name from the table below. Reserve the
+mask token for option markers. For example, two items with markers at
+token offsets 5 and 9 use `markers = [[5, 9]]` and
+`available = [[true, true]]` for a one-row batch.
+
+| Input | What to pass |
+| --- | --- |
+| `ids[B, Q]` | Integer token IDs in the selected vocabulary |
+| `valid[B, Q]` | Integer 1 for every real token and 0 for padding |
+| `markers[B, K]` | Zero-based offsets of the mask tokens in option order. Use −1 in unused slots |
+| `available[B, K]` | Boolean true for the first `k` options in a row and false for its unused slots. Each row needs at least one option |
+| `question_type[B]` | Integer code per row, including in mixed batches |
+
+The outputs are FP32 `logits[B, K]` and BF16 `actions[B, 2]`.
+Discard unavailable slots (their logit is −10,000). Divide the first
+`k` scores by the calibrated temperature and apply softmax over those
+slots to get `p`. Look up `temperature_by_options` with the question
+name and count bucket (`2`, `3-5`, `6-10` or `11+`), for example
+`choice:3-5`. Fall back to `temperature[question_type]`.
+
+| Code | Question | Option order and interpretation |
+| ---: | --- | --- |
+| 0 | `choice` | Keep label order and choose the label with the highest probability |
+| 1 | `score` | Order levels from zero upwards and return the probability-weighted level |
+| 2 | `noul` | Supply false then true. The answer is `p[1]` |
+
+Apply a separate FP32 softmax across the two action logits. Column 0
+is the probability of acting and column 1 is the probability of
+escalating. There is no decoder state. Pass the complete state and
+new questions on the next call.
+
+<EntryInterfaces usage="score-options-and-choose-an-action" />

@@ -1,0 +1,18 @@
+from laya_blocks import laya_request;
+
+static ENCODER = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}
+];
+
+module laya_decision<B, Q, K>(
+    in ids[B, Q], in valid[B, Q], in markers[B, K], in available[B, K], in question_type[B],
+    out logits[B, K], out actions[B, 2]) {
+    model = laya_request<
+        VOCAB=50368, D=1024, H=16, F=2624, RADIUS=64, HEADS=16, LAYERS=2,
+        PLAN=ENCODER>(ids=ids, valid=valid, markers=markers, available=available, question_type=question_type,
+        logits=logits, actions=actions);
+}

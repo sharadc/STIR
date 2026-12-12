@@ -1,0 +1,133 @@
+from llm.granite.embedding.modernbert_encoder import modernbert_encoder;
+from llm.llama.ops import apply_rope, rope_tensors;
+from llm.qwen3_5.ops import fc;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from world.lewam.lewam_blocks import lewam_masked_sdpa;
+from world.hjepa.hjepa_macro_actions import hjepa_padding_bias, hjepa_sequence_layer;
+from audio.aurora_tts.aurora_tts_ops import masked_fill;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, bitwise_and, div, le, mul, ne, sub;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import sum;
+from torch.selection_ops import gather, topk;
+from torch.shape_ops import cat, expand, flatten, select, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import abs, bitwise_not, clamp_min, gelu, log, neg;
+
+module laya_visibility<B, Q, RADIUS>(
+    in valid[B, Q], out full_bias[B, 1, Q, Q], out local_bias[B, 1, Q, Q]) {
+    tokens = ne(a=valid, b=0);
+    heads = unsqueeze<AXIS=1>(x=tokens.y);
+    keys = unsqueeze<AXIS=2>(x=heads.y);
+    visible = expand<AXIS=2, SIZE=Q>(x=keys.y, y=full_bias);
+    sequence = arange<N=Q>();
+    queries = unsqueeze<AXIS=1>(x=sequence.y);
+    columns = unsqueeze<AXIS=0>(x=sequence.y);
+    offsets = sub(a=queries.y, b=columns.y);
+    distances = abs(x=offsets.y);
+    within = le(a=distances.y, b=RADIUS);
+    batch_window = unsqueeze<AXIS=0>(x=within.y);
+    head_window = unsqueeze<AXIS=1>(x=batch_window.y);
+    local = bitwise_and(a=full_bias, b=head_window.y, y=local_bias);
+}
+
+module laya_attention<B, Q, D, H, HD>(in x[B, Q, D], in bias[B, 1, Q, Q],
+    in rope: rope_tensors<B, Q, HD>, out y[B, Q, D]) {
+    projection = fc<OUTPUT_DIM=3 * D>(x=x);
+    axes = unflatten<AXIS=2, FACTOR=3>(x=projection.y);
+    packed_heads = unflatten<AXIS=3, FACTOR=H>(x=axes.y);
+    query_heads = select<AXIS=2, INDEX=0>(x=packed_heads.y);
+    key_heads = select<AXIS=2, INDEX=1>(x=packed_heads.y);
+    value_heads = select<AXIS=2, INDEX=2>(x=packed_heads.y);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotated_queries = apply_rope(x=queries.y, rope=rope);
+    rotated_keys = apply_rope(x=keys.y, rope=rope);
+    mixed = lewam_masked_sdpa(query=rotated_queries.y, key=rotated_keys.y, value=values.y, mask=bias);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    tokens = flatten<AXIS=2>(x=heads.y);
+    output = fc<OUTPUT_DIM=D>(x=tokens.y, y=y);
+}
+
+module laya_option_scores<B, Q, D, K>(
+    in x[B, Q, D], in markers[B, K], in available[B, K], out logits[B, K]) {
+    const zero[];
+    const blocked[];
+    safe = clamp_min(x=markers, minimum=zero);
+    offsets = unsqueeze<AXIS=2>(x=safe.y);
+    rows = expand<AXIS=2, SIZE=D>(x=offsets.y);
+    options = gather<AXIS=1>(x=x, indices=rows.y);
+    normalized = vision_norm(x=options.y);
+    up = biased_fc<OUTPUT=D>(x=normalized.y);
+    active = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=1>(x=active.y);
+    scores = squeeze<AXIS=2>(x=down.y);
+    real = to_float(x=scores.y);
+    absent = bitwise_not(x=available);
+    filtered = masked_fill(x=real.y, mask=absent.y, value=blocked, y=logits);
+}
+
+// The auxiliary decision uses the top probability, gap, normalized entropy and option count.
+module laya_action<B, Q, D, K>(in x[B, Q, D], in logits[B, K], in available[B, K], out actions[B, 2]) {
+    const min_count[];
+    const minimum[];
+    const capacity[];
+    probabilities = softmax<AXIS=1>(x=logits);
+    count = sum<AXIS=1, KEEPDIM=0>(x=available);
+    safe_count = clamp_min(x=count.y, minimum=min_count);
+    k = to_float(x=safe_count.y);
+    positive = clamp_min(x=probabilities.y, minimum=minimum);
+    log_prob = log(x=positive.y);
+    terms = mul(a=probabilities.y, b=log_prob.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=terms.y);
+    entropy = neg(x=total.y);
+    normalizer = log(x=k.y);
+    uncertainty = div(a=entropy.y, b=normalizer.y);
+    leading = topk<AXIS=1, K=2, SORTED=1>(x=probabilities.y);
+    first = select<AXIS=1, INDEX=0>(x=leading.values);
+    second = select<AXIS=1, INDEX=1>(x=leading.values);
+    gap = sub(a=first.y, b=second.y);
+    relative_count = div(a=k.y, b=capacity);
+    best = unsqueeze<AXIS=1>(x=first.y);
+    margin = unsqueeze<AXIS=1>(x=gap.y);
+    ent = unsqueeze<AXIS=1>(x=uncertainty.y);
+    size = unsqueeze<AXIS=1>(x=relative_count.y);
+    confidence = cat<AXIS=1>(a=best.y, b=margin.y);
+    diversity = cat<AXIS=1>(a=ent.y, b=size.y);
+    features = cat<AXIS=1>(a=confidence.y, b=diversity.y);
+    cls = select<AXIS=1, INDEX=0>(x=x);
+    pooled = to_float(x=cls.y);
+    joined = cat<AXIS=1>(a=pooled.y, b=features.y);
+    up = biased_fc<OUTPUT=256>(x=joined.y);
+    active = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=2>(x=active.y, y=actions);
+}
+
+module laya_request<B, Q, K, VOCAB, D, H, F, RADIUS, HEADS, LAYERS, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in markers[B, K], in available[B, K], in question_type[B],
+    out logits[B, K], out actions[B, 2]) {
+    const type_weight[3, D];
+    columns = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=columns.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    encoder = modernbert_encoder<VOCAB=VOCAB, D=D, H=H, F=F, RADIUS=RADIUS, SILU=0, PLAN=PLAN>(
+        ids=ids, valid=valid, positions=positions.y);
+    replace encoder.masks with laya_visibility<RADIUS=RADIUS>;
+    FOR blocks[i in 0:len(PLAN)] {
+        replace encoder.layers[i].block.attention with laya_attention<H=H>;
+    }
+    types = embedding(indices=question_type, weight=type_weight);
+    code = unsqueeze<AXIS=1>(x=types.y);
+    typed = add(a=encoder.tokens, b=code.y);
+    present = to_mask(x=valid);
+    padded = bitwise_not(x=present.y);
+    FOR layers[i in 0:LAYERS] {
+        bias = hjepa_padding_bias(pad=padded.y, like=typed.y);
+        block = hjepa_sequence_layer<HEADS=HEADS, FFN=4 * D>(
+            x=i == 0 ? typed.y : layers[i - 1].block.y, bias=bias.bias);
+    }
+    scores = laya_option_scores(x=layers[LAYERS - 1].block.y, markers=markers, available=available, logits=logits);
+    act = laya_action(x=layers[LAYERS - 1].block.y, logits=logits, available=available, actions=actions);
+}
