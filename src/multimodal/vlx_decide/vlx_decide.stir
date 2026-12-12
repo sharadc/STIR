@@ -1,0 +1,178 @@
+from llm.perplexity.pplx_decider_flash_v1_2_text import pplx_flash_v12_text_decoder;
+from llm.perplexity.pplx_decider_flash_v1_2_text import pplx_flash_v12_masks, pplx_flash_v12_layer;
+from llm.qwen3_5.ops import fc, unit_norm, mrope_recomposition, rope_tensors_3;
+from multimodal.qwen3_5.qwen35_multimodal import qwen35_embeddings;
+from torch.audio_sequence_ops import to_float;
+from multimodal.qwen.packed_vision import axial_rope, interpolated_positions, patch_merger;
+from multimodal.qwen.packed_vision import qwen_vision_block;
+from multimodal.ling.ling_32_vision import ling_32_patch_projection;
+from torch.vae_primitives import sdpa;
+from torch.creation_ops import full_like;
+from torch.shape_ops import slice, slice_scatter, flatten;
+from torch.unary_ops import cos, sin;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.binary_ops import add, bitwise_or, div, eq, ge, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import expand, pad, select, squeeze, swap_axis, unsqueeze;
+
+// Each end is the exclusive token offset of an option after left padding.
+// A missing option has end zero and contributes no pointer adjustment.
+module vlx_pointer_readout<B, Q, D, K>(
+    in hidden[B, Q, D], in ends[B, K], in counts[B], out logits[B, 255]) {
+    const gate[1];
+    const scale[];
+    const temperature[];
+    const zero[];
+    const blocked[];
+    last = select<AXIS=1, INDEX=Q - 1>(x=hidden);
+    prompt = to_float(x=last.y);
+    codes = fc<OUTPUT_DIM=255>(x=prompt.y);
+    values = to_float(x=hidden);
+    table = pad<AXIS=1, LEFT=1, RIGHT=0>(x=values.y, value=zero);
+    offsets = unsqueeze<AXIS=2>(x=ends);
+    columns = expand<AXIS=2, SIZE=D>(x=offsets.y);
+    options = gather<AXIS=1>(x=table.y, indices=columns.y);
+    query = fc<OUTPUT_DIM=256>(x=prompt.y);
+    keys = fc<OUTPUT_DIM=256>(x=options.y);
+    row = unsqueeze<AXIS=1>(x=query.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    dots = matmul(a=row.y, b=transposed.y);
+    scores = squeeze<AXIS=1>(x=dots.y);
+    scaled = div(a=scores.y, b=scale);
+    aligned = pad<AXIS=1, LEFT=0, RIGHT=255 - K>(x=scaled.y, value=zero);
+    pointer = mul(a=gate, b=aligned.y);
+    fused = add(a=codes.y, b=pointer.y);
+    calibrated = div(a=fused.y, b=temperature);
+    index = arange<N=255>();
+    width = unsqueeze<AXIS=1>(x=counts);
+    invalid = ge(a=index.y, b=width.y);
+    masked = where(condition=invalid.y, a=blocked, b=calibrated.y, y=logits);
+}
+
+module vlx_text_request<B, Q, K, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL,
+    CHUNK, LAYERS, GROUP, MROPE_H, MROPE_W, VOCAB, MASK_GDN>(
+    in extent padding[B], in ids[B, Q], in ends[B, K], in counts[B], out logits[B, 255]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    token_index = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=token_index.y);
+    batch = expand<AXIS=0, SIZE=B>(x=row.y);
+    plane = unsqueeze<AXIS=0>(x=batch.y);
+    coordinates = expand<AXIS=0, SIZE=3>(x=plane.y);
+    decoder = pplx_flash_v12_text_decoder<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH,
+        VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, LAYERS=LAYERS, GROUP=GROUP, MROPE_H=MROPE_H,
+        MROPE_W=MROPE_W, MASK_GDN=MASK_GDN>(padding=padding, x=embedded.y, positions=coordinates.y);
+    decision = vlx_pointer_readout(hidden=decoder.hidden, ends=ends, counts=counts, logits=logits);
+}
+
+module vlx_packed_sdpa<N, H, HD>(in extent segments[], in extent boundaries[segments + 1],
+    in q[N, H, HD], in k[N, H, HD], in v[N, H, HD], out y[N, H * HD]) {
+    query_heads = swap_axis<AXIS0=0, AXIS1=1>(x=q);
+    key_heads = swap_axis<AXIS0=0, AXIS1=1>(x=k);
+    value_heads = swap_axis<AXIS0=0, AXIS1=1>(x=v);
+    query_batch = unsqueeze<AXIS=0>(x=query_heads.y);
+    key_batch = unsqueeze<AXIS=0>(x=key_heads.y);
+    value_batch = unsqueeze<AXIS=0>(x=value_heads.y);
+    output_layout = unsqueeze<AXIS=0>(x=q);
+    initial = full_like(x=output_layout.y, value=0);
+    for spans[i in 0:segments; carry packed=initial.y] {
+        extent next_i = add(a=i, b=1);
+        extent start = select<AXIS=0, INDEX=i>(x=boundaries);
+        extent stop = select<AXIS=0, INDEX=next_i.y>(x=boundaries);
+        query = slice<AXIS=2, START=start.y, STOP=stop.y, STEP=1>(x=query_batch.y);
+        key = slice<AXIS=2, START=start.y, STOP=stop.y, STEP=1>(x=key_batch.y);
+        value = slice<AXIS=2, START=start.y, STOP=stop.y, STEP=1>(x=value_batch.y);
+        attended = sdpa<CAUSAL=0>(query=query.y, key=key.y, value=value.y);
+        attention = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+        update = slice_scatter<AXIS=1, START=start.y, STOP=stop.y, STEP=1>(
+            x=packed, src=attention.y, y=next(packed));
+    }
+    rows = squeeze<AXIS=0>(x=packed);
+    merged = flatten<AXIS=1>(x=rows.y, y=y);
+}
+
+module vlx_packed_vision<N, C, TP, PATCH, D, FFN, H, L, TABLE, MERGE, OUTPUT>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, C * TP * PATCH * PATCH], in positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4],
+    out encoded[N, D], out merged[exact_div(N, MERGE * MERGE), OUTPUT]) {
+    patches = ling_32_patch_projection<C=C, TP=TP, PATCH=PATCH, D=D>(patches=pixels);
+    positions_lookup = interpolated_positions<TABLE=TABLE, D=D>(
+        interpolation.indices=interp_indices, interpolation.weights=interp_weights);
+    embedded = add(a=patches.y, b=positions_lookup.y);
+    rope = axial_rope<HD=exact_div(D, H)>(positions=positions);
+    FOR blocks[i in 0:L] {
+        block = qwen_vision_block<FFN=FFN, H=H>(
+            segments=segments, boundaries=boundaries, x=i == 0 ? embedded.y : blocks[i - 1].block.y,
+            rope=rope.rope);
+        replace block.attention.packed with vlx_packed_sdpa;
+    }
+    encoded = blocks[L - 1].block.y;
+    final_merger = patch_merger<MERGE=MERGE, OUTPUT=OUTPUT, POSTSHUFFLE=0>(x=encoded, y=merged);
+}
+
+module vlx_position_tables<B, Q, ROPE_DIM, MROPE_H, MROPE_W>(
+    in positions[3, B, Q], out rope: rope_tensors_3<B, Q, ROPE_DIM>) {
+    const inv_freq[exact_div(ROPE_DIM, 2)];
+    const attention_factor[];
+    column = unsqueeze<AXIS=1>(x=inv_freq);
+    stream = unsqueeze<AXIS=0>(x=column.y);
+    batches = expand<AXIS=0, SIZE=B>(x=stream.y);
+    plane = unsqueeze<AXIS=0>(x=batches.y);
+    frequencies = expand<AXIS=0, SIZE=3>(x=plane.y);
+    rows = unsqueeze<AXIS=2>(x=positions);
+    products = matmul(a=frequencies.y, b=rows.y);
+    phase = swap_axis<AXIS0=2, AXIS1=3>(x=products.y);
+    cosines = cos(x=phase.y);
+    sines = sin(x=phase.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor);
+    scaled_sine = mul(a=sines.y, b=attention_factor);
+    cosine_planes = mrope_recomposition<H_SECTION=MROPE_H, W_SECTION=MROPE_W>(
+        x=scaled_cosine.y, y=rope.cosine);
+    sine_planes = mrope_recomposition<H_SECTION=MROPE_H, W_SECTION=MROPE_W>(
+        x=scaled_sine.y, y=rope.sine);
+}
+
+module vlx_media_decoder<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL,
+    CHUNK, LAYERS, GROUP, MROPE_H, MROPE_W, MASK_GDN>(
+    in extent padding[B], in x[B, Q, D], in positions[3, B, Q], out hidden[B, Q, D]) {
+    tables = vlx_position_tables<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=positions);
+    masks = pplx_flash_v12_masks<Q=Q>(padding=padding);
+    FOR layers[i in 0:LAYERS] {
+        block = pplx_flash_v12_layer<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH,
+            KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, FULL=((i + 1) % GROUP == 0 ? 1 : 0),
+            MASK_GDN=MASK_GDN>(key_mask=masks.key_mask, recurrent_mask=masks.recurrent_mask,
+            x=i == 0 ? x : layers[i - 1].block.y, rope=tables.rope);
+    }
+    final_norm = unit_norm(x=layers[LAYERS - 1].block.y, y=hidden);
+}
+
+// Pack patches in the same order as merged image and video placeholders.
+// Each temporal slice is an independent packed vision attention segment.
+module vlx_media_request<B, Q, K, N, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL,
+    CHUNK, LAYERS, GROUP, MROPE_H, MROPE_W, VOCAB, MASK_GDN,
+    VC, VTP, PATCH, VDIM, VFFN, VHEADS, VLAYERS, TABLE, MERGE>(
+    in extent padding[B], in ids[B, Q], in ends[B, K], in counts[B],
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VC * VTP * PATCH * PATCH], in vision_positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4], in positions[3, B, Q],
+    out logits[B, 255]) {
+    const image_id[];
+    const video_id[];
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    vision = vlx_packed_vision<
+        C=VC, TP=VTP, PATCH=PATCH, D=VDIM, FFN=VFFN, H=VHEADS, L=VLAYERS, TABLE=TABLE, MERGE=MERGE,
+        OUTPUT=D>(
+        segments=segments, boundaries=boundaries, pixels=pixels, positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights);
+    image = eq(a=ids, b=image_id);
+    video = eq(a=ids, b=video_id);
+    media = bitwise_or(a=image.y, b=video.y);
+    mask = unsqueeze<AXIS=2>(x=media.y);
+    merged = masked_scatter(x=embedded.y, mask=mask.y, source=vision.merged);
+    decoder = vlx_media_decoder<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH,
+        VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, LAYERS=LAYERS, GROUP=GROUP, MROPE_H=MROPE_H,
+        MROPE_W=MROPE_W, MASK_GDN=MASK_GDN>(padding=padding, x=merged.y, positions=positions);
+    decision = vlx_pointer_readout(hidden=decoder.hidden, ends=ends, counts=counts, logits=logits);
+}

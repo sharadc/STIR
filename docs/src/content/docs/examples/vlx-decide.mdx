@@ -1,0 +1,86 @@
+---
+title: VLX-Decide
+description: Rank options in a prepared text, image or video request with the OmAI Lab decision models.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+VLX-Decide returns one score per candidate in a single pass. Keep the
+candidate order used by the checkpoint's prompt formatter. After the
+call, apply softmax to the valid scores in each row and map the selected
+column back to that row's candidate ID.
+
+| Checkpoint | Text layers | Text width | Vision layers | Vision width |
+| --- | ---: | ---: | ---: | ---: |
+| [VLX-Decide 1.0 2B](https://huggingface.co/omlab/VLX-Decide-1.0-2B) | 24 | 2048 | 24 | 1024 |
+| [VLX-Decide 1.0 27B](https://huggingface.co/omlab/VLX-Decide-1.0-27B) | 64 | 5120 | 27 | 1152 |
+
+## Score text options
+
+Use `vlx_decide_1_0_2b_text` or `vlx_decide_1_0_27b_text`. The media
+entries below use the same option format and return the same scores.
+
+Set `B` to the positive batch size, `Q` to the complete padded prompt
+width (up to 262,144 tokens), and `K` to the largest option count in the
+batch, from 1 through 255. The recurrent layers process the prompt in
+64-token blocks and pad the last block internally. A new request starts
+with empty recurrent memory. Full attention sees the entire valid prompt.
+
+| Prompt layout | `MASK_GDN` | `padding[B]` |
+| --- | ---: | --- |
+| All rows fill `Q` positions | 0 | Zero for every row |
+| One or more rows start with padding | 1 | Number of leading pads in each row, from zero through `Q - 1` |
+
+Pass the following integer tensors. Each example must end in a real
+prompt token, since the readout always uses the last column.
+
+- `ids[B, Q]` contains the tokenized question and its options, including
+  the answer-code prompt. Token IDs are in the range 0 through 248,319.
+- `counts[B]` gives the number of choices in each row, from 1 through `K`.
+- `ends[B, K]` gives each option's **exclusive** end in that padded row.
+  If an option covers columns 3 and 4, store `5`. Use zero for an option
+  without a span and for unused slots. A valid choice without a span
+  keeps its answer-code score and receives zero pointer adjustment.
+
+For example, set `B=2, Q=12, K=3, MASK_GDN=1` for two requests with
+`padding=[2, 0]` and `counts=[3, 2]`. With
+`ends=[[5, 0, 9], [4, 8, 0]]`, the second choice in the first row
+uses its code score alone. In the second row, only columns 0 and 1
+can win.
+
+The BF16 backbone feeds two FP32 readouts. The model adds the gated
+option score to the code score and applies the checkpoint temperature
+of 1. The output `logits[B, 255]` is FP32. Columns at or beyond
+`counts[b]` are negative infinity. There is no state to carry forward.
+
+<EntryInterfaces usage="score-text-options" />
+
+## Score image and video options
+
+Use `vlx_decide_1_0_2b_media` or `vlx_decide_1_0_27b_media`. Include
+the visual placeholders in `Q` and in the offsets in `ends`. Preserve
+the checkpoint's image ID `248056` and video ID `248057`. Use the
+[Qwen3.5 media layout](../qwen3-5-multimodal/) and the checkpoint's
+processor for normalization, patch order and rotary coordinates.
+
+Set `N` to the total number of vision patches **before** spatial merging.
+Use one segment per image or temporal patch slice. A slice of `h` by `w`
+patches needs positive, even `h` and `w` and contributes `h * w` rows.
+Each 2 by 2 block becomes one placeholder. A 2 by 4 image followed by
+a 4 by 4 image therefore uses `N=24`, `segments=2`,
+`boundaries=[0, 8, 24]` and six placeholders.
+
+| Additional input | What to supply |
+| --- | --- |
+| `segments[]`, `boundaries[segments + 1]` | Positive segment count and strictly increasing patch offsets, starting at zero and ending at `N`. |
+| `pixels[N, 1536]` | BF16 patches, each with 3 channels, 2 temporal samples and 16 by 16 pixels. |
+| `vision_positions[N, 2]` | Integer row and column of each patch within its segment. |
+| `interp_indices[N, 4]`, `interp_weights[N, 4]` | Four integer neighbors in the 48 by 48 learned grid and their matching FP32 interpolation weights. |
+| `positions[3, B, Q]` | Integer temporal, height and width positions for every prompt token, including media placeholders. |
+
+Pack all patch arrays in placeholder order across rows, including when
+images and video slices alternate. Keep boundaries in patch units.
+With no visual segments, use the text entry. Each media request returns
+`logits[B, 255]` and starts independently of the preceding one.
+
+<EntryInterfaces usage="score-image-and-video-options" />
