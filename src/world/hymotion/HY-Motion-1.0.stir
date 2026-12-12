@@ -1,0 +1,17 @@
+from hymotion import hymotion;
+
+module hy_motion_1_0<B, T, Q>(
+    in motion[B, T, 201], in text[B, Q, 4096], in global_text[B, 1, 768],
+    in time[B], in frames[B, T], in tokens[B, Q], out velocity[B, T, 201]) {
+    model = hymotion<D=1280, H=20, HD=64, DOUBLE=9, SINGLE=18>(
+        motion=motion, text=text, global_text=global_text, time=time, frames=frames, tokens=tokens,
+        velocity=velocity);
+}
+
+module hy_motion_1_0_lite<B, T, Q>(
+    in motion[B, T, 201], in text[B, Q, 4096], in global_text[B, 1, 768],
+    in time[B], in frames[B, T], in tokens[B, Q], out velocity[B, T, 201]) {
+    model = hymotion<D=1024, H=16, HD=64, DOUBLE=6, SINGLE=12>(
+        motion=motion, text=text, global_text=global_text, time=time, frames=frames, tokens=tokens,
+        velocity=velocity);
+}

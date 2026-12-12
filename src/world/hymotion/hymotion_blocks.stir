@@ -1,0 +1,83 @@
+from hymotion_attention import hymotion_heads, hymotion_joint;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import layer_norm;
+from torch.shape_ops import cat, slice, split;
+from torch.unary_ops import gelu, silu;
+from vision.common.transformer_ops import biased_fc, vision_mlp;
+
+module hymotion_modulate<B, N, D>(
+    in x[B, N, D], in shift[B, 1, D], in scale[B, 1, D], out y[B, N, D]) {
+    const epsilon[];
+    norm = layer_norm(x=x, epsilon=epsilon);
+    factor = add(a=scale, b=1);
+    scaled = mul(a=norm.y, b=factor.y);
+    result = add(a=scaled.y, b=shift, y=y);
+}
+
+// Each stream has separate attention and feed-forward modulation.
+module hymotion_stream<B, N, D, H, HD>(
+    in x[B, N, D], in condition[B, 1, D],
+    out q[B, N, H, HD], out k[B, N, H, HD], out v[B, N, H, HD],
+    out attention_gate[B, 1, D], out shift[B, 1, D], out scale[B, 1, D], out mlp_gate[B, 1, D]) {
+    active = silu(x=condition);
+    mod = biased_fc<OUTPUT=6 * D>(x=active.y);
+    offset = slice<AXIS=2, START=0, STOP=D, STEP=1>(x=mod.y);
+    multiplier = slice<AXIS=2, START=D, STOP=2 * D, STEP=1>(x=mod.y);
+    gate = slice<AXIS=2, START=2 * D, STOP=3 * D, STEP=1>(x=mod.y, y=attention_gate);
+    mlp_shift = slice<AXIS=2, START=3 * D, STOP=4 * D, STEP=1>(x=mod.y, y=shift);
+    mlp_scale = slice<AXIS=2, START=4 * D, STOP=5 * D, STEP=1>(x=mod.y, y=scale);
+    mlp_weight = slice<AXIS=2, START=5 * D, STOP=6 * D, STEP=1>(x=mod.y, y=mlp_gate);
+    inputs = hymotion_modulate(x=x, shift=offset.y, scale=multiplier.y);
+    qkv = biased_fc<OUTPUT=3 * D>(x=inputs.y);
+    heads = hymotion_heads<H=H, HD=HD, REFINE=0>(packed=qkv.y, q=q, k=k, v=v);
+}
+
+module hymotion_residual<B, N, D>(in x[B, N, D], in attention[B, N, D],
+    in attention_gate[B, 1, D], in shift[B, 1, D], in scale[B, 1, D], in mlp_gate[B, 1, D],
+    out y[B, N, D]) {
+    projected = biased_fc<OUTPUT=D>(x=attention);
+    gated = mul(a=projected.y, b=attention_gate);
+    attended = add(a=x, b=gated.y);
+    inputs = hymotion_modulate(x=attended.y, shift=shift, scale=scale);
+    mlp = vision_mlp<FFN=4 * D, APPROXIMATE=1>(x=inputs.y);
+    update = mul(a=mlp.y, b=mlp_gate);
+    result = add(a=attended.y, b=update.y, y=y);
+}
+
+module hymotion_double<B, T, Q, D, H, HD>(
+    in motion[B, T, D], in text[B, Q, D], in condition[B, 1, D],
+    in bias[B, 1, T + Q, T + Q], in cosine[5000, HD], in sine[5000, HD],
+    out frames[B, T, D], out tokens[B, Q, D]) {
+    poses = hymotion_stream<H=H, HD=HD>(x=motion, condition=condition);
+    words = hymotion_stream<H=H, HD=HD>(x=text, condition=condition);
+    q = cat<AXIS=1>(a=poses.q, b=words.q);
+    k = cat<AXIS=1>(a=poses.k, b=words.k);
+    v = cat<AXIS=1>(a=poses.v, b=words.v);
+    joint = hymotion_joint(q=q.y, k=k.y, v=v.y, mask=bias, cosine=cosine, sine=sine);
+    views = split<AXIS=1, FIRST=T>(x=joint.y);
+    output_motion = hymotion_residual(x=motion, attention=views.first, attention_gate=poses.attention_gate,
+        shift=poses.shift, scale=poses.scale, mlp_gate=poses.mlp_gate, y=frames);
+    output_text = hymotion_residual(x=text, attention=views.second, attention_gate=words.attention_gate,
+        shift=words.shift, scale=words.scale, mlp_gate=words.mlp_gate, y=tokens);
+}
+
+// The single stream evaluates attention and the MLP in parallel.
+module hymotion_single<B, N, D, H, HD>(
+    in x[B, N, D], in condition[B, 1, D], in bias[B, 1, N, N],
+    in cosine[5000, HD], in sine[5000, HD], out y[B, N, D]) {
+    active = silu(x=condition);
+    mod = biased_fc<OUTPUT=3 * D>(x=active.y);
+    shift = slice<AXIS=2, START=0, STOP=D, STEP=1>(x=mod.y);
+    scale = slice<AXIS=2, START=D, STOP=2 * D, STEP=1>(x=mod.y);
+    gate = slice<AXIS=2, START=2 * D, STOP=3 * D, STEP=1>(x=mod.y);
+    inputs = hymotion_modulate(x=x, shift=shift.y, scale=scale.y);
+    combined = biased_fc<OUTPUT=7 * D>(x=inputs.y);
+    paths = split<AXIS=2, FIRST=3 * D>(x=combined.y);
+    heads = hymotion_heads<H=H, HD=HD, REFINE=0>(packed=paths.first);
+    attention = hymotion_joint(q=heads.q, k=heads.k, v=heads.v, mask=bias, cosine=cosine, sine=sine);
+    mlp = gelu<APPROXIMATE=1>(x=paths.second);
+    joined = cat<AXIS=2>(a=attention.y, b=mlp.y);
+    projected = biased_fc<OUTPUT=D>(x=joined.y);
+    update = mul(a=projected.y, b=gate.y);
+    result = add(a=x, b=update.y, y=y);
+}

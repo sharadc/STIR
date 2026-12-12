@@ -1,0 +1,40 @@
+from hymotion_blocks import hymotion_modulate, hymotion_double, hymotion_single;
+from hymotion_conditions import hymotion_mask, hymotion_refiner, hymotion_time;
+from torch.binary_ops import add;
+from torch.shape_ops import cat, slice, split;
+from torch.unary_ops import silu;
+from vision.common.transformer_ops import biased_fc;
+
+module hymotion<B, T, Q, D, H, HD, DOUBLE, SINGLE>(
+    in motion[B, T, 201], in text[B, Q, 4096], in global_text[B, 1, 768],
+    in time[B], in frames[B, T], in tokens[B, Q], out velocity[B, T, 201]) {
+    const cosine[5000, HD];
+    const sine[5000, HD];
+    poses = biased_fc<OUTPUT=D>(x=motion);
+    step = hymotion_time<D=D>(time=time);
+    projection = biased_fc<OUTPUT=D>(x=global_text);
+    active = silu(x=projection.y);
+    pooled = biased_fc<OUTPUT=D>(x=active.y);
+    adapter = add(a=step.y, b=pooled.y);
+    words = biased_fc<OUTPUT=D>(x=text);
+    mask = hymotion_mask(frames=frames, tokens=tokens);
+    refined = hymotion_refiner<H=H, HD=HD>(x=words.y, tokens=mask.valid, time=time);
+
+    FOR dual[i in 0:DOUBLE] {
+        block = hymotion_double<H=H>(
+            motion=i == 0 ? poses.y : dual[i - 1].block.frames,
+            text=i == 0 ? refined.y : dual[i - 1].block.tokens,
+            condition=adapter.y, bias=mask.dual, cosine=cosine, sine=sine);
+    }
+    joined = cat<AXIS=1>(a=dual[DOUBLE - 1].block.frames, b=dual[DOUBLE - 1].block.tokens);
+    FOR fused[j in 0:SINGLE] {
+        block = hymotion_single<H=H>(x=j == 0 ? joined.y : fused[j - 1].block.y,
+            condition=adapter.y, bias=mask.fused, cosine=cosine, sine=sine);
+    }
+    selected = slice<AXIS=1, START=0, STOP=T, STEP=1>(x=fused[SINGLE - 1].block.y);
+    final = silu(x=adapter.y);
+    signals = biased_fc<OUTPUT=2 * D>(x=final.y);
+    parts = split<AXIS=2, FIRST=D>(x=signals.y);
+    normalized = hymotion_modulate(x=selected.y, shift=parts.first, scale=parts.second);
+    output = biased_fc<OUTPUT=201>(x=normalized.y, y=velocity);
+}

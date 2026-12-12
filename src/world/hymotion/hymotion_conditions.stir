@@ -1,0 +1,138 @@
+from hymotion_attention import hymotion_attention, hymotion_heads;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, mul, div, sub, bitwise_and, le, eq;
+from torch.creation_ops import arange;
+from torch.quantile_ops import infinity;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, pad, repeat, slice, slice_scatter, split, swap_axis, unsqueeze;
+from torch.unary_ops import abs, bitwise_not, clamp_min, cos, exp, log, neg, silu, sin;
+from torch.reduction_ops import any, sum;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module hymotion_time<B, D>(in time[B], out y[B, 1, D]) {
+    const factor[];
+    const temperature[];
+    steps = mul(a=time, b=factor);
+    indices = arange<N=exact_div(D, 2)>();
+    logarithm = log(x=temperature);
+    base = neg(x=logarithm.y);
+    scaled = mul(a=base.y, b=indices.y);
+    exponent = div(a=scaled.y, b=D / 2);
+    frequencies = exp(x=exponent.y);
+    column = unsqueeze<AXIS=1>(x=steps.y);
+    phase = mul(a=column.y, b=frequencies.y);
+    c = cos(x=phase.y);
+    s = sin(x=phase.y);
+    features = cat<AXIS=1>(a=c.y, b=s.y);
+    up = biased_fc<OUTPUT=D>(x=features.y);
+    activated = silu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    row = unsqueeze<AXIS=1>(x=down.y, y=y);
+}
+
+// Motion queries see valid frames within two seconds either side and all
+// valid text. Text queries can see valid text only.
+module hymotion_mask<B, T, Q>(in frames[B, T], in tokens[B, Q],
+    out dual[B, 1, T + Q, T + Q], out fused[B, 1, T + Q, T + Q], out valid[B, Q]) {
+    const zero[];
+    blocked = infinity<NEGATIVE=1>();
+    motion_bias = where(condition=frames, a=zero, b=blocked.y);
+    text_bias = where(condition=tokens, a=zero, b=blocked.y);
+    keep = eq(a=text_bias.y, b=zero, y=valid);
+    padding = cat<AXIS=1>(a=motion_bias.y, b=text_bias.y);
+    padding_row = unsqueeze<AXIS=1>(x=padding.y);
+    all_keys = unsqueeze<AXIS=1>(x=padding_row.y);
+
+    positions = arange<N=T>();
+    rows = unsqueeze<AXIS=1>(x=positions.y);
+    cols = unsqueeze<AXIS=0>(x=positions.y);
+    offsets = sub(a=cols.y, b=rows.y);
+    distance = abs(x=offsets.y);
+    local = le(a=distance.y, b=60);
+    band = where(condition=local.y, a=zero, b=blocked.y);
+    width = pad<AXIS=1, LEFT=0, RIGHT=Q>(x=band.y, value=0);
+    square = pad<AXIS=0, LEFT=0, RIGHT=Q>(x=width.y, value=0);
+    singleton = unsqueeze<AXIS=0>(x=square.y);
+    head = unsqueeze<AXIS=0>(x=singleton.y);
+    base = expand<AXIS=0, SIZE=B>(x=head.y);
+    combined = add(a=base.y, b=all_keys.y);
+
+    text_rows = slice<AXIS=2, START=T, STOP=T + Q, STEP=1>(x=combined.y);
+    column = unsqueeze<AXIS=0>(x=blocked.y);
+    row = expand<AXIS=0, SIZE=T>(x=column.y);
+    matrix = unsqueeze<AXIS=0>(x=row.y);
+    repeated = expand<AXIS=0, SIZE=Q>(x=matrix.y);
+    shared = unsqueeze<AXIS=0>(x=repeated.y);
+    one = unsqueeze<AXIS=0>(x=shared.y);
+    excluded = expand<AXIS=0, SIZE=B>(x=one.y);
+    text_only = slice_scatter<AXIS=3, START=0, STOP=T, STEP=1>(x=text_rows.y, src=excluded.y);
+    // The two stacks receive separate bias tensors, as in the checkpoint runtime.
+    first = slice_scatter<AXIS=2, START=T, STOP=T + Q, STEP=1>(x=combined.y, src=text_only.y, y=dual);
+    second = slice_scatter<AXIS=2, START=T, STOP=T + Q, STEP=1>(x=combined.y, src=text_only.y, y=fused);
+}
+
+// In the refiner a padded query sees only its own position.
+module hymotion_refiner_mask<B, Q>(in tokens[B, Q], out y[B, 1, Q, Q]) {
+    const zero[];
+    key = unsqueeze<AXIS=1>(x=tokens);
+    rows = unsqueeze<AXIS=1>(x=key.y);
+    keys = repeat<REPEATS=(1, 1, Q, 1)>(x=rows.y);
+    queries = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    pairs = bitwise_and(a=keys.y, b=queries.y);
+    positions = arange<N=Q>();
+    row = unsqueeze<AXIS=1>(x=positions.y);
+    col = unsqueeze<AXIS=0>(x=positions.y);
+    diagonal = eq(a=row.y, b=col.y);
+    nonempty = any<AXIS=3, KEEPDIM=0>(x=pairs.y);
+    empty = bitwise_not(x=nonempty.y);
+    missing = unsqueeze<AXIS=3>(x=empty.y);
+    fallback = expand<AXIS=3, SIZE=Q>(x=missing.y);
+    channel = unsqueeze<AXIS=0>(x=diagonal.y);
+    single = unsqueeze<AXIS=0>(x=channel.y);
+    identity = expand<AXIS=0, SIZE=B>(x=single.y);
+    visible = where(condition=fallback.y, a=identity.y, b=pairs.y);
+    blocked = infinity<NEGATIVE=1>();
+    bias = where(condition=visible.y, a=zero, b=blocked.y, y=y);
+}
+
+module hymotion_refiner_layer<B, Q, D, H, HD>(
+    in x[B, Q, D], in condition[B, 1, D], in mask[B, 1, Q, Q], out y[B, Q, D]) {
+    active = silu(x=condition);
+    mod = biased_fc<OUTPUT=2 * D>(x=active.y);
+    gates = split<AXIS=2, FIRST=D>(x=mod.y);
+    inputs = vision_norm(x=x);
+    qkv = biased_fc<OUTPUT=3 * D>(x=inputs.y);
+    heads = hymotion_heads<H=H, HD=HD, REFINE=1>(packed=qkv.y);
+    attention = hymotion_attention(q=heads.q, k=heads.k, v=heads.v, mask=mask);
+    projected = biased_fc<OUTPUT=D>(x=attention.y);
+    gated = mul(a=projected.y, b=gates.first);
+    attended = add(a=x, b=gated.y);
+    norm = vision_norm(x=attended.y);
+    up = biased_fc<OUTPUT=4 * D>(x=norm.y);
+    activated = silu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    update = mul(a=down.y, b=gates.second);
+    result = add(a=attended.y, b=update.y, y=y);
+}
+
+module hymotion_refiner<B, Q, D, H, HD>(
+    in x[B, Q, D], in tokens[B, Q], in time[B], out y[B, Q, D]) {
+    const epsilon[];
+    step = hymotion_time<D=D>(time=time);
+    valid = to_float(x=tokens);
+    weights = unsqueeze<AXIS=2>(x=valid.y);
+    counts = sum<AXIS=1, KEEPDIM=0>(x=weights.y);
+    denom = clamp_min(x=counts.y, minimum=epsilon);
+    weighted = mul(a=x, b=weights.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=weighted.y);
+    mean = div(a=total.y, b=denom.y);
+    up = biased_fc<OUTPUT=D>(x=mean.y);
+    activation = silu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activation.y);
+    row = unsqueeze<AXIS=1>(x=down.y);
+    adapter = add(a=step.y, b=row.y);
+    embed = biased_fc<OUTPUT=D>(x=x);
+    attention = hymotion_refiner_mask(tokens=tokens);
+    first = hymotion_refiner_layer<H=H, HD=HD>(x=embed.y, condition=adapter.y, mask=attention.y);
+    second = hymotion_refiner_layer<H=H, HD=HD>(x=first.y, condition=adapter.y, mask=attention.y, y=y);
+}

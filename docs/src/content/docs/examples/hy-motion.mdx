@@ -1,0 +1,60 @@
+---
+title: Tencent HY-Motion 1.0
+description: Predict motion velocity for the full and Lite HY-Motion flow transformers.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+[HY-Motion 1.0](https://huggingface.co/tencent/HY-Motion-1.0) takes
+prepared text features and a noisy sequence of poses. Both versions use
+the same ports. Choose the module that matches the checkpoint directory.
+
+| Directory | Module | Width | Heads | Two-stream layers | Joint layers |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `HY-Motion-1.0` | `hy_motion_1_0` | 1,280 | 20 | 9 | 18 |
+| `HY-Motion-1.0-Lite` | `hy_motion_1_0_lite` | 1,024 | 16 | 6 | 12 |
+
+## Predict motion velocity
+
+Set `B` to the number of rows sent to the network, `T` to the padded
+frame count and `Q` to the padded text length. Each must be positive.
+The release uses 360 frame slots at 30 fps. Clamp the requested duration
+to 20–360 frames and mark its valid prefix in `frames`. Use up to 128
+Qwen3 positions for the prompt. Include any extra source slot added by
+the publisher's formatter in `Q` and pass its corresponding mask. The
+combined sequence must fit the 5,000-row rotary table.
+
+| Port | Shape and dtype | Caller supplies |
+| --- | --- | --- |
+| `motion` | `[B,T,201]` BF16 | Current noisy latent in normalized motion coordinates |
+| `frames` | `[B,T]` Boolean | True for real frames, false for padding |
+| `text` | `[B,Q,4096]` FP32 | Contextual token features from the release's text encoder |
+| `tokens` | `[B,Q]` Boolean | True for each valid token, with at least one per row |
+| `global_text` | `[B,1,768]` FP32 | The matching pooled text vector |
+| `time` | `[B]` FP32 | One flow time per row from zero to one, before internal scaling |
+
+The BF16 output `velocity[B,T,201]` is the derivative of the latent.
+Each motion frame attends to valid frames within 60 positions in either
+direction and to valid text. Text attends only to text. Discard the
+padded frame outputs.
+
+| Mode for N samples | `B` | Pairing and output |
+| --- | ---: | --- |
+| Direct | N | One row per sample. Use its velocity directly. |
+| Classifier-free guidance | 2N | Put the null text features first, then the conditioned features. Repeat the latent, time and masks in that order. Combine the two halves as `v_null + 5 * (v_text - v_null)` for the release's default scale. |
+
+For the [publisher's Euler schedule](https://github.com/Tencent-Hunyuan/HY-Motion-1.0/blob/c71ea6c694d8f221c742ff435d9447fa88f91707/hymotion/pipeline/motion_diffusion.py),
+keep the running sample in FP32 and prepare a BF16 copy at each call.
+
+1. Start with standard normal noise `x0` and use `time=0`. Compute
+   `x1 = x0 + v0 / 50` after any guidance combination.
+2. Pass `x1` with `time=0.02` and the same conditioning and masks.
+   Compute `x2 = x1 + v1 / 50`.
+3. Continue through `time=0.98`. Crop to the requested frames and
+   use the release's motion statistics and pose decoder on the result.
+
+Only the sample evolves. There is no attention cache to carry between
+steps. Prompt encoding, guidance, integration and mesh decoding are
+caller operations.
+
+<EntryInterfaces usage="predict-motion-velocity" />
