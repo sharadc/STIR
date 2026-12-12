@@ -1,0 +1,24 @@
+from bart import bart_prefill, bart_decode;
+from llm.t5.t5 import layer_cache;
+
+module kobart_summary<B, E, Q>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, 30000], out encoded[B, E, 768],
+    out self_cache: layer_cache<6, B, 16, Q, 48>,
+    out cross_cache: layer_cache<6, B, 16, E, 48>) {
+    model = bart_prefill<D=768, H=16, VOCAB=30000, LIMIT=1026, FFN=3072, L=6>(
+        ids=ids, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        logits=logits, encoded=encoded, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module kobart_summary_decode<B, E, Q>(
+    in extent past[], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<6, B, 16, past, 48>,
+    in context_cache: layer_cache<6, B, 16, E, 48>,
+    out logits[B, Q, 30000], out self_cache: layer_cache<6, B, 16, past + Q, 48>,
+    out cross_cache: layer_cache<6, B, 16, E, 48>) {
+    model = bart_decode<D=768, H=16, VOCAB=30000, LIMIT=1026, FFN=3072, L=6>(
+        past=past, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache, logits=logits,
+        self_cache=self_cache, cross_cache=cross_cache);
+}

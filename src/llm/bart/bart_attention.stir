@@ -1,0 +1,68 @@
+from llm.t5.t5 import attention_cache, padding_scores;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import swap_axis, unflatten, flatten, cat;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+
+module bart_heads<B, T, D, H>(in x[B, T, D], out y[B, H, T, exact_div(D, H)]) {
+    projection = biased_fc<OUTPUT=D>(x=x);
+    split = unflatten<AXIS=2, FACTOR=H>(x=projection.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=split.y, y=y);
+}
+
+module bart_scores<B, Q, D, H>(in extent total[], in x[B, Q, D],
+    in keys[B, H, total, exact_div(D, H)], out y[B, H, Q, total]) {
+    const scale[];
+    query = bart_heads<H=H>(x=x);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
+    product = matmul(a=query.y, b=transposed.y);
+    scaled = mul(a=product.y, b=scale, y=y);
+}
+
+module bart_mix<B, Q, H, HD>(
+    in extent total[], in scores[B, H, Q, total], in values[B, H, total, HD], out y[B, Q, H * HD]) {
+    probabilities = softmax<AXIS=3>(x=scores);
+    weighted = matmul(a=probabilities.y, b=values);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=weighted.y);
+    packed = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=packed.y);
+    output = biased_fc<OUTPUT=H * HD>(x=merged.y, y=y);
+}
+
+module bart_cross<B, E, Q, D, H>(in x[B, Q, D], in mask[B, E],
+    in cache: attention_cache<B, H, E, exact_div(D, H)>, out y[B, Q, D]) {
+    scores = bart_scores<H=H>(total=E, x=x, keys=cache.keys);
+    masked = padding_scores(x=scores.y, mask=mask);
+    result = bart_mix(total=E, scores=masked.y, values=cache.values, y=y);
+}
+
+module bart_context<B, E, Q, D, H>(in x[B, Q, D], in source[B, E, D], in mask[B, E],
+    out cache: attention_cache<B, H, E, exact_div(D, H)>, out y[B, Q, D]) {
+    key = bart_heads<H=H>(x=source, y=cache.keys);
+    value = bart_heads<H=H>(x=source, y=cache.values);
+    attention = bart_cross<H=H>(x=x, mask=mask, cache=cache, y=y);
+}
+
+module bart_causal<B, Q, D, H>(in x[B, Q, D], in bias[B, 1, Q, Q],
+    out cache: attention_cache<B, H, Q, exact_div(D, H)>, out y[B, Q, D]) {
+    key = bart_heads<H=H>(x=x, y=cache.keys);
+    value = bart_heads<H=H>(x=x, y=cache.values);
+    scores = bart_scores<H=H>(total=Q, x=x, keys=cache.keys);
+    masked = add(a=scores.y, b=bias);
+    result = bart_mix(total=Q, scores=masked.y, values=cache.values, y=y);
+}
+
+module bart_cached<B, Q, D, H>(in extent past[], in x[B, Q, D], in bias[B, 1, Q, past + Q],
+    in prefix: attention_cache<B, H, past, exact_div(D, H)>,
+    out cache: attention_cache<B, H, past + Q, exact_div(D, H)>, out y[B, Q, D]) {
+    extent total = add(a=past, b=Q);
+    key = bart_heads<H=H>(x=x);
+    value = bart_heads<H=H>(x=x);
+    keys = cat<AXIS=2>(a=prefix.keys, b=key.y, y=cache.keys);
+    values = cat<AXIS=2>(a=prefix.values, b=value.y, y=cache.values);
+    scores = bart_scores<H=H>(total=total.y, x=x, keys=cache.keys);
+    masked = add(a=scores.y, b=bias);
+    result = bart_mix(total=total.y, scores=masked.y, values=cache.values, y=y);
+}

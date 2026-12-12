@@ -1,0 +1,17 @@
+from bart import bart_model;
+from vision.common.transformer_ops import biased_fc;
+from torch.vision_primitives import index2d;
+from torch.creation_ops import arange;
+from torch.unary_ops import tanh;
+
+module bart_score<B, Q, D, VOCAB, LIMIT, H, FFN, L, LABELS>(
+    in ids[B, Q], in encoder_mask[B, Q], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    in last_eos[B], out logits[B, LABELS]) {
+    body = bart_model<D=D, VOCAB=VOCAB, LIMIT=LIMIT, H=H, FFN=FFN, L=L>(
+        ids=ids, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias);
+    batches = arange<N=B>();
+    selected = index2d(x=body.decoded, rows=batches.y, columns=last_eos);
+    hidden = biased_fc<OUTPUT=D>(x=selected.y);
+    activated = tanh(x=hidden.y);
+    output = biased_fc<OUTPUT=LABELS>(x=activated.y, y=logits);
+}

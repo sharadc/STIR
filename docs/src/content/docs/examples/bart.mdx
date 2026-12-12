@@ -1,0 +1,94 @@
+---
+title: BART
+description: Generate text, reuse decoder attention state, score input pairs and retrieve encoder and decoder states.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Generate text
+
+Choose the prefill entry for the checkpoint. Set positive `B` for the batch
+size, `E` for the padded source length and `Q` for the number of decoder
+tokens in this call. Each length has its own limit in the table. The
+decoder limit includes any prefix from previous calls.
+
+| Checkpoint | Module | Vocabulary | Position limit | Start ID | Layers | Heads | Head width |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `facebook/bart-large-cnn`, paper2slides, MEETING_SUMMARY, XSum-SAMSum | `bart_large_cnn` | 50,264 | 1,024 | 2 | 12 | 16 | 64 |
+| `ELiRF/NASCA` and `NASES` | `bart_nas` | 60,000 | 512 | 1 | 12 | 16 | 64 |
+| `EbanLee/kobart-summary-v3` | `kobart_summary` | 30,000 | 1,026 | 1 | 6 | 16 | 48 |
+
+1. Tokenize the source with the checkpoint tokenizer. Pass int64
+   `ids[B,E]` and a boolean `encoder_mask[B,E]`. Mark valid tokens true and
+   padding false. Include at least one valid token in every row.
+2. Pass int64 `decoder_ids[B,Q]` starting with the indicated start ID.
+   For a one-token start, set `Q=1` and supply just that ID for each item.
+3. Pass BF16 `decoder_bias[B,1,Q,Q]`. Set allowed positions to zero and
+   future or padded keys to the smallest finite BF16 value. Use a zero
+   bias for a one-token start.
+
+Read BF16 `logits[B,Q,V]` over the vocabulary and the source states
+`encoded[B,E,D]`, where `D` is heads times head width. Each row of logits
+predicts the next target token. Apply the desired sampling or beam-search
+policy outside the entry. Keep the encoder mask and both cache bundles
+if generation continues.
+
+<EntryInterfaces usage="generate-text" />
+
+## Continue generation
+
+Use the matching `_decode` entry. Keep `B` and `E` unchanged and set `Q`
+to the number of new decoder tokens. Pass the runtime integer scalar
+`past`, the number of previous target positions shared by the batch.
+Use `past + Q` within the decoder position limit.
+
+| Input | Contents |
+| --- | --- |
+| `past_cache.keys`, `past_cache.values` | Previous `self_cache` tensors in BF16 `[layers,B,heads,past,head_width]` |
+| `context_cache.keys`, `context_cache.values` | Previous `cross_cache` tensors in BF16 `[layers,B,heads,E,head_width]` |
+| `encoder_mask` | The original boolean source mask |
+| `decoder_ids` | Only the new int64 tokens `[B,Q]` |
+| `decoder_bias` | BF16 `[B,1,Q,past+Q]`, with query row `i` allowed to attend through column `past + i` inclusive, excluding padded keys |
+
+For example, prefill `bart_large_cnn` with `B=1`, `E=48` and `Q=1`
+using decoder ID 2. Pick the next ID from `logits[0,0]`. Call
+`bart_large_cnn_decode` with that ID, the two saved caches, `past=1` and
+`Q=1`. The new `self_cache` has two rows per head. The `cross_cache`
+still has 48. Feed these returned bundles into the next call and
+advance `past` by the number of newly consumed tokens.
+
+<EntryInterfaces usage="continue-generation" />
+
+## Score a pair
+
+Use `bart_mnli` for `facebook/bart-large-mnli` or `bart_ranker` for
+`bsl/bart-ranker`. Set positive `B` and the common padded sequence length
+`Q` from 1 to 1,024. Use the checkpoint’s pair encoding with its separator
+and final EOS tokens. Keep all IDs below 50,265.
+
+- Pass int64 `ids[B,Q]` and boolean `encoder_mask[B,Q]` with valid tokens true.
+- Supply int64 `decoder_ids[B,Q]` by prepending ID 2 to the source and dropping
+  its last column. Prepare the causal `decoder_bias[B,1,Q,Q]` as for generation.
+- For each row, put the zero-based position of the final EOS (ID 2) **in the
+  original source** into int64 `last_eos[B]`. Include at least one EOS and
+  the same number of EOS tokens per example. Right padding may move the
+  final EOS to a different column in each row.
+
+The MNLI entry returns BF16 `logits[B,3]` in contradiction, neutral and
+entailment order. The ranker returns a raw BF16 score in `logits[B,1]` per
+example. Score each pair independently. No state carries over.
+
+<EntryInterfaces usage="score-a-pair" />
+
+## Read hidden states
+
+For `facebook/bart-base` use `bart_base` with the generation input layout.
+Use positive `B`, `E` and `Q`, with both lengths at most 1,024. Token IDs
+are in 0–50,264. Supply a decoder sequence starting with ID 2.
+
+Read BF16 `encoded[B,E,768]` and `decoded[B,Q,768]` for downstream heads.
+The returned self and cross keys and values have shapes `[6,B,12,Q,64]`
+and `[6,B,12,E,64]`. This entry computes a full sequence in one call.
+No continuation or vocabulary projection is required to extract features.
+
+<EntryInterfaces usage="read-hidden-states" />

@@ -1,0 +1,159 @@
+from bart_attention import bart_context, bart_cross, bart_causal, bart_cached;
+from llm.t5.t5 import attention_cache, layer_cache;
+from vision.common.transformer_ops import vision_mlp, vision_norm;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import expand, unsqueeze, select, cat;
+
+module bart_embedding<B, Q, D, VOCAB, LIMIT, static TARGET>(
+    in extent past[], in ids[B, Q], out y[B, Q, D]) {
+    const tokens[VOCAB, D];
+    const positions[LIMIT + 2, D];
+    const scale[];
+    words = embedding(indices=ids, weight=tokens);
+    scaled = mul(a=words.y, b=scale);
+    sequence = arange<N=Q>();
+    IF (TARGET) {
+        index = add(a=sequence.y, b=past);
+        table_row = unsqueeze<AXIS=0>(x=index.y, y=grid);
+    }
+    else {
+        table_row = unsqueeze<AXIS=0>(x=sequence.y);
+        expanded = expand<AXIS=0, SIZE=B>(x=table_row.y, y=grid);
+    }
+    shifted = add(a=grid, b=2);
+    position = embedding(indices=shifted.y, weight=positions);
+    combined = add(a=scaled.y, b=position.y);
+    norm = vision_norm(x=combined.y, y=y);
+}
+
+module bart_post_norm<B, Q, D>(in x[B, Q, D], in update[B, Q, D], out y[B, Q, D]) {
+    joined = add(a=x, b=update);
+    norm = vision_norm(x=joined.y, y=y);
+}
+
+module bart_ffn<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=x);
+    output = bart_post_norm(x=x, update=mlp.y, y=y);
+}
+
+module bart_encoder_block<B, E, D, H, FFN>(in x[B, E, D], in mask[B, E], out y[B, E, D]) {
+    attention = bart_context<H=H>(x=x, source=x, mask=mask);
+    residual = bart_post_norm(x=x, update=attention.y);
+    ffn = bart_ffn<FFN=FFN>(x=residual.y, y=y);
+}
+
+module bart_decoder_block<B, E, Q, D, H, FFN>(in x[B, Q, D], in encoded[B, E, D],
+    in bias[B, 1, Q, Q], in mask[B, E], out y[B, Q, D],
+    out cache: attention_cache<B, H, Q, exact_div(D, H)>,
+    out cross_cache: attention_cache<B, H, E, exact_div(D, H)>) {
+    self_attention = bart_causal<H=H>(x=x, bias=bias, cache=cache);
+    residual = bart_post_norm(x=x, update=self_attention.y);
+    cross = bart_context<H=H>(x=residual.y, source=encoded, mask=mask, cache=cross_cache);
+    context = bart_post_norm(x=residual.y, update=cross.y);
+    ffn = bart_ffn<FFN=FFN>(x=context.y, y=y);
+}
+
+module bart_cached_block<B, E, Q, D, H, FFN>(in extent past[], in x[B, Q, D],
+    in bias[B, 1, Q, past + Q], in mask[B, E],
+    in past_cache: attention_cache<B, H, past, exact_div(D, H)>,
+    in context_cache: attention_cache<B, H, E, exact_div(D, H)>,
+    out y[B, Q, D], out cache: attention_cache<B, H, past + Q, exact_div(D, H)>) {
+    self_attention = bart_cached<H=H>(past=past, x=x, bias=bias, prefix=past_cache, cache=cache);
+    residual = bart_post_norm(x=x, update=self_attention.y);
+    cross = bart_cross<H=H>(x=residual.y, mask=mask, cache=context_cache);
+    context = bart_post_norm(x=residual.y, update=cross.y);
+    ffn = bart_ffn<FFN=FFN>(x=context.y, y=y);
+}
+
+module bart_model<B, E, Q, D, VOCAB, LIMIT, H, FFN, L>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out encoded[B, E, D], out decoded[B, Q, D],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    source = bart_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT, TARGET=0>(ids=ids, past=0);
+    FOR encoder[i in 0:L] {
+        block = bart_encoder_block<H=H, FFN=FFN>(
+            x=i == 0 ? source.y : encoder[i - 1].block.y, mask=encoder_mask);
+    }
+    encoded = encoder[L - 1].block.y;
+    target = bart_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT, TARGET=1>(ids=decoder_ids, past=0);
+    FOR decoder[i in 0:L] {
+        block = bart_decoder_block<H=H, FFN=FFN>(
+            x=i == 0 ? target.y : decoder[i - 1].block.y, encoded=encoded, mask=encoder_mask, bias=decoder_bias);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        context_key = unsqueeze<AXIS=0>(x=block.cross_cache.keys);
+        context_value = unsqueeze<AXIS=0>(x=block.cross_cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+            cross_keys = context_key.y;
+            cross_values = context_value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+            append_cross_key = cat<AXIS=0>(a=decoder[i - 1].cross_keys, b=context_key.y, y=cross_keys);
+            append_cross_value = cat<AXIS=0>(a=decoder[i - 1].cross_values, b=context_value.y, y=cross_values);
+        }
+    }
+    decoded = decoder[L - 1].block.y;
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = decoder[L - 1].cross_keys;
+    cross_cache.values = decoder[L - 1].cross_values;
+}
+
+module bart_language_head<B, Q, D, VOCAB>(in x[B, Q, D], out y[B, Q, VOCAB]) {
+    const weight[VOCAB, D];
+    const bias[1, VOCAB];
+    projection = linear(x=x, weight=weight);
+    adjusted = add(a=projection.y, b=bias, y=y);
+}
+
+module bart_prefill<B, E, Q, D, VOCAB, LIMIT, H, FFN, L>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB], out encoded[B, E, D],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    body = bart_model<D=D, VOCAB=VOCAB, LIMIT=LIMIT, H=H, FFN=FFN, L=L>(
+        ids=ids, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        encoded=encoded, self_cache=self_cache, cross_cache=cross_cache);
+    head = bart_language_head<VOCAB=VOCAB>(x=body.decoded, y=logits);
+}
+
+module bart_decode<B, E, Q, D, VOCAB, LIMIT, H, FFN, L>(
+    in extent past[], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<L, B, H, past, exact_div(D, H)>,
+    in context_cache: layer_cache<L, B, H, E, exact_div(D, H)>,
+    out logits[B, Q, VOCAB], out self_cache: layer_cache<L, B, H, past + Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    target = bart_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT, TARGET=1>(ids=decoder_ids, past=past);
+    FOR decoder[i in 0:L] {
+        prefix_k = select<AXIS=0, INDEX=i>(x=past_cache.keys);
+        prefix_v = select<AXIS=0, INDEX=i>(x=past_cache.values);
+        context_k = select<AXIS=0, INDEX=i>(x=context_cache.keys);
+        context_v = select<AXIS=0, INDEX=i>(x=context_cache.values);
+        block = bart_cached_block<H=H, FFN=FFN>(past=past,
+            x=i == 0 ? target.y : decoder[i - 1].block.y, mask=encoder_mask, bias=decoder_bias,
+            past_cache.keys=prefix_k.y, past_cache.values=prefix_v.y,
+            context_cache.keys=context_k.y, context_cache.values=context_v.y);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    head = bart_language_head<VOCAB=VOCAB>(x=decoder[L - 1].block.y, y=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = context_cache.keys;
+    cross_cache.values = context_cache.values;
+}

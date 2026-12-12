@@ -1,0 +1,12 @@
+from bart import bart_model;
+from llm.t5.t5 import layer_cache;
+
+module bart_base<B, E, Q>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out decoded[B, Q, 768], out encoded[B, E, 768],
+    out self_cache: layer_cache<6, B, 12, Q, 64>,
+    out cross_cache: layer_cache<6, B, 12, E, 64>) {
+    model = bart_model<D=768, H=12, VOCAB=50265, LIMIT=1024, FFN=3072, L=6>(
+        ids=ids, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        decoded=decoded, encoded=encoded, self_cache=self_cache, cross_cache=cross_cache);
+}
