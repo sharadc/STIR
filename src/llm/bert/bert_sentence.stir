@@ -1,0 +1,43 @@
+from bert_text import bert_encoder;
+from torch.shape_ops import select, unsqueeze, expand;
+from torch.binary_ops import mul, div;
+from torch.reduction_ops import norm, sum;
+from torch.unary_ops import clamp_min;
+
+module bert_masked_mean<B, Q, D>(in hidden[B, Q, D], in mask[B, Q], out y[B, D]) {
+    const minimum_count[];
+    column = unsqueeze<AXIS=2>(x=mask);
+    weights = expand<AXIS=2, SIZE=D>(x=column.y);
+    weighted = mul(a=hidden, b=weights.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=weighted.y);
+    counts = sum<AXIS=1, KEEPDIM=0>(x=weights.y);
+    safe = clamp_min(x=counts.y, minimum=minimum_count);
+    average = div(a=total.y, b=safe.y, y=y);
+}
+
+module bert_unit_vector<B, D>(in x[B, D], out y[B, D]) {
+    const epsilon[];
+    length = norm<AXIS=1, KEEPDIM=1>(x=x);
+    safe = clamp_min(x=length.y, minimum=epsilon);
+    denominator = expand<AXIS=1, SIZE=D>(x=safe.y);
+    unit = div(a=x, b=denominator.y, y=y);
+}
+
+module bert_sentence_embedding<B, Q, VOCAB, POSITIONS, TYPES, D, FFN, HEADS, LAYERS, FIRST, UNIT>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q], out embedding[B, D]) {
+    encoder = bert_encoder<
+        VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, types=types, mask=mask);
+    IF (FIRST) {
+        cls = select<AXIS=1, INDEX=0>(x=encoder.last_hidden_state, y=pooled);
+    }
+    else {
+        mean = bert_masked_mean(hidden=encoder.last_hidden_state, mask=mask, y=pooled);
+    }
+    IF (UNIT) {
+        normalize = bert_unit_vector(x=pooled, y=embedding);
+    }
+    else {
+        embedding = pooled;
+    }
+}

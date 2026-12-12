@@ -1,0 +1,8 @@
+from bert_sentence import bert_sentence_embedding;
+
+module bge_small_zh_v1_5<B, Q>(in ids[B, Q], in positions[B, Q], in types[B, Q],
+    in mask[B, Q], out embedding[B, 512]) {
+    model = bert_sentence_embedding<VOCAB=21128, POSITIONS=512, TYPES=2,
+        D=512, FFN=2048, HEADS=8, LAYERS=4, FIRST=1, UNIT=1>(
+        ids=ids, positions=positions, types=types, mask=mask, embedding=embedding);
+}

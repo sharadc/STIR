@@ -1,6 +1,6 @@
 ---
-title: Compact BERT and MultiBERTs
-description: Run the bidirectional BERT encoder with masked-token and next-sentence prediction.
+title: BERT, MiniLM and BGE
+description: Encode text, compare sentence embeddings, classify inputs and extract answers with BERT models.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -172,6 +172,7 @@ positions, segment IDs, and the Boolean visibility mask. Read BF16 `logits[B,lab
 | `jmroth/nlp-reranker-finetuned` | 30,522 | 512 |
 | `brojaa2/yelp_review_classifier` | 28,996 | 512 |
 | `azherali/CodeGenDetect-Bert-T1` | 30,522 | 512 |
+| `jobby32/ms-marco-cybersecurity-MiniLM-L6-v2` | 30,522 | 512 |
 
 <EntryInterfaces usage="sequence-classification" />
 
@@ -192,14 +193,39 @@ positions, segment IDs, and the Boolean visibility mask. Read BF16 `start_logits
 
 <EntryInterfaces usage="extractive-question-answering" />
 
-## Sequence classification
+## Mean pooled embeddings
 
-Set `B` to the positive batch size and `Q` to the padded token width. Use the
-[raw encoder input convention](#raw-bert-encoder) for token IDs, absolute
-positions, segment IDs, and the Boolean visibility mask. Read BF16 `logits[B,labels]` in the selected checkpoint’s label order. Keep the first token visible. The classifier applies the learned first-token pooler and returns one score per class.
+Set `B` to the number of sentences and `Q` to their common padded width, including special tokens. Use positive values. Each encoder has 512 learned positions. To match the released sentence pipeline, truncate each row to the limit below before padding.
 
-| Checkpoint | Vocabulary | Maximum positions |
+Pass `ids`, `positions`, `types` and `mask` in the [raw encoder layout](#raw-bert-encoder). Use the checkpoint tokenizer, zero segment IDs for single sentences and at least one visible position per row. The mean includes every `true` position, including visible special tokens. It excludes `false` padding positions.
+
+| Sentence Transformers checkpoint | Vocabulary | Pipeline token limit | Output after averaging |
+| --- | ---: | ---: | --- |
+| `all-MiniLM-L6-v2` | 30,522 | 256 | L2 normalized |
+| `multi-qa-MiniLM-L6-cos-v1` | 30,522 | 512 | L2 normalized |
+| `all-MiniLM-L12-v2` | 30,522 | 128 | L2 normalized |
+| `paraphrase-MiniLM-L3-v2` and `paraphrase-MiniLM-L6-v2` | 30,522 | 128 | Mean |
+| `paraphrase-multilingual-MiniLM-L12-v2` | 250,037 | 128 | Mean |
+
+Read `embedding[B,384]` in FP32. Each row pools the corresponding BF16 encoder outputs with FP32 mask weights. For normalized vectors the dot product gives cosine similarity. For the paraphrase models, normalize the returned vectors before using a dot product for cosine similarity.
+
+The multi-qa checkpoint uses the `all_minilm_l6_v2` module with its own weights and token limit. Use the same checkpoint for both sides of a comparison. Calls are independent and carry no state.
+
+<EntryInterfaces usage="mean-pooled-embeddings" />
+
+## First token embeddings
+
+For BGE v1.5, set `B` to a positive number of inputs and `Q` to the padded width from 1 through 512, including special tokens. Apply the checkpoint’s retrieval instruction to queries before tokenization when the task calls for one. Tokenize passages separately. Use the [raw encoder layout](#raw-bert-encoder) for `ids`, `positions`, `types` and `mask`. Put the classification token at position zero, keep that position visible and mark right padding `false`.
+
+| BAAI checkpoint | Vocabulary | Width D |
 | --- | ---: | ---: |
-| `jobby32/ms-marco-cybersecurity-MiniLM-L6-v2` | 30,522 | 512 |
+| `bge-small-en-v1.5` | 30,522 | 384 |
+| `bge-small-zh-v1.5` | 21,128 | 512 |
+| `bge-base-en-v1.5` | 30,522 | 768 |
+| `bge-base-zh-v1.5` | 21,128 | 768 |
+| `bge-large-en-v1.5` | 30,522 | 1,024 |
+| `bge-large-zh-v1.5` | 21,128 | 1,024 |
 
-<EntryInterfaces usage="sequence-classification" />
+Read `embedding[B,D]` in BF16. Each row is the L2-normalized final hidden state at position zero. Encode queries and passages with the same checkpoint, then rank passages by the dot product of the corresponding rows. No state passes between calls.
+
+<EntryInterfaces usage="first-token-embeddings" />
