@@ -1,13 +1,16 @@
 ---
 title: Cohere Transcribe 2
-description: Transcribe log-Mel features with Cohere Transcribe 2 Nano and optionally align words to audio frames.
+description: Encode log-Mel features, decode tokens and align words to audio frames with Cohere Transcribe 2.0 or Nano.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
-| Checkpoint | Mel channels | Encoder width | Decoder layers | Decoder vocabulary | CTC vocabulary |
+| Checkpoint | Mel channels | Encoder width D | Decoder layers L | Decoder vocabulary | CTC vocabulary |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| Transcribe 2.0 | 128 | 1,280 | 8 | 16,384 | 14,965 |
 | Nano | 128 | 768 | 4 | 16,384 | 14,965 |
+
+Use `cohere_transcribe2_*` for Transcribe 2.0 and `cohere_transcribe2_nano_*` for Nano. Keep the same checkpoint throughout a transcription. `D` and `L` below describe fixed dimensions of that checkpoint.
 
 Call the encoder once per audio window. Prepare its audio cache once, then reuse that cache for every decoder call on the same window. Run alignment when the caller needs word times.
 
@@ -19,16 +22,16 @@ Elaborate with `<B, T>`. Set `B` to the positive batch size and `T` to the posit
 | --- | --- |
 | `features[B, T, 128]` BF16 input | Log-Mel features in batch, time, channel order. |
 | `attention_mask[B, T]` INT64 input | 1 for valid spectrogram frames and 0 for right padding. Each row needs at least one valid frame and can have its own valid prefix length. |
-| `encoded[B, F, 768]` BF16 output | Encoder features, with `F = ceil(T / 8)`. Pass these to audio preparation. |
+| `encoded[B, F, D]` BF16 output | Encoder features, with `F = ceil(T / 8)`. Pass these to audio preparation. |
 | `encoded_mask[B, F]` INT32 output | 1 for valid encoder frames and 0 for padding. Each row has `ceil(valid_frames / 8)` valid encoder frames. Save this mask for decoding and timestamp alignment. |
-| `ctc_state[B, F, 768]` BF16 output | Intermediate encoder state for the timestamp head. |
-| `boundary_state[B, F, 768]` BF16 output | Intermediate encoder state for the boundary head. |
+| `ctc_state[B, F, D]` BF16 output | Intermediate encoder state for the timestamp head. |
+| `boundary_state[B, F, D]` BF16 output | Intermediate encoder state for the boundary head. |
 
 <EntryInterfaces usage="encode-log-mel-features" />
 
 ## Prepare audio for decoding
 
-Elaborate with `<B, F>`, using the batch size and frame count of `encoded`. Pass `encoded[B, F, 768]` in BF16. The entry projects it and returns `cross.keys[4, B, 8, F, 128]` and `cross.values[4, B, 8, F, 128]` in BF16, ordered by layer, batch, head, frame, and channel.
+Elaborate with `<B, F>`, using the batch size and frame count of `encoded`. Pass `encoded[B, F, D]` in BF16. The entry projects it and returns `cross.keys[L, B, 8, F, 128]` and `cross.values[L, B, 8, F, 128]` in BF16, ordered by layer, batch, head, frame, and channel.
 
 Carry both tensors and `encoded_mask` from the encoder into each decoder call. Prepare a new audio cache when the audio window changes.
 
@@ -40,13 +43,13 @@ Elaborate with `<B, Q, F>`. Use the same `B` and `F` as the audio cache, and set
 
 | Port | Layout and meaning |
 | --- | --- |
-| `past[]` INT64 runtime extent | Number of previous decoder tokens per batch row. |
+| `past[]` INT64 runtime extent | Shared number of previous tokens in every batch row. Keep `past + Q` at or below 4,096. |
 | `token_ids[B, Q]` INT64 input | Current tokens, in order. For a new transcription, use the released processor's prompt for the chosen language and transcription mode. |
 | `audio_mask[B, F]` INT32 input | The encoder's `encoded_mask`, with 1 for valid frames. |
 | `cross.keys` and `cross.values` BF16 inputs | The prepared audio cache. |
-| `previous.keys[4, B, 4, past, 128]` and `previous.values[4, B, 4, past, 128]` BF16 inputs | Self-attention state in layer, batch, key/value head, token, and channel order. |
+| `previous.keys[L, B, 4, past, 128]` and `previous.values[L, B, 4, past, 128]` BF16 inputs | Self-attention state in layer, batch, key/value head, token, and channel order. |
 | `logits[B, Q, 16384]` BF16 output | Vocabulary scores at each current token position. The caller uses the final position to choose the next token. End of transcript is token ID 3. |
-| `next_tokens.keys[4, B, 4, past + Q, 128]` and `next_tokens.values[4, B, 4, past + Q, 128]` BF16 outputs | Updated self-attention state with the current tokens appended. |
+| `next_tokens.keys[L, B, 4, past + Q, 128]` and `next_tokens.values[L, B, 4, past + Q, 128]` BF16 outputs | Updated self-attention state with the current tokens appended. |
 
 | Call | What to set and pass | What to carry forward |
 | --- | --- | --- |
@@ -59,7 +62,7 @@ For example, a six-token prompt returns six cache positions. Pass the chosen tok
 
 ## Score word alignment
 
-Elaborate with the same `<B, T>` as the encoder. Pass the original `features[B, T, 128]` in BF16, `attention_mask[B, T]` in INT64, and both BF16 tapped states `ctc_state[B, F, 768]` and `boundary_state[B, F, 768]` from that encoder call. This entry is independent of the token cache.
+Elaborate with the same `<B, T>` as the encoder. Pass the original `features[B, T, 128]` in BF16, `attention_mask[B, T]` in INT64, and both BF16 tapped states `ctc_state[B, F, D]` and `boundary_state[B, F, D]` from that encoder call. This entry is independent of the token cache.
 
 | Port | Layout and meaning |
 | --- | --- |
@@ -70,4 +73,4 @@ Give the alignment scores and decoded transcript to the released processor to co
 
 <EntryInterfaces usage="score-word-alignment" />
 
-[Released Nano configuration](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/blob/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/config.json) · [Released processor settings](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/blob/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/processor_config.json)
+[Transcribe 2.0 configuration](https://huggingface.co/CohereLabs/cohere-transcribe-2.0/blob/48365bd792a8542f8a833ee468c261106a9dc80d/config.json) · [Released Nano configuration](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/blob/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/config.json) · [Released processor settings](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/blob/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/processor_config.json)
