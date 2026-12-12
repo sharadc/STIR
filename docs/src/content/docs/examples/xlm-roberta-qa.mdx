@@ -1,6 +1,6 @@
 ---
 title: RoBERTa and XLM-RoBERTa
-description: Score sequences, answer spans, and token labels with RoBERTa and XLM-RoBERTa.
+description: Use RoBERTa and XLM-RoBERTa for reranking, classification, token labeling, masked prediction and question answering.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -35,6 +35,34 @@ one input batch and returns raw scores without carried state.
 
 <EntryInterfaces />
 
+## Span question answering
+
+For the extractive checkpoints below, use the [question and passage ports](#usage)
+with the checkpoint's tokenizer. Set positive `B` and `Q`, including padding and
+special tokens in `Q`. Pass INT64 `ids[B,Q]`, INT64 `positions[B,Q]` and Boolean
+`mask[B,Q]`. Pad with ID 1, begin non-pad positions at 2 and keep at least
+one key visible per row. The two BF16 outputs `start_logits[B,Q]` and
+`end_logits[B,Q]` score token boundaries. Choose a passage span with start at or before end. For models trained
+with unanswerable questions, compare the best valid span with the
+no-answer score at the classification token using your own threshold. There is no state to carry forward.
+
+| Checkpoint | Vocabulary | Maximum `Q` |
+| --- | ---: | ---: |
+| `AlexKay/xlm-roberta-large-qa-multilingual-finedtuned-ru` | 250,002 | 512 |
+| `AmazonScience/qanlu` | 50,265 | 512 |
+| `AnonymousSub/cline-techqa` | 50,265 | 512 |
+| `AnonymousSub/declutr-emanuals-techqa` | 50,265 | 512 |
+| `AnonymousSub/EManuals_RoBERTa_squad2.0` | 50,265 | 512 |
+| `deepset/roberta-base-squad2-distilled` | 50,265 | 512 |
+| `deepset/roberta-base-squad2` | 50,265 | 512 |
+| `deepset/roberta-large-squad2` | 50,265 | 512 |
+| `deepset/tinyroberta-squad2` | 50,265 | 512 |
+| `deepset/xlm-roberta-base-squad2` | 250,002 | 512 |
+| `deepset/xlm-roberta-large-squad2` | 250,002 | 512 |
+| `Rakib/roberta-base-on-cuad` | 50,265 | 512 |
+
+<EntryInterfaces usage="span-question-answering" />
+
 ## Token classification
 
 Set `B` to the positive batch size and `Q` to the padded token width within
@@ -48,7 +76,7 @@ label order for every input token. Read the scores for valid token slots
 and apply the caller's span or subword aggregation policy. The classifier
 is stateless.
 
-The monolingual RoBERTa classifiers below use a 50,265-token vocabulary,
+The following eight RoBERTa classifiers use a 50,265-token vocabulary,
 with pad ID 1 and one learned token-type row at index zero. Apply any
 external tokenizer or windowing policy before invoking the entry.
 
@@ -62,6 +90,43 @@ external tokenizer or windowing policy before invoking the entry.
 | OpenMed PII Hindi SnowflakeMed | 8,192 | 8,193 | 76 |
 | NER RoBERTa (theooododo) | 512 | 513 | 11 |
 | OpenMed PII Turkish BigMed | 512 | 513 | 76 |
+
+For the additional token heads below, use label indices in the checkpoint's
+`id2label` order. Hide padding keys and disregard predictions for padding
+and special tokens. Use the checkpoint's own tokenizer when aligning
+subwords to text.
+
+| Checkpoint | Vocabulary | Maximum `Q` | Pad ID | Labels |
+| --- | ---: | ---: | ---: | ---: |
+| `bardsai/eu-pii-multi-mini-preview` | 250,002 | 512 | 1 | 69 |
+| `CATIE-AQ/NERmembert2-3entities` | 32,768 | 1,024 | 0 | 4 |
+| `FacebookAI/xlm-roberta-large-finetuned-conll03-english` | 250,002 | 512 | 1 | 8 |
+| `Jean-Baptiste/roberta-large-ner-english` | 50,265 | 512 | 1 | 5 |
+| `kredor/punctuate-all` | 250,002 | 512 | 1 | 6 |
+| `microsoft/llmlingua-2-xlm-roberta-large-meetingbank` | 250,102 | 512 | 1 | 2 |
+| `ml6team/keyphrase-extraction-kbir-inspec` | 50,265 | 512 | 1 | 3 |
+| `MostafaMaroof/Naqta` | 250,002 | 512 | 1 | 8 |
+| `obi/deid_roberta_i2b2` | 50,265 | 512 | 1 | 45 |
+| `oliverguhr/fullstop-punctuation-multilang-large` | 250,002 | 512 | 1 | 6 |
+| `OpenMed/OpenMed-NER-BloodCancerDetect-ElectraMed-560M` | 250,002 | 512 | 1 | 3 |
+| `OpenMed/OpenMed-NER-ChemicalDetect-BigMed-560M` | 250,002 | 512 | 1 | 3 |
+| `OpenMed/OpenMed-NER-ChemicalDetect-MultiMed-568M` | 250,002 | 8,192 | 1 | 3 |
+| `OpenMed/OpenMed-NER-DNADetect-SuperMedical-125M` | 50,265 | 512 | 1 | 11 |
+| `OpenMed/OpenMed-NER-GenomicDetect-BigMed-560M` | 250,002 | 512 | 1 | 3 |
+| `OpenMed/OpenMed-NER-OncologyDetect-BigMed-278M` | 250,002 | 512 | 1 | 33 |
+| `OpenMed/OpenMed-NER-OncologyDetect-MultiMed-568M` | 250,002 | 8,192 | 1 | 33 |
+| `OpenMed/OpenMed-NER-OrganismDetect-TinyMed-82M` | 50,265 | 512 | 1 | 3 |
+| `OpenMed/OpenMed-NER-PharmaDetect-BigMed-278M` | 250,002 | 512 | 1 | 3 |
+| `tanaos/tanaos-text-anonymizer-v1` | 50,265 | 512 | 1 | 11 |
+| `w11wo/indonesian-roberta-base-posp-tagger` | 50,265 | 512 | 1 | 26 |
+
+### NERmembert2 positions
+
+For `CATIE-AQ/NERmembert2-3entities`, put 0 in `positions` for ID 0 and
+number the other tokens from 1. For example, with one pad on each end,
+two tokens have positions `[0, 1, 2, 0]`. This checkpoint has 1,025
+position rows and supports up to 1,024 real tokens. The attention mask
+can hide an interior key without changing the subsequent position IDs.
 
 <EntryInterfaces usage="token-classification" />
 
@@ -134,7 +199,7 @@ external tokenizer or windowing policy before invoking the entry.
 
 ## Sequence classification
 
-Set `B` to the batch size and `Q` to the padded token width within the checkpoint limit. The score heads listed below support up to 512 tokens.
+Set positive `B` to the batch size and `Q` to the padded token width within the checkpoint limit. The first seven classifiers support up to 512 tokens.
 Pass INT64 `ids[B,Q]` and `positions[B,Q]` and Boolean `mask[B,Q]`,
 following the [token-derived position and key-mask conventions](#usage).
 Use the chosen checkpoint's tokenizer. Put its classification token in
@@ -154,6 +219,48 @@ one token batch and carries no state.
 | Humor RoBERTa | Regression score | `LABEL_0` |
 | Ukrainian Multi-label XLM-R | Multi-label logits | `LABEL_0`, `LABEL_1`, `LABEL_2`, `LABEL_3`, `LABEL_4`, `LABEL_5` |
 | ClimateBERT Macro Sentiment | Single-label logits | `opportunity`, `neutral`, `risk` |
+
+For the following heads, `N` is the output width. The column order follows
+the checkpoint's `id2label` when supplied. For BGE reranking, encode each
+query and passage as a pair with the checkpoint tokenizer and read the
+single score in column zero. For natural language inference, keep the
+premise first and the hypothesis second. Assign labels, apply a sigmoid
+or normalize competing classes after the call as appropriate for the task.
+
+| Checkpoint | Vocabulary | Maximum `Q` | `N` |
+| --- | ---: | ---: | ---: |
+| `Arunavaonly/Bangla-twoclass-Sentiment-Analyzer` | 250,002 | 512 | 3 |
+| `Ashishkr/paraphrase_diversity_ranker` | 50,265 | 512 | 2 |
+| `BAAI/bge-reranker-base` | 250,002 | 512 | 1 |
+| `BAAI/bge-reranker-large` | 250,002 | 512 | 1 |
+| `BAAI/bge-reranker-v2-m3` | 250,002 | 8,192 | 1 |
+| `cardiffnlp/twitter-roberta-base-sentiment-latest` | 50,265 | 512 | 3 |
+| `cardiffnlp/twitter-roberta-base-sentiment` | 50,265 | 512 | 3 |
+| `cardiffnlp/twitter-xlm-roberta-base-sentiment-multilingual` | 250,002 | 512 | 3 |
+| `cardiffnlp/twitter-xlm-roberta-base-sentiment` | 250,002 | 512 | 3 |
+| `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` | 250,002 | 512 | 1 |
+| `cross-encoder/nli-distilroberta-base` | 50,265 | 512 | 3 |
+| `cross-encoder/nli-MiniLM2-L6-H768` | 50,265 | 512 | 3 |
+| `cross-encoder/nli-roberta-base` | 50,265 | 512 | 3 |
+| `ElKulako/cryptobert` | 50,265 | 512 | 3 |
+| `FacebookAI/roberta-large-mnli` | 50,265 | 512 | 3 |
+| `finiteautomata/bertweet-base-sentiment-analysis` | 64,001 | 128 | 3 |
+| `Horizon-Labs/multilingual-zeroshot-large` | 250,002 | 8,192 | 2 |
+| `j-hartmann/emotion-english-distilroberta-base` | 50,265 | 512 | 7 |
+| `jitesh/emotion-english` | 50,265 | 512 | 20 |
+| `joeddav/xlm-roberta-large-xnli` | 250,002 | 512 | 3 |
+| `michelleli99/emotion_text_classifier` | 50,265 | 512 | 7 |
+| `MilaNLProc/xlm-emo-t` | 250,002 | 512 | 4 |
+| `MoritzLaurer/bge-m3-zeroshot-v2.0` | 250,002 | 8,192 | 2 |
+| `MoritzLaurer/multilingual-MiniLMv2-L6-mnli-xnli` | 250,002 | 512 | 3 |
+| `MoritzLaurer/roberta-base-zeroshot-v2.0-c` | 50,265 | 512 | 2 |
+| `mrm8488/distilroberta-finetuned-financial-news-sentiment-analysis` | 50,265 | 512 | 3 |
+| `openai-community/roberta-base-openai-detector` | 50,265 | 512 | 2 |
+| `papluca/xlm-roberta-base-language-detection` | 250,002 | 512 | 20 |
+| `pysentimiento/robertuito-sentiment-analysis` | 30,002 | 128 | 3 |
+| `SamLowe/roberta-base-go_emotions` | 50,265 | 512 | 28 |
+| `siebert/sentiment-roberta-large-english` | 50,265 | 512 | 2 |
+| `zhx123/ftrobertallm` | 50,265 | 512 | 2 |
 
 <EntryInterfaces usage="sequence-classification" />
 
@@ -248,7 +355,7 @@ one token batch and carries no state.
 
 ## Masked language modeling
 
-XLM-RoBERTa and CamemBERT use the same [pad-offset position and key-mask convention](#usage). Set positive `B` and `Q` from 1 to 512. Supply INT64 `ids[B,Q]` and `positions[B,Q]` and Boolean `mask[B,Q]`. The pad ID is 1, the native learned non-pad positions range from 2 to 513, and the entry uses token type zero. Replace tokens to predict with the checkpoint tokenizer’s mask ID and keep those slots visible. Use at least one visible key per row.
+RoBERTa, XLM-RoBERTa and CamemBERT use the same [pad-offset position and key-mask convention](#usage). Set positive `B` and `Q` from 1 to 512. Supply INT64 `ids[B,Q]` and `positions[B,Q]` and Boolean `mask[B,Q]`. The pad ID is 1, the native learned non-pad positions range from 2 to 513, and the entry uses token type zero. Replace tokens to predict with the checkpoint tokenizer’s mask ID and keep those slots visible. Use at least one visible key per row.
 
 Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token slot has a logit vector. Select masked positions for token prediction. Each call is independent.
 
@@ -256,6 +363,16 @@ Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token sl
 | --- | ---: |
 | Sindhi Extended XLM-RoBERTa | 264,636 |
 | `Akbar369/dummy-model` (CamemBERT Base) | 32,005 |
+
+| Checkpoint | Vocabulary | Maximum `Q` |
+| --- | ---: | ---: |
+| `distilbert/distilroberta-base` | 50,265 | 512 |
+| `FacebookAI/roberta-base` | 50,265 | 512 |
+| `FacebookAI/roberta-large` | 50,265 | 512 |
+| `FacebookAI/xlm-roberta-base` | 250,002 | 512 |
+| `FacebookAI/xlm-roberta-large` | 250,002 | 512 |
+| `HUBioDataLab/SELFormer` | 800 | 512 |
+| `jcblaise/roberta-tagalog-large` | 30,000 | 512 |
 
 <EntryInterfaces usage="masked-language-modeling" />
 

@@ -1,0 +1,8 @@
+from llm.xlm_roberta.xlm_roberta_token_classifier import xlm_roberta_token_classifier;
+
+module roberta_token_12l_768d_v32768_q1024_c4<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, Q, 4]) {
+    model = xlm_roberta_token_classifier<
+        VOCAB=32768, POSITIONS=1025, D=768, FFN=3072, HEADS=12, LAYERS=12, LABELS=4>(
+        ids=ids, positions=positions, mask=mask, logits=logits);
+}
