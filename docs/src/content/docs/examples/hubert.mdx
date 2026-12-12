@@ -1,7 +1,9 @@
 ---
 title: HuBERT
-description: Run compact HuBERT classifiers on 16 kHz audio.
+description: Classify 16 kHz speech and audio clips with HuBERT.
 ---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 All entries on this page consume mono 16 kHz waveforms and return
 BF16 logits for the whole clip. Set `B` to the number of clips and
@@ -37,6 +39,8 @@ Read the scores in `id2label` index order. TESS and CASIA supply
 numeric labels. Ostrich supplies 31 named mood labels. Both heart-sound
 checkpoints use the native generic labels `LABEL_0` and `LABEL_1`.
 
+<EntryInterfaces usage="classify-equal-length-clips" />
+
 ## Classify padded clips
 
 Set `T` to the padded length shared by the batch. Follow the
@@ -55,6 +59,15 @@ row, fill its mask with ones.
 | DistilHuBERT CCM Falsetto | `distilhubert_ccm_falsetto<B, T>` | `logits[B, 2]`, falsetto then chest voice |
 | DistilHuBERT RAVDESSPlus | `distilhubert_ravdessplus<B, T>` | `logits[B, 8]`, emotion scores |
 | DistilHuBERT GTZAN | `distilhubert_gtzan<B, T>` | `logits[B, 10]`, music genre scores |
+| HuBERT Large Dusha | `hubert_large_dusha<B, T>` | `logits[B, 5]`, neutral, angry, positive, sad, other |
+| HuBERT Base Arabic Dialects | `hubert_base_arabic_dialects<B, T>` | `logits[B, 18]`, Arabic dialect scores |
+
+Normalize the valid samples of each Dusha and Arabic Dialects clip
+before padding. Arabic Dialects uses group normalization over the
+waveform features. Right-pad with zeros consistently, since a change
+in padded length can change the scores even with a correct mask.
+Its columns are MSA, IRA, EGY, MAU, KSA, UAE, SYR, PAL, LEB, LIB,
+KUW, ALG, OMA, QAT, YEM, SUD, MOR and JOR, in that order.
 
 Use each checkpoint's `id2label` table to interpret the columns.
 Apply softmax across the label axis if you need probabilities. For
@@ -62,3 +75,5 @@ the Tamarillo release's calibrated probabilities, divide the logits
 by the temperature from its `calibration.json` before softmax.
 [Tamarillo calibration](https://huggingface.co/Tamarillo/voice-deepfake-guard-tiny-en/blob/a7ef4c1f2947137f9a35382ebbd706eacd954b4f/calibration.json)
 [MIMII config](https://huggingface.co/ManasKumar28/mimii-distilhubert-anomaly/blob/68b6b27b477cea5d3f79f60fa904064fcd993a7a/config.json)
+
+<EntryInterfaces usage="classify-padded-clips" />

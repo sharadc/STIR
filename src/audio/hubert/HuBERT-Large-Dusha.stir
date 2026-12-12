@@ -1,0 +1,17 @@
+from hubert_stable import hubert_stable_classifier;
+
+static FEATURES = [
+    {width: 512, kernel: 10, stride: 5, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 2, stride: 2, norm: 2},
+    {width: 512, kernel: 2, stride: 2, norm: 2}
+];
+
+module hubert_large_dusha<B, T>(in waveform[B, T], in mask[B, T], out logits[B, 5]) {
+    model = hubert_stable_classifier<D=1024, FFN=4096, H=16, L=24, PROJECTOR=256, LABELS=5,
+        POSITION_KERNEL=128, GROUPS=16, PLAN=FEATURES>(
+        waveform=waveform, mask=mask, logits=logits);
+}

@@ -1,0 +1,10 @@
+from audio.wav2vec2.wav2vec2_stable_heads import wav2vec2_stable_padded_head;
+from hubert_classifier import hubert_padding, hubert_masked_pool;
+
+module hubert_stable_classifier<B, T, D, FFN, H, L, PROJECTOR, LABELS, POSITION_KERNEL, GROUPS, static PLAN>(
+    in waveform[B, T], in mask[B, T], out logits[B, LABELS]) {
+    encoder = wav2vec2_stable_padded_head<D=D, FFN=FFN, H=H, L=L, ADAPTER=0, PROJECTOR=PROJECTOR, OUTPUT=LABELS,
+        POSITION_KERNEL=POSITION_KERNEL, GROUPS=GROUPS, PLAN=PLAN>(waveform=waveform, mask=mask, logits=logits);
+    replace encoder.padding with hubert_padding<PLAN=PLAN>;
+    replace encoder.pooled with hubert_masked_pool<PLAN=PLAN>;
+}
