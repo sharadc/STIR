@@ -1,0 +1,14 @@
+from clip_model import image_result_tensors, text_result_tensors;
+from clip_retrieval import clip_retrieval;
+
+module laion_clip_b32<T, I, Q>(
+    in pixels[I, 3, 224, 224], in ids[T, Q], in positions[T, Q], in mask[T, Q],
+    out image_result: image_result_tensors<I, 512, 50, 768>,
+    out text_result: text_result_tensors<T, 512, Q, 512>,
+    out image_logits[I, T], out text_logits[T, I]) {
+    model = clip_retrieval<PATCH=32, VD=768, VFFN=3072, VH=12, VL=12,
+        VOCAB=49408, POSITIONS=77, D=512, FFN=2048, HEADS=8, LAYERS=12, EOS=49407,
+        PROJECTION=512, QUICK=0>(
+        pixels=pixels, ids=ids, positions=positions, mask=mask, image_result=image_result,
+        text_result=text_result, image_logits=image_logits, text_logits=text_logits);
+}

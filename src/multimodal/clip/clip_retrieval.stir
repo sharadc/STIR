@@ -1,0 +1,26 @@
+from clip_model import clip_contrastive, image_result_tensors, text_result_tensors;
+from torch.unary_ops import gelu;
+
+module clip_gelu<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    activated = gelu<APPROXIMATE=0>(x=x, y=y);
+}
+
+module clip_retrieval<T, I, Q, C, IMAGE, PATCH, VD, VFFN, VH, VL,
+    VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, EOS, PROJECTION, QUICK>(
+    in pixels[I, C, IMAGE, IMAGE], in ids[T, Q], in positions[T, Q], in mask[T, Q],
+    out image_result: image_result_tensors<I, PROJECTION, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH) + 1, VD>,
+    out text_result: text_result_tensors<T, PROJECTION, Q, D>,
+    out image_logits[I, T], out text_logits[T, I]) {
+    encoder = clip_contrastive<PATCH=PATCH, VD=VD, VFFN=VFFN, VH=VH, VL=VL, VOCAB=VOCAB,
+        POSITIONS=POSITIONS, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS, EOS=EOS, PROJECTION=PROJECTION>(
+        pixels=pixels, ids=ids, positions=positions, mask=mask, image_result=image_result,
+        text_result=text_result, image_logits=image_logits, text_logits=text_logits);
+    IF (QUICK == 0) {
+        FOR images[i in 0:VL] {
+            replace encoder.vision.layers[i].block.mlp.activation with clip_gelu;
+        }
+        FOR texts[i in 0:LAYERS] {
+            replace encoder.text.layers[i].block.mlp.activation with clip_gelu;
+        }
+    }
+}

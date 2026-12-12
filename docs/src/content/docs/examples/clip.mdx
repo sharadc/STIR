@@ -1,6 +1,6 @@
 ---
 title: CLIP
-description: Call OpenAI CLIP and MetaCLIP image and text similarity entries in STIR.
+description: Compare images and texts with CLIP, MetaCLIP, TinyCLIP and retrieval checkpoints.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -47,3 +47,49 @@ and processor. Calls are independent and carry no state. The entries cover
 the default combined `CLIPModel` tensor forward.
 
 <EntryInterfaces />
+
+## Retrieval checkpoints
+
+Set `I` to the number of images, `T` to the number of prompts and `Q` to
+the number of token positions in each padded prompt. All three must be
+positive. Stay within the position limit below. To rank four pictures
+against a caption, for example, set `I=4`, `T=1` and choose `Q` to fit the
+caption including the start and end tokens.
+
+Pass BF16 `pixels[I,3,224,224]` in RGB order after the checkpoint’s resize
+and crop. For standard CLIP processing, rescale to 0–1 and use channel
+means `[0.48145466,0.4578275,0.40821073]` and standard deviations
+`[0.26862954,0.26130258,0.27577711]`. The LAION L/14 release uses 0.5
+for every mean and standard deviation. UIClip and the bird retrieval
+entry take prepared pixels, so keep the preprocessing used in training.
+
+Pass int64 `ids[T,Q]` in the 49,408-token vocabulary and zero-based int64
+`positions[T,Q]`. Set the boolean `mask[T,Q]` to true on valid tokens,
+including the end token, and false on padding. Text attention is causal.
+“Highest ID” selects the first occurrence of the highest numeric token
+in each row. “First EOS” selects the first occurrence of ID 49,407.
+Include the end token before right padding.
+
+| Checkpoint | Patch | Image rows | Max Q | Projection | Pooling |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `CLIP-ViT-B-32-laion2B-s34B-b79K` | 32 | 50 | 77 | 512 | First EOS |
+| `CLIP-ViT-L-14-laion2B-s32B-b82K` | 14 | 257 | 77 | 768 | First EOS |
+| `CLIP-ViT-H-14-laion2B-s32B-b79K` | 14 | 257 | 77 | 1024 | First EOS |
+| `fashion-clip` | 32 | 50 | 77 | 512 | Highest ID |
+| `PickScore_v1` | 14 | 257 | 77 | 1024 | Highest ID |
+| `TinyCLIP-ViT-8M-16-Text-3M-YFCC15M` | 16 | 197 | 77 | 512 | First EOS |
+| `CLIP-GmP-ViT-L-14` | 14 | 257 | 77 | 768 | First EOS |
+| `LongCLIP-GmP-ViT-L-14` | 14 | 257 | 248 | 768 | First EOS |
+| `metaclip-h14-fullcc2.5b` | 14 | 257 | 77 | 1024 | First EOS |
+| `uiclip_jitteredwebsites-2-224-paraphrased` | 32 | 50 | 77 | 512 | Highest ID |
+| `clip-nabirds` | 32 | 50 | 77 | 512 | Highest ID |
+
+Both result bundles include the raw pooled projection (`projected`), its
+unit vector (`embeddings`) and the final sequence (`hidden`). Read the
+BF16 outputs in image order for `image_result` and prompt order for
+`text_result`. The image sequence begins with the class row. Text retains
+`Q` positions. Use `image_logits[I,T]` or its transpose `text_logits[T,I]`
+to rank the batch. For the one-caption example, the highest score in
+row zero of `text_logits` selects the matching image. No state carries over.
+
+<EntryInterfaces usage="retrieval-checkpoints" />

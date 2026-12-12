@@ -1,0 +1,14 @@
+from clip_model import image_result_tensors, text_result_tensors;
+from clip_retrieval import clip_retrieval;
+
+module pickscore_v1<T, I, Q>(
+    in pixels[I, 3, 224, 224], in ids[T, Q], in positions[T, Q], in mask[T, Q],
+    out image_result: image_result_tensors<I, 1024, 257, 1280>,
+    out text_result: text_result_tensors<T, 1024, Q, 1024>,
+    out image_logits[I, T], out text_logits[T, I]) {
+    model = clip_retrieval<PATCH=14, VD=1280, VFFN=5120, VH=16, VL=32,
+        VOCAB=49408, POSITIONS=77, D=1024, FFN=4096, HEADS=16, LAYERS=24, EOS=2,
+        PROJECTION=1024, QUICK=0>(
+        pixels=pixels, ids=ids, positions=positions, mask=mask, image_result=image_result,
+        text_result=text_result, image_logits=image_logits, text_logits=text_logits);
+}
