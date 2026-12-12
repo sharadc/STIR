@@ -1,0 +1,39 @@
+---
+title: TimesFM
+description: Forecast a point estimate and nine quantiles for each of the next 128 time steps with TimesFM 2.0.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Forecast 128 steps
+
+Call `timesfm_2_0_500m` for Google TimesFM 2.0 500M. Each batch row is
+one univariate series sampled at regular intervals. Set `B` to the
+positive number of series. Set `N` to the number of 32-sample patches
+per row, from 1 through 64. The longest history holds 2,048 observations.
+
+| Input | Type and layout | What to pass |
+| --- | --- | --- |
+| `values` | BF16 `[B, N * 32]` | Observations in time order, oldest first. Keep the newest samples that fit and fill unused slots on the left with zeros. |
+| `padding` | BF16 `[B, N * 32]` | One for left padding and zero for observed samples. Each row needs at least one observation. |
+| `frequency` | int32 `[B, 1]` | One frequency code per series. Use 0 for high frequency, 1 for medium or 2 for low. The reference default is 0. |
+
+For two histories with 117 and 66 observations, set `B=2, N=4`.
+Mark the first 11 and 62 slots, respectively, as padding. Leave the
+forecast horizon out of both inputs. Pass measurements in their original
+units. The entry computes its scale using the first patch with at least
+three observations, falling back to the final patch for shorter series.
+
+Read BF16 `point[B,128]` for the next 128 point estimates in the original
+units. The first time index predicts the sample immediately after the
+last observation. BF16 `forecasts[B,128,10]` has the same point estimate
+in channel 0 and the 10th through 90th percentiles in channels 1 through
+9. For example, channels 1 and 9 give the lower and upper estimates of
+an 80% interval.
+
+The call is stateless. When a new measurement arrives, advance the
+history, update its padding mask and call the entry again. Keep the
+frequency code for each series. This call covers one forecast window
+without optional trend decomposition or output clipping.
+
+<EntryInterfaces usage="forecast-128-steps" />

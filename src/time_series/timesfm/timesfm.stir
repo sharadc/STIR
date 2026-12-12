@@ -1,0 +1,167 @@
+from torch.binary_ops import add, sub, mul, div, ge, lt, eq, minimum, pow;
+from torch.creation_ops import arange;
+from torch.forecast_ops import paired_rows, minimum_rows, ones_matrix, triu;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, rms_norm, softmax;
+from torch.reduction_ops import argmax, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, select, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import abs, clamp_min, relu, silu, softplus, sqrt;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+// Use the first patch with three observations, or the final patch for a short history.
+module timesfm_stats<B, N, P>(in x[B, N, P], in padding[B, N, P], out mu[B], out sigma[B]) {
+    const tolerance[];
+    observed = sub(a=1, b=padding);
+    counts = sum<AXIS=2, KEEPDIM=0>(x=observed.y);
+    usable = ge(a=counts.y, b=3);
+    flags = to_index(x=usable.y);
+    first = argmax<AXIS=1, KEEPDIM=0>(x=flags.y);
+    eligible = ge(a=counts.y, b=3);
+    counted = to_index(x=eligible.y);
+    available = sum<AXIS=1, KEEPDIM=0>(x=counted.y);
+    missing = eq(a=available.y, b=0);
+    patch = where(condition=missing.y, a=N - 1, b=first.y);
+    rows = arange<N=B>();
+    values = paired_rows(x=x, rows=rows.y, columns=patch.y);
+    masks = paired_rows(x=padding, rows=rows.y, columns=patch.y);
+    valid = sub(a=1, b=masks.y);
+    count = sum<AXIS=1, KEEPDIM=0>(x=valid.y);
+    divisor = clamp_min(x=count.y, minimum=1);
+    masked = mul(a=values.y, b=valid.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=masked.y);
+    average = div(a=total.y, b=divisor.y, y=mu);
+    column = unsqueeze<AXIS=1>(x=average.y);
+    centered = sub(a=values.y, b=column.y);
+    active = mul(a=centered.y, b=valid.y);
+    squared = pow(a=active.y, b=2);
+    energy = sum<AXIS=1, KEEPDIM=0>(x=squared.y);
+    variance = div(a=energy.y, b=divisor.y);
+    bounded = clamp_min(x=variance.y, minimum=0);
+    deviation = sqrt(x=bounded.y);
+    scale = clamp_min(x=deviation.y, minimum=tolerance, y=sigma);
+}
+
+module timesfm_patches<B, N, P>(in x[B, N, P], in padding[B, N, P],
+    out tokens[B, N, 2 * P], out empty[B, N], out mu[B, 1, 1], out sigma[B, 1, 1]) {
+    const pad_value[];
+    const pad_fill[];
+    const tolerance[];
+    const one[];
+    const zero[];
+    distance = sub(a=padding, b=one);
+    absolute = abs(x=distance.y);
+    padded = lt(a=absolute.y, b=tolerance);
+    values = where(condition=padded.y, a=zero, b=x);
+    delta = sub(a=values.y, b=pad_value);
+    magnitude = abs(x=delta.y);
+    sentinel = lt(a=magnitude.y, b=tolerance);
+    mask = where(condition=sentinel.y, a=one, b=padding);
+    stats = timesfm_stats(x=values.y, padding=mask.y);
+    mean_column = unsqueeze<AXIS=1>(x=stats.mu);
+    mean_rows = unsqueeze<AXIS=2>(x=mean_column.y, y=mu);
+    scale_column = unsqueeze<AXIS=1>(x=stats.sigma);
+    scale_rows = unsqueeze<AXIS=2>(x=scale_column.y, y=sigma);
+    centered = sub(a=values.y, b=mean_rows.y);
+    normalized = div(a=centered.y, b=scale_rows.y);
+    restored = where(condition=sentinel.y, a=pad_fill, b=normalized.y);
+    valid = sub(a=one, b=mask.y);
+    masked = mul(a=restored.y, b=valid.y);
+    features = cat<AXIS=2>(a=masked.y, b=mask.y, y=tokens);
+    empty_patch = minimum_rows(x=mask.y, y=empty);
+}
+
+module timesfm_mask<B, N>(in empty[B, N], out bias[B, 1, N, N]) {
+    const negative[];
+    heads = unsqueeze<AXIS=1>(x=empty);
+    rows = unsqueeze<AXIS=2>(x=heads.y);
+    hidden = mul(a=rows.y, b=negative);
+    ones = ones_matrix<R=N, C=N>();
+    filled = mul(a=ones.y, b=negative);
+    upper = triu<DIAGONAL=1>(x=filled.y);
+    shared = unsqueeze<AXIS=0>(x=upper.y);
+    causal = unsqueeze<AXIS=0>(x=shared.y);
+    masked = minimum(a=hidden.y, b=causal.y, y=bias);
+}
+
+module timesfm_projection<B, N, INPUT, FFN, OUTPUT>(in x[B, N, INPUT], out y[B, N, OUTPUT]) {
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    active = silu(x=up.y);
+    down = biased_fc<OUTPUT=OUTPUT>(x=active.y);
+    skip = biased_fc<OUTPUT=OUTPUT>(x=x);
+    result = add(a=down.y, b=skip.y, y=y);
+}
+
+module timesfm_attention<B, N, D, H, HD>(in x[B, N, D], in bias[B, 1, N, N], out y[B, N, D]) {
+    const scaling[HD];
+    const factor[];
+    query = biased_fc<OUTPUT=H * HD>(x=x);
+    key = biased_fc<OUTPUT=H * HD>(x=x);
+    value = biased_fc<OUTPUT=H * HD>(x=x);
+    query_rows = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_rows = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    value_rows = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_rows.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_rows.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_rows.y);
+    positive = softplus(x=scaling);
+    scale = mul(a=positive.y, b=factor);
+    channel = unsqueeze<AXIS=0>(x=scale.y);
+    columns = unsqueeze<AXIS=0>(x=channel.y);
+    weights = unsqueeze<AXIS=0>(x=columns.y);
+    scaled = mul(a=q.y, b=weights.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=scaled.y, b=transposed.y);
+    scores = mul(a=product.y, b=1);
+    masked = add(a=scores.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    merged = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    packed = contiguous(x=merged.y);
+    flat = flatten<AXIS=2>(x=packed.y);
+    output = biased_fc<OUTPUT=D>(x=flat.y, y=y);
+}
+
+module timesfm_layer<B, N, D, H, HD, FFN>(in x[B, N, D], in bias[B, 1, N, N],
+    in empty[B, N], out y[B, N, D]) {
+    const weight[D];
+    const epsilon[];
+    norm = rms_norm(x=x, weight=weight, epsilon=epsilon);
+    attention = timesfm_attention<H=H, HD=HD>(x=norm.y, bias=bias);
+    attended = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=attended.y);
+    up = biased_fc<OUTPUT=FFN>(x=mlp_norm.y);
+    active = relu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=active.y);
+    column = unsqueeze<AXIS=2>(x=empty);
+    valid = sub(a=1, b=column.y);
+    masked = mul(a=down.y, b=valid.y);
+    residual = add(a=masked.y, b=attended.y, y=y);
+}
+
+module timesfm_forecast<B, N, P, D, FFN, H, HD, LAYERS, FREQ, HORIZON, CHANNELS>(
+    in values[B, N * P], in padding[B, N * P], in frequency[B, 1],
+    out point[B, HORIZON], out forecasts[B, HORIZON, CHANNELS]) {
+    const frequency_table[FREQ, D];
+    data = unflatten<AXIS=1, FACTOR=N>(x=values);
+    flags = unflatten<AXIS=1, FACTOR=N>(x=padding);
+    patches = timesfm_patches(x=data.y, padding=flags.y);
+    embedded = timesfm_projection<FFN=FFN, OUTPUT=D>(x=patches.tokens);
+    offset = embedding(indices=frequency, weight=frequency_table);
+    input_states = add(a=embedded.y, b=offset.y);
+    mask = timesfm_mask(empty=patches.empty);
+    FOR layers[i in 0:LAYERS] {
+        block = timesfm_layer<H=H, HD=HD, FFN=FFN>(x=i == 0 ? input_states.y : layers[i - 1].block.y,
+            bias=mask.bias, empty=patches.empty);
+    }
+    head = timesfm_projection<FFN=FFN, OUTPUT=HORIZON * CHANNELS>(x=layers[LAYERS - 1].block.y);
+    grid = unflatten<AXIS=2, FACTOR=HORIZON>(x=head.y);
+    scale = unsqueeze<AXIS=3>(x=patches.sigma);
+    center = unsqueeze<AXIS=3>(x=patches.mu);
+    rescaled = mul(a=grid.y, b=scale.y);
+    restored = add(a=rescaled.y, b=center.y);
+    last = select<AXIS=1, INDEX=N - 1>(x=restored.y, y=forecasts);
+    mean = select<AXIS=2, INDEX=0>(x=last.y, y=point);
+}

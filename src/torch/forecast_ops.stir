@@ -1,0 +1,12 @@
+// One pair of row and column indices per output row. Keep the feature dimension.
+primitive module paired_rows<A, B, D, N>(
+    in x[A, B, D], in rows[N], in columns[N], out y[N, D]);
+
+// Values from torch.min(x, dim=-1) with no retained dimension.
+primitive module minimum_rows<B, N, D>(in x[B, N, D], out y[B, N]);
+
+// Fill a matrix with ones in the bound compute type.
+primitive module ones_matrix<R, C>(out y[R, C]);
+
+// Zero elements below the selected diagonal.
+primitive module triu<static DIAGONAL, R, C>(in x[R, C], out y[R, C]);

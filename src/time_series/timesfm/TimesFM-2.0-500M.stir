@@ -1,0 +1,10 @@
+from timesfm import timesfm_forecast;
+
+// N counts complete 32-sample patches, including any left padding.
+module timesfm_2_0_500m<B, N>(
+    in values[B, N * 32], in padding[B, N * 32], in frequency[B, 1],
+    out point[B, 128], out forecasts[B, 128, 10]) {
+    model = timesfm_forecast<N=N, P=32, D=1280, FFN=1280, H=16, HD=80,
+        LAYERS=50, FREQ=3, HORIZON=128, CHANNELS=10>(
+        values=values, padding=padding, frequency=frequency, point=point, forecasts=forecasts);
+}
