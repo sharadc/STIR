@@ -1,0 +1,80 @@
+from llm.gpt2.gpt2_decoder import gpt2_normalize, gpt2_projection;
+from multimodal.clip.clip_text_ops import clip_causal_bias;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.prompt_primitives import full;
+from torch.shape_ops import flatten, select, slice, swap_axis, unflatten;
+from torch.stack_ops import stack_three;
+from torch.unary_ops import relu, tanh;
+from vision.common.transformer_ops import biased_fc;
+
+module trajectory_block<B, Q, D, H, FF>(in x[B, Q, D], in bias[B, 1, Q, Q], out y[B, Q, D]) {
+    const scale[];
+    norm = gpt2_normalize(x=x);
+    qkv = gpt2_projection<OUT=3 * D>(x=norm.y);
+    q = slice<AXIS=2, START=0, STOP=D, STEP=1>(x=qkv.y);
+    k = slice<AXIS=2, START=D, STOP=2 * D, STEP=1>(x=qkv.y);
+    v = slice<AXIS=2, START=2 * D, STOP=3 * D, STEP=1>(x=qkv.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    k_heads = unflatten<AXIS=2, FACTOR=H>(x=k.y);
+    v_heads = unflatten<AXIS=2, FACTOR=H>(x=v.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=key.y);
+    scores = matmul(a=query.y, b=kt.y);
+    scaled = mul(a=scores.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    mixed = matmul(a=probabilities.y, b=value.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    joined = flatten<AXIS=2>(x=rows.y);
+    output = gpt2_projection<OUT=D>(x=joined.y);
+    residual = add(a=output.y, b=x);
+    ff_norm = gpt2_normalize(x=residual.y);
+    expanded = gpt2_projection<OUT=FF>(x=ff_norm.y);
+    activated = relu(x=expanded.y);
+    contracted = gpt2_projection<OUT=D>(x=activated.y);
+    result = add(a=residual.y, b=contracted.y, y=y);
+}
+
+module decision_transformer<B, T, S, A, D, MAX_EP, POSITIONS, H, FF, L>(
+    in states[B, T, S], in actions[B, T, A], in returns_to_go[B, T, 1],
+    in timesteps[B, T], in valid[B, T], out state_preds[B, T, S],
+    out action_preds[B, T, A], out return_preds[B, T, 1]) {
+    const time_table[MAX_EP, D];
+    const positions[POSITIONS, D];
+    time = embedding(indices=timesteps, weight=time_table);
+    returns = biased_fc<OUTPUT=D>(x=returns_to_go);
+    state_input = biased_fc<OUTPUT=D>(x=states);
+    action_input = biased_fc<OUTPUT=D>(x=actions);
+    r = add(a=returns.y, b=time.y);
+    s = add(a=state_input.y, b=time.y);
+    a = add(a=action_input.y, b=time.y);
+    triple = stack_three(a=r.y, b=s.y, c=a.y);
+    steps = swap_axis<AXIS0=1, AXIS1=2>(x=triple.y);
+    packed = flatten<AXIS=1>(x=steps.y);
+    embedded = gpt2_normalize(x=packed.y);
+    mask = stack_three(a=valid, b=valid, c=valid);
+    per_step = swap_axis<AXIS0=1, AXIS1=2>(x=mask.y);
+    keys = flatten<AXIS=1>(x=per_step.y);
+    causal = clip_causal_bias(mask=keys.y);
+    // Episode time is already encoded above, so all GPT-2 positions use row zero.
+    zeros = full<A0=B, A1=3 * T>(value=0);
+    offset = embedding(indices=zeros.y, weight=positions);
+    tokens = add(a=embedded.y, b=offset.y);
+    FOR layers[i in 0:L] {
+        block = trajectory_block<H=H, FF=FF>(
+            x=i == 0 ? tokens.y : layers[i - 1].block.y, bias=causal.y);
+    }
+    last = gpt2_normalize(x=layers[L - 1].block.y);
+    grouped = unflatten<AXIS=1, FACTOR=T>(x=last.y);
+    streams = swap_axis<AXIS0=1, AXIS1=2>(x=grouped.y);
+    from_state = select<AXIS=1, INDEX=1>(x=streams.y);
+    from_action = select<AXIS=1, INDEX=2>(x=streams.y);
+    predict_state = biased_fc<OUTPUT=S>(x=from_action.y, y=state_preds);
+    predict_return = biased_fc<OUTPUT=1>(x=from_action.y, y=return_preds);
+    predict_action = biased_fc<OUTPUT=A>(x=from_state.y);
+    bounded = tanh(x=predict_action.y, y=action_preds);
+}

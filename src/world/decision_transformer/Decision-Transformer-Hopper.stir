@@ -1,0 +1,10 @@
+from decision_transformer import decision_transformer;
+
+module decision_transformer_hopper<B, T>(
+    in states[B, T, 11], in actions[B, T, 3], in returns_to_go[B, T, 1],
+    in timesteps[B, T], in valid[B, T], out state_preds[B, T, 11],
+    out action_preds[B, T, 3], out return_preds[B, T, 1]) {
+    model = decision_transformer<S=11, A=3, D=128, MAX_EP=1000, POSITIONS=1024, H=1, FF=512, L=3>(
+        states=states, actions=actions, returns_to_go=returns_to_go, timesteps=timesteps, valid=valid,
+        state_preds=state_preds, action_preds=action_preds, return_preds=return_preds);
+}

@@ -1,0 +1,54 @@
+---
+title: Decision Transformer
+description: Turn a window of Gym states and target returns into bounded actions for Hopper, HalfCheetah or Walker2d.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Predict a trajectory
+
+Choose the entry that matches the observation and action spaces. Expert,
+Medium and Medium Replay checkpoints for the same environment use the
+same call. Keep the weights and normalization statistics paired with the
+checkpoint you selected.
+
+| Environment and example checkpoint | STIR module | State width S | Action width A |
+| --- | --- | ---: | ---: |
+| [Hopper Expert](https://huggingface.co/edbeeching/decision-transformer-gym-hopper-expert) | `decision_transformer_hopper` | 11 | 3 |
+| [HalfCheetah Expert](https://huggingface.co/edbeeching/decision-transformer-gym-halfcheetah-expert) | `decision_transformer_locomotion` | 17 | 6 |
+| [Walker2d Expert](https://huggingface.co/edbeeching/decision-transformer-gym-walker2d-expert) | `decision_transformer_locomotion` | 17 | 6 |
+
+Set `B` to the positive batch size and `T` to the number of time steps in
+the supplied window, including padding. Each step uses three positions
+in return, state, action order, so `1 <= T <= 341` fits the 1,024-position
+attention window. Start a fresh history at an episode boundary.
+
+| Input | What to supply |
+| --- | --- |
+| `states[B, T, S]` | BF16 observations, standardized per feature with `(value - mean) / std` from the chosen checkpoint |
+| `actions[B, T, A]` | BF16 actions actually taken, with a placeholder for the current step |
+| `returns_to_go[B, T, 1]` | BF16 remaining target return at the start of each step, in training units |
+| `timesteps[B, T]` | int64 episode indices from 0 to 999. Retain the absolute indices when trimming history |
+| `valid[B, T]` | Boolean. Use true for real steps, false for left padding. Use an in-range index such as 0 even for padded steps |
+
+The [Hugging Face training example](https://huggingface.co/blog/train-decision-transformers)
+scales Gym returns by 1,000. With this convention, a target of 3,000
+starts at 3.0. Subtract the reward divided by 1,000 before the next call.
+
+**Choose an action.** With `B=1, T=1`, supply the initial observation,
+a zero action placeholder, the scaled target, timestep 0 and a true
+mask. Read `action_preds[0, 0, :]`. The action head reads the state
+token, before the placeholder, and applies tanh. All rows of
+`action_preds[B, T, A]` lie between −1 and 1.
+
+**Advance one step.** Replace the placeholder with the action taken.
+Append the new observation, updated return, timestep 1 and a fresh
+placeholder. Call with `T=2` and read `action_preds[0, 1, :]`.
+For a fixed window, shift out the oldest step and keep `T` unchanged.
+The caller carries this history. There is no separate KV cache.
+
+The BF16 `state_preds[B, T, S]` and `return_preds[B, T, 1]` read the
+action token for each step. Their values depend on the supplied action.
+Discard padded rows and treat these two outputs as auxiliary predictions.
+
+<EntryInterfaces usage="predict-a-trajectory" />
