@@ -1,0 +1,74 @@
+from dino_ops import dino_embeddings, dino_block;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.image_primitives import bicubic_resize2d;
+from torch.shape_ops import flatten, unflatten, swap_axis, permute, select, slice, unsqueeze, expand, cat;
+from torch.binary_ops import add, sub, mul;
+from torch.unary_ops import silu;
+
+// DINOv2 without registers blends mask tokens before adding class and patch positions.
+module dinov2_patch_tokens<B, C, H, W, D, PATCH, BASE>(
+    in pixels[B, C, H, W], in mask[B, floor_div(H, PATCH) * floor_div(W, PATCH)], out y) {
+    static ROWS = floor_div(H, PATCH);
+    static COLS = floor_div(W, PATCH);
+    const class_token[1, 1, D];
+    const mask_token[1, D];
+    const positions[1, 1 + BASE * BASE, D];
+    patches = spatial_conv<OUTPUT=D, KERNEL=PATCH, STRIDE=PATCH, PADDING=0, GROUPS=1>(x=pixels);
+    spatial = flatten<AXIS=2>(x=patches.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=spatial.y);
+    mask_row = unsqueeze<AXIS=0>(x=mask_token);
+    by_batch = expand<AXIS=0, SIZE=B>(x=mask_row.y);
+    mask_rows = expand<AXIS=1, SIZE=ROWS * COLS>(x=by_batch.y);
+    weights = unsqueeze<AXIS=2>(x=mask);
+    keep = sub(a=1, b=weights.y);
+    observed = mul(a=tokens.y, b=keep.y);
+    replaced = mul(a=mask_rows.y, b=weights.y);
+    mixed = add(a=observed.y, b=replaced.y);
+    cls = expand<AXIS=0, SIZE=B>(x=class_token);
+    sequence = cat<AXIS=1>(a=cls.y, b=mixed.y);
+
+    IF (H == W ? ROWS == BASE : 0) {
+        table = positions;
+    }
+    else {
+        first = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=positions);
+        patches_pos = slice<AXIS=1, START=1, STOP=1 + BASE * BASE, STEP=1>(x=positions);
+        grid = unflatten<AXIS=1, FACTOR=BASE>(x=patches_pos.y);
+        channels = permute<ORDER=(0, 3, 1, 2)>(x=grid.y);
+        resized = bicubic_resize2d<OH=ROWS, OW=COLS, ANTIALIAS=0>(x=channels.y);
+        ordered = permute<ORDER=(0, 2, 3, 1)>(x=resized.y);
+        flat = flatten<AXIS=1>(x=ordered.y);
+        joined = cat<AXIS=1>(a=first.y, b=flat.y, y=table);
+    }
+    positioned = add(a=sequence.y, b=table, y=y);
+}
+
+module dinov2_swiglu<B, N, D, FFN>(in x[B, N, D], out y[B, N, D]) {
+    gate = biased_fc<OUTPUT=FFN>(x=x);
+    activated = silu(x=gate.y);
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    product = mul(a=activated.y, b=up.y);
+    down = biased_fc<OUTPUT=D>(x=product.y, y=y);
+}
+
+module dinov2_features<B, C, H, W, D, PATCH, BASE, REGISTERS, LAYERS, HEADS, FFN, GATED>(
+    in pixels[B, C, H, W], in mask[B, floor_div(H, PATCH) * floor_div(W, PATCH)],
+    out encoded[B, 1 + REGISTERS + floor_div(H, PATCH) * floor_div(W, PATCH), D],
+    out pooled[B, D]) {
+    IF (REGISTERS > 0) {
+        embeddings = dino_embeddings<D=D, PATCH=PATCH, BASE=BASE, REGISTERS=REGISTERS>(
+            pixels=pixels, mask=mask);
+    }
+    else {
+        embeddings = dinov2_patch_tokens<D=D, PATCH=PATCH, BASE=BASE>(pixels=pixels, mask=mask);
+    }
+    FOR layers[i in 0:LAYERS] {
+        block = dino_block<FFN=FFN, HEADS=HEADS>(x=i == 0 ? embeddings.y : layers[i - 1].block.y);
+        IF (GATED) {
+            replace block.mlp with dinov2_swiglu<FFN=FFN>;
+        }
+    }
+    normalization = vision_norm(x=layers[LAYERS - 1].block.y, y=encoded);
+    first = select<AXIS=1, INDEX=0>(x=encoded, y=pooled);
+}

@@ -1,0 +1,8 @@
+from dinov2_features import dinov2_features;
+
+module dinov2_features_large<B, H, W>(in pixels[B, 3, H, W],
+    in mask[B, floor_div(H, 14) * floor_div(W, 14)],
+    out encoded[B, 1 + floor_div(H, 14) * floor_div(W, 14), 1024], out pooled[B, 1024]) {
+    model = dinov2_features<D=1024, PATCH=14, BASE=37, REGISTERS=0, LAYERS=24, HEADS=16, FFN=4096, GATED=0>(
+        pixels=pixels, mask=mask, encoded=encoded, pooled=pooled);
+}

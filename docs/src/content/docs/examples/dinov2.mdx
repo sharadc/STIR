@@ -1,6 +1,6 @@
 ---
-title: DINOv2 with registers image classifier
-description: Image classification and token features from Meta’s DINOv2 Small with registers.
+title: DINOv2 image features and classification
+description: Extract class and patch features, apply a patch mask or classify images with a DINOv2 checkpoint.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -24,3 +24,45 @@ with bicubic interpolation and retains the class position.
 ## Call `dino_registers_small_resized`
 
 <EntryInterfaces usage="call-dino_registers_small_resized" />
+
+## Extract image features
+
+Use the feature entry for the selected checkpoint. Set `B` to the positive
+batch size and `H` and `W` to the image height and width in pixels. Each
+axis must fit at least one patch. With patch side `P`, the patch count is
+`N = floor(H / P) × floor(W / P)`. The encoder drops incomplete edge patches.
+
+Pass the checkpoint processor’s normalized BF16 `pixels[B,3,H,W]` and a
+Boolean `mask[B,N]` in row-major patch order. Set a mask bit to **true**
+to replace that patch with the learned mask token. For ordinary extraction
+pass all false. The mask excludes the class and register tokens.
+
+Use the checkpoint crop and channel statistics. For Meta and Phikon, the
+RGB means are `[0.485, 0.456, 0.406]` and standard deviations are
+`[0.229, 0.224, 0.225]` on the 0–1 scale. Both RAD-DINO releases use mean
+`0.5307` and standard deviation `0.2583` for each of the three channels.
+
+| Checkpoint | Usual crop | Patch side `P` | Learned grid | Registers `R` | Width `D` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `facebook/dinov2-base` | 224 × 224 | 14 | 37 × 37 | 0 | 768 |
+| `facebook/dinov2-giant` | 224 × 224 | 14 | 37 × 37 | 0 | 1,536 |
+| `facebook/dinov2-large` | 224 × 224 | 14 | 37 × 37 | 0 | 1,024 |
+| `facebook/dinov2-small` | 224 × 224 | 14 | 37 × 37 | 0 | 384 |
+| `facebook/dinov2-with-registers-base` | 224 × 224 | 14 | 37 × 37 | 4 | 768 |
+| `facebook/dinov2-with-registers-large` | 224 × 224 | 14 | 37 × 37 | 4 | 1,024 |
+| `facebook/dinov2-with-registers-small` | 224 × 224 | 14 | 37 × 37 | 4 | 384 |
+| `microsoft/rad-dino` | 518 × 518 | 14 | 37 × 37 | 0 | 768 |
+| `microsoft/rad-dino-maira-2` | 518 × 518 | 14 | 37 × 37 | 0 | 768 |
+| `owkin/phikon-v2` | 224 × 224 | 16 | 14 × 14 | 0 | 1,024 |
+
+Square inputs with the learned grid use the stored positions directly.
+A different grid or a rectangular image resizes the patch positions by
+bicubic interpolation. The register variants apply antialiasing.
+
+Read BF16 `encoded[B,1+R+N,D]` after the final layer normalization. Row 0
+is the class token, the next `R` rows are registers and the remaining rows
+are the spatial features. The BF16 output `pooled[B,D]` is row 0. For
+example, 224 × 224 pixels with 14-pixel patches and four registers give
+261 rows. The 256 patches start at zero-based row 5. Calls are independent.
+
+<EntryInterfaces usage="extract-image-features" />
