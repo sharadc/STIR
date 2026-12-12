@@ -1,0 +1,114 @@
+from table_backbone import table_backbone;
+from table_grid import table_grid;
+from llm.m2m_100.m2m import m2m_ffn;
+from llm.t5.t5 import padding_scores;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.cnn_primitives import conv2d;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import full_like;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import bmm;
+from torch.shape_ops import swap_axis, unflatten, flatten, repeat, unsqueeze;
+from torch.unary_ops import relu, sigmoid;
+
+module table_heads<B, Q, D, HEADS>(in x[B, Q, D], out y[B * HEADS, Q, exact_div(D, HEADS)]) {
+    split = unflatten<AXIS=2, FACTOR=HEADS>(x=x);
+    leading = swap_axis<AXIS0=1, AXIS1=2>(x=split.y);
+    rows = flatten<AXIS=0>(x=leading.y, y=y);
+}
+
+module table_scores<B, Q, E, D, HEADS>(
+    in queries[B, Q, D], in keys[B, E, D], out scores[B, HEADS, Q, E]) {
+    const scale[];
+    q = biased_fc<OUTPUT=D>(x=queries);
+    scaled = mul(a=q.y, b=scale);
+    k = biased_fc<OUTPUT=D>(x=keys);
+    q_rows = table_heads<HEADS=HEADS>(x=scaled.y);
+    k_rows = table_heads<HEADS=HEADS>(x=k.y);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=k_rows.y);
+    product = bmm(a=q_rows.y, b=columns.y);
+    heads = unflatten<AXIS=0, FACTOR=B>(x=product.y, y=scores);
+}
+
+module table_mix<B, Q, E, D, HEADS>(
+    in scores[B, HEADS, Q, E], in values[B, E, D], out y[B, Q, D]) {
+    v = biased_fc<OUTPUT=D>(x=values);
+    v_rows = table_heads<HEADS=HEADS>(x=v.y);
+    flat = flatten<AXIS=0>(x=scores);
+    probabilities = softmax<AXIS=2>(x=flat.y);
+    combined = bmm(a=probabilities.y, b=v_rows.y);
+    split = unflatten<AXIS=0, FACTOR=B>(x=combined.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=split.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module table_masked<B, Q, E, D, HEADS>(
+    in queries[B, Q, D], in keys[B, E, D], in values[B, E, D], in mask[B, E], out y[B, Q, D]) {
+    weights = table_scores<HEADS=HEADS>(queries=queries, keys=keys);
+    masked = padding_scores(x=weights.scores, mask=mask);
+    output = table_mix(scores=masked.y, values=values, y=y);
+}
+
+module table_encoder<B, E, D, HEADS, FFN>(
+    in x[B, E, D], in positions[B, E, D], in valid[B, E], out y[B, E, D]) {
+    norm = vision_norm(x=x);
+    located = add(a=norm.y, b=positions);
+    attention = table_masked<HEADS=HEADS>(
+        queries=located.y, keys=located.y, values=norm.y, mask=valid);
+    residual = add(a=x, b=attention.y);
+    ffn = m2m_ffn<FFN=FFN>(x=residual.y, y=y);
+}
+
+module table_decoder<B, Q, E, D, HEADS, FFN>(
+    in x[B, Q, D], in query_positions[B, Q, D], in encoded[B, E, D],
+    in positions[B, E, D], in valid[B, E], out y[B, Q, D]) {
+    norm = vision_norm(x=x);
+    located = add(a=norm.y, b=query_positions);
+    weights = table_scores<HEADS=HEADS>(queries=located.y, keys=located.y);
+    attention = table_mix(scores=weights.scores, values=norm.y);
+    residual = add(a=x, b=attention.y);
+    cross_norm = vision_norm(x=residual.y);
+    query_location = add(a=cross_norm.y, b=query_positions);
+    key_location = add(a=encoded, b=positions);
+    cross = table_masked<HEADS=HEADS>(
+        queries=query_location.y, keys=key_location.y, values=encoded, mask=valid);
+    context = add(a=residual.y, b=cross.y);
+    ffn = m2m_ffn<FFN=FFN>(x=context.y, y=y);
+}
+
+module table_transformer<B, H, W, WIDTH, D, HEADS, FFN, L, Q, LABELS>(
+    in pixels[B, 3, H, W], in mask[B, H, W], out logits[B, Q, LABELS + 1], out boxes[B, Q, 4]) {
+    static ROWS = floor_div(H + 31, 32);
+    static COLS = floor_div(W + 31, 32);
+    const projection_weight[D, WIDTH * 8, 1, 1];
+    const projection_bias[D];
+    const queries[Q, D];
+    backbone = table_backbone<WIDTH=WIDTH>(pixels=pixels);
+    grid = table_grid<H=ROWS, W=COLS, D=D>(mask=mask);
+    projected = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(
+        x=backbone.y, weight=projection_weight, bias=projection_bias);
+    flattened = flatten<AXIS=2>(x=projected.y);
+    patches = swap_axis<AXIS0=1, AXIS1=2>(x=flattened.y);
+    FOR encoder[i in 0:L] {
+        block = table_encoder<HEADS=HEADS, FFN=FFN>(
+            x=i == 0 ? patches.y : encoder[i - 1].block.y, positions=grid.positions, valid=grid.valid);
+    }
+    encoded = vision_norm(x=encoder[L - 1].block.y);
+    row = unsqueeze<AXIS=0>(x=queries);
+    query_positions = repeat<REPEATS=(B, 1, 1)>(x=row.y);
+    initial = full_like(x=query_positions.y, value=0);
+    FOR decoder[i in 0:L] {
+        block = table_decoder<HEADS=HEADS, FFN=FFN>(
+            x=i == 0 ? initial.y : decoder[i - 1].block.y, query_positions=query_positions.y,
+            encoded=encoded.y, positions=grid.positions, valid=grid.valid);
+    }
+    decoded = vision_norm(x=decoder[L - 1].block.y);
+    classifier = biased_fc<OUTPUT=LABELS + 1>(x=decoded.y, y=logits);
+    first = biased_fc<OUTPUT=D>(x=decoded.y);
+    first_relu = relu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=first_relu.y);
+    second_relu = relu(x=second.y);
+    regression = biased_fc<OUTPUT=4>(x=second_relu.y);
+    coordinates = sigmoid(x=regression.y, y=boxes);
+}

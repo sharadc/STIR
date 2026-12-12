@@ -1,0 +1,7 @@
+from table_transformer import table_transformer;
+
+module table_transformer_detection<B, H, W>(
+    in pixels[B, 3, H, W], in mask[B, H, W], out logits[B, 15, 3], out boxes[B, 15, 4]) {
+    model = table_transformer<WIDTH=64, D=256, HEADS=8, FFN=2048, L=6, Q=15, LABELS=2>(
+        pixels=pixels, mask=mask, logits=logits, boxes=boxes);
+}

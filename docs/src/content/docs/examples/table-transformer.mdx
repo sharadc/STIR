@@ -1,0 +1,67 @@
+---
+title: Table Transformer
+description: Find tables on a page, prepare upright crops and locate rows, columns, headers and spanning cells.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Run detection on the full page. For each table you keep, crop the
+original image and rotate the crop upright before calling structure
+recognition. You can skip detection if you already have a table crop.
+
+## Prepare an image batch
+
+Both entries take positive sizes `B`, `H` and `W`. Resize each image
+with bilinear interpolation, preserving its aspect ratio.
+
+| Checkpoint | Image | Resize rule |
+| --- | --- | --- |
+| Detection | Whole page | Scale the long edge to 800 pixels |
+| Structure recognition | Table crop | Scale the short edge to 800 pixels, limiting the long edge to 1,000 |
+| Structure recognition v1.1 All | Table crop | Scale the long edge to 800 pixels |
+
+Convert RGB values to the range 0–1. Subtract channel means
+`[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]`.
+Pad the normalized images with zeros on the bottom and right.
+Use the padded batch height and width for `H` and `W`. The feature
+grid has `ceil(H / 32)` rows and `ceil(W / 32)` columns. For example,
+a 640 × 800 image gives 20 × 25 features and adding one row
+increases the grid to 21 × 25.
+
+Pass BF16 `pixels[B, 3, H, W]` in RGB order and a Boolean
+`mask[B, H, W]`. Set the mask to true for image pixels and false
+for padding. An unpadded image needs an all-true mask.
+
+For either entry, apply softmax along the last axis of the BF16
+`logits`. Discard the final no-object class and filter by confidence.
+Each row of BF16 `boxes` gives center x, center y, width and height as
+fractions of the **unpadded** image. For example, the left edge in
+source pixels is `(center_x - width / 2) * original_width`. Use the
+source height for y coordinates.
+
+## Detect tables
+
+Call `table_transformer_detection<B, H, W>` with the
+[prepared page batch](#prepare-an-image-batch). It returns
+`logits[B, 15, 3]` in table, rotated table, no-object order and
+`boxes[B, 15, 4]`. Use matching row indices for scores and boxes.
+Keep the crop coordinates and any rotation you apply. No model
+state carries over to the next call.
+
+<EntryInterfaces usage="detect-tables" />
+
+## Recognize table structure
+
+Call `table_transformer_structure<B, H, W>` with a
+[prepared batch of upright crops](#prepare-an-image-batch). The
+original and v1.1 All checkpoints share this entry. Bind the weights
+and use the resize rule for the same release.
+
+The outputs are `logits[B, 125, 7]` and `boxes[B, 125, 4]`.
+The seven classes, in order, are table, column, row, column header,
+projected row header, spanning cell and no object. Convert boxes to
+crop coordinates, undo the rotation and add the crop offset to
+locate each region on the original page. This call has no persistent
+state. Read text separately from the resulting regions.
+
+<EntryInterfaces usage="recognize-table-structure" />
