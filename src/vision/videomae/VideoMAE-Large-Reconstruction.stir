@@ -1,0 +1,15 @@
+from videomae_reconstruction import videomae_patch_reconstruction;
+from videomae_features import videomae_visible_features;
+
+module videomae_large_reconstruction<B, V>(in pixel_values[B, 16, 3, 224, 224], in visible_ids[B, V],
+    in masked_ids[B, 1568 - V], out patches[B, 1568 - V, 1536]) {
+    model = videomae_patch_reconstruction<PATCH=16, TUBE=2, D=1024, HEADS=16, FFN=4096, LAYERS=24,
+        DD=512, DH=8, DFFN=2048, DL=12>(pixel_values=pixel_values, visible_ids=visible_ids,
+        masked_ids=masked_ids, patches=patches);
+}
+
+module videomae_large_reconstruction_visible<B, V>(in pixel_values[B, 16, 3, 224, 224], in visible_ids[B, V],
+    out features[B, V, 1024]) {
+    model = videomae_visible_features<PATCH=16, TUBE=2, D=1024, HEADS=16, FFN=4096, LAYERS=24>(
+        pixel_values=pixel_values, visible_ids=visible_ids, features=features);
+}

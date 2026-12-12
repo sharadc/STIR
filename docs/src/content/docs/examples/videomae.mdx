@@ -90,6 +90,15 @@ applies the RGB rescaling and normalization above.
 | `KhoiBui/tiktok-video-safety-classifier` | `videomae_accident_classifier` | `logits[B, 2]` | Mean over tokens |
 | Khoroos Action VideoMAE Large | `videomae_large_khoroos_action` | `logits[B, 15]` | Mean over tokens |
 | VideoMAE Large Ten Objects | `videomae_large_ten_objects` | `logits[B, 10]` | Mean over tokens |
+| VideoMAE Small Kinetics | `videomae_small_kinetics` | `logits[B, 400]` | Mean over tokens |
+| VideoMAE Base Short Kinetics | `videomae_base_kinetics` | `logits[B, 400]` | Mean over tokens |
+| VideoMAE Base Something-Something V2 and Base Short | `videomae_base_ssv2` | `logits[B, 174]` | Mean over tokens |
+| nateraw UCF101 | `videomae_base_ucf101` | `logits[B, 101]` | First token after final normalization |
+| nateraw UCF101 subset | `videomae_base_ucf101_10` | `logits[B, 10]` | First token after final normalization |
+| miladfa7 UCF101 subset | `videomae_base_ucf101_5` | `logits[B, 5]` | First token after final normalization |
+| VideoMAE Large Kinetics | `videomae_large_kinetics` | `logits[B, 400]` | Mean over tokens |
+| Kandinsky camera motion | `videomae_large_camera_motion` | `logits[B, 21]` | First token after final normalization |
+| Dashcam accident detection | `videomae_large_dashcam` | `logits[B, 2]` | Mean over tokens |
 
 Both readouts use attention over the entire clip. The first-token
 variants read the first tubelet position. Match each score column to the
@@ -101,6 +110,17 @@ Khoroos Large resizes the shortest edge to 256 before the 224-pixel center crop.
 The ten-object classifier resizes the shortest edge to 224 before cropping.
 Both use their released label maps for the returned scores.
 
+For MCG-NJU classifiers, the UCF101 entries from nateraw and miladfa7,
+and Kandinsky, resize the shorter edge to 224 pixels and center-crop
+to 224 × 224. The Short releases also take 16 frames. For a UCF101
+subset, interpret each column with that release's own label map.
+
+Kandinsky supports multiple camera movements at
+once. Apply sigmoid to each of its 21 scores independently. For the
+dashcam entry, keep the two raw scores in classifier order. Supply the
+preprocessing and label mapping used for your copy of the checkpoint.
+The mirrored configuration omits the class names.
+
 ### FineBio normalization
 
 Call `videomae_base_mean_32<B>` with the number of clips in the batch.
@@ -108,6 +128,7 @@ Scale pixels to `[0, 1]`, then subtract `0.5` and divide by `0.5` in
 each RGB channel. Supply the same 16-frame tensor
 layout and read the 32 scores in label order.
 [Clip calling convention](#classify-a-16-frame-clip)
+
 ## Encode all patches
 
 Call `videomae_dapt<B>` with `B > 0` separate clips. Pass BF16
@@ -119,7 +140,8 @@ clip features.
 
 ## Encode selected patches
 
-Call `videomae_dapt_visible<B, V>` or `videomae_base_reconstruction_visible<B, V>`.
+Call `videomae_dapt_visible<B, V>`, `videomae_base_reconstruction_visible<B, V>`
+or `videomae_large_reconstruction_visible<B, V>` with a positive batch size `B`.
 Use the same `pixel_values` layout and set `V` to the common number of
 visible patches, from `1` through `1568`. Pass int64 `visible_ids[B, V]`.
 Each row lists increasing, unique patch IDs in `[0, 1568)` for its clip.
@@ -127,12 +149,14 @@ For tubelet `t`, patch row `r`, and patch column `c`, the ID is
 `(t * 14 + r) * 14 + c`.
 
 The encoder gathers those patches before attention and returns BF16
-`features[B, V, 768]` in the supplied order. The positional embeddings
-retain each patch's original clip coordinates.
+`features[B, V, D]` in the supplied order. The width `D` is 768 for DAPT
+and Base and 1,024 for Large. Each patch keeps its original position
+in the clip. No state carries over to the next call.
 
 ## Reconstruct masked patches
 
-Call `videomae_base_reconstruction<B, V>` with `1 ≤ V < 1568`.
+Call `videomae_base_reconstruction<B, V>` or
+`videomae_large_reconstruction<B, V>` with positive `B` and `1 ≤ V < 1568`.
 Pass the same `pixel_values` and `visible_ids`, plus int64
 `masked_ids[B, 1568 - V]`. For each clip, list the masked IDs in
 increasing order. Its visible and masked IDs form a complete partition
@@ -144,4 +168,4 @@ prediction row to `[2, 16, 16, 3]` for frame within the tubelet, pixel
 row, pixel column, and RGB channel. The predictions use the checkpoint's
 normalized pretraining target space. The publisher standardizes each
 channel within its tubelet using the patch mean and sample standard
-deviation plus `1e-6`.
+deviation plus `1e-6`. Each call is independent.
