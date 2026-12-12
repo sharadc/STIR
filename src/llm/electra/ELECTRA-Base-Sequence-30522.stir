@@ -1,0 +1,9 @@
+from electra_heads import electra_sequence;
+
+module electra_base_sequence_30522<B, Q>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q], out logits[B, 1]) {
+    model = electra_sequence<
+        VOCAB=30522, POSITIONS=512, TYPES=2, EMBED=768, D=768, FFN=3072,
+        HEADS=12, LAYERS=12, LABELS=1>(
+        ids=ids, positions=positions, types=types, mask=mask, logits=logits);
+}

@@ -1,0 +1,9 @@
+from electra_heads import electra_token;
+
+module electra_small_token_35000<B, Q>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q], out logits[B, Q, 31]) {
+    model = electra_token<
+        VOCAB=35000, POSITIONS=512, TYPES=2, EMBED=128, D=256, FFN=1024,
+        HEADS=4, LAYERS=12, LABELS=31>(
+        ids=ids, positions=positions, types=types, mask=mask, logits=logits);
+}

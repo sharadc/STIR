@@ -1,6 +1,6 @@
 ---
 title: ELECTRA
-description: Google ELECTRA discriminators and masked-token generators.
+description: Call ELECTRA for answer spans, pair scores, token labels, replaced-token detection or masked tokens.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -14,6 +14,20 @@ import generator from '../../../../../src/llm/electra/ELECTRA-Small-Generator.st
 Supply token IDs, learned position indices, segment IDs, and a Boolean key mask
 as `[B, Q]` tensors. The encoder attends bidirectionally across valid tokens.
 The entry projects the embedding width to the encoder width when they differ.
+
+For the task heads below, set `B` to the positive batch size and
+`Q` to the padded sequence length including special tokens. Use
+`1 ≤ Q ≤ 512` and follow any shorter limit from the checkpoint tokenizer.
+Use one model’s tokenizer and parameters throughout a call.
+
+| Input | Type and shape | Values |
+| --- | --- | --- |
+| `ids` | int64 `[B,Q]` | Token indices below the vocabulary size. Pad on the right with 0. |
+| `positions` | int64 `[B,Q]` | Learned position indices 0 through 511. Typically count from 0 in each row. |
+| `types` | int64 `[B,Q]` | Use 0 for the first sequence and 1 for the second. Use all zeros for a single sequence. |
+| `mask` | Boolean `[B,Q]` | True for visible keys, including special tokens. False for padding. Keep at least one key visible per row. |
+
+All task heads return BF16 scores. Calls are independent.
 
 <EntryInterfaces />
 
@@ -30,3 +44,52 @@ The generator returns one vocabulary logit vector per input token. Its
 vocabulary projection shares the word embedding weights.
 
 <Code code={generator} lang="stir" title="ELECTRA-Small-Generator.stir" />
+
+## Score answer spans
+
+Use the [shared inputs](#usage) for question and passage pairs.
+Keep offsets from the passage tokenizer. Read `start_logits[B,Q]` and
+`end_logits[B,Q]`. Restrict both to the passage tokens, then choose
+an ordered start and inclusive end for each answer. Handle a possible
+no-answer score with the checkpoint’s span-selection policy.
+
+| Checkpoint | Entry | Vocabulary rows |
+| --- | --- | ---: |
+| `monologg/koelectra-small-v2-distilled-korquad-384` | `electra_small_span_32200` | 32,200 |
+| `monologg/koelectra-base-v3-finetuned-korquad` | `electra_base_span_35000` | 35,000 |
+| `deepset/electra-base-squad2` | `electra_base_span_30522` | 30,522 |
+| `deepset/gelectra-large-germanquad` | `electra_large_span_31102` | 31,102 |
+| `deepset/gelectra-base-germanquad` | `electra_base_span_31102` | 31,102 |
+
+<EntryInterfaces usage="score-answer-spans" />
+
+## Score a pair
+
+Use the [shared inputs](#usage). Put the classification token at position
+zero and keep it visible. Encode a query and candidate passage or two
+sentences as one pair. The entry takes the first token’s final state
+through a projection, GELU and a single-score head. Read `logits[B,1]`.
+Use the raw score for ranking. Apply any task-specific score transform
+after the call.
+
+| Checkpoint | Entry | Vocabulary rows |
+| --- | --- | ---: |
+| `cross-encoder/ms-marco-electra-base` | `electra_base_sequence_30522` | 30,522 |
+| `cross-encoder/qnli-electra-base` | `electra_base_sequence_30522` | 30,522 |
+| `ddobokki/electra-small-sts-cross-encoder` | `electra_small_sequence_35000` | 35,000 |
+| `naver/trecdl22-crossencoder-electra` | `electra_large_sequence_30522` | 30,522 |
+
+<EntryInterfaces usage="score-a-pair" />
+
+## Label each token
+
+Use the [shared inputs](#usage) for the tokenized sentence.
+Read `logits[B,Q,31]` in the checkpoint’s label order. Discard
+special positions and padding, then align the subword scores to
+words using the tokenizer’s word indices.
+
+| Checkpoint | Entry | Vocabulary rows |
+| --- | --- | ---: |
+| `Leo97/KoELECTRA-small-v3-modu-ner` | `electra_small_token_35000` | 35,000 |
+
+<EntryInterfaces usage="label-each-token" />

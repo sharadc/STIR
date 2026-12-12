@@ -1,0 +1,9 @@
+from electra_heads import electra_span;
+
+module electra_small_span_32200<B, Q>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q], out start_logits[B, Q], out end_logits[B, Q]) {
+    model = electra_span<
+        VOCAB=32200, POSITIONS=512, TYPES=2, EMBED=128, D=256, FFN=1024,
+        HEADS=4, LAYERS=12>(
+        ids=ids, positions=positions, types=types, mask=mask, start_logits=start_logits, end_logits=end_logits);
+}

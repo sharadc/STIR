@@ -1,0 +1,35 @@
+from electra import electra_encoder;
+from llm.bert.bert_ops import bert_linear;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import select, split, squeeze;
+from torch.unary_ops import gelu;
+
+module electra_span<B, Q, VOCAB, POSITIONS, TYPES, EMBED, D, FFN, HEADS, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    encoder = electra_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, EMBED=EMBED,
+        D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(ids=ids, positions=positions, types=types, mask=mask);
+    scores = bert_linear<OUTPUT=2>(x=encoder.y);
+    channels = split<AXIS=2, FIRST=1>(x=scores.y);
+    start = squeeze<AXIS=2>(x=channels.first);
+    end = squeeze<AXIS=2>(x=channels.second);
+    starts = contiguous(x=start.y, y=start_logits);
+    ends = contiguous(x=end.y, y=end_logits);
+}
+
+module electra_sequence<B, Q, VOCAB, POSITIONS, TYPES, EMBED, D, FFN, HEADS, LAYERS, LABELS>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q], out logits[B, LABELS]) {
+    encoder = electra_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, EMBED=EMBED,
+        D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(ids=ids, positions=positions, types=types, mask=mask);
+    first = select<AXIS=1, INDEX=0>(x=encoder.y);
+    dense = bert_linear<OUTPUT=D>(x=first.y);
+    features = gelu<APPROXIMATE=0>(x=dense.y);
+    scores = bert_linear<OUTPUT=LABELS>(x=features.y, y=logits);
+}
+
+module electra_token<B, Q, VOCAB, POSITIONS, TYPES, EMBED, D, FFN, HEADS, LAYERS, LABELS>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q], out logits[B, Q, LABELS]) {
+    encoder = electra_encoder<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, EMBED=EMBED,
+        D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(ids=ids, positions=positions, types=types, mask=mask);
+    scores = bert_linear<OUTPUT=LABELS>(x=encoder.y, y=logits);
+}
