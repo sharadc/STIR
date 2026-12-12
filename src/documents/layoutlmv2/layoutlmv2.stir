@@ -1,0 +1,176 @@
+from layoutlmv2_vision import layoutlmv2_pyramid;
+from documents.layoutlmv3.layout_bias import document_relative;
+from llm.qwen3_5.ops import fc;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from audio.aurora_tts.aurora_tts_ops import masked_fill;
+from torch.binary_ops import add, div, floor_divide, mul, sub;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.prompt_primitives import full;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import cat, expand, flatten, repeat, select, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_mask;
+
+// Each patch covers one cell of a uniformly spaced 7 by 7 grid.
+module page_patch_boxes<B>(out boxes[B, 49, 4]) {
+    scaled = arange_interval<START=0, N=8, STEP=1000>();
+    grid = floor_divide(a=scaled.y, b=7);
+    lower = slice<AXIS=0, START=0, STOP=7, STEP=1>(x=grid.y);
+    upper = slice<AXIS=0, START=1, STOP=8, STEP=1>(x=grid.y);
+    low_row = unsqueeze<AXIS=0>(x=lower.y);
+    high_row = unsqueeze<AXIS=0>(x=upper.y);
+    left = repeat<REPEATS=(7, 1)>(x=low_row.y);
+    right = repeat<REPEATS=(7, 1)>(x=high_row.y);
+    top = swap_axis<AXIS0=0, AXIS1=1>(x=left.y);
+    bottom = swap_axis<AXIS0=0, AXIS1=1>(x=right.y);
+    x0 = unsqueeze<AXIS=2>(x=left.y);
+    y0 = unsqueeze<AXIS=2>(x=top.y);
+    x1 = unsqueeze<AXIS=2>(x=right.y);
+    y1 = unsqueeze<AXIS=2>(x=bottom.y);
+    first = cat<AXIS=2>(a=x0.y, b=y0.y);
+    second = cat<AXIS=2>(a=first.y, b=x1.y);
+    four = cat<AXIS=2>(a=second.y, b=y1.y);
+    patches = flatten<AXIS=0>(x=four.y);
+    batch = unsqueeze<AXIS=0>(x=patches.y);
+    copied = repeat<REPEATS=(B, 1, 1)>(x=batch.y, y=boxes);
+}
+
+module layoutlmv2_spatial<B, T, GRID, XY, WH>(in boxes[B, T, 4], out y[B, T, 4 * XY + 2 * WH]) {
+    const x_weight[GRID, XY];
+    const y_weight[GRID, XY];
+    const height_weight[GRID, WH];
+    const width_weight[GRID, WH];
+    left = select<AXIS=2, INDEX=0>(x=boxes);
+    top = select<AXIS=2, INDEX=1>(x=boxes);
+    right = select<AXIS=2, INDEX=2>(x=boxes);
+    bottom = select<AXIS=2, INDEX=3>(x=boxes);
+    height = sub(a=bottom.y, b=top.y);
+    width = sub(a=right.y, b=left.y);
+    x0 = embedding(indices=left.y, weight=x_weight);
+    y0 = embedding(indices=top.y, weight=y_weight);
+    x1 = embedding(indices=right.y, weight=x_weight);
+    y1 = embedding(indices=bottom.y, weight=y_weight);
+    h = embedding(indices=height.y, weight=height_weight);
+    w = embedding(indices=width.y, weight=width_weight);
+    first = cat<AXIS=2>(a=x0.y, b=y0.y);
+    second = cat<AXIS=2>(a=first.y, b=x1.y);
+    third = cat<AXIS=2>(a=second.y, b=y1.y);
+    fourth = cat<AXIS=2>(a=third.y, b=h.y);
+    combined = cat<AXIS=2>(a=fourth.y, b=w.y, y=y);
+}
+
+module layoutlmv2_inputs<B, Q, D, VOCAB, POS, GRID, XY, WH, VISUAL>(
+    in ids[B, Q], in segments[B, Q], in boxes[B, Q, 4], in features[B, 49, VISUAL],
+    out positions[B, Q + 49], out regions[B, Q + 49, 4], out y[B, Q + 49, D]) {
+    const word_table[VOCAB, D];
+    const segment_table[2, D];
+    const position_ids[1, POS];
+    const position_table[POS, D];
+    const image_segment[D];
+    text_row = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=position_ids);
+    text_positions = expand<AXIS=0, SIZE=B>(x=text_row.y);
+    image_indices = arange<N=49>();
+    image_row = unsqueeze<AXIS=0>(x=image_indices.y);
+    image_positions = repeat<REPEATS=(B, 1)>(x=image_row.y);
+    joined = cat<AXIS=1>(a=text_positions.y, b=image_positions.y, y=positions);
+    cells = page_patch_boxes<B=B>();
+    all_boxes = cat<AXIS=1>(a=boxes, b=cells.boxes, y=regions);
+    words = embedding(indices=ids, weight=word_table);
+    text_order = embedding(indices=text_positions.y, weight=position_table);
+    types = embedding(indices=segments, weight=segment_table);
+    text_spatial = layoutlmv2_spatial<GRID=GRID, XY=XY, WH=WH>(boxes=boxes);
+    ordered = add(a=words.y, b=text_order.y);
+    located = add(a=ordered.y, b=text_spatial.y);
+    typed = add(a=located.y, b=types.y);
+    text = vision_norm(x=typed.y);
+    projection = biased_fc<OUTPUT=D>(x=features);
+    image_order = embedding(indices=image_positions.y, weight=position_table);
+    image_spatial = layoutlmv2_spatial<GRID=GRID, XY=XY, WH=WH>(boxes=cells.boxes);
+    projected = add(a=projection.y, b=image_order.y);
+    localized = add(a=projected.y, b=image_spatial.y);
+    marked = add(a=localized.y, b=image_segment);
+    visual = vision_norm(x=marked.y);
+    combined = cat<AXIS=1>(a=text.y, b=visual.y, y=y);
+}
+
+module layoutlmv2_attention<B, T, D, H, PACKED>(in x[B, T, D], in mask[B, 1, 1, T],
+    in order[B, H, T, T], in spatial[B, H, T, T], out y[B, T, D]) {
+    const divisor[];
+    const minimum[];
+    IF (PACKED > 0) {
+        const query_bias[1, 1, D];
+        const value_bias[1, 1, D];
+        all = fc<OUTPUT_DIM=3 * D>(x=x);
+        query = slice<AXIS=2, START=0, STOP=D, STEP=1>(x=all.y);
+        key = slice<AXIS=2, START=D, STOP=2 * D, STEP=1>(x=all.y, y=k);
+        value = slice<AXIS=2, START=2 * D, STOP=3 * D, STEP=1>(x=all.y);
+        shifted_query = add(a=query.y, b=query_bias, y=q);
+        shifted_value = add(a=value.y, b=value_bias, y=v);
+    }
+    else {
+        query = biased_fc<OUTPUT=D>(x=x, y=q);
+        key = biased_fc<OUTPUT=D>(x=x, y=k);
+        value = biased_fc<OUTPUT=D>(x=x, y=v);
+    }
+    qh = unflatten<AXIS=2, FACTOR=H>(x=q);
+    kh = unflatten<AXIS=2, FACTOR=H>(x=k);
+    vh = unflatten<AXIS=2, FACTOR=H>(x=v);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=qh.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=kh.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=vh.y);
+    scaled = div(a=queries.y, b=divisor);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    dot = matmul(a=scaled.y, b=columns.y);
+    positioned = add(a=dot.y, b=order);
+    scores = add(a=positioned.y, b=spatial);
+    masked = masked_fill(x=scores.y, mask=mask, value=minimum);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    packed = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=packed.y);
+    result = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module layoutlmv2_qa<B, Q, STEM, BASE, GROUPS, WIDTH, L2, L3, L4, L5, VISUAL, VOCAB, POS, GRID, XY, WH,
+    D, H, FFN, LAYERS, PACKED, BINS, SPATIAL>(
+    in ids[B, Q], in segments[B, Q], in boxes[B, Q, 4], in valid[B, Q], in pixels[B, 3, 224, 224],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    const one[];
+    const minimum[];
+    pyramid = layoutlmv2_pyramid<STEM=STEM, BASE=BASE, GROUPS=GROUPS, WIDTH=WIDTH, L2=L2, L3=L3, L4=L4,
+        L5=L5, VISUAL=VISUAL>(pixels=pixels);
+    features = layoutlmv2_inputs<D=D, VOCAB=VOCAB, POS=POS, GRID=GRID, XY=XY, WH=WH>(
+        ids=ids, segments=segments, boxes=boxes, features=pyramid.features);
+    image_mask = full<A0=B, A1=49>(value=1);
+    joined = cat<AXIS=1>(a=valid, b=image_mask.y);
+    headed = unsqueeze<AXIS=1>(x=joined.y);
+    padded = unsqueeze<AXIS=2>(x=headed.y);
+    inverted = sub(a=one, b=padded.y);
+    bias = mul(a=inverted.y, b=minimum);
+    blocked = to_mask(x=bias.y);
+    order = document_relative<HEADS=H, BUCKETS=BINS>(positions=features.positions);
+    left = select<AXIS=2, INDEX=0>(x=features.regions);
+    bottom = select<AXIS=2, INDEX=3>(x=features.regions);
+    horizontal = document_relative<HEADS=H, BUCKETS=SPATIAL>(positions=left.y);
+    vertical = document_relative<HEADS=H, BUCKETS=SPATIAL>(positions=bottom.y);
+    spatial = add(a=horizontal.y, b=vertical.y);
+    FOR layers[i in 0:LAYERS] {
+        x = i == 0 ? features.y : layers[i - 1].output_norm.y;
+        attended = layoutlmv2_attention<PACKED=PACKED>(x=x, mask=blocked.y, order=order.y, spatial=spatial.y);
+        residual = add(a=attended.y, b=x);
+        attention_norm = vision_norm(x=residual.y);
+        mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=attention_norm.y);
+        combined = add(a=mlp.y, b=attention_norm.y);
+        output_norm = vision_norm(x=combined.y);
+    }
+    text = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=layers[LAYERS - 1].output_norm.y);
+    logits = biased_fc<OUTPUT=2>(x=text.y);
+    pair = split<AXIS=2, FIRST=1>(x=logits.y);
+    start = squeeze<AXIS=2>(x=pair.first);
+    end = squeeze<AXIS=2>(x=pair.second);
+    starts = contiguous(x=start.y, y=start_logits);
+    ends = contiguous(x=end.y, y=end_logits);
+}

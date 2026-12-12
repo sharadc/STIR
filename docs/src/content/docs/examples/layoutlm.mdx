@@ -1,6 +1,6 @@
 ---
-title: LayoutLM and LayoutLMv3
-description: Find answer spans from words, page coordinates and optional page images with LayoutLM and LayoutLMv3.
+title: LayoutLM, LayoutLMv2 and LayoutLMv3
+description: Find answer spans from words, page coordinates and optional page images with LayoutLM, LayoutLMv2 and LayoutLMv3.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -81,6 +81,43 @@ boundaries among document tokens and map the inclusive span back to
 the OCR words. Each call is independent.
 
 <EntryInterfaces usage="score-paired-token-segments" />
+
+## Score words and page regions
+
+Use LayoutLMv2 for an extractive answer from a question, OCR words and
+the matching page image. Both modules score the text positions. They
+build 49 additional image positions internally.
+
+| Module | Checkpoint | Text layers | Hidden width |
+| --- | --- | ---: | ---: |
+| `layoutlmv2_base_docvqa` | tiennvcs Base DocVQA | 12 | 768 |
+| `layoutlmv2_large_infovqa` | tiennvcs Large InfoVQA | 24 | 1,024 |
+
+Set `B` to a positive number of page windows. Set `Q` to the padded
+width of the token pair, from 1 to 512. Count both separators and the
+leading classification token in `Q`. Use the tokenizer for the chosen
+release. For a long page, keep the question in each window and split the
+OCR sequence across windows.
+
+| Port | Type and layout | What to pass |
+| --- | --- | --- |
+| `ids` | int64 `[B, Q]` | IDs 0 to 30,521 for `[CLS] question [SEP] words [SEP]`. Right-pad with 0 |
+| `segments` | int64 `[B, Q]` | 0 through the first separator, 1 for the document and final separator, 0 on padding |
+| `boxes` | int64 `[B, Q, 4]` | Left, top, right and bottom in page coordinates scaled to 0–1,000. Repeat a word's box for its subtokens. Use all zeros for question tokens, classification and padding, and all 1,000s for separators |
+| `valid` | int64 `[B, Q]` | 1 for real tokens including special tokens, 0 for padding |
+| `pixels` | BF16 `[B, 3, 224, 224]` | Resize each page to 224 by 224, put channels in blue, green, red order and keep the 0–255 scale. The visual encoder subtracts the mean and divides by the standard deviation |
+
+For example, a word covering the upper-left quarter of an 800 by
+1,200 page has box `[0, 0, 500, 500]`. Use the same page pixels for
+every window drawn from it.
+
+Read BF16 `start_logits[B, Q]` and `end_logits[B, Q]`. Choose an
+ordered pair of positions among valid document tokens. Map the
+inclusive span back to OCR words and compare candidates across windows.
+There are no image positions in either result and no state to carry
+between calls.
+
+<EntryInterfaces usage="score-words-and-page-regions" />
 
 ## Score answer spans with page pixels
 

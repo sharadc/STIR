@@ -1,0 +1,11 @@
+from layoutlmv2 import layoutlmv2_qa;
+
+module layoutlmv2_large_infovqa<B, Q>(
+    in ids[B, Q], in segments[B, Q], in boxes[B, Q, 4], in valid[B, Q], in pixels[B, 3, 224, 224],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    model = layoutlmv2_qa<STEM=64, BASE=256, GROUPS=32, WIDTH=8, L2=3, L3=4, L4=23, L5=3,
+        VISUAL=256, VOCAB=30522, POS=512, GRID=1024, XY=171, WH=170,
+        D=1024, H=16, FFN=4096, LAYERS=24, PACKED=0, BINS=32, SPATIAL=64>(
+        ids=ids, segments=segments, boxes=boxes, valid=valid, pixels=pixels,
+        start_logits=start_logits, end_logits=end_logits);
+}
