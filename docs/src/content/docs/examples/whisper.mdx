@@ -19,9 +19,17 @@ use that checkpoint's tokenizer for all token IDs. `D`, `L`, `H`, and
 | Base multilingual | `whisper_base` | `whisper_base_decode` | 512 | 6 | 8 | 51,865 |
 | Base English | `whisper_base_en` | `whisper_base_en_decode` | 512 | 6 | 8 | 51,864 |
 | Small multilingual | `whisper_small` | `whisper_small_decode` | 768 | 12 | 12 | 51,865 |
+| OpenAI Medium | `whisper_medium` | `whisper_medium_decode` | 1,024 | 24 | 16 | 51,865 |
+| OpenAI Large and Large-v2 | `whisper_large` | `whisper_large_decode` | 1,280 | 32 | 20 | 51,865 |
+| OpenAI Large-v3 | `buzzasr_afrikaans` | `buzzasr_afrikaans_decode` | 1,280 | 32 | 20 | 51,866 |
 | German Large-v3-Turbo | `whisper_large_v3_turbo_german` | `whisper_large_v3_turbo_german_decode` | 1280 | 4 | 20 | 51,867 |
 
-Elaborate with `<B, Q>`. Set `B` to the positive batch size and `Q` to the number of decoder prompt tokens. The decoder position table has 448 slots. The feature width `M` is 128 for German Turbo and 80 for the other entries above. Use the checkpoint's 16 kHz mono feature extractor and its padded or trimmed 30-second window.
+Use the Small multilingual pair for `openai/whisper-small`. Large-v3 shares
+the module pair originally published for BuzzASR Afrikaans. Use the
+OpenAI processor, tokenizer and language prompt for the OpenAI release.
+Large and Large-v2 share the same calling convention.
+
+Elaborate with `<B, Q>`. Set `B` to the positive batch size and `Q` to the number of decoder prompt tokens. The decoder position table has 448 slots. The feature width `M` is 128 for OpenAI Large-v3 and German Turbo and 80 for the other entries above. Use the checkpoint's 16 kHz mono feature extractor and its padded or trimmed 30-second window.
 
 | Phase | Module and settings | Required inputs | State for the next call |
 | --- | --- | --- | --- |
