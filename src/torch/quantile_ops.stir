@@ -1,0 +1,29 @@
+from torch.dimensions import cat_dim;
+
+generic primitive module cat_three<static AXIS>(
+    in a&, in b&, in c&, out y&cat_dim(cat_dim(a.dim, b.dim, AXIS), c.dim, AXIS));
+
+// Return the smaller of the initial value and all values assigned to each vector index.
+primitive module scatter_min<B>(in x[B], in indices[B], in values[B], out y[B]);
+primitive module take_rows<B>(in x[B], in indices[B], out y[B]);
+
+// Fill a vector with a scalar value.
+primitive module full_vector<B>(in value[], out y[B]);
+
+// A scalar infinity in the bound element type.
+primitive module infinity<static NEGATIVE>(out y[]);
+
+// Detect finite observations, excluding both infinity and NaN.
+generic primitive module isfinite(in x&, out y&x.dim);
+
+// Attention with an explicit additive bias and unit scale.
+primitive module unscaled_sdpa<B, H, Q, K, R, D>(
+    in q[B, H, Q, D], in k[B, H, K, D], in v[B, H, K, D],
+    in bias[B, 1, R, K], out y[B, H, Q, D]);
+
+// A Boolean index update on a vector. Set selected entries to true.
+primitive module set_true<B>(in x[B], in selected[B], out y[B]);
+
+// Stack seven vectors as columns, preserving their order.
+primitive module stack_seven<B>(
+    in a[B], in b[B], in c[B], in d[B], in e[B], in f[B], in g[B], out y[B, 7]);

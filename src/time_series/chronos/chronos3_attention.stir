@@ -1,0 +1,192 @@
+from llm.t5.t5 import fc, t5_norm;
+from torch.binary_ops import add, div, eq, ge, gt, mul, pow, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import rms_norm;
+from torch.quantile_ops import unscaled_sdpa;
+from torch.reduction_ops import mean, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, slice, slice_scatter, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import clamp_min, cos, log, neg, rsqrt, silu, sin;
+
+module chronos3_log_gain<B, N>(in counts[B, N], out y[B, N]) {
+    const reference[];
+    const denominator[];
+    bounded = clamp_min(x=counts, minimum=1);
+    ratio = div(a=bounded.y, b=reference);
+    relative = log(x=ratio.y);
+    gain = div(a=relative.y, b=denominator);
+    offset = add(a=gain.y, b=1, y=y);
+}
+
+module chronos3_gains<B, T, F>(in valid[B, T], in group_ids[B], out time[B, T], out group[B, T]) {
+    keep = gt(a=valid, b=0);
+    prefix = slice<AXIS=1, START=0, STOP=T - F, STEP=1>(x=keep.y);
+    lengths = sum<AXIS=1, KEEPDIM=1>(x=prefix.y);
+    temporal = chronos3_log_gain(counts=lengths.y);
+    by_time = expand<AXIS=1, SIZE=T>(x=temporal.y, y=time);
+    rows = unsqueeze<AXIS=1>(x=group_ids);
+    columns = unsqueeze<AXIS=0>(x=group_ids);
+    same = eq(a=rows.y, b=columns.y);
+    counts = matmul(a=same.y, b=keep.y);
+    by_group = chronos3_log_gain(counts=counts.y, y=group);
+}
+
+module chronos3_time_angles<B, T, HD>(
+    in positions[B, T], out cosine[B, T, 1, HD], out sine[B, T, 1, HD]) {
+    const frequencies[exact_div(HD, 2)];
+    column = unsqueeze<AXIS=2>(x=positions);
+    angles = mul(a=column.y, b=frequencies);
+    repeated = cat<AXIS=2>(a=angles.y, b=angles.y);
+    real = cos(x=repeated.y);
+    imaginary = sin(x=repeated.y);
+    c = unsqueeze<AXIS=2>(x=real.y, y=cosine);
+    s = unsqueeze<AXIS=2>(x=imaginary.y, y=sine);
+}
+
+module chronos3_series_angles<B, T, C, D, H, HD>(
+    in x[B, T, D], in valid[B, C], out cosine[1, B, H, HD], out sine[1, B, H, HD]) {
+    const signal[H, D];
+    const epsilon[];
+    const speeds[exact_div(HD, 2)];
+    const turned[exact_div(HD, 2)];
+    const tiny[];
+    mask = unsqueeze<AXIS=2>(x=valid);
+    length = sum<AXIS=1, KEEPDIM=0>(x=mask.y);
+    safe = clamp_min(x=length.y, minimum=1);
+    count = unsqueeze<AXIS=2>(x=safe.y);
+
+    history = slice<AXIS=1, START=3, STOP=3 + C, STEP=1>(x=x);
+    columns = swap_axis<AXIS0=0, AXIS1=1>(x=signal);
+    projection = matmul(a=history.y, b=columns.y);
+    square = pow(a=history.y, b=2);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=square.y);
+    stable = add(a=variance.y, b=epsilon);
+    inv = rsqrt(x=stable.y);
+    scaled = mul(a=projection.y, b=inv.y);
+    observed = mul(a=scaled.y, b=mask.y);
+
+    steps = arange<N=C>();
+    past = sub(a=steps.y, b=C);
+    offset = unsqueeze<AXIS=1>(x=past.y);
+    clock = mul(a=offset.y, b=speeds);
+    phase_c = cos(x=clock.y);
+    phase_s = sin(x=clock.y);
+    phases = cat<AXIS=1>(a=phase_c.y, b=phase_s.y);
+    by_head = swap_axis<AXIS0=1, AXIS1=2>(x=observed.y);
+    sums = matmul(a=by_head.y, b=phases.y);
+    left = slice<AXIS=2, START=0, STOP=exact_div(HD, 2), STEP=1>(x=sums.y);
+    right = slice<AXIS=2, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=sums.y);
+    average = div(a=left.y, b=count.y);
+    real = add(a=average.y, b=1);
+    negative = neg(x=right.y);
+    imaginary = div(a=negative.y, b=count.y);
+    aa = mul(a=real.y, b=real.y);
+    bb = mul(a=imaginary.y, b=imaginary.y);
+    norm = add(a=aa.y, b=bb.y);
+    limited = clamp_min(x=norm.y, minimum=tiny);
+    inverse = rsqrt(x=limited.y);
+    nonzero = gt(a=norm.y, b=0);
+    normalized = mul(a=real.y, b=inverse.y);
+    c = where(condition=nonzero.y, a=normalized.y, b=1);
+    s = mul(a=imaginary.y, b=inverse.y);
+    c_pairs = where(condition=turned, a=c.y, b=1);
+    s_pairs = where(condition=turned, a=s.y, b=0);
+    cosines = cat<AXIS=2>(a=c_pairs.y, b=c_pairs.y);
+    sines = cat<AXIS=2>(a=s_pairs.y, b=s_pairs.y);
+    c_batch = unsqueeze<AXIS=0>(x=cosines.y, y=cosine);
+    s_batch = unsqueeze<AXIS=0>(x=sines.y, y=sine);
+}
+
+module chronos3_turn<B, T, H, HD, A, R, static PREFIX>(
+    in x[B, T, H, HD], in cosine[A, T, R, HD], in sine[A, T, R, HD], out y[B, T, H, HD]) {
+    straight = mul(a=x, b=cosine);
+    cross = mul(a=x, b=sine);
+    a = slice<AXIS=3, START=0, STOP=exact_div(HD, 2), STEP=1>(x=straight.y);
+    c = slice<AXIS=3, START=0, STOP=exact_div(HD, 2), STEP=1>(x=cross.y);
+    d = slice<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=cross.y);
+    real = sub(a=a.y, b=d.y);
+    // Each augmented assignment updates a half and writes the resulting view back.
+    left = slice_scatter<AXIS=3, START=0, STOP=exact_div(HD, 2), STEP=1>(x=straight.y, src=real.y);
+    first = slice<AXIS=3, START=0, STOP=exact_div(HD, 2), STEP=1>(x=left.y);
+    lower = slice_scatter<AXIS=3, START=0, STOP=exact_div(HD, 2), STEP=1>(x=left.y, src=first.y);
+    b = slice<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=lower.y);
+    imaginary = add(a=b.y, b=c.y);
+    right = slice_scatter<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=lower.y, src=imaginary.y);
+    second = slice<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=right.y);
+    IF (PREFIX) {
+        turned = slice_scatter<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=right.y, src=second.y);
+        steps = arange<N=B>();
+        enabled = ge(a=steps.y, b=3);
+        column = unsqueeze<AXIS=1>(x=enabled.y);
+        row = unsqueeze<AXIS=2>(x=column.y);
+        mask = unsqueeze<AXIS=3>(x=row.y);
+        rotated = where(condition=mask.y, a=turned.y, b=x, y=y);
+    }
+    else {
+        combined = slice_scatter<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(
+            x=right.y, src=second.y, y=y);
+    }
+}
+
+module chronos3_unit<B, T, H, HD>(in x[B, T, H, HD], out y[B, T, H, HD]) {
+    const weight[HD];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module chronos3_attention<B, K, Q, D, H, HD, A, R, M, static PREFIX>(
+    in x[B, K, D], in bias[B, 1, M, K], in gain[B, K],
+    in cosine[A, K, R, HD], in sine[A, K, R, HD], out y[B, Q, D]) {
+    const weights[H];
+    norm = t5_norm(x=x);
+    query_rows = slice<AXIS=1, START=K - Q, STOP=K, STEP=1>(x=norm.y);
+    q = fc<OUTPUT=H * HD>(x=query_rows.y);
+    k = fc<OUTPUT=H * HD>(x=norm.y);
+    v = fc<OUTPUT=H * HD>(x=norm.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    k_heads = unflatten<AXIS=2, FACTOR=H>(x=k.y);
+    v_heads = unflatten<AXIS=2, FACTOR=H>(x=v.y);
+    queries = chronos3_unit(x=q_heads.y);
+    keys = chronos3_unit(x=k_heads.y);
+    scale = slice<AXIS=1, START=K - Q, STOP=K, STEP=1>(x=gain);
+    column = unsqueeze<AXIS=2>(x=scale.y);
+    factors = mul(a=column.y, b=weights);
+    scaling = unsqueeze<AXIS=3>(x=factors.y);
+    scaled = mul(a=queries.y, b=scaling.y);
+    c = slice<AXIS=1, START=K - Q, STOP=K, STEP=1>(x=cosine);
+    s = slice<AXIS=1, START=K - Q, STOP=K, STEP=1>(x=sine);
+    rotated_q = chronos3_turn<PREFIX=PREFIX>(x=scaled.y, cosine=c.y, sine=s.y);
+    rotated_k = chronos3_turn<PREFIX=PREFIX>(x=keys.y, cosine=cosine, sine=sine);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=rotated_q.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=rotated_k.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    mixed = unscaled_sdpa(q=query.y, k=key.y, v=value.y, bias=bias);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    merged = flatten<AXIS=2>(x=ordered.y);
+    output = fc<OUTPUT=D>(x=merged.y);
+    rows = slice<AXIS=1, START=K - Q, STOP=K, STEP=1>(x=x);
+    result = add(a=rows.y, b=output.y, y=y);
+}
+
+module chronos3_layer<B, T, C, F, D, H, HD, FFN, static FINAL>(
+    in x[B, T, D], in positions[B, T], in valid[B, C],
+    in time_bias[B, 1, 1, T], in group_bias[T, 1, B, B],
+    in time_gain[B, T], in group_gain[B, T], out y[B, FINAL ? F : T, D]) {
+    angles = chronos3_time_angles<HD=HD>(positions=positions);
+    temporal = chronos3_attention<Q=(FINAL ? F : T), H=H, HD=HD, PREFIX=0>(
+        x=x, gain=time_gain, bias=time_bias, cosine=angles.cosine, sine=angles.sine);
+    series = chronos3_series_angles<H=H, HD=HD>(x=FINAL ? x : temporal.y, valid=valid);
+    biases = slice<AXIS=0, START=(FINAL ? T - F : 0), STOP=T, STEP=1>(x=group_bias);
+    gains = slice<AXIS=1, START=(FINAL ? T - F : 0), STOP=T, STEP=1>(x=group_gain);
+    gain = swap_axis<AXIS0=0, AXIS1=1>(x=gains.y);
+    by_time = swap_axis<AXIS0=0, AXIS1=1>(x=temporal.y);
+    across = chronos3_attention<Q=B, H=H, HD=HD, PREFIX=1 - FINAL>(
+        x=by_time.y, gain=gain.y, bias=biases.y, cosine=series.cosine, sine=series.sine);
+    by_series = swap_axis<AXIS0=0, AXIS1=1>(x=across.y);
+    norm = t5_norm(x=by_series.y);
+    up = fc<OUTPUT=FFN>(x=norm.y);
+    active = silu(x=up.y);
+    down = fc<OUTPUT=D>(x=active.y);
+    residual = add(a=by_series.y, b=down.y, y=y);
+}

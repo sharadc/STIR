@@ -1,0 +1,7 @@
+from chronos3 import chronos3_forecast;
+
+module chronos_3_tiny<B, C, F>(in history[B, C * 16], in future[B, F * 16],
+    in group_ids[B], out forecasts[B, 103, F * 16]) {
+    model = chronos3_forecast<C=C, F=F, P=16, D=384, H=8, HD=64, FFN=1536, LAYERS=4, K=103, E=1024>(
+        history=history, future=future, group_ids=group_ids, forecasts=forecasts);
+}

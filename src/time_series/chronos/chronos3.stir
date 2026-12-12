@@ -1,0 +1,107 @@
+from chronos_patches import chronos_history, chronos_future, chronos_unscale;
+from chronos2 import chronos2_masks;
+from chronos3_attention import chronos3_gains, chronos3_layer;
+from chronos3_frame import chronos3_stats, chronos3_frame, chronos3_positions;
+from llm.t5.t5 import t5_embedding, t5_norm;
+from torch.audio_primitives import flip;
+from torch.binary_ops import add, mul, sub;
+from torch.creation_ops import arange;
+from torch.forecast_ops import ones_matrix;
+from torch.prompt_primitives import full;
+from torch.quantile_ops import cat_three, set_true;
+from torch.reduction_ops import any;
+from torch.selection_ops import where;
+from torch.unary_ops import bitwise_not;
+from torch.reduction_ops import cumsum, cummax;
+from torch.shape_ops import cat, expand, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import silu, softplus;
+from vision.common.transformer_ops import biased_fc;
+
+module chronos3_projection<B, N, INPUT, FFN, OUTPUT>(in x[B, N, INPUT], out y[B, N, OUTPUT]) {
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    active = silu(x=up.y);
+    down = biased_fc<OUTPUT=OUTPUT>(x=active.y);
+    skip = biased_fc<OUTPUT=OUTPUT>(x=x);
+    result = add(a=down.y, b=skip.y, y=y);
+}
+
+module chronos3_quantiles<B, K, N>(in x[B, K, N], out y[B, K, N]) {
+    const increments[K];
+    median = slice<AXIS=1, START=floor_div(K, 2), STOP=floor_div(K, 2) + 1, STEP=1>(x=x);
+    widths = softplus(x=x);
+    rows = unsqueeze<AXIS=1>(x=increments);
+    distances = mul(a=widths.y, b=rows.y);
+    above = slice<AXIS=1, START=floor_div(K, 2) + 1, STOP=K, STEP=1>(x=distances.y);
+    upwards = cumsum<AXIS=1>(x=above.y);
+    upper = add(a=median.y, b=upwards.y);
+    below = slice<AXIS=1, START=0, STOP=floor_div(K, 2), STEP=1>(x=distances.y);
+    reverse = flip<AXIS=1>(x=below.y);
+    accumulated = cumsum<AXIS=1>(x=reverse.y);
+    downwards = flip<AXIS=1>(x=accumulated.y);
+    lower = sub(a=median.y, b=downwards.y);
+    first = cat<AXIS=1>(a=lower.y, b=median.y);
+    all = cat<AXIS=1>(a=first.y, b=upper.y, y=y);
+}
+
+module chronos3_forecast<B, C, F, P, D, H, HD, FFN, LAYERS, K, E>(
+    in history[B, C * P], in future[B, F * P], in group_ids[B], out forecasts[B, K, F * P]) {
+    const sentinel[1, D];
+    stats = chronos3_stats(history=history);
+    context = chronos_history<C=C, P=P>(x=history, mean=stats.location, scale=stats.scale);
+    targets = chronos_future<F=F, P=P>(x=future, mean=stats.location, scale=stats.scale);
+    past = chronos3_projection<FFN=FFN, OUTPUT=D>(x=context.patches);
+    queries = chronos3_projection<FFN=FFN, OUTPUT=D>(x=targets.patches);
+    ids = ones_matrix<R=B, C=1>();
+    register = t5_embedding<VOCAB=2, D=D>(ids=ids.y);
+    prefix = cat<AXIS=1>(a=past.y, b=register.y);
+    series = cat<AXIS=1>(a=prefix.y, b=queries.y);
+
+    // The numeric forecast uses two visible no-text sentinels and one frame token.
+    features = chronos3_frame(history=history, location=stats.location, scale=stats.scale);
+    frame_input = unsqueeze<AXIS=1>(x=features.y);
+    frame = chronos3_projection<FFN=FFN, OUTPUT=D>(x=frame_input.y);
+    no_text = unsqueeze<AXIS=0>(x=sentinel);
+    repeated = expand<AXIS=0, SIZE=B>(x=no_text.y);
+    blank = full<A0=B, A1=E>(value=0);
+    empty_text = unsqueeze<AXIS=1>(x=blank.y);
+    text = chronos3_projection<FFN=FFN, OUTPUT=D>(x=empty_text.y);
+    given = full<A0=B, A1=1>(value=0);
+    condition = unsqueeze<AXIS=2>(x=given.y);
+    token = where(condition=condition.y, a=text.y, b=repeated.y);
+    header = cat_three<AXIS=1>(a=token.y, b=token.y, c=frame.y);
+    tokens = cat<AXIS=1>(a=header.y, b=series.y);
+
+    present = any<AXIS=1, KEEPDIM=0>(x=given.y);
+    missing = bitwise_not(x=present.y);
+    show = ones_matrix<R=B, C=1>();
+    first = select<AXIS=1, INDEX=0>(x=given.y);
+    fallback = set_true(x=first.y, selected=missing.y);
+    visible = unsqueeze<AXIS=1>(x=fallback.y);
+    extra = cat_three<AXIS=1>(a=visible.y, b=visible.y, c=show.y);
+    hidden = ones_matrix<R=B, C=1>();
+    enabled = ones_matrix<R=B, C=F>();
+    history_mask = cat<AXIS=1>(a=context.visible, b=hidden.y);
+    series_mask = cat<AXIS=1>(a=history_mask.y, b=enabled.y);
+    valid = cat<AXIS=1>(a=extra.y, b=series_mask.y);
+    steps = arange<N=C + 1 + F>();
+    row = unsqueeze<AXIS=0>(x=steps.y);
+    times = expand<AXIS=0, SIZE=B>(x=row.y);
+    indices = chronos3_positions(valid=context.visible, times=times.y, group_ids=group_ids);
+    masks = chronos2_masks(group_ids=group_ids, valid=valid.y);
+    gains = chronos3_gains<F=F>(valid=valid.y, group_ids=group_ids);
+    FOR layers[i in 0:LAYERS] {
+        block = chronos3_layer<H=H, HD=HD, F=F, FFN=FFN, FINAL=(i == LAYERS - 1)>(
+            x=i == 0 ? tokens.y : layers[i - 1].block.y, positions=indices.positions, valid=context.visible,
+            time_bias=masks.time, group_bias=masks.group, time_gain=gains.time, group_gain=gains.group);
+    }
+    encoded = t5_norm(x=layers[LAYERS - 1].block.y);
+    head = chronos3_projection<FFN=FFN, OUTPUT=K * P>(x=encoded.y);
+    cut = unflatten<AXIS=2, FACTOR=K>(x=head.y);
+    grouped = swap_axis<AXIS0=1, AXIS1=2>(x=cut.y);
+    steps_out = flatten<AXIS=2>(x=grouped.y);
+    ordered = chronos3_quantiles(x=steps_out.y);
+    flattened = flatten<AXIS=1>(x=ordered.y);
+    absolute = chronos_unscale(x=flattened.y, mean=stats.location, scale=stats.scale);
+    restored = unflatten<AXIS=1, FACTOR=K>(x=absolute.y);
+    monotone = cummax<AXIS=1>(x=restored.y, values=forecasts);
+}

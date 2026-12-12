@@ -1,0 +1,45 @@
+---
+title: Chronos-3
+description: Forecast 103 quantiles for a batch of numeric time series, with optional known covariates.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Forecast numeric series
+
+Choose a module below and set `B` to the number of series, including
+covariates. Each module uses a 16-step patch for the context and the
+forecast. Set `C` to the number of context patches, from 1 to 2,048,
+and `F` to the number of future patches, from 1 to 64.
+
+| Checkpoint | Entry | Layers | Hidden width | Attention heads |
+| --- | --- | ---: | ---: | ---: |
+| Tiny | `chronos_3_tiny` | 4 | 384 | 8 |
+| Mini | `chronos_3_mini` | 6 | 512 | 8 |
+| Small | `chronos_3_small` | 12 | 768 | 12 |
+| Base | `chronos_3_base` | 24 | 1,024 | 16 |
+| Large | `chronos_3_large` | 36 | 1,536 | 24 |
+
+Pass the data in its original units. The model computes statistics
+for each series, inserts the no-text and frame tokens, and chooses
+the time origin for each group from its first observed patch.
+
+| Port | Layout and type | Caller convention |
+| --- | --- | --- |
+| `history` | `[B, C * 16]` float32 | Oldest to newest. Use NaN for missing samples. Left-pad shorter histories with NaNs so all series end at the same forecast origin. |
+| `future` | `[B, F * 16]` float32 | Start immediately after the history. Provide known covariate samples and use NaN everywhere else, including all unknown target values. |
+| `group_ids` | `[B]` int64 | Assign the same ID to aligned targets and covariates that can inform each other. Use distinct IDs for independent series. |
+| `forecasts` | `[B, 103, F * 16]` float32 | Read the target rows. Quantiles are 0.001, 0.005, 0.01 through 0.99 by hundredths, 0.995 and 0.999. The median is row 51, counting from zero. |
+
+For a 48-step target history, a related series known 24 steps ahead
+and a 24-step horizon, set `B=2, C=3, F=2`. Pass `group_ids=[0, 0]`.
+Fill the first future row with NaNs. Put the 24 known values in the
+second row and pad its final eight positions with NaNs. Read the
+first 24 values of `forecasts[0, 51, :]` for the target median.
+
+These calls cover numeric forecasts. Text annotations, scale hints
+and aggregate predictions are outside this interface. No cache
+carries forward. For the next forecast, update the history and
+realign any known future values.
+
+<EntryInterfaces usage="forecast-numeric-series" />

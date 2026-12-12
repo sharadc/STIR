@@ -1,0 +1,159 @@
+from chronos_patches import chronos_stats;
+from torch.binary_ops import add, bitwise_and, bitwise_or, div, eq, ge, gt, lt, minimum, mul, ne, pow, sub;
+from torch.hyperbolic_ops import asinh;
+from torch.order_ops import sort;
+from torch.quantile_ops import full_vector, infinity, isfinite, scatter_min, stack_seven, take_rows;
+from torch.reduction_ops import amax, amin, any, argmax, sum;
+from torch.scalar_creation import arange_interval;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, expand, select, slice, squeeze, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import abs, bitwise_not, clamp_min, floor, log, log1p, sign, sqrt;
+from torch.creation_ops import full_like;
+
+module chronos3_stats<B, T>(in history[B, T], out location[B, 1], out scale[B, 1]) {
+    const epsilon[];
+    initial = chronos_stats(x=history);
+    missing = ne(a=history, b=history);
+    valid = bitwise_not(x=missing.y);
+    low = infinity<NEGATIVE=1>();
+    high = infinity<NEGATIVE=0>();
+    upper = where(condition=valid.y, a=history, b=low.y);
+    lower = where(condition=valid.y, a=history, b=high.y);
+    maximum = amax<AXIS=1, KEEPDIM=1>(x=upper.y);
+    minimum = amin<AXIS=1, KEEPDIM=1>(x=lower.y);
+    constant = eq(a=maximum.y, b=minimum.y);
+    center = where(condition=constant.y, a=maximum.y, b=initial.mean, y=location);
+    empty = eq(a=initial.deviation, b=0);
+    degenerate = bitwise_or(a=constant.y, b=empty.y);
+    stable = where(condition=degenerate.y, a=epsilon, b=initial.deviation, y=scale);
+}
+
+module chronos3_quartile<B, N>(in ordered[B, N], in last[B], out y[B]) {
+    const fraction[];
+    position = mul(a=fraction, b=last);
+    rounded = floor(x=position.y);
+    lo = to_index(x=rounded.y);
+    after = add(a=lo.y, b=1);
+    hi = minimum(a=after.y, b=last);
+    low_column = unsqueeze<AXIS=1>(x=lo.y);
+    high_column = unsqueeze<AXIS=1>(x=hi.y);
+    a = gather<AXIS=1>(x=ordered, indices=low_column.y);
+    b = gather<AXIS=1>(x=ordered, indices=high_column.y);
+    lower = squeeze<AXIS=1>(x=a.y);
+    upper = squeeze<AXIS=1>(x=b.y);
+    delta = sub(a=upper.y, b=lower.y);
+    part = sub(a=position.y, b=lo.y);
+    movement = mul(a=delta.y, b=part.y);
+    result = add(a=lower.y, b=movement.y, y=y);
+}
+
+module chronos3_window<B, T, W>(
+    in history[B, T], in finite[B, T], in length[B],
+    out samples[B, W], out kept[B, W], out counts[B], out valid_count[B], out range[B]) {
+    const fraction[];
+    width = mul(a=length, b=fraction);
+    rounded = floor(x=width.y);
+    count_steps = to_index(x=rounded.y);
+    x = slice<AXIS=1, START=T - W, STOP=T, STEP=1>(x=history, y=samples);
+    valid = slice<AXIS=1, START=T - W, STOP=T, STEP=1>(x=finite);
+    back = arange_interval<START=W - 1, N=W, STEP=0 - 1>();
+    indices = unsqueeze<AXIS=0>(x=back.y);
+    cutoff = unsqueeze<AXIS=1>(x=count_steps.y);
+    recent = lt(a=indices.y, b=cutoff.y);
+    in_window = bitwise_and(a=recent.y, b=valid.y, y=kept);
+    count = sum<AXIS=1, KEEPDIM=0>(x=in_window.y, y=counts);
+    enough = ge(a=count.y, b=2, y=valid_count);
+    high = infinity<NEGATIVE=0>();
+    masked = where(condition=in_window.y, a=x.y, b=high.y);
+    ordered = sort<AXIS=1, DESCENDING=0>(x=masked.y);
+    previous = sub(a=count.y, b=1);
+    last = clamp_min(x=previous.y, minimum=0);
+    q3 = chronos3_quartile(ordered=ordered.values, last=last.y);
+    q1 = chronos3_quartile(ordered=ordered.values, last=last.y);
+    spread = sub(a=q3.y, b=q1.y);
+    iqr = where(condition=enough.y, a=spread.y, b=0, y=range);
+}
+
+module chronos3_deviation<B, W>(in x[B, W], in kept[B, W], in count[B], in enough[B], out y[B]) {
+    safe = clamp_min(x=count, minimum=1);
+    samples = where(condition=kept, a=x, b=0);
+    total = sum<AXIS=1, KEEPDIM=0>(x=samples.y);
+    average = div(a=total.y, b=safe.y);
+    base = unsqueeze<AXIS=1>(x=average.y);
+    shifted = sub(a=x, b=base.y);
+    centered = where(condition=kept, a=shifted.y, b=0);
+    squares = pow(a=centered.y, b=2);
+    distances = sum<AXIS=1, KEEPDIM=0>(x=squares.y);
+    variance = div(a=distances.y, b=safe.y);
+    sigma = sqrt(x=variance.y);
+    deviation = where(condition=enough, a=sigma.y, b=0, y=y);
+}
+
+module chronos3_spread<B, T>(in history[B, T], in scale[B, 1], out features[B, 7]) {
+    const floor_scale[];
+    const floor_ratio[];
+    finite = isfinite(x=history);
+    present = any<AXIS=1, KEEPDIM=0>(x=finite.y);
+    position = argmax<AXIS=1, KEEPDIM=0>(x=finite.y);
+    empty = full_vector<B=B>(value=T);
+    first = where(condition=present.y, a=position.y, b=empty.y);
+    length = sub(a=T, b=first.y);
+    entire = chronos3_window<W=T>(history=history, finite=finite.y, length=length.y);
+    half = chronos3_window<W=exact_div(T, 2)>(history=history, finite=finite.y, length=length.y);
+    quarter = chronos3_window<W=exact_div(T, 4)>(history=history, finite=finite.y, length=length.y);
+    eighth = chronos3_window<W=exact_div(T, 8)>(history=history, finite=finite.y, length=length.y);
+    half_std = chronos3_deviation(x=half.samples, kept=half.kept,
+        count=half.counts, enough=half.valid_count);
+    quarter_std = chronos3_deviation(x=quarter.samples, kept=quarter.kept,
+        count=quarter.counts, enough=quarter.valid_count);
+    eighth_std = chronos3_deviation(x=eighth.samples, kept=eighth.kept,
+        count=eighth.counts, enough=eighth.valid_count);
+    windows = stack_seven(a=entire.range, b=half_std.y, c=half.range,
+        d=quarter_std.y, e=quarter.range, f=eighth_std.y, g=eighth.range);
+    stable = clamp_min(x=scale, minimum=floor_scale);
+    ratios = div(a=windows.y, b=stable.y);
+    bounded = clamp_min(x=ratios.y, minimum=floor_ratio);
+    logs = log(x=bounded.y, y=features);
+}
+
+module chronos3_frame<B, T>(in history[B, T], in location[B, 1], in scale[B, 1], out y[B, 11]) {
+    const lower_bound[];
+    tiny = lt(a=scale, b=lower_bound);
+    stable = clamp_min(x=scale, minimum=lower_bound);
+    ratio = div(a=location, b=stable.y);
+    center = asinh(x=ratio.y);
+    direction = sign(x=location);
+    magnitude = abs(x=location);
+    compressed = log1p(x=magnitude.y);
+    signed = mul(a=direction.y, b=compressed.y);
+    log_scale = log(x=stable.y);
+    spread = chronos3_spread(history=history, scale=stable.y);
+    scales = cat<AXIS=1>(a=tiny.y, b=spread.features);
+    size = cat<AXIS=1>(a=log_scale.y, b=scales.y);
+    stats = cat<AXIS=1>(a=signed.y, b=size.y);
+    all = cat<AXIS=1>(a=center.y, b=stats.y, y=y);
+}
+
+module chronos3_positions<B, C, T>(
+    in valid[B, C], in times[B, T], in group_ids[B], out positions[B, T + 3]) {
+    first = argmax<AXIS=1, KEEPDIM=1>(x=valid);
+    time = gather<AXIS=1>(x=times, indices=first.y);
+    start = squeeze<AXIS=1>(x=time.y);
+    have = any<AXIS=1, KEEPDIM=0>(x=valid);
+    position = where(condition=have.y, a=start.y, b=9223372036854775807);
+    rows = unsqueeze<AXIS=1>(x=group_ids);
+    columns = unsqueeze<AXIS=0>(x=group_ids);
+    same = eq(a=rows.y, b=columns.y);
+    group = argmax<AXIS=1, KEEPDIM=0>(x=same.y);
+    initial = full_like(x=position.y, value=9223372036854775807);
+    earliest = scatter_min(x=initial.y, indices=group.y, values=position.y);
+    starts = take_rows(x=earliest.y, indices=group.y);
+    none = eq(a=starts.y, b=9223372036854775807);
+    end = select<AXIS=1, INDEX=C - 1>(x=times);
+    observed = where(condition=none.y, a=end.y, b=starts.y);
+    anchor = sub(a=observed.y, b=1);
+    column = unsqueeze<AXIS=1>(x=anchor.y);
+    extra = expand<AXIS=1, SIZE=3>(x=column.y);
+    aligned = cat<AXIS=1>(a=extra.y, b=times, y=positions);
+}
