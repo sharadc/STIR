@@ -1,0 +1,28 @@
+from trocr import trocr_image, trocr_prefill, trocr_decode;
+from llm.t5.t5 import layer_cache;
+
+module trocr_large_handwritten_image<B>(in pixels[B, 3, 384, 384], out encoded[B, 577, 1024]) {
+    model = trocr_image<D=1024, PATCH=16, HEADS=16, FFN=4096,
+        LAYERS=24, DISTILLED=0>(pixels=pixels, encoded=encoded);
+}
+
+module trocr_large_handwritten<B, Q>(
+    in encoded[B, 577, 1024], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, 50265], out self_cache: layer_cache<12, B, 16, Q, 64>,
+    out cross_cache: layer_cache<12, B, 16, 577, 64>) {
+    model = trocr_prefill<D=1024, VOCAB=50265, LIMIT=512, H=16, FFN=4096, L=12, LEARNED=1, RELU=0>(
+        encoded=encoded, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module trocr_large_handwritten_decode<B, Q>(
+    in extent past[], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<12, B, 16, past, 64>,
+    in context_cache: layer_cache<12, B, 16, 577, 64>,
+    out logits[B, Q, 50265], out self_cache: layer_cache<12, B, 16, past + Q, 64>,
+    out cross_cache: layer_cache<12, B, 16, 577, 64>) {
+    model = trocr_decode<D=1024, VOCAB=50265, LIMIT=512, H=16, FFN=4096, L=12, LEARNED=1, RELU=0>(
+        past=past, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}

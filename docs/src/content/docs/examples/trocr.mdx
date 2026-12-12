@@ -1,0 +1,98 @@
+---
+title: TrOCR
+description: Turn a printed line, handwritten line or formula into text with a vision encoder and incremental TrOCR decoder.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Encode the image once, pass the features and an initial ID to the decoder,
+then use its two caches for the rest of the line. Keep the tokenizer, encoder
+and decoder from the same release. The last column gives the initial ID
+from the saved generation settings, falling back to the beginning-of-sequence
+ID for TexTeller.
+
+| Release | Module prefix | E × image width | Layers × heads × head width | Vocabulary V | Position limit | Start |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [microsoft/trocr-base-printed](https://huggingface.co/microsoft/trocr-base-printed) | `trocr_base` | 577 × 768 | 12 × 16 × 64 | 50265 | 512 | 2 |
+| [microsoft/trocr-large-printed](https://huggingface.co/microsoft/trocr-large-printed) | `trocr_large_printed` | 577 × 1024 | 12 × 16 × 64 | 50265 | 1024 | 2 |
+| [microsoft/trocr-small-printed](https://huggingface.co/microsoft/trocr-small-printed) | `trocr_small` | 578 × 384 | 6 × 8 × 32 | 64044 | 512 | 2 |
+| [microsoft/trocr-large-handwritten](https://huggingface.co/microsoft/trocr-large-handwritten) | `trocr_large_handwritten` | 577 × 1024 | 12 × 16 × 64 | 50265 | 512 | 2 |
+| [OleehyO/TexTeller](https://huggingface.co/OleehyO/TexTeller) | `tex_teller` | 785 × 768 | 12 × 16 × 64 | 15000 | 1024 | 0 |
+| [Riksarkivet/trocr-base-handwritten-hist-swe-2](https://huggingface.co/Riksarkivet/trocr-base-handwritten-hist-swe-2) | `trocr_historical_swedish_2` | 577 × 768 | 12 × 16 × 64 | 50265 | 1024 | 0 |
+| [agomberto/trocr-large-handwritten-fr](https://huggingface.co/agomberto/trocr-large-handwritten-fr) | `trocr_large_french` | 577 × 1024 | 12 × 16 × 64 | 50265 | 512 | 0 |
+| [Artificial-Soul/devika_malayalam_trocr](https://huggingface.co/Artificial-Soul/devika_malayalam_trocr) | `devika_malayalam_trocr` | 577 × 1024 | 12 × 16 × 64 | 99 | 512 | 2 |
+
+Microsoft's Base Handwritten and Small Handwritten checkpoints use
+`trocr_base` and `trocr_small` respectively, with the same dimensions and
+controls as the printed variants. Large Handwritten and Large Printed
+have different position tables and decoder limits.
+
+## Encode an image
+
+Set `B` to the positive number of images. For the text checkpoints, crop
+a line of text and resize it to a 384 × 384 square. Use bicubic resampling
+for Small and bilinear for the other RGB releases. Rescale to 0 through 1,
+subtract 0.5 and divide by 0.5 per channel. Give `_image` BF16
+`pixels[B, 3, 384, 384]` with channels in RGB order.
+
+### TexTeller formulas
+
+Pass a single channel to `tex_teller_image`. Follow
+[TexTeller's image transform](https://github.com/OleehyO/TexTeller/blob/main/texteller/utils/image.py).
+Convert to grayscale and use antialiased bicubic resizing with the short
+edge set to 447 and the long edge capped at 448. On the 0 to 1 scale,
+subtract 0.9545467 and divide by 0.15394445. Pad the normalized image
+with zeros on the right and bottom to produce BF16 `pixels[B, 1, 448, 448]`.
+
+### Encoder result
+
+Use the complete BF16 `encoded[B, E, image_width]`. This includes the class
+token, a distillation token on Small, and all row-major 16 × 16 patches.
+For example, `trocr_small_image` returns `[B, 578, 384]`. The decoder
+projects those features into its own attention width. No state passes
+between encoder calls.
+
+<EntryInterfaces usage="encode-an-image" />
+
+## Read the first tokens
+
+Call the unsuffixed module with the same `B` and a positive prompt length
+`Q` up to the table's position limit. Pass `encoded`, int64
+`decoder_ids[B, Q]` in `[0, V)` and BF16 `decoder_bias[B, 1, Q, Q]`.
+Use a common length across the batch. In row `i` of the bias, allow columns
+through `i` with zero and block later columns with the minimum finite BF16
+value. For a single initial ID, use `Q=1` and an all-zero bias.
+
+Use the start ID from the table even when it is 2, also the end-of-sequence
+ID. Only **generated** 2s stop the line. For Devika Malayalam this follows
+the generation configuration, whose start ID differs from the top-level
+model field. Use its own 99-token vocabulary.
+
+Select the next ID from the last row of BF16 `logits[B, Q, V]`. Retain
+`self_cache` and `cross_cache`. Each has two BF16 fields, `keys` and
+`values`, ordered by layer, batch, head, position and head width. The
+position counts are `Q` and `E` respectively.
+
+<EntryInterfaces usage="read-the-first-tokens" />
+
+## Continue reading
+
+Call `_decode` with the same batch order. Set `Q` to the positive number
+of new tokens and provide the previous self length as a positive int64
+scalar extent `past[]` shared by the batch. Supply `self_cache` as
+`past_cache` and `cross_cache` as `context_cache`, plus int64
+`decoder_ids[B, Q]`. Give BF16 `decoder_bias[B, 1, Q, past + Q]` with
+zeros through column `past + i` in row `i` and the minimum finite BF16
+value elsewhere. Keep `past + Q` within the position limit.
+
+| Call for one printed line | Settings | Inputs | Result |
+| --- | --- | --- | --- |
+| `trocr_base` | `B=1, Q=1` | Encoder output, ID 2, zero bias | Logits for the first prediction and caches of lengths 1 and 577 |
+| `trocr_base_decode` | `B=1, Q=1`, `past=1` | Both caches, chosen ID, 1 × 2 zero bias | One new logits row and caches of lengths 2 and 577 |
+| `trocr_base_decode` | `B=1, Q=2`, `past=2` | Updated caches, two known IDs, 2 × 4 causal bias | Two new logits rows and caches of lengths 4 and 577 |
+
+Each continuation returns BF16 `logits[B, Q, V]`, the appended `self_cache`
+and the unchanged `cross_cache`. Pass both forward, increment `past` by
+`Q`, and reset on a new image. For token-by-token generation, keep `Q=1`.
+
+<EntryInterfaces usage="continue-reading" />

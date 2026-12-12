@@ -1,0 +1,180 @@
+from trocr_attention import trocr_causal, trocr_cached, trocr_context, trocr_cross;
+from llm.bart.bart import bart_post_norm, bart_ffn;
+from llm.m2m_100.m2m import m2m_embedding;
+from llm.t5.t5 import attention_cache, layer_cache;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import expand, unsqueeze, select, cat, flatten, swap_axis;
+from torch.unary_ops import relu;
+from vision.vit.vit import vit_embeddings;
+from vision.convnext.convnext_ops import spatial_conv;
+from multimodal.clip.clip_vision import vision_block;
+
+module deit_ocr_embeddings<B, C, IMAGE, D, PATCH>(in pixels[B, C, IMAGE, IMAGE], out y) {
+    static GRID = exact_div(IMAGE, PATCH);
+    const class_token[1, 1, D];
+    const distillation_token[1, 1, D];
+    const positions[1, 2 + GRID * GRID, D];
+    patches = spatial_conv<OUTPUT=D, KERNEL=PATCH, STRIDE=PATCH, PADDING=0, GROUPS=1>(x=pixels);
+    spatial = flatten<AXIS=2>(x=patches.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=spatial.y);
+    cls = expand<AXIS=0, SIZE=B>(x=class_token);
+    distilled = expand<AXIS=0, SIZE=B>(x=distillation_token);
+    prefix = cat<AXIS=1>(a=cls.y, b=distilled.y);
+    sequence = cat<AXIS=1>(a=prefix.y, b=tokens.y);
+    positioned = add(a=sequence.y, b=positions, y=y);
+}
+
+module trocr_vit_projection<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const weight[D, D];
+    project = linear(x=x, weight=weight, y=y);
+}
+
+module trocr_image<B, C, IMAGE, D, PATCH, HEADS, FFN, LAYERS, static DISTILLED>(
+    in pixels[B, C, IMAGE, IMAGE], out encoded) {
+    IF (DISTILLED) {
+        embeddings = deit_ocr_embeddings<D=D, PATCH=PATCH>(pixels=pixels);
+    }
+    else {
+        embeddings = vit_embeddings<D=D, PATCH=PATCH, IMAGE=IMAGE>(pixels=pixels);
+    }
+    FOR layers[i in 0:LAYERS] {
+        block = vision_block<FFN=FFN, HEADS=HEADS, APPROXIMATE=0>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y);
+        IF (DISTILLED == 0) {
+            replace block.attention.query with trocr_vit_projection;
+            replace block.attention.key with trocr_vit_projection;
+            replace block.attention.value with trocr_vit_projection;
+        }
+    }
+    final_norm = vision_norm(x=layers[LAYERS - 1].block.y, y=encoded);
+}
+
+module trocr_embedding<B, Q, D, VOCAB, LIMIT>(
+    in ids[B, Q], in extent past[], out y[B, Q, D]) {
+    const tokens[VOCAB, D];
+    const scale[];
+    const positions[LIMIT + 2, D];
+    words = embedding(indices=ids, weight=tokens);
+    scaled = mul(a=words.y, b=scale);
+    sequence = arange<N=Q>();
+    index = add(a=sequence.y, b=past);
+    table_row = unsqueeze<AXIS=0>(x=index.y);
+    grid = expand<AXIS=0, SIZE=B>(x=table_row.y);
+    shifted = add(a=grid.y, b=2);
+    position = embedding(indices=shifted.y, weight=positions);
+    combined = add(a=scaled.y, b=position.y);
+    norm = vision_norm(x=combined.y, y=y);
+}
+
+module trocr_relu<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    activated = relu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y, y=y);
+}
+
+module trocr_decoder_block<B, E, Q, WIDTH, D, H, FFN, static RELU>(in x[B, Q, D], in encoded[B, E, WIDTH],
+    in bias[B, 1, Q, Q], out y[B, Q, D],
+    out cache: attention_cache<B, H, Q, exact_div(D, H)>,
+    out cross_cache: attention_cache<B, H, E, exact_div(D, H)>) {
+    self_attention = trocr_causal<H=H>(x=x, bias=bias, cache=cache);
+    residual = bart_post_norm(x=x, update=self_attention.y);
+    cross = trocr_context<H=H>(x=residual.y, encoded=encoded, cache=cross_cache);
+    context = bart_post_norm(x=residual.y, update=cross.y);
+    ffn = bart_ffn<FFN=FFN>(x=context.y, y=y);
+    IF (RELU) {
+        replace ffn.mlp with trocr_relu<FFN=FFN>;
+    }
+}
+
+module trocr_cached_block<B, E, Q, D, H, FFN, static RELU>(in extent past[], in x[B, Q, D],
+    in bias[B, 1, Q, past + Q],
+    in past_cache: attention_cache<B, H, past, exact_div(D, H)>,
+    in context_cache: attention_cache<B, H, E, exact_div(D, H)>,
+    out y[B, Q, D], out cache: attention_cache<B, H, past + Q, exact_div(D, H)>) {
+    self_attention = trocr_cached<H=H>(past=past, x=x, bias=bias, prefix=past_cache, cache=cache);
+    residual = bart_post_norm(x=x, update=self_attention.y);
+    cross = trocr_cross<H=H>(x=residual.y, cache=context_cache);
+    context = bart_post_norm(x=residual.y, update=cross.y);
+    ffn = bart_ffn<FFN=FFN>(x=context.y, y=y);
+    IF (RELU) {
+        replace ffn.mlp with trocr_relu<FFN=FFN>;
+    }
+}
+
+module trocr_prefill<B, E, Q, WIDTH, D, VOCAB, LIMIT, H, FFN, L, static LEARNED, static RELU>(
+    in encoded[B, E, WIDTH], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    target = trocr_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT>(ids=decoder_ids, past=0);
+    IF (LEARNED == 0) {
+        replace target with m2m_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT>;
+    }
+    FOR decoder[i in 0:L] {
+        block = trocr_decoder_block<H=H, FFN=FFN, RELU=RELU>(
+            x=i == 0 ? target.y : decoder[i - 1].block.y, encoded=encoded, bias=decoder_bias);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        context_key = unsqueeze<AXIS=0>(x=block.cross_cache.keys);
+        context_value = unsqueeze<AXIS=0>(x=block.cross_cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+            cross_keys = context_key.y;
+            cross_values = context_value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+            append_cross_key = cat<AXIS=0>(a=decoder[i - 1].cross_keys, b=context_key.y, y=cross_keys);
+            append_cross_value = cat<AXIS=0>(a=decoder[i - 1].cross_values, b=context_value.y, y=cross_values);
+        }
+    }
+    const head[VOCAB, D];
+    projection = linear(x=decoder[L - 1].block.y, weight=head, y=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = decoder[L - 1].cross_keys;
+    cross_cache.values = decoder[L - 1].cross_values;
+}
+
+module trocr_decode<B, E, Q, D, VOCAB, LIMIT, H, FFN, L, static LEARNED, static RELU>(
+    in extent past[], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<L, B, H, past, exact_div(D, H)>,
+    in context_cache: layer_cache<L, B, H, E, exact_div(D, H)>,
+    out logits[B, Q, VOCAB], out self_cache: layer_cache<L, B, H, past + Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    target = trocr_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT>(ids=decoder_ids, past=past);
+    IF (LEARNED == 0) {
+        replace target with m2m_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT>;
+    }
+    FOR decoder[i in 0:L] {
+        prefix_k = select<AXIS=0, INDEX=i>(x=past_cache.keys);
+        prefix_v = select<AXIS=0, INDEX=i>(x=past_cache.values);
+        context_k = select<AXIS=0, INDEX=i>(x=context_cache.keys);
+        context_v = select<AXIS=0, INDEX=i>(x=context_cache.values);
+        block = trocr_cached_block<H=H, FFN=FFN, RELU=RELU>(past=past,
+            x=i == 0 ? target.y : decoder[i - 1].block.y, bias=decoder_bias,
+            past_cache.keys=prefix_k.y, past_cache.values=prefix_v.y,
+            context_cache.keys=context_k.y, context_cache.values=context_v.y);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    const head[VOCAB, D];
+    projection = linear(x=decoder[L - 1].block.y, weight=head, y=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = context_cache.keys;
+    cross_cache.values = context_cache.values;
+}

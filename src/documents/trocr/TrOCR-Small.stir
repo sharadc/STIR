@@ -1,0 +1,28 @@
+from trocr import trocr_image, trocr_prefill, trocr_decode;
+from llm.t5.t5 import layer_cache;
+
+module trocr_small_image<B>(in pixels[B, 3, 384, 384], out encoded[B, 578, 384]) {
+    model = trocr_image<D=384, PATCH=16, HEADS=6, FFN=1536,
+        LAYERS=12, DISTILLED=1>(pixels=pixels, encoded=encoded);
+}
+
+module trocr_small<B, Q>(
+    in encoded[B, 578, 384], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, 64044], out self_cache: layer_cache<6, B, 8, Q, 32>,
+    out cross_cache: layer_cache<6, B, 8, 578, 32>) {
+    model = trocr_prefill<D=256, VOCAB=64044, LIMIT=512, H=8, FFN=1024, L=6, LEARNED=1, RELU=1>(
+        encoded=encoded, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module trocr_small_decode<B, Q>(
+    in extent past[], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<6, B, 8, past, 32>,
+    in context_cache: layer_cache<6, B, 8, 578, 32>,
+    out logits[B, Q, 64044], out self_cache: layer_cache<6, B, 8, past + Q, 32>,
+    out cross_cache: layer_cache<6, B, 8, 578, 32>) {
+    model = trocr_decode<D=256, VOCAB=64044, LIMIT=512, H=8, FFN=1024, L=6, LEARNED=1, RELU=1>(
+        past=past, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
