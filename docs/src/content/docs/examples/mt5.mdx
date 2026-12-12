@@ -16,12 +16,16 @@ Every attention head has width 64.
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | mT5 Small Urdu 32K | `mt5_small_32768` | `mt5_small_32768_decode` | 32768 | 512 | 8 | 6 |
 | mT5 Small Nepali 16K | `mt5_small_16384` | `mt5_small_16384_decode` | 16384 | 512 | 8 | 6 |
-| mT5 Small MLSUM and Japanese Summarization | `mt5_small_250112` | `mt5_small_250112_decode` | 250112 | 512 | 8 | 6 |
+| mT5 Small multilingual summaries and reviews | `mt5_small_250112` | `mt5_small_250112_decode` | 250112 | 512 | 8 | 6 |
 | mT5 Base Malay 16K | `mt5_base_16384` | `mt5_base_16384_decode` | 16384 | 768 | 12 | 12 |
 | mT5 Base Norwegian Bokmål 32K | `mt5_base_32768` | `mt5_base_32768_decode` | 32768 | 768 | 12 | 12 |
-| mT5 Base Subtitle Summarizer | `mt5_base_250112` | `mt5_base_250112_decode` | 250112 | 768 | 12 | 12 |
+| mT5 Base subtitles, XL-Sum, Thai and CrossSum | `mt5_base_250112` | `mt5_base_250112_decode` | 250112 | 768 | 12 | 12 |
+| Randeng Chinese QA | `mt5_randeng_32601` | `mt5_randeng_32601_decode` | 32601 | 1024 | 24 | 16 |
 
-All entries use pad ID 0, decoder start ID 0, and EOS ID 1.
+Use pad ID 0 and EOS ID 1. Use decoder start ID 0 except for the
+CrossSum variants, which specify a target language ID for the first
+decoder token. Pass 250021 for Arabic and 250040 for Simplified
+Chinese. Supply that token only at the start of the decoder prefix.
 
 Use the checkpoint’s tokenizer for both source and generated text.
 Pass INT64 `ids[B, E]` and a Boolean `encoder_mask[B, E]`, with `true`

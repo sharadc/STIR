@@ -57,7 +57,7 @@ Token selection and stopping at EOS happen in the caller.
 
 ## T5 prefill
 
-For the original T5 models, Italian IT5 and MADLAD-400, select a checkpoint
+For text generation, select the entry for the checkpoint
 below. Set positive `B` (batch size), `E` (encoder width in tokens, including
 padding) and `Q` (decoder prefix width). The table gives the number of
 layers `L` per stack, heads `H`, channels per head `K`, encoder width `D`
@@ -65,11 +65,18 @@ and vocabulary size `V`.
 
 | Checkpoint | Entry | L | H | K | D | V |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Google T5 Small and Falconsai summarizers | `t5_small` | 6 | 8 | 64 | 512 | 32,128 |
-| Google T5 Base | `t5_base` | 12 | 12 | 64 | 768 | 32,128 |
-| Google T5 Large | `t5_large` | 24 | 16 | 64 | 1,024 | 32,128 |
+| Google T5 Small, Falconsai and BookSum | `t5_small` | 6 | 8 | 64 | 512 | 32,128 |
+| Google T5 Base, CodeTrans Base, Indonesian and Lithuanian T5 | `t5_base` | 12 | 12 | 64 | 768 | 32,128 |
+| Google T5 Large and CodeTrans Large | `t5_large` | 24 | 16 | 64 | 1,024 | 32,128 |
 | Google T5 3B | `t5_3b` | 24 | 32 | 128 | 1,024 | 32,128 |
-| ARTeLab IT5 summarizers | `it5_base` | 12 | 12 | 64 | 768 | 32,103 |
+| ARTeLab and gsarti IT5 summarizers | `it5_base` | 12 | 12 | 64 | 768 | 32,103 |
+| German GNAD | `t5_base_32100` | 12 | 12 | 64 | 768 | 32,100 |
+| French CNN/Daily Mail | `t5_base_french` | 12 | 12 | 64 | 768 | 32,102 |
+| ViT5 Base | `vit5_base` | 12 | 12 | 64 | 768 | 36,096 |
+| RuT5 Base headline and Gazeta summarizers | `rut5_base` | 12 | 12 | 64 | 768 | 30,000 |
+| Flan-T5 XL summarizer | `flan_t5_xl_summary` | 24 | 32 | 64 | 2,048 | 32,128 |
+| ProtT5 Base | `prott5_base` | 12 | 12 | 64 | 768 | 256 |
+| ProstT5 | `prostt5` | 24 | 32 | 128 | 1,024 | 150 |
 | Google MADLAD-400 3B MT | `madlad_400_3b_mt` | 32 | 16 | 128 | 1,024 | 256,000 |
 | Google MADLAD-400 10B MT | `madlad_400_10b_mt` | 32 | 32 | 128 | 2,048 | 256,000 |
 
@@ -78,7 +85,14 @@ instruction, such as `translate English to German: `. Use `summarize: ` for
 Falconsai. For MADLAD-400, prefix the text with the target language, such
 as `<2de>` for German. Its padding and EOS IDs are 1 and 2. The other
 entries in the table use 0 and 1 respectively. Start the decoder at ID 0
-for all of them.
+except for RuT5 Base, where the first decoder ID is 2.
+
+For [CodeTrans](https://huggingface.co/SEBIS/code_trans_t5_base_api_generation),
+choose the tokenizer and task checkpoint together. The release stores a
+`T5Model` backbone. This entry follows its generation interface and uses
+the shared token table to project the decoder output to vocabulary logits.
+Use `t5_base` for the API, comment and documentation variants and
+`t5_large` for the Large Python summarizer.
 
 Pass INT64 `ids[B,E]`, Boolean `encoder_mask[B,E]` with true for each
 visible key, INT64 `decoder_ids[B,Q]` and a BF16 causal
@@ -90,7 +104,8 @@ last logit row. Keep both BF16 key/value pairs for the
 [continuation](#t5-continuation). The `self_cache` tensors each have shape
 `[L,B,H,Q,K]` and the `cross_cache` tensors each have shape `[L,B,H,E,K]`.
 The projection already includes the output scaling for original T5.
-IT5 and MADLAD-400 use an independent output weight.
+IT5, RuT5, the Flan-T5 XL summarizer, ProtT5 Base and MADLAD-400 use
+an independent output weight.
 
 <EntryInterfaces usage="t5-prefill" />
 
