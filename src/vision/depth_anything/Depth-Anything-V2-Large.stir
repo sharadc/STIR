@@ -1,0 +1,8 @@
+from depth_anything import depth_anything;
+
+module depth_anything_v2_large<B, H, W>(in pixels[B, 3, H, W],
+    out depth[B, floor_div(H, 14) * 14, floor_div(W, 14) * 14]) {
+    model = depth_anything<
+        D=1024, PATCH=14, BASE=37, HEADS=16, LAYERS=24, FIRST=5, SECOND=12, THIRD=18,
+        C1=256, C2=512, C3=1024, C4=1024, C=256, FEATURES=32, METRIC=0>(pixels=pixels, depth=depth);
+}

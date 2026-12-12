@@ -1,0 +1,83 @@
+from vision.common.transformer_ops import vision_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.dinov2.dino_ops import dino_block;
+from vision.video_depth_anything.video_depth_dpt import video_depth_grid, video_depth_adapter, video_depth_fusion;
+from torch.binary_ops import add, mul;
+from torch.depth_primitives import bilinear2d;
+from torch.image_primitives import bicubic_resize2d;
+from torch.shape_ops import cat, expand, flatten, permute, slice, squeeze, swap_axis, unflatten;
+from torch.unary_ops import relu, sigmoid;
+
+// The depth backbone consumes every complete patch without replacing any image tokens.
+module depth_image_tokens<B, H, W, D, PATCH, BASE>(in pixels[B, 3, H, W], out y) {
+    static GH = floor_div(H, PATCH);
+    static GW = floor_div(W, PATCH);
+    const class_token[1, 1, D];
+    const positions[1, 1 + BASE * BASE, D];
+    patches = spatial_conv<OUTPUT=D, KERNEL=PATCH, STRIDE=PATCH, PADDING=0, GROUPS=1>(x=pixels);
+    spatial = flatten<AXIS=2>(x=patches.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=spatial.y);
+    cls = expand<AXIS=0, SIZE=B>(x=class_token);
+    sequence = cat<AXIS=1>(a=cls.y, b=tokens.y);
+    IF (H == W ? GH == BASE : 0) {
+        table = positions;
+    }
+    else {
+        first = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=positions);
+        patch_rows = slice<AXIS=1, START=1, STOP=1 + BASE * BASE, STEP=1>(x=positions);
+        grid = unflatten<AXIS=1, FACTOR=BASE>(x=patch_rows.y);
+        channels = permute<ORDER=(0, 3, 1, 2)>(x=grid.y);
+        resized = bicubic_resize2d<OH=GH, OW=GW, ANTIALIAS=0>(x=channels.y);
+        ordered = permute<ORDER=(0, 2, 3, 1)>(x=resized.y);
+        flat = flatten<AXIS=1>(x=ordered.y);
+        joined = cat<AXIS=1>(a=first.y, b=flat.y, y=table);
+    }
+    rows = add(a=sequence.y, b=table, y=y);
+}
+
+module depth_level<B, T, D, GH, GW, WIDTH, ADJUST, C>(in x[B, T, D], out y) {
+    norm = vision_norm(x=x);
+    patches = slice<AXIS=1, START=1, STOP=T, STEP=1>(x=norm.y);
+    grid = video_depth_grid<GH=GH, GW=GW, C=WIDTH, ADJUST=ADJUST>(x=patches.y);
+    adapter = video_depth_adapter<C=C>(x=grid.y, y=y);
+}
+
+module depth_head<B, C, H, W, OH, OW, FEATURES, METRIC>(in x[B, C, H, W], out depth[B, OH, OW]) {
+    const max_depth[];
+    reduce = spatial_conv<OUTPUT=exact_div(C, 2), KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=x);
+    resized = bilinear2d<OH=OH, OW=OW, ALIGN_CORNERS=1>(x=reduce.y);
+    features = spatial_conv<OUTPUT=FEATURES, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=resized.y);
+    activated = relu(x=features.y);
+    estimate = spatial_conv<OUTPUT=1, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=activated.y);
+    IF (METRIC) {
+        bounded = sigmoid(x=estimate.y, y=values);
+    }
+    else {
+        relative = relu(x=estimate.y, y=values);
+    }
+    scaled = mul(a=values, b=max_depth);
+    map = squeeze<AXIS=1>(x=scaled.y, y=depth);
+}
+
+module depth_anything<B, H, W, D, PATCH, BASE, HEADS, LAYERS, FIRST, SECOND, THIRD,
+    C1, C2, C3, C4, C, FEATURES, METRIC>(in pixels[B, 3, H, W],
+    out depth[B, floor_div(H, PATCH) * PATCH, floor_div(W, PATCH) * PATCH]) {
+    static GH = floor_div(H, PATCH);
+    static GW = floor_div(W, PATCH);
+    embeddings = depth_image_tokens<D=D, PATCH=PATCH, BASE=BASE>(pixels=pixels);
+    FOR layers[i in 0:LAYERS] {
+        block = dino_block<FFN=4 * D, HEADS=HEADS>(x=i == 0 ? embeddings.y : layers[i - 1].block.y);
+    }
+
+    // Layer numbers in the checkpoint start at one. Stage zero is the patch embedding.
+    level1 = depth_level<GH=GH, GW=GW, WIDTH=C1, ADJUST=4, C=C>(x=layers[FIRST - 1].block.y);
+    level2 = depth_level<GH=GH, GW=GW, WIDTH=C2, ADJUST=2, C=C>(x=layers[SECOND - 1].block.y);
+    level3 = depth_level<GH=GH, GW=GW, WIDTH=C3, ADJUST=1, C=C>(x=layers[THIRD - 1].block.y);
+    level4 = depth_level<GH=GH, GW=GW, WIDTH=C4, ADJUST=0, C=C>(x=layers[LAYERS - 1].block.y);
+    path4 = video_depth_fusion<OH=GH, OW=GW, USE_SKIP=0>(x=level4.y, skip=level4.y);
+    path3 = video_depth_fusion<OH=2 * GH, OW=2 * GW, USE_SKIP=1>(x=path4.y, skip=level3.y);
+    path2 = video_depth_fusion<OH=4 * GH, OW=4 * GW, USE_SKIP=1>(x=path3.y, skip=level2.y);
+    path1 = video_depth_fusion<OH=8 * GH, OW=8 * GW, USE_SKIP=1>(x=path2.y, skip=level1.y);
+    head = depth_head<OH=GH * PATCH, OW=GW * PATCH, FEATURES=FEATURES, METRIC=METRIC>(
+        x=path1.y, depth=depth);
+}

@@ -1,0 +1,45 @@
+---
+title: Depth Anything
+description: Estimate relative or metric depth from an RGB image with Depth Anything and Depth Anything V2.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Estimate depth
+
+Select a checkpoint and its matching entry. Set `B` to the positive batch
+size. Set `H` and `W` to the height and width after preprocessing. The
+checkpoint image processor uses a 518 × 518 target, retains the aspect
+ratio and rounds each dimension to a multiple of 14. Batch images with
+the same processed size.
+
+| Size | Original relative | V2 relative | V2 metric, indoor or outdoor |
+| --- | --- | --- | --- |
+| Small | `depth_anything_small` | `depth_anything_v2_small` | `depth_anything_v2_metric_small` |
+| Base | `depth_anything_base` | `depth_anything_v2_base` | `depth_anything_v2_metric_base` |
+| Large | `depth_anything_large` | `depth_anything_v2_large` | `depth_anything_v2_metric_large` |
+
+Pass normalized BF16 RGB `pixels[B,3,H,W]`. With manual preprocessing,
+rescale the RGB channels to 0–1, subtract `[0.485,0.456,0.406]`, then
+divide by `[0.229,0.224,0.225]`. The entry accepts at least 14 pixels
+per axis. A square with 37 × 37 complete patches uses the learned position
+table directly. A different patch count or a rectangle selects bicubic
+interpolation. The encoder ignores incomplete patches at the right and
+bottom edges.
+
+Read BF16 `depth[B,14*floor(H/14),14*floor(W/14)]`. A batch of two
+518 × 700 images produces `depth[2,518,700]`. To align with source pixels,
+resize each map to its original image dimensions. No state passes between
+images.
+
+| Checkpoint | How to read a pixel |
+| --- | --- |
+| Original or V2 relative | A nonnegative relative score. Compare locations within one image. There is no physical unit. |
+| V2 Metric Indoor | Estimated distance in metres, scaled to a maximum of 20 m. |
+| V2 Metric Outdoor | Estimated distance in metres, scaled to a maximum of 80 m. |
+
+Bind the indoor or outdoor release that matches the scene. The entry
+applies that checkpoint’s scale internally. Applying it again would
+multiply every distance a second time.
+
+<EntryInterfaces usage="estimate-depth" />
