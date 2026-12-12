@@ -285,3 +285,62 @@ zero. The entry owns the single segment ID and carries no state between
 calls.
 
 <EntryInterfaces usage="encode-tokens-and-pool-the-first-token" />
+
+## Encode a single text
+
+Use these entries for sentence or passage embeddings. Put one text in
+each row. Set `B` to the positive row count and `Q` to the padded token
+count including the checkpoint’s special tokens. Keep `Q` between 1
+and the limit in the table.
+
+Pass int64 `ids[B,Q]` from the checkpoint tokenizer, int64
+`positions[B,Q]` and a Boolean `mask[B,Q]`. Use true for visible tokens
+and false for padding. Keep the opening token at index zero visible
+in every row. Token IDs start at zero and must be below the vocabulary
+size. Set `positions` to 1 on padding tokens. Start real tokens at
+position 2 and increment once per real token. Right-pad `ids` with
+token ID 1. The entry supplies the zero segment IDs. The limits below
+reserve the first two positions in the learned table.
+
+For `BAAI/bge-m3`, use the same dense-vector call as `nlpai-lab/KURE-v1`
+with the BGE-M3 tokenizer and parameters. It selects the first token
+and returns a unit vector. The separate sparse and ColBERT heads are
+outside this entry.
+
+For [multilingual E5 retrieval](https://huggingface.co/intfloat/multilingual-e5-large),
+prefix queries with `query: ` and passages with `passage: `.
+For [E5 Instruct](https://huggingface.co/intfloat/multilingual-e5-large-instruct),
+format a query as `Instruct: <task>` followed by a newline and
+`Query: <question>`. Encode passages without the instruction.
+
+Read one `embedding[B,D]` tensor per batch. **Mean** averages visible
+hidden states, including visible special tokens, in FP32. **First**
+returns the first token’s hidden state in BF16. The **Unit** column
+shows whether the entry applies L2 normalization before returning each
+vector. Use a dot product on unit vectors for cosine similarity. For
+a raw inner-product model, keep the returned magnitudes. No state
+carries over between calls.
+
+| Checkpoint | Maximum `Q` | Vocabulary | Width `D` | Pooling | Unit |
+| --- | ---: | ---: | ---: | --- | --- |
+| `bkai-foundation-models/vietnamese-bi-encoder` | 256 | 64,001 | 768 | Mean | No |
+| `d0rj/e5-large-en-ru` | 512 | 60,302 | 1,024 | Mean | Yes |
+| `deepvk/USER-bge-m3` | 8,192 | 46,166 | 1,024 | First | Yes |
+| `dragonkue/BGE-m3-ko` | 8,192 | 250,002 | 1,024 | First | Yes |
+| `ibm-granite/granite-embedding-107m-multilingual` | 512 | 250,002 | 384 | First | Yes |
+| `ibm-granite/granite-embedding-125m-english` | 512 | 50,265 | 768 | First | Yes |
+| `ibm-granite/granite-embedding-278m-multilingual` | 512 | 250,002 | 768 | First | Yes |
+| `ibm-granite/granite-embedding-30m-english` | 512 | 50,265 | 384 | First | Yes |
+| `intfloat/multilingual-e5-base` | 512 | 250,002 | 768 | Mean | Yes |
+| `intfloat/multilingual-e5-large-instruct` | 512 | 250,002 | 1,024 | Mean | Yes |
+| `intfloat/multilingual-e5-large` | 512 | 250,002 | 1,024 | Mean | Yes |
+| `jhgan/ko-sroberta-multitask` | 128 | 32,000 | 768 | Mean | No |
+| `mixedbread-ai/deepset-mxbai-embed-de-large-v1` | 512 | 178,885 | 1,024 | Mean | Yes |
+| `nlpai-lab/KURE-v1` | 8,192 | 250,002 | 1,024 | First | Yes |
+| `OrdalieTech/Solon-embeddings-large-0.1` | 512 | 250,002 | 1,024 | Mean | Yes |
+| `sayed0am/arabic-english-bge-m3` | 8,192 | 49,232 | 1,024 | First | Yes |
+| `sentence-transformers/all-roberta-large-v1` | 256 | 50,265 | 1,024 | Mean | Yes |
+| `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` | 128 | 250,002 | 768 | Mean | No |
+| `Snowflake/snowflake-arctic-embed-l-v2.0` | 8,192 | 250,002 | 1,024 | First | Yes |
+
+<EntryInterfaces usage="encode-a-single-text" />

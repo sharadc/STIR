@@ -328,3 +328,55 @@ batch again. No state carries over.
 | `GroNLP/hateBERT` | 30,522 | 512 |
 
 <EntryInterfaces usage="masked-language-modeling" />
+
+## Encode a single text
+
+Use these entries for sentence or passage embeddings. Put one text in
+each row. Set `B` to the positive row count and `Q` to the padded token
+count including the checkpoint’s special tokens. Keep `Q` between 1
+and the limit in the table.
+
+Pass int64 `ids[B,Q]` from the checkpoint tokenizer, int64
+`positions[B,Q]` and a Boolean `mask[B,Q]`. Use true for visible tokens
+and false for padding. Keep the opening token at index zero visible
+in every row. Token IDs start at zero and must be below the vocabulary
+size. Set `positions` to `0, 1, …, Q − 1` in each row. Right-pad `ids`
+with token ID 0. The entry supplies the zero segment IDs.
+
+For [E5 retrieval](https://huggingface.co/intfloat/e5-base-v2), prepend
+`query: ` to the query and `passage: ` to each candidate before tokenizing.
+For [mxbai-embed-large-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-large-v1),
+use the retrieval instruction on the query alone.
+
+Read one `embedding[B,D]` tensor per batch. **Mean** averages visible
+hidden states, including visible special tokens, in FP32. **First**
+returns the first token’s hidden state in BF16. The **Unit** column
+shows whether the entry applies L2 normalization before returning each
+vector. Use a dot product on unit vectors for cosine similarity. For
+a raw inner-product model, keep the returned magnitudes. No state
+carries over between calls.
+
+| Checkpoint | Maximum `Q` | Vocabulary | Width `D` | Pooling | Unit |
+| --- | ---: | ---: | ---: | --- | --- |
+| `BAAI/bge-large-en` | 512 | 30,522 | 1,024 | First | Yes |
+| `BAAI/bge-large-zh` | 512 | 21,128 | 1,024 | First | Yes |
+| `cointegrated/rubert-tiny2` | 2,048 | 83,828 | 312 | First | Yes |
+| `gmunkhtur/paraphrase-mongolian-minilm-mn_v2` | 128 | 250,037 | 384 | Mean | No |
+| `intfloat/e5-base-v2` | 512 | 30,522 | 768 | Mean | Yes |
+| `intfloat/e5-base` | 512 | 30,522 | 768 | Mean | Yes |
+| `intfloat/e5-large-v2` | 512 | 30,522 | 1,024 | Mean | Yes |
+| `intfloat/e5-small-v2` | 512 | 30,522 | 384 | Mean | Yes |
+| `intfloat/multilingual-e5-small` | 512 | 250,037 | 384 | Mean | Yes |
+| `mixedbread-ai/mxbai-embed-large-v1` | 512 | 30,522 | 1,024 | First | No |
+| `NeuML/pubmedbert-base-embeddings` | 512 | 30,522 | 768 | Mean | No |
+| `sentence-transformers-testing/stsb-bert-tiny-safetensors` | 512 | 30,522 | 128 | Mean | No |
+| `sentence-transformers/msmarco-bert-base-dot-v5` | 512 | 30,522 | 768 | Mean | No |
+| `sergeyzh/rubert-mini-frida` | 2,048 | 83,828 | 312 | Mean | Yes |
+| `sergeyzh/rubert-tiny-turbo` | 2,048 | 83,828 | 312 | First | Yes |
+| `shibing624/text2vec-base-chinese` | 128 | 21,128 | 768 | Mean | No |
+| `Snowflake/snowflake-arctic-embed-m` | 512 | 30,522 | 768 | First | Yes |
+| `thenlper/gte-large` | 512 | 30,522 | 1,024 | Mean | Yes |
+| `thenlper/gte-small` | 512 | 30,522 | 384 | Mean | Yes |
+| `WhereIsAI/UAE-Large-V1` | 512 | 30,522 | 1,024 | First | No |
+
+<EntryInterfaces usage="encode-a-single-text" />

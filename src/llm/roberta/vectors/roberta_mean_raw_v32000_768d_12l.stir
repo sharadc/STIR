@@ -1,0 +1,9 @@
+from llm.bert.sentence_vector import sentence_vector;
+
+module roberta_mean_raw_v32000_768d_12l<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out embedding[B, 768]) {
+    model = sentence_vector<
+        VOCAB=32000, POSITIONS=514, TYPES=1, D=768, FFN=3072,
+        HEADS=12, LAYERS=12, FIRST=0, UNIT=0>(
+        ids=ids, positions=positions, mask=mask, embedding=embedding);
+}

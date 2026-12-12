@@ -1,0 +1,12 @@
+from bert_sentence import bert_sentence_embedding;
+from torch.creation_ops import full_like;
+
+// The retrieval pipeline encodes one text at a time with a zero segment column.
+module sentence_vector<B, Q, VOCAB, POSITIONS, TYPES, D, FFN, HEADS, LAYERS, FIRST, UNIT>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out embedding[B, D]) {
+    types = full_like(x=ids, value=0);
+    sentence = bert_sentence_embedding<
+        VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=D, FFN=FFN, HEADS=HEADS,
+        LAYERS=LAYERS, FIRST=FIRST, UNIT=UNIT>(
+        ids=ids, positions=positions, types=types.y, mask=mask, embedding=embedding);
+}
