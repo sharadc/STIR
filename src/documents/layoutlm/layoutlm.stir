@@ -1,0 +1,99 @@
+from torch.binary_ops import add, sub, mul;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.shape_ops import flatten, select, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+
+// Both horizontal edges share one table. Width and height each have a separate table.
+module layoutlm_embeddings<B, Q, VOCAB, POSITIONS, GRID, D>(
+    in ids[B, Q], in boxes[B, Q, 4], out y[B, Q, D]) {
+    const token_table[VOCAB, D];
+    const position_table[POSITIONS, D];
+    const position_ids[1, POSITIONS];
+    const segment_table[1, D];
+    const horizontal[GRID, D];
+    const vertical[GRID, D];
+    const heights[GRID, D];
+    const widths[GRID, D];
+
+    positions = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=position_ids);
+    types = full_like(x=ids, value=0);
+    left = select<AXIS=2, INDEX=0>(x=boxes);
+    top = select<AXIS=2, INDEX=1>(x=boxes);
+    right = select<AXIS=2, INDEX=2>(x=boxes);
+    bottom = select<AXIS=2, INDEX=3>(x=boxes);
+    height = sub(a=bottom.y, b=top.y);
+    width = sub(a=right.y, b=left.y);
+    words = embedding(indices=ids, weight=token_table);
+    order = embedding(indices=positions.y, weight=position_table);
+    x0 = embedding(indices=left.y, weight=horizontal);
+    y0 = embedding(indices=top.y, weight=vertical);
+    x1 = embedding(indices=right.y, weight=horizontal);
+    y1 = embedding(indices=bottom.y, weight=vertical);
+    h = embedding(indices=height.y, weight=heights);
+    w = embedding(indices=width.y, weight=widths);
+    segments = embedding(indices=types.y, weight=segment_table);
+
+    positioned = add(a=words.y, b=order.y);
+    with_left = add(a=positioned.y, b=x0.y);
+    with_top = add(a=with_left.y, b=y0.y);
+    with_right = add(a=with_top.y, b=x1.y);
+    with_bottom = add(a=with_right.y, b=y1.y);
+    with_height = add(a=with_bottom.y, b=h.y);
+    with_width = add(a=with_height.y, b=w.y);
+    combined = add(a=with_width.y, b=segments.y);
+    normalized = vision_norm(x=combined.y, y=y);
+}
+
+module layoutlm_attention<B, Q, D, HEADS>(
+    in x[B, Q, D], in bias[B, 1, 1, Q], out y[B, Q, D]) {
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = mul(a=product.y, b=scale);
+    scores = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=scores.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    packed = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=packed.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module layoutlm_span<B, Q, VOCAB, POSITIONS, GRID, D, HEADS, FFN, LAYERS>(
+    in ids[B, Q], in boxes[B, Q, 4], in valid[B, Q],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    const one[];
+    const minimum[];
+    head = unsqueeze<AXIS=1>(x=valid);
+    pairs = unsqueeze<AXIS=2>(x=head.y);
+    masked = sub(a=one, b=pairs.y);
+    bias = mul(a=masked.y, b=minimum);
+    embeddings = layoutlm_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, GRID=GRID, D=D>(ids=ids, boxes=boxes);
+    FOR layers[i in 0:LAYERS] {
+        x = i == 0 ? embeddings.y : layers[i - 1].output_norm.y;
+        attended = layoutlm_attention<HEADS=HEADS>(x=x, bias=bias.y);
+        residual = add(a=attended.y, b=x);
+        attention_norm = vision_norm(x=residual.y);
+        mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=attention_norm.y);
+        combined = add(a=mlp.y, b=attention_norm.y);
+        output_norm = vision_norm(x=combined.y);
+    }
+    logits = biased_fc<OUTPUT=2>(x=layers[LAYERS - 1].output_norm.y);
+    pair = split<AXIS=2, FIRST=1>(x=logits.y);
+    start = squeeze<AXIS=2>(x=pair.first);
+    end = squeeze<AXIS=2>(x=pair.second);
+    starts = contiguous(x=start.y, y=start_logits);
+    ends = contiguous(x=end.y, y=end_logits);
+}

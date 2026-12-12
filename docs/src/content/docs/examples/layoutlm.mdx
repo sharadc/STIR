@@ -1,0 +1,40 @@
+---
+title: LayoutLM
+description: Answer questions about a document using recognized words and their positions on the page.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score answer spans
+
+Call `layoutlm_document_qa` with the question, the words returned by OCR
+and one box per document token. The entry is shared by Impira LayoutLM
+Document QA and SantiagoPG DOC_QA. Set `B` to the positive batch size.
+Set `Q` to the padded number of tokens per example, including the question
+and special tokens. Use the checkpoint tokenizer’s limit and keep `Q`
+within the 514-row position table.
+
+Tokenize the question first and the recognized words second as one pair.
+Use a RoBERTa tokenizer with a leading space for pre-split words. Keep
+the sequence and word index for each token so you can recover the answer.
+
+| Input | Type and shape | Values |
+| --- | --- | --- |
+| `ids` | int64 `[B,Q]` | Indices from 0 through 50,264. Right-pad with token ID 1. |
+| `valid` | int64 `[B,Q]` | Use 1 for real tokens, including separators, and 0 for padding. |
+| `boxes` | int64 `[B,Q,4]` | Left, top, right and bottom coordinates normalized to 0–1,000. Repeat a word’s box for each of its subword tokens. |
+
+Measure from the top left of the page. Scale the horizontal coordinates
+by 1,000 divided by page width and the vertical coordinates by 1,000
+divided by page height. Keep left at or before right and top at or above
+bottom. A box `[120,80,360,120]` on a 1,200 × 800 page becomes
+`[100,100,300,150]`. Use four 1,000s for a separator and four zeros
+for question tokens, the opening token and padding. The entry supplies
+the positions and the single segment ID internally.
+
+Read BF16 `start_logits[B,Q]` and `end_logits[B,Q]`. Restrict both to
+document tokens, choose a start and an inclusive end in order and use
+the stored word indices to recover the text. For long pages, score
+overlapping windows separately. Each call is independent.
+
+<EntryInterfaces usage="score-answer-spans" />

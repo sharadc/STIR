@@ -1,0 +1,8 @@
+from layoutlm import layoutlm_span;
+
+module layoutlm_document_qa<B, Q>(
+    in ids[B, Q], in boxes[B, Q, 4], in valid[B, Q],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    model = layoutlm_span<VOCAB=50265, POSITIONS=514, GRID=1024, D=768, HEADS=12, FFN=3072, LAYERS=12>(
+        ids=ids, boxes=boxes, valid=valid, start_logits=start_logits, end_logits=end_logits);
+}
