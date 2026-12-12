@@ -1,0 +1,28 @@
+from donut import donut_image, donut_prefill, donut_decode;
+from llm.t5.t5 import layer_cache;
+
+module donut_tiny_docvqa_image<B>(in pixels[B, 3, 2560, 1920], out encoded[B, 4800, 64]) {
+    model = donut_image<C=8, WINDOW=10, PATCH=4,
+        PLAN=[{heads: 1, depth: 1}, {heads: 1, depth: 1}, {heads: 1, depth: 1}, {heads: 1, depth: 1}]>(pixels=pixels, encoded=encoded);
+}
+
+module donut_tiny_docvqa<B, Q>(
+    in encoded[B, 4800, 64], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, 57532], out self_cache: layer_cache<1, B, 2, Q, 32>,
+    out cross_cache: layer_cache<1, B, 2, 4800, 32>) {
+    model = donut_prefill<D=64, VOCAB=57532, LIMIT=128, H=2, FFN=128, L=1>(
+        encoded=encoded, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module donut_tiny_docvqa_decode<B, Q>(
+    in extent past[], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<1, B, 2, past, 32>,
+    in context_cache: layer_cache<1, B, 2, 4800, 32>,
+    out logits[B, Q, 57532], out self_cache: layer_cache<1, B, 2, past + Q, 32>,
+    out cross_cache: layer_cache<1, B, 2, 4800, 32>) {
+    model = donut_decode<D=64, VOCAB=57532, LIMIT=128, H=2, FFN=128, L=1>(
+        past=past, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}

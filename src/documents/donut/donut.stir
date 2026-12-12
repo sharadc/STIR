@@ -1,0 +1,137 @@
+from vision.swin.swin_ops import swin_patches;
+from vision.swin.swin_sequential import swin_sequential_stage;
+from vision.common.transformer_ops import vision_mlp, vision_norm;
+from llm.bart.bart import bart_embedding;
+from llm.bart.bart_attention import bart_causal, bart_cached, bart_heads, bart_mix, bart_scores;
+from llm.t5.t5 import attention_cache, layer_cache;
+from torch.shape_ops import flatten, unsqueeze, select, cat;
+from torch.nn_ops import linear;
+from torch.binary_ops import add;
+
+module donut_image<B, HEIGHT, WIDTH, C, WINDOW, PATCH, static PLAN>(
+    in pixels[B, 3, HEIGHT, WIDTH], out encoded) {
+    patches = swin_patches<D=C, PATCH=PATCH>(x=pixels);
+    FOR stages[i in 0:len(PLAN)] {
+        stage = swin_sequential_stage<WINDOW=WINDOW, DEPTH=PLAN[i].depth, HEADS=PLAN[i].heads,
+            DOWNSAMPLE=len(PLAN) - 1 - i>(x=i == 0 ? patches.y : stages[i - 1].stage.y);
+    }
+    sequence = flatten<AXIS=1>(x=stages[len(PLAN) - 1].stage.y, y=encoded);
+}
+
+// The mBART decoder attends to every image position, including page margins.
+module donut_cross<B, E, Q, D, H>(in x[B, Q, D],
+    in cache: attention_cache<B, H, E, exact_div(D, H)>, out y[B, Q, D]) {
+    scores = bart_scores<H=H>(total=E, x=x, keys=cache.keys);
+    mix = bart_mix(total=E, scores=scores.y, values=cache.values, y=y);
+}
+
+module donut_context<B, E, Q, D, H>(in x[B, Q, D], in encoded[B, E, D],
+    out cache: attention_cache<B, H, E, exact_div(D, H)>, out y[B, Q, D]) {
+    key = bart_heads<H=H>(x=encoded, y=cache.keys);
+    value = bart_heads<H=H>(x=encoded, y=cache.values);
+    attention = donut_cross<H=H>(x=x, cache=cache, y=y);
+}
+
+module donut_ffn<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    norm = vision_norm(x=x);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=norm.y);
+    residual = add(a=x, b=mlp.y, y=y);
+}
+
+module donut_decoder_block<B, E, Q, D, H, FFN>(in x[B, Q, D], in encoded[B, E, D],
+    in bias[B, 1, Q, Q], out y[B, Q, D],
+    out cache: attention_cache<B, H, Q, exact_div(D, H)>,
+    out cross_cache: attention_cache<B, H, E, exact_div(D, H)>) {
+    attention_norm = vision_norm(x=x);
+    self_attention = bart_causal<H=H>(x=attention_norm.y, bias=bias, cache=cache);
+    residual = add(a=x, b=self_attention.y);
+    cross_norm = vision_norm(x=residual.y);
+    cross = donut_context<H=H>(x=cross_norm.y, encoded=encoded, cache=cross_cache);
+    context = add(a=residual.y, b=cross.y);
+    ffn = donut_ffn<FFN=FFN>(x=context.y, y=y);
+}
+
+module donut_cached_block<B, E, Q, D, H, FFN>(in extent past[], in x[B, Q, D],
+    in bias[B, 1, Q, past + Q],
+    in past_cache: attention_cache<B, H, past, exact_div(D, H)>,
+    in context_cache: attention_cache<B, H, E, exact_div(D, H)>,
+    out y[B, Q, D], out cache: attention_cache<B, H, past + Q, exact_div(D, H)>) {
+    attention_norm = vision_norm(x=x);
+    self_attention = bart_cached<H=H>(past=past, x=attention_norm.y, bias=bias, prefix=past_cache, cache=cache);
+    residual = add(a=x, b=self_attention.y);
+    cross_norm = vision_norm(x=residual.y);
+    cross = donut_cross<H=H>(x=cross_norm.y, cache=context_cache);
+    context = add(a=residual.y, b=cross.y);
+    ffn = donut_ffn<FFN=FFN>(x=context.y, y=y);
+}
+
+module donut_prefill<B, E, Q, D, VOCAB, LIMIT, H, FFN, L>(
+    in encoded[B, E, D], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    target = bart_embedding<TARGET=1, D=D, VOCAB=VOCAB, LIMIT=LIMIT>(ids=decoder_ids, past=0);
+    FOR decoder[i in 0:L] {
+        block = donut_decoder_block<H=H, FFN=FFN>(
+            x=i == 0 ? target.y : decoder[i - 1].block.y, encoded=encoded, bias=decoder_bias);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        context_key = unsqueeze<AXIS=0>(x=block.cross_cache.keys);
+        context_value = unsqueeze<AXIS=0>(x=block.cross_cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+            cross_keys = context_key.y;
+            cross_values = context_value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+            append_cross_key = cat<AXIS=0>(a=decoder[i - 1].cross_keys, b=context_key.y, y=cross_keys);
+            append_cross_value = cat<AXIS=0>(a=decoder[i - 1].cross_values, b=context_value.y, y=cross_values);
+        }
+    }
+    decoder_norm = vision_norm(x=decoder[L - 1].block.y);
+    const head[VOCAB, D];
+    projection = linear(x=decoder_norm.y, weight=head, y=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = decoder[L - 1].cross_keys;
+    cross_cache.values = decoder[L - 1].cross_values;
+}
+
+module donut_decode<B, E, Q, D, VOCAB, LIMIT, H, FFN, L>(
+    in extent past[], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<L, B, H, past, exact_div(D, H)>,
+    in context_cache: layer_cache<L, B, H, E, exact_div(D, H)>,
+    out logits[B, Q, VOCAB], out self_cache: layer_cache<L, B, H, past + Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    target = bart_embedding<TARGET=1, D=D, VOCAB=VOCAB, LIMIT=LIMIT>(ids=decoder_ids, past=past);
+    FOR decoder[i in 0:L] {
+        prefix_k = select<AXIS=0, INDEX=i>(x=past_cache.keys);
+        prefix_v = select<AXIS=0, INDEX=i>(x=past_cache.values);
+        context_k = select<AXIS=0, INDEX=i>(x=context_cache.keys);
+        context_v = select<AXIS=0, INDEX=i>(x=context_cache.values);
+        block = donut_cached_block<H=H, FFN=FFN>(past=past,
+            x=i == 0 ? target.y : decoder[i - 1].block.y, bias=decoder_bias,
+            past_cache.keys=prefix_k.y, past_cache.values=prefix_v.y,
+            context_cache.keys=context_k.y, context_cache.values=context_v.y);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    decoder_norm = vision_norm(x=decoder[L - 1].block.y);
+    const head[VOCAB, D];
+    projection = linear(x=decoder_norm.y, weight=head, y=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = context_cache.keys;
+    cross_cache.values = context_cache.values;
+}

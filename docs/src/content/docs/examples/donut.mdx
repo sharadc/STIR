@@ -1,0 +1,98 @@
+---
+title: Donut and Nougat
+description: Encode a document, supply a task prompt and generate text with self-attention and page caches.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use one row for all three calls. For example, start with `donut_docvqa_image`,
+give the page features and question to `donut_docvqa`, then call
+`donut_docvqa_decode` for the answer. The output vocabulary (`V`) and
+total number of decoder positions include control tokens.
+
+| Release | Module prefix | Height × width | Page E × D | Layers × heads × head width | V | Position limit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [facebook/nougat-base](https://huggingface.co/facebook/nougat-base) | `nougat_base` | 896 × 672 | 588 × 1024 | 10 × 16 × 64 | 50000 | 4096 |
+| [Norm/nougat-latex-base](https://huggingface.co/Norm/nougat-latex-base) | `nougat_latex_base` | 224 × 560 | 126 × 1024 | 10 × 16 × 64 | 50000 | 4096 |
+| [naver-clova-ix/donut-base-finetuned-docvqa](https://huggingface.co/naver-clova-ix/donut-base-finetuned-docvqa) | `donut_docvqa` | 2560 × 1920 | 4800 × 1024 | 4 × 16 × 64 | 57532 | 128 |
+| [fxmarty/tiny-doc-qa-vision-encoder-decoder](https://huggingface.co/fxmarty/tiny-doc-qa-vision-encoder-decoder) | `donut_tiny_docvqa` | 2560 × 1920 | 4800 × 64 | 1 × 2 × 32 | 57532 | 128 |
+| [jinhybr/OCR-DocVQA-Donut](https://huggingface.co/jinhybr/OCR-DocVQA-Donut) | `donut_ocr_docvqa` | 1280 × 960 | 1200 × 1024 | 4 × 16 × 64 | 57532 | 1536 |
+| [naver-clova-ix/donut-base](https://huggingface.co/naver-clova-ix/donut-base) | `donut_base` | 2560 × 1920 | 4800 × 1024 | 4 × 16 × 64 | 57525 | 1536 |
+| [jinhybr/OCR-Donut-CORD](https://huggingface.co/jinhybr/OCR-Donut-CORD) | `donut_ocr_cord` | 1280 × 960 | 1200 × 1024 | 4 × 16 × 64 | 57580 | 1536 |
+| [ivelin/donut-refexp-combined-v1](https://huggingface.co/ivelin/donut-refexp-combined-v1) | `donut_refexp` | 1280 × 960 | 1200 × 1024 | 4 × 16 × 64 | 57540 | 1536 |
+| [naver-clova-ix/donut-base-finetuned-cord-v2](https://huggingface.co/naver-clova-ix/donut-base-finetuned-cord-v2) | `donut_cord_v2` | 1280 × 960 | 1200 × 1024 | 4 × 16 × 64 | 57580 | 768 |
+
+`nafiz09/docvqa` uses the `donut_docvqa` modules. The tiny release retains
+the large page grid but uses a 64-wide representation and one decoder layer.
+
+## Encode a page
+
+Set `B` to the positive number of pages. Give `_image` the checkpoint
+processor's BF16 `pixels[B, 3, height, width]` in RGB order. Fit the page to
+the target size preserving aspect ratio and pad to the exact dimensions.
+Use the following preparation before casting to BF16.
+
+| Processor | Geometry | Mean and standard deviation on the 0 to 1 scale |
+| --- | --- | --- |
+| Donut | Align the long axis by rotation only for `donut_base` | Both are 0.5 for every channel |
+| Nougat Base | Crop page margins before fitting | `[0.485, 0.456, 0.406]` and `[0.229, 0.224, 0.225]` |
+| Nougat LaTeX | Keep the margins and use a landscape canvas | Same as Nougat Base |
+
+The output `encoded[B, E, D]` is the BF16 patch sequence in row-major order.
+Keep the page margins in this sequence. The decoder attends to every row.
+The encoder is stateless. Reuse the sequence for a new question on the same page.
+
+<EntryInterfaces usage="encode-a-page" />
+
+## Start the decoder
+
+Call the unsuffixed module with `B` as above and `Q` equal to the positive
+number of prompt tokens, up to the position limit. Group prompts of equal
+length. Supply `encoded` together with int64 `decoder_ids[B, Q]` in
+`[0, V)`. Tokenize task markers with the release tokenizer, without adding
+a second set of special tokens.
+
+| Task | Initial input |
+| --- | --- |
+| Nougat | Start with the beginning-of-sequence ID 0. |
+| DocVQA | Use `<s_docvqa><s_question>What is the total?</s_question><s_answer>`. The opening token is 57527 for NAVER, its alias and the tiny release, and 57531 for jinhybr. |
+| CORD | The receipt prompt `<s_cord-v2>` has ID 57579 for both releases. |
+| RefExp | Tokenize the referring expression with the checkpoint's task markers, including `<s_refexp>` (57539). |
+| Donut Base | Supply the prefix for the pretraining task, such as `<s_synthdog>` (57524). |
+
+See the [Donut examples](https://huggingface.co/docs/transformers/model_doc/donut)
+for prompt construction and postprocessing.
+
+Pass an additive BF16 `decoder_bias[B, 1, Q, Q]`. For query row `i`, set
+columns through `i` to zero and later columns to the minimum finite BF16
+value. Read BF16 `logits[B, Q, V]` and choose the next ID from the last
+row for each page. The caller handles sampling, stopping at EOS (2) and
+decoding task markers.
+
+Keep both BF16 caches. Each contains `keys` and `values` in layer, batch,
+head, position, head-width order. `self_cache` has `Q` positions and
+`cross_cache` has `E`. Use the **decoder** layer count in the table.
+
+<EntryInterfaces usage="start-the-decoder" />
+
+## Continue the decoder
+
+Keep `B` and the page order fixed. Set `Q` to the number of **new** IDs.
+Pass a positive int64 scalar extent `past[]` shared by the batch, equal to
+the previous self-cache length. Stay within `past + Q` positions allowed by
+the checkpoint. Supply the two previous caches as `past_cache` and
+`context_cache`, in that order. Send int64 `decoder_ids[B, Q]` and BF16
+`decoder_bias[B, 1, Q, past + Q]`. Row `i` allows columns through `past + i`
+with zero bias and blocks later ones with the minimum finite BF16 value.
+
+| Call | Settings | Inputs | Results |
+| --- | --- | --- | --- |
+| Start | `B=1, Q=3` | Page, three prompt IDs and a 3 × 3 causal bias | Three logits rows, self length 3 and page length `E` |
+| Next token | `B=1, Q=1`, `past=3` | Both caches, one ID and a 1 × 4 zero bias | One logits row, self length 4 and the same page cache |
+| Next chunk | `B=1, Q=2`, `past=4` | Updated caches, two IDs and a 2 × 6 causal bias | Two logits rows, self length 6 and the same page cache |
+
+The returned BF16 `logits[B, Q, V]` cover only new positions. Replace both
+caches with `self_cache` and `cross_cache` and advance `past` by `Q`. Start
+a fresh decoder call for another prompt or page.
+
+<EntryInterfaces usage="continue-the-decoder" />

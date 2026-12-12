@@ -1,0 +1,28 @@
+from donut import donut_image, donut_prefill, donut_decode;
+from llm.t5.t5 import layer_cache;
+
+module nougat_latex_base_image<B>(in pixels[B, 3, 224, 560], out encoded[B, 126, 1024]) {
+    model = donut_image<C=128, WINDOW=7, PATCH=4,
+        PLAN=[{heads: 4, depth: 2}, {heads: 8, depth: 2}, {heads: 16, depth: 14}, {heads: 32, depth: 2}]>(pixels=pixels, encoded=encoded);
+}
+
+module nougat_latex_base<B, Q>(
+    in encoded[B, 126, 1024], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, 50000], out self_cache: layer_cache<10, B, 16, Q, 64>,
+    out cross_cache: layer_cache<10, B, 16, 126, 64>) {
+    model = donut_prefill<D=1024, VOCAB=50000, LIMIT=4096, H=16, FFN=4096, L=10>(
+        encoded=encoded, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module nougat_latex_base_decode<B, Q>(
+    in extent past[], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<10, B, 16, past, 64>,
+    in context_cache: layer_cache<10, B, 16, 126, 64>,
+    out logits[B, Q, 50000], out self_cache: layer_cache<10, B, 16, past + Q, 64>,
+    out cross_cache: layer_cache<10, B, 16, 126, 64>) {
+    model = donut_decode<D=1024, VOCAB=50000, LIMIT=4096, H=16, FFN=4096, L=10>(
+        past=past, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
