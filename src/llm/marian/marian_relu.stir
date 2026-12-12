@@ -1,0 +1,50 @@
+from marian import marian_prefill, marian_decode;
+from llm.bert.bert_ops import bert_norm;
+from llm.t5.t5 import layer_cache;
+from torch.binary_ops import add;
+from torch.unary_ops import relu;
+from vision.common.transformer_ops import biased_fc;
+
+// The TC-big checkpoints use a rectified feed-forward layer in both stacks.
+module marian_relu_ffn<B, Q, D, F>(in x[B, Q, D], out y[B, Q, D]) {
+    up = biased_fc<OUTPUT=F>(x=x);
+    activated = relu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    residual = add(a=x, b=down.y);
+    normalization = bert_norm(x=residual.y, y=y);
+}
+
+module marian_relu_prefill<B, E, Q, D, H, F, L, VOCAB, MAX_T>(
+    in source_ids[B, E], in source_valid[B, E],
+    in target_ids[B, Q], in target_valid[B, Q],
+    out logits[B, Q, VOCAB],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>
+) {
+    body = marian_prefill<D=D, H=H, F=F, L=L, VOCAB=VOCAB, MAX_T=MAX_T>(
+        source_ids=source_ids, source_valid=source_valid,
+        target_ids=target_ids, target_valid=target_valid,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+    FOR blocks[i in 0:L] {
+        replace body.encoder.layers[i].block.ffn with marian_relu_ffn<F=F>;
+        replace body.layers[i].block.ffn with marian_relu_ffn<F=F>;
+    }
+}
+
+module marian_relu_decode<B, E, Q, D, H, F, L, VOCAB, MAX_T>(
+    in extent past[], in source_valid[B, E],
+    in target_ids[B, Q], in target_valid[B, (past + Q)],
+    in prior_self: layer_cache<L, B, H, past, exact_div(D, H)>,
+    in prior_cross: layer_cache<L, B, H, E, exact_div(D, H)>,
+    out logits[B, Q, VOCAB],
+    out self_cache: layer_cache<L, B, H, (past + Q), exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>
+) {
+    body = marian_decode<D=D, H=H, F=F, L=L, VOCAB=VOCAB, MAX_T=MAX_T>(
+        past=past, source_valid=source_valid, target_ids=target_ids, target_valid=target_valid,
+        prior_self=prior_self, prior_cross=prior_cross,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+    FOR blocks[i in 0:L] {
+        replace body.layers[i].block.ffn with marian_relu_ffn<F=F>;
+    }
+}

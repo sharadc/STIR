@@ -1,0 +1,31 @@
+from llm.t5.t5 import layer_cache;
+from marian_relu import marian_relu_decode, marian_relu_prefill;
+
+module marian_tc_big_tr_en_prefill<B, E, Q>(
+    in source_ids[B, E], in source_valid[B, E],
+    in target_ids[B, Q], in target_valid[B, Q],
+    out logits[B, Q, 57060],
+    out self_cache: layer_cache<6, B, 16, Q, 64>,
+    out cross_cache: layer_cache<6, B, 16, E, 64>
+) {
+    model = marian_relu_prefill<D=1024, H=16, F=4096, L=6, VOCAB=57060, MAX_T=1024>(
+        source_ids=source_ids, source_valid=source_valid,
+        target_ids=target_ids, target_valid=target_valid,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module marian_tc_big_tr_en_decode<B, E, Q>(
+    in extent past[],
+    in source_valid[B, E],
+    in target_ids[B, Q], in target_valid[B, (past + Q)],
+    in prior_self: layer_cache<6, B, 16, past, 64>,
+    in prior_cross: layer_cache<6, B, 16, E, 64>,
+    out logits[B, Q, 57060],
+    out self_cache: layer_cache<6, B, 16, (past + Q), 64>,
+    out cross_cache: layer_cache<6, B, 16, E, 64>
+) {
+    model = marian_relu_decode<D=1024, H=16, F=4096, L=6, VOCAB=57060, MAX_T=1024>(
+        past=past, source_valid=source_valid, target_ids=target_ids, target_valid=target_valid,
+        prior_self=prior_self, prior_cross=prior_cross,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}

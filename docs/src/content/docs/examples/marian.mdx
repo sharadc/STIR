@@ -15,9 +15,11 @@ end-of-sequence stopping.
 
 Set `B` to the batch size, `E` to the padded source width, and `Q` to the
 number of target slots in this call. These are positive elaboration sizes.
-`E` and the total target width each fit within 512 positions. Checkpoints on
-this page fix six layers per stack, eight 64-wide attention heads, and the
-vocabulary size `V` shown below.
+Each stack has six layers with 64 channels per head. The standard
+checkpoints have eight heads and a 512-position limit. The two TC-big
+checkpoints have 16 heads and a 1,024-position limit. Both `E` and the
+total target width must fit the selected checkpoint’s limit. Use that
+checkpoint’s vocabulary size `V` for the last dimension of the logits.
 
 | Call | Set at elaboration or runtime | Supply | Receive |
 | --- | --- | --- | --- |
@@ -34,7 +36,7 @@ and a valid initial target token.
 Every checkpoint below uses its pad ID as the decoder-start ID. Mark the
 initial decoder-start slot as valid. Target position indices count all slots,
 including masked slots. `past` is the common cached target width across the
-batch, and `past + Q` can be at most 512.
+batch, and `past + Q` must fit the target position limit.
 
 <EntryInterfaces />
 
@@ -42,11 +44,12 @@ batch, and `past + Q` can be at most 512.
 
 ### Carry state into the next call
 
-Prefill with `B=1, E=6, Q=1`, six source slots, and the valid decoder-start
+For an eight-head model, prefill with `B=1, E=6, Q=1` and the valid decoder-start
 token. Save the returned self-cache keys and values of shape `[6,1,8,1,64]`
 and cross-cache keys and values of shape `[6,1,8,6,64]`. Cache ordering is
 layer, batch, head, sequence, channel. Logits and all four cache tensors use
-BF16.
+BF16. For TC-big, change the head axis of both caches from 8 to 16
+and keep the same order.
 
 Call the same checkpoint's cached decode entry with `Q=1, past=1`. Pass the
 original source validity mask, the new target ID, and the two-slot target
@@ -55,6 +58,22 @@ and `prior_cross`. Carry forward the returned self cache with target width
 two and the retained cross cache. A new source sequence starts with prefill.
 
 <EntryInterfaces usage="cached-continuation" />
+
+## OPUS translation checkpoints
+
+Use the listed start token as the first visible target slot, even when its
+ID also denotes padding. Stop each row on its own end-of-sequence ID.
+The two TC-big checkpoints have nonzero stop IDs. The English to Rohingya
+checkpoint disables caching by default in its native configuration.
+When using the cached entry, explicitly pass the two returned caches
+and update `past` as described above.
+
+| Translation | Vocabulary | Start and pad ID | Stop ID | Heads | Position limit | Native cache default |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| French to English (`Helsinki-NLP/opus-mt-fr-en`) | 59,514 | 59,513 | 0 | 8 | 512 | Enabled |
+| Turkish to English (`Helsinki-NLP/opus-mt-tc-big-tr-en`) | 57,060 | 57,059 | 43,741 | 16 | 1,024 | Enabled |
+| English to Portuguese (`Helsinki-NLP/opus-mt-tc-big-en-pt`) | 54,776 | 54,775 | 44,670 | 16 | 1,024 | Enabled |
+| English to Rohingya (`linguardia/opus-mt-en-rhg`) | 64,111 | 64,109 | 0 | 8 | 512 | Disabled |
 
 ## Checkpoints
 
