@@ -1,0 +1,92 @@
+---
+title: M2M100, NLLB and SMALL-100
+description: Set language tokens, encode padded source text and continue translation with self-attention and cross-attention caches.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Each checkpoint has a translation entry and a continuation entry
+whose name ends in `_decode`. Use the same checkpoint, tokenizer,
+source mask and batch order for the entire translation.
+
+| Translation entry | Vocabulary V | Width D | Decoder layers L | Head width A |
+| --- | ---: | ---: | ---: | ---: |
+| `nllb_200_distilled_600m` | 256,206 | 1,024 | 12 | 64 |
+| `nllb_200_1_3b` | 256,206 | 1,024 | 24 | 64 |
+| `nllb_200_3_3b` | 256,206 | 2,048 | 24 | 128 |
+| `nllb_200_burmese_rakhine` | 256,205 | 1,024 | 12 | 64 |
+| `nllb_200_bambara_french` | 256,206 | 1,024 | 12 | 64 |
+| `m2m100_418m` | 128,112 | 1,024 | 12 | 64 |
+| `m2m100_1_2b` | 128,112 | 1,024 | 24 | 64 |
+| `small100` | 128,112 | 1,024 | 3 | 64 |
+
+Both the standard and distilled NLLB 1.3B checkpoints use
+`nllb_200_1_3b`. Bind the parameters for the release you selected.
+
+## Start a translation
+
+Set `B` to the positive batch size, `E` to the padded source length
+and `Q` to the decoder prefix length. Keep both lengths between 1
+and 1,024, including language and special tokens. All token IDs are
+int64 in `[0,V)`. Use the source sequence from the checkpoint’s
+tokenizer, including its language marker and end token.
+
+| Model | Source language setup | Decoder prefix |
+| --- | --- | --- |
+| [M2M100](https://huggingface.co/facebook/m2m100_418M) | Set the tokenizer’s source language. | Use `[2, target_language_id]` for `Q=2`. |
+| [NLLB](https://huggingface.co/facebook/nllb-200-distilled-600M) | Select the source language and script using the checkpoint tokenizer. | Put the target language and script ID after 2, with `Q=2`. |
+| [SMALL-100](https://huggingface.co/alirezamsh/small100) | The SMALL-100 tokenizer places the **target** language at the front of the source. | Use just `[2]` for `Q=1`. |
+
+For M2M100 and NLLB the two-token prefix supplies the target ID
+that generation would otherwise force at the first step. The
+[Bambara–French release](https://huggingface.co/Youssouf0123/bambara-french-nllb)
+uses `bam_Latn` and `fra_Latn`. Swap source and target to reverse
+direction. Use the Burmese–Rakhine release’s own token table for
+that pair. Its vocabulary is one row shorter.
+
+| Input | What to pass |
+| --- | --- |
+| `ids[B,E]` | Tokenized source. Right-pad with 1. |
+| `encoder_mask[B,E]` | Boolean. Set true for real source tokens and false for padding. Each row needs at least one valid token. |
+| `decoder_ids[B,Q]` | Unpadded decoder prefix for each translation. |
+| `decoder_bias[B,1,Q,Q]` | Additive BF16 causal bias. Use zero at and below the diagonal and the most negative finite BF16 value above it. |
+
+Read BF16 `logits[B,Q,V]` at the final query row for the next
+token. Stop if that token is 2. The other outputs are BF16
+`encoded[B,E,D]` and two caches, each with BF16 `keys` and
+`values`. Keep both caches for the next call. Each cache tensor
+has axes layer, batch, head, sequence and head channel.
+
+| Returned cache | Shape of each tensor | Next input |
+| --- | --- | --- |
+| `self_cache` | `[L,B,16,Q,A]` | `past_cache` |
+| `cross_cache` | `[L,B,16,E,A]` | `context_cache` |
+
+<EntryInterfaces usage="start-a-translation" />
+
+## Continue a translation
+
+Call the corresponding `_decode` entry. Preserve `B` and `E`.
+The scalar extent `past` is the number of decoder rows already
+stored, shared across the batch. Set `Q` to the count of new tokens,
+from 1 through `1024 − past`.
+
+Pass the original `encoder_mask`, the two caches from the table
+above and only the new `decoder_ids[B,Q]`. The cross cache contains
+the projected source. You can release `ids` and `encoded`.
+Build BF16 `decoder_bias[B,1,Q,past + Q]` with zero for column
+`j ≤ past + i` in row `i` and the most negative finite BF16 value
+elsewhere. This permits every previous token and the causal part
+of a new chunk.
+
+The outputs are BF16 `logits[B,Q,V]` for the new rows, the
+extended self cache of length `past + Q` and the unchanged
+cross cache. Pass these two caches forward and increase `past`
+by `Q`. A new source sentence needs a fresh translation call.
+
+| Example with one NLLB 600M sentence | Settings | Inputs and state |
+| --- | --- | --- |
+| `nllb_200_distilled_600m` | `B=1, E=12, Q=2` | Supply the source, its mask, the two-token prefix and a 2 × 2 causal bias. Keep both caches and choose a token from logits row 1. |
+| `nllb_200_distilled_600m_decode` | `B=1, E=12, Q=1`, `past=2` | Supply that token, both caches, the original mask and a 1 × 3 zero bias. The self cache now has three rows and the cross cache still has twelve. |
+
+<EntryInterfaces usage="continue-a-translation" />
