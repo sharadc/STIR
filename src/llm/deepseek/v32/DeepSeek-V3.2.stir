@@ -1,0 +1,9 @@
+from v32_text_decoder import v32_text_decoder;
+
+// Ordinary text generation stops at layer 60. The optional MTP draft layer is separate.
+module deepseek_v32<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 129280]) {
+    decoder = v32_text_decoder<D=7168, VOCAB=129280, LAYERS=61, DENSE=3, H=128, LR=512,
+        QR=1536, NOPE=128, R=64, V=128, IH=64, ID=128, TOP=2048, MAX_T=163840,
+        FFN=18432, MOE_DIM=2048, EXPERTS=256, SHARED=1, ROUTED=8, GROUPS=8, TOP_GROUPS=4>(
+        past=past, token_ids=token_ids, logits=logits);
+}
