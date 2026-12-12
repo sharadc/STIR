@@ -1,0 +1,142 @@
+from llm.gpt_oss.ops import biased_fc, expert_affine, router;
+from llm.trinity.ops import norm;
+from torch.binary_ops import add, bitwise_and, div, le, mul, ne, sub;
+from torch.clipping import clamp_max;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import amax, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, expand, flatten, repeat_interleave, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import abs, clamp, cos, sigmoid, sin;
+
+module privacy_window<B, Q, RADIUS>(in valid[B, Q], out bias[B, 1, Q, Q]) {
+    const minimum[];
+    tokens = ne(a=valid, b=0);
+    heads = unsqueeze<AXIS=1>(x=tokens.y);
+    keys = unsqueeze<AXIS=2>(x=heads.y);
+    visible = expand<AXIS=2, SIZE=Q>(x=keys.y);
+    slots = arange<N=Q>();
+    query = unsqueeze<AXIS=1>(x=slots.y);
+    key = unsqueeze<AXIS=0>(x=slots.y);
+    distance = sub(a=query.y, b=key.y);
+    magnitude = abs(x=distance.y);
+    within = le(a=magnitude.y, b=RADIUS);
+    batch_window = unsqueeze<AXIS=0>(x=within.y);
+    head_window = unsqueeze<AXIS=1>(x=batch_window.y);
+    local = bitwise_and(a=visible.y, b=head_window.y);
+    mask = where(condition=local.y, a=0, b=minimum, y=bias);
+}
+
+module privacy_rotate<B, Q, H, HD>(
+    in x[B, H, Q, HD], in c[B, 1, Q, exact_div(HD, 2)], in s[B, 1, Q, exact_div(HD, 2)],
+    out y[B, H, Q, HD]) {
+    even = slice<AXIS=3, START=0, STOP=HD, STEP=2>(x=x);
+    odd = slice<AXIS=3, START=1, STOP=HD, STEP=2>(x=x);
+    ac = mul(a=even.y, b=c);
+    bs = mul(a=odd.y, b=s);
+    bc = mul(a=odd.y, b=c);
+    asine = mul(a=even.y, b=s);
+    re = sub(a=ac.y, b=bs.y);
+    im = add(a=bc.y, b=asine.y);
+    first = unsqueeze<AXIS=4>(x=re.y);
+    second = unsqueeze<AXIS=4>(x=im.y);
+    pair = cat<AXIS=4>(a=first.y, b=second.y);
+    joined = flatten<AXIS=3>(x=pair.y, y=y);
+}
+
+module privacy_attention<B, Q, D, H, KV, HD>(
+    in x[B, Q, D], in bias[B, 1, Q, Q],
+    in c[B, 1, Q, exact_div(HD, 2)], in s[B, 1, Q, exact_div(HD, 2)], out y[B, Q, D]) {
+    const sinks[H];
+    const scale[];
+    query = biased_fc<OUTPUT_DIM=H * HD>(x=x);
+    key = biased_fc<OUTPUT_DIM=KV * HD>(x=x);
+    value = biased_fc<OUTPUT_DIM=KV * HD>(x=x);
+    qh = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    kh = unflatten<AXIS=2, FACTOR=KV>(x=key.y);
+    vh = unflatten<AXIS=2, FACTOR=KV>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=qh.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=kh.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=vh.y);
+    rotated_q = privacy_rotate(x=q.y, c=c, s=s);
+    rotated_k = privacy_rotate(x=k.y, c=c, s=s);
+    scaled_q = mul(a=rotated_q.y, b=scale);
+    scaled_k = mul(a=rotated_k.y, b=scale);
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=scaled_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+    scores = matmul(a=scaled_q.y, b=transposed.y);
+    scaled = mul(a=scores.y, b=1);
+    masked = add(a=scaled.y, b=bias);
+    shared = unsqueeze<AXIS=0>(x=sinks);
+    per_query = unsqueeze<AXIS=2>(x=shared.y);
+    per_key = unsqueeze<AXIS=3>(x=per_query.y);
+    batches = expand<AXIS=0, SIZE=B>(x=per_key.y);
+    columns = expand<AXIS=2, SIZE=Q>(x=batches.y);
+    combined = cat<AXIS=3>(a=masked.y, b=columns.y);
+    peak = amax<AXIS=3, KEEPDIM=1>(x=combined.y);
+    centered = sub(a=combined.y, b=peak.y);
+    probs = softmax<AXIS=3>(x=centered.y);
+    tokens = slice<AXIS=3, START=0, STOP=Q, STEP=1>(x=probs.y);
+    context = matmul(a=tokens.y, b=values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module privacy_experts<B, Q, D, FFN, EXPERTS, K>(in x[B, Q, D], out y[B, Q, D]) {
+    const limit[];
+    const negative_limit[];
+    const alpha[];
+    rows = flatten<AXIS=0>(x=x);
+    route = router<EXPERTS=EXPERTS, TOP_K=K>(x=rows.y);
+    weights = div(a=route.routing.weights, b=K);
+    selected = flatten<AXIS=0>(x=route.routing.indices);
+    repeated = repeat_interleave<AXIS=0, REPEATS=K>(x=rows.y);
+    projected = expert_affine<OUTPUT_DIM=2 * FFN, EXPERTS=EXPERTS>(x=repeated.y, indices=selected.y);
+    halves = chunk<AXIS=1>(x=projected.y);
+    gate = clamp_max(x=halves.left, maximum=limit);
+    up = clamp(x=halves.right, minimum=negative_limit, maximum=limit);
+    argument = mul(a=gate.y, b=alpha);
+    activated = sigmoid(x=argument.y);
+    glu = mul(a=gate.y, b=activated.y);
+    shifted = add(a=up.y, b=1);
+    gated = mul(a=shifted.y, b=glu.y);
+    down = expert_affine<OUTPUT_DIM=D, EXPERTS=EXPERTS>(x=gated.y, indices=selected.y);
+    flat_weights = flatten<AXIS=0>(x=weights.y);
+    column = unsqueeze<AXIS=1>(x=flat_weights.y);
+    weighted = mul(a=down.y, b=column.y);
+    choices = unflatten<AXIS=0, FACTOR=B * Q>(x=weighted.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=choices.y);
+    scaled = mul(a=combined.y, b=K);
+    result = unflatten<AXIS=0, FACTOR=B>(x=scaled.y, y=y);
+}
+
+module privacy_filter<B, Q, VOCAB, D, H, KV, HD, LAYERS, RADIUS, EXPERTS, K, FFN, LABELS>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, LABELS]) {
+    const table[VOCAB, D];
+    const frequencies[exact_div(HD, 2)];
+    const factor[];
+    embeddings = embedding(indices=ids, weight=table);
+    mask = privacy_window<RADIUS=RADIUS>(valid=valid);
+    column = unsqueeze<AXIS=2>(x=positions);
+    angles = mul(a=column.y, b=frequencies);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    real = mul(a=cosine.y, b=factor);
+    imaginary = mul(a=sine.y, b=factor);
+    c = unsqueeze<AXIS=1>(x=real.y);
+    s = unsqueeze<AXIS=1>(x=imaginary.y);
+    FOR layers[i in 0:LAYERS] {
+        hidden = (i == 0) ? embeddings.y : layers[i - 1].output.y;
+        input_norm = norm(x=hidden);
+        attention = privacy_attention<H=H, KV=KV, HD=HD>(x=input_norm.y, bias=mask.bias, c=c.y, s=s.y);
+        residual = add(a=hidden, b=attention.y);
+        post_norm = norm(x=residual.y);
+        experts = privacy_experts<FFN=FFN, EXPERTS=EXPERTS, K=K>(x=post_norm.y);
+        output = add(a=residual.y, b=experts.y);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].output.y);
+    scores = biased_fc<OUTPUT_DIM=LABELS>(x=final_norm.y, y=logits);
+}

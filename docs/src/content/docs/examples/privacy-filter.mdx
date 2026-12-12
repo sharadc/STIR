@@ -1,0 +1,38 @@
+---
+title: OpenAI Privacy Filter
+description: Produce 33 span-label scores per token with a bidirectional, locally attentive encoder.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Classify private spans
+
+Call `openai_privacy_filter` once per batch of tokenized passages.
+Set `B` to the positive number of passages. Set `Q` to their positive
+padded length, including special tokens. The checkpoint uses a default
+context of 128,000 tokens and a position limit of 131,072. Budget memory
+for a square attention bias if your implementation materializes it.
+
+| Port | Shape and type | Meaning |
+| --- | --- | --- |
+| `ids` | `[B, Q]` int64 | Token IDs from 0 through 200,063. The padding ID is 199,999. |
+| `valid` | `[B, Q]` int64 | Set 1 for a key that carries text and 0 for padding. An end token may share the padding ID, so supply its mask explicitly. |
+| `positions` | `[B, Q]` int64 | Rotary position IDs starting at 0 for each passage. Keep them below 131,072. |
+| `logits` | `[B, Q, 33]` BF16 | Raw scores in the checkpoint's `id2label` order. Ignore outputs at padded slots. |
+
+The window includes up to 128 slots on either side of each query in
+each layer. The window uses slot distance. Changing a position ID
+affects the rotary transform but cannot move a token into the window.
+Keep separate passages in separate rows.
+
+Class 0 means outside a span. Each group of four subsequent classes
+marks the beginning, interior, end or single token of a span, in that
+order. The groups cover account numbers, addresses, dates, email
+addresses, people, phone numbers, URLs and secrets.
+
+The caller decodes these scores, maps spans back to text and applies
+any redaction policy. The module returns no text or cache. When
+splitting longer passages, allow overlapping context and reconcile
+the predicted spans across chunk boundaries.
+
+<EntryInterfaces usage="classify-private-spans" />

@@ -1,0 +1,9 @@
+from privacy_filter import privacy_filter;
+
+module openai_privacy_filter<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, Q, 33]) {
+    model = privacy_filter<
+        VOCAB=200064, D=640, H=14, KV=2, HD=64, LAYERS=8,
+        RADIUS=128, EXPERTS=128, K=4, FFN=640, LABELS=33>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}
