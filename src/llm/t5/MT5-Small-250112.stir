@@ -1,0 +1,36 @@
+from flan_t5 import flan_t5_prefill, flan_t5_decode;
+from t5 import layer_cache;
+
+module mt5_small_250112<B, E, Q>(
+    in ids[B, E],
+    in encoder_mask[B, E],
+    in decoder_ids[B, Q],
+    in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, 250112],
+    out encoded[B, E, 512],
+    out self_cache: layer_cache<8, B, 6, Q, 64>,
+    out cross_cache: layer_cache<8, B, 6, E, 64>
+) {
+    model = flan_t5_prefill<
+        VOCAB=250112, D=512, FFN=1024, H=6, HD=64, EL=8, DL=8, BUCKETS=32, APPROXIMATE=1>(
+        ids=ids, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        logits=logits, encoded=encoded, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module mt5_small_250112_decode<B, E, Q>(
+    in extent past[],
+    in encoder_mask[B, E],
+    in decoder_ids[B, Q],
+    in decoder_bias[B, 1, Q, (past + Q)],
+    in past_cache: layer_cache<8, B, 6, past, 64>,
+    in context_cache: layer_cache<8, B, 6, E, 64>,
+    out logits[B, Q, 250112],
+    out self_cache: layer_cache<8, B, 6, (past + Q), 64>,
+    out cross_cache: layer_cache<8, B, 6, E, 64>
+) {
+    model = flan_t5_decode<
+        VOCAB=250112, D=512, FFN=1024, H=6, HD=64, DL=8, BUCKETS=32, APPROXIMATE=1>(
+        past=past, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache, logits=logits, self_cache=self_cache,
+        cross_cache=cross_cache);
+}
