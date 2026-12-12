@@ -1,0 +1,9 @@
+from vilt import vilt_qa;
+
+module vilt_b32_vqa_pl<B, Q, GH, GW>(
+    in ids[B, Q], in mask[B, Q], in pixels[B, 3, GH * 32, GW * 32],
+    in patch_order[B, GH * GW], out logits[B, 651]) {
+    model = vilt_qa<GH=GH, GW=GW, VOCAB=60000, POSITIONS=40, D=768, PATCH=32, GRID=12,
+        HEADS=12, FFN=3072, LAYERS=12, ANSWERS=651>(
+        ids=ids, mask=mask, pixels=pixels, patch_order=patch_order, logits=logits);
+}

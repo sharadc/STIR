@@ -1,0 +1,46 @@
+---
+title: ViLT
+description: Score answer labels from a question and a single image using ViLT B/32.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Answer a question
+
+Choose the checkpoint's entry. Each one scores a fixed answer vocabulary.
+Use the tokenizer and the `id2label` table from the same checkpoint.
+
+| Checkpoint | Module | Token vocabulary | Answers |
+| --- | --- | ---: | ---: |
+| `dandelin/vilt-b32-finetuned-vqa` and `tufa15nik/vilt-finetuned-vqasi` | `vilt_b32_vqa` | 30,522 | 3,129 |
+| `azwierzc/vilt-b32-finetuned-vqa-pl` | `vilt_b32_vqa_pl` | 60,000 | 651 |
+| `Bingsu/temp_vilt_vqa` | `vilt_b32_vqa_4504` | 50,265 | 4,504 |
+| `nflechas/VQArt` | `vilt_b32_vqart` | 30,522 | 15 |
+
+Set `B` to the positive number of question and image pairs and `Q` to the
+padded question length from 1 to 40 including special tokens. Set `GH` and
+`GW` to the positive patch row and column counts. Divide the processed
+height and width by 32 to get them. All rows in one call use the same
+unpadded image dimensions. Group different aspect ratios in separate calls.
+
+- Pass integer `ids[B,Q]` with the classification token first. The Boolean
+  `mask[B,Q]` is true for real text and special tokens and false for right
+  padding. The module assigns text segment zero.
+- Supply BF16 `pixels[B,3,32*GH,32*GW]` in RGB order. Use the checkpoint
+  processor's aspect-preserving resize with target shorter edge 384 and
+  size divisor 32. Divide pixel values by 255, subtract 0.5 and divide by
+  0.5 in each channel. The model resizes the learned 12 × 12 position grid
+  to the patch grid.
+- Pass INT64 `patch_order[B,GH*GW]`. Each row is a permutation of the
+  zero-based row-major patch indices. The native sampler draws all valid
+  patches without replacement. Reuse its order to reproduce a particular
+  call or pass consecutive indices for a deterministic raster scan.
+  The module prepends the image class token.
+
+For example, a 384 × 512 image and an eight-token question use
+`vilt_b32_vqa<B=1,Q=8,GH=12,GW=16>` with `patch_order[1,192]`.
+Read BF16 `logits[1,3129]` and look up the highest-scoring column in
+the answer table. Apply sigmoid per column for independent answer scores.
+Every pair is independent. No state carries into the next call.
+
+<EntryInterfaces usage="answer-a-question" />

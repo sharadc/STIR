@@ -1,0 +1,126 @@
+from llm.bert.bert_ops import bert_linear, bert_norm, bert_padding, sequence_embedding;
+from vision.common.transformer_ops import biased_fc, normalization_parameters, vision_mlp, vision_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.binary_ops import add, div;
+from torch.creation_ops import arange, full_like;
+from torch.depth_primitives import bilinear2d;
+from torch.index_primitives import index2d;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, layer_norm, softmax;
+from torch.shape_ops import cat, expand, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu, tanh;
+
+// For a batch of unpadded images, every patch participates exactly once.
+// Sample or choose its position in the joint sequence before the call.
+module vilt_image<B, GH, GW, D, PATCH, GRID>(
+    in pixels[B, 3, GH * PATCH, GW * PATCH], in patch_order[B, GH * GW],
+    out tokens[B, 1 + GH * GW, D]) {
+    const cls[1, 1, D];
+    const positions[1, 1 + GRID * GRID, D];
+    patches = spatial_conv<OUTPUT=D, KERNEL=PATCH, STRIDE=PATCH, PADDING=0, GROUPS=1>(x=pixels);
+    flat = flatten<AXIS=2>(x=patches.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=flat.y);
+    spatial = slice<AXIS=1, START=1, STOP=1 + GRID * GRID, STEP=1>(x=positions);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=spatial.y);
+    grid = unflatten<AXIS=2, FACTOR=GRID>(x=channels.y);
+    interpolated = bilinear2d<ALIGN_CORNERS=1, OH=GH, OW=GW>(x=grid.y);
+    table = flatten<AXIS=2>(x=interpolated.y);
+    layout = swap_axis<AXIS0=1, AXIS1=2>(x=table.y);
+    per_image = expand<AXIS=0, SIZE=B>(x=layout.y);
+    indices = arange<N=B>();
+    rows = unsqueeze<AXIS=1>(x=indices.y);
+    ordered = index2d(x=sequence.y, rows=rows.y, columns=patch_order);
+    ordered_positions = index2d(x=per_image.y, rows=rows.y, columns=patch_order);
+    prefix = expand<AXIS=0, SIZE=B>(x=cls);
+    first = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=positions);
+    prefix_position = expand<AXIS=0, SIZE=B>(x=first.y);
+    all_tokens = cat<AXIS=1>(a=prefix.y, b=ordered.y);
+    all_positions = cat<AXIS=1>(a=prefix_position.y, b=ordered_positions.y);
+    positioned = add(a=all_tokens.y, b=all_positions.y, y=tokens);
+}
+
+module vilt_attention<B, T, D, HEADS>(
+    in x[B, T, D], in bias[B, 1, T, T], in all_valid[], out y[B, T, D]) {
+    const divisor[];
+    query = bert_linear<OUTPUT=D>(x=x);
+    key = bert_linear<OUTPUT=D>(x=x);
+    value = bert_linear<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = div(a=product.y, b=divisor);
+    if (all_valid) {
+        scores = scaled.y;
+    }
+    else {
+        masked = add(a=scaled.y, b=bias, y=scores);
+    }
+    probabilities = softmax<AXIS=3>(x=scores);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = bert_linear<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module vilt_block<B, T, D, HEADS, FFN>(
+    in x[B, T, D], in bias[B, 1, T, T], in all_valid[], out y[B, T, D]) {
+    first_norm = vision_norm(x=x);
+    attention = vilt_attention<HEADS=HEADS>(x=first_norm.y, bias=bias, all_valid=all_valid);
+    attended = add(a=attention.y, b=x);
+    second_norm = vision_norm(x=attended.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=second_norm.y);
+    residual = add(a=mlp.y, b=attended.y, y=y);
+}
+
+module vilt_text<B, Q, VOCAB, POSITIONS, D>(
+    in ids[B, Q], in positions[1, Q], out y[B, Q, D]) {
+    types = full_like(x=ids, value=0);
+    tokens = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    segments = sequence_embedding<ROWS=2, D=D>(ids=types.y);
+    typed = add(a=tokens.y, b=segments.y);
+    position = sequence_embedding<ROWS=POSITIONS, D=D>(ids=positions);
+    positioned = add(a=typed.y, b=position.y);
+    normalization = bert_norm(x=positioned.y, y=y);
+}
+
+module vilt_qa<B, Q, GH, GW, VOCAB, POSITIONS, D, PATCH, GRID, HEADS, FFN, LAYERS, ANSWERS>(
+    in ids[B, Q], in mask[B, Q], in pixels[B, 3, GH * PATCH, GW * PATCH],
+    in patch_order[B, GH * GW], out logits[B, ANSWERS]) {
+    const position_ids[1, POSITIONS];
+    const modality[2, D];
+    const normalization: normalization_parameters<2 * D>;
+    const epsilon[];
+    indices = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=position_ids);
+    text = vilt_text<VOCAB=VOCAB, POSITIONS=POSITIONS, D=D>(ids=ids, positions=indices.y);
+    image = vilt_image<GH=GH, GW=GW, D=D, PATCH=PATCH, GRID=GRID>(pixels=pixels, patch_order=patch_order);
+    text_types = full_like(x=mask, value=0);
+    prefix_type = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=patch_order);
+    group = cat<AXIS=1>(a=prefix_type.y, b=patch_order);
+    image_mask = full_like(x=group.y, value=1);
+    image_types = full_like(x=image_mask.y, value=1);
+    text_modality = embedding(indices=text_types.y, weight=modality);
+    image_modality = embedding(indices=image_types.y, weight=modality);
+    question = add(a=text.y, b=text_modality.y);
+    picture = add(a=image.tokens, b=image_modality.y);
+    sequence = cat<AXIS=1>(a=question.y, b=picture.y);
+    valid = cat<AXIS=1>(a=mask, b=image_mask.y);
+    padding = bert_padding(mask=valid.y);
+    FOR layers[i in 0:LAYERS] {
+        block = vilt_block<HEADS=HEADS, FFN=FFN>(
+            x=i == 0 ? sequence.y : layers[i - 1].block.y,
+            bias=padding.bias, all_valid=padding.all_valid);
+    }
+    final_norm = vision_norm(x=layers[LAYERS - 1].block.y);
+    first = select<AXIS=1, INDEX=0>(x=final_norm.y);
+    pooler = biased_fc<OUTPUT=D>(x=first.y);
+    pooled = tanh(x=pooler.y);
+    up = biased_fc<OUTPUT=2 * D>(x=pooled.y);
+    normalized = layer_norm(x=up.y, weight=normalization.weight, bias=normalization.bias, epsilon=epsilon);
+    activated = gelu<APPROXIMATE=0>(x=normalized.y);
+    answer = biased_fc<OUTPUT=ANSWERS>(x=activated.y, y=logits);
+}
