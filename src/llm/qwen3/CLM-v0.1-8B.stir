@@ -1,0 +1,17 @@
+from clm import clm_encode, clm_rank;
+
+module clm_0_1_8b_state<B, Q>(
+    in ids[B, Q], in attention_mask[B, Q], in positions[B, Q], out vectors[B, 512]) {
+    model = clm_encode<VOCAB=151936, D=4096, FFN=12288, H=32, KV=8, HD=128, LAYERS=36, WIDTH=1536, P=512>(
+        ids=ids, attention_mask=attention_mask, positions=positions, vectors=vectors);
+}
+
+module clm_0_1_8b_action<B, Q>(
+    in ids[B, Q], in attention_mask[B, Q], in positions[B, Q], out vectors[B, 512]) {
+    model = clm_encode<VOCAB=151936, D=4096, FFN=12288, H=32, KV=8, HD=128, LAYERS=36, WIDTH=1536, P=512>(
+        ids=ids, attention_mask=attention_mask, positions=positions, vectors=vectors);
+}
+
+module clm_0_1_8b_rank<N>(in query[512], in actions[N, 512], in temperature[], out logits[N]) {
+    model = clm_rank(query=query, actions=actions, temperature=temperature, logits=logits);
+}

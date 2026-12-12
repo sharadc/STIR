@@ -1,0 +1,63 @@
+---
+title: Contrastive Language Model
+description: Encode state and action text separately and rank candidates with CLM v0.1 8B.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+[CLM v0.1 8B](https://huggingface.co/Contrastive-LM/CLM-v0.1-8B) uses
+the [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) text encoder and
+two learned projection heads. Run the action encoder once for a fixed
+set of candidates. A new question then needs only the state encoder
+and one scoring call.
+
+## Encode a state
+
+Call `clm_0_1_8b_state` on the state text and question instructions
+formatted by CLM. For both encoders, set `B` to the number of nonempty
+sequences and `Q` to the padded token width. Both are positive.
+Keep positions within the 40,960-token Qwen3 limit and observe the
+shorter input limit of your serving configuration.
+
+| Integer input | Layout |
+| --- | --- |
+| `ids[B, Q]` | Qwen3 token IDs in the range 0 through 151,935 |
+| `attention_mask[B, Q]` | One at each valid token and zero for left or right padding |
+| `positions[B, Q]` | Zero-based positions increasing by one over valid tokens in each row |
+
+The encoder selects the last valid token in each row, normalizes its
+BF16 features in FP32, and applies the state head. The result
+`vectors[B, 512]` holds one FP32 unit vector per state. There is no
+KV cache between calls.
+
+<EntryInterfaces usage="encode-a-state" />
+
+## Encode candidate actions
+
+Call `clm_0_1_8b_action` with the same three inputs, using one row per
+candidate text. Choose `B` and `Q` independently of the state batch.
+The action head has its own weights. It returns FP32 unit vectors
+`vectors[B, 512]` in input order.
+
+For a new question over the same candidates, keep these vectors and
+the candidate IDs together. Recompute the affected rows when the
+candidate text changes. Recompute the whole set if the encoder,
+tokenization or action projection changes.
+
+<EntryInterfaces usage="encode-candidate-actions" />
+
+## Rank reusable candidates
+
+For `clm_0_1_8b_rank`, set `N` to the positive number of candidates
+for one question. Pass one state vector as `query[512]`, the matching
+action vectors as `actions[N, 512]` and a scalar `temperature` greater
+than zero and at most 100. All three inputs are FP32. Use 1 for the
+standard temperature.
+
+The result `logits[N]` contains FP32 dot products multiplied by the
+learned scale, capped at 100, and divided by the temperature. Sort
+in descending order or apply softmax across these `N` scores. Run
+another call with the next state vector and the same `actions` to
+reuse the candidate work. No additional state is required.
+
+<EntryInterfaces usage="rank-reusable-candidates" />

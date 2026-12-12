@@ -1,0 +1,52 @@
+from "Qwen3-Embedding-4B.stir" import qwen3_text_embedding;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import qwen3_vl_last_valid;
+from multimodal.qwen.packed_vision import packed_norm;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, div, mul;
+from torch.clipping import clamp_max;
+from torch.linalg_ops import matmul;
+from torch.reduction_ops import norm;
+from torch.shape_ops import expand;
+from torch.unary_ops import clamp_min, exp, gelu;
+
+// The embedding client adds epsilon. Each projection head clamps its own norm.
+module clm_last_embedding<B, Q, D>(
+    in hidden[B, Q, D], in attention_mask[B, Q], out embedding[B, D]) {
+    const epsilon[];
+    last = qwen3_vl_last_valid(hidden=hidden, attention_mask=attention_mask);
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=last.y);
+    denominator = add(a=magnitude.y, b=epsilon);
+    normalized = div(a=last.y, b=denominator.y, y=embedding);
+}
+
+module clm_projection<B, D, WIDTH, P>(in x[B, D], out vectors[B, P]) {
+    const epsilon[];
+    first = biased_fc<OUTPUT=WIDTH>(x=x);
+    activated = gelu<APPROXIMATE=0>(x=first.y);
+    middle = biased_fc<OUTPUT=WIDTH>(x=activated.y);
+    normalized = packed_norm(x=middle.y);
+    hidden = gelu<APPROXIMATE=0>(x=normalized.y);
+    projected = biased_fc<OUTPUT=P>(x=hidden.y);
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=projected.y);
+    bounded = clamp_min(x=magnitude.y, minimum=epsilon);
+    columns = expand<AXIS=1, SIZE=P>(x=bounded.y);
+    unit = div(a=projected.y, b=columns.y, y=vectors);
+}
+
+module clm_encode<B, Q, VOCAB, D, FFN, H, KV, HD, LAYERS, WIDTH, P>(
+    in ids[B, Q], in attention_mask[B, Q], in positions[B, Q], out vectors[B, P]) {
+    encoder = qwen3_text_embedding<VOCAB=VOCAB, D=D, FFN=FFN, H=H, KV=KV, HD=HD, LAYERS=LAYERS>(
+        ids=ids, attention_mask=attention_mask, positions=positions);
+    replace encoder.readout with clm_last_embedding;
+    head = clm_projection<WIDTH=WIDTH, P=P>(x=encoder.embedding, vectors=vectors);
+}
+
+module clm_rank<N, P>(in query[P], in actions[N, P], in temperature[], out logits[N]) {
+    const logit_scale[];
+    const limit[];
+    exponent = exp(x=logit_scale);
+    scale = clamp_max(x=exponent.y, maximum=limit);
+    cosine = matmul(a=actions, b=query);
+    scaled = mul(a=scale.y, b=cosine.y);
+    calibrated = div(a=scaled.y, b=temperature, y=logits);
+}
