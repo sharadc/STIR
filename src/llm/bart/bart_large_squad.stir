@@ -1,0 +1,9 @@
+from bart_spans import bart_spans;
+
+module bart_large_squad<B, Q>(
+    in ids[B, Q], in encoder_mask[B, Q], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    model = bart_spans<D=1024, H=16, VOCAB=50265, LIMIT=1024, FFN=4096, L=12>(
+        ids=ids, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        start_logits=start_logits, end_logits=end_logits);
+}

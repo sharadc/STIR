@@ -1,0 +1,69 @@
+from bart import bart_embedding, bart_encoder_block, bart_decoder_block, bart_language_head;
+from llm.t5.t5 import layer_cache;
+from vision.common.transformer_ops import biased_fc;
+from torch.shape_ops import unsqueeze, cat;
+from torch.vision_primitives import index2d;
+from torch.creation_ops import arange;
+from torch.unary_ops import tanh;
+
+module distilbart_model<B, E, Q, D, VOCAB, LIMIT, H, FFN, EL, L>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out encoded[B, E, D], out decoded[B, Q, D],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    source = bart_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT, TARGET=0>(ids=ids, past=0);
+    FOR encoder[i in 0:EL] {
+        block = bart_encoder_block<H=H, FFN=FFN>(
+            x=i == 0 ? source.y : encoder[i - 1].block.y, mask=encoder_mask);
+    }
+    encoded = encoder[EL - 1].block.y;
+    target = bart_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT, TARGET=1>(ids=decoder_ids, past=0);
+    FOR decoder[i in 0:L] {
+        block = bart_decoder_block<H=H, FFN=FFN>(
+            x=i == 0 ? target.y : decoder[i - 1].block.y, encoded=encoded, mask=encoder_mask, bias=decoder_bias);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        context_key = unsqueeze<AXIS=0>(x=block.cross_cache.keys);
+        context_value = unsqueeze<AXIS=0>(x=block.cross_cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+            cross_keys = context_key.y;
+            cross_values = context_value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+            append_cross_key = cat<AXIS=0>(a=decoder[i - 1].cross_keys, b=context_key.y, y=cross_keys);
+            append_cross_value = cat<AXIS=0>(a=decoder[i - 1].cross_values, b=context_value.y, y=cross_values);
+        }
+    }
+    decoded = decoder[L - 1].block.y;
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = decoder[L - 1].cross_keys;
+    cross_cache.values = decoder[L - 1].cross_values;
+}
+
+module distilbart_prefill<B, E, Q, D, VOCAB, LIMIT, H, FFN, EL, L>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB], out encoded[B, E, D],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    body = distilbart_model<D=D, VOCAB=VOCAB, LIMIT=LIMIT, H=H, FFN=FFN, EL=EL, L=L>(
+        ids=ids, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        encoded=encoded, self_cache=self_cache, cross_cache=cross_cache);
+    head = bart_language_head<VOCAB=VOCAB>(x=body.decoded, y=logits);
+}
+
+module distilbart_score<B, Q, D, VOCAB, LIMIT, H, FFN, EL, L, LABELS>(
+    in ids[B, Q], in encoder_mask[B, Q], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    in last_eos[B], out logits[B, LABELS]) {
+    body = distilbart_model<D=D, VOCAB=VOCAB, LIMIT=LIMIT, H=H, FFN=FFN, EL=EL, L=L>(
+        ids=ids, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias);
+    batches = arange<N=B>();
+    selected = index2d(x=body.decoded, rows=batches.y, columns=last_eos);
+    hidden = biased_fc<OUTPUT=D>(x=selected.y);
+    activated = tanh(x=hidden.y);
+    output = biased_fc<OUTPUT=LABELS>(x=activated.y, y=logits);
+}

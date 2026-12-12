@@ -12,11 +12,20 @@ size, `E` for the padded source length and `Q` for the number of decoder
 tokens in this call. Each length has its own limit in the table. The
 decoder limit includes any prefix from previous calls.
 
-| Checkpoint | Module | Vocabulary | Position limit | Start ID | Layers | Heads | Head width |
+| Checkpoint | Module | Vocabulary | Position limit | Start ID | Decoder layers | Heads | Head width |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `facebook/bart-large-cnn`, paper2slides, MEETING_SUMMARY, XSum-SAMSum | `bart_large_cnn` | 50,264 | 1,024 | 2 | 12 | 16 | 64 |
+| `facebook/bart-large-cnn`, `facebook/bart-large-xsum`, paper2slides, MEETING_SUMMARY, XSum-SAMSum and `kabita-choudhary/finetuned-bart-for-conversation-summary` | `bart_large_cnn` | 50,264 | 1,024 | 2 | 12 | 16 | 64 |
 | `ELiRF/NASCA` and `NASES` | `bart_nas` | 60,000 | 512 | 1 | 12 | 16 | 64 |
 | `EbanLee/kobart-summary-v3` | `kobart_summary` | 30,000 | 1,026 | 1 | 6 | 16 | 48 |
+| `sshleifer/distilbart-cnn-12-6`, `sshleifer/distilbart-xsum-12-6` and `philschmid/distilbart-cnn-12-6-samsum` | `distilbart_12_6` | 50,264 | 1,024 | 2 | 6 | 16 | 64 |
+| `sshleifer/distilbart-cnn-6-6` | `distilbart_6_6` | 50,264 | 1,024 | 2 | 6 | 16 | 64 |
+| `sshleifer/distilbart-xsum-12-1` | `distilbart_12_1` | 50,264 | 1,024 | 2 | 1 | 16 | 64 |
+| `slauw87/bart_summarisation`, `transformer3/H2-keywordextractor` and `MohamedZaitoon/bart-fine-tune` | `bart_large_generation` | 50,265 | 1,024 | 2 | 12 | 16 | 64 |
+| NYTK Hungarian HI and NOL summarizers | `bart_hungarian` | 30,000 | 1,024 | 2 | 6 | 12 | 64 |
+
+DistilBART names give encoder depth first and decoder depth second.
+Size both cache bundles by decoder depth. The `12_1` model has a single
+layer of keys and values in **each** bundle. The `12_6` model has six.
 
 1. Tokenize the source with the checkpoint tokenizer. Pass int64
    `ids[B,E]` and a boolean `encoder_mask[B,E]`. Mark valid tokens true and
@@ -32,6 +41,11 @@ Read BF16 `logits[B,Q,V]` over the vocabulary and the source states
 predicts the next target token. Apply the desired sampling or beam-search
 policy outside the entry. Keep the encoder mask and both cache bundles
 if generation continues.
+
+The DistilBART CNN releases and `slauw87/bart_summarisation` request
+ID 0 as the first generated token after decoder start. Apply this
+constraint in your generation loop to follow those defaults. Use the
+checkpoint’s own tokenizer even if another release uses the same module.
 
 <EntryInterfaces usage="generate-text" />
 
@@ -61,8 +75,10 @@ advance `past` by the number of newly consumed tokens.
 
 ## Score a pair
 
-Use `bart_mnli` for `facebook/bart-large-mnli` or `bart_ranker` for
-`bsl/bart-ranker`. Set positive `B` and the common padded sequence length
+Use `bart_mnli` for `facebook/bart-large-mnli` and
+`ClaudeYang/awesome_fb_model`. The one-layer student
+`valhalla/distilbart-mnli-12-1` uses `distilbart_mnli_12_1`.
+For `bsl/bart-ranker` use `bart_ranker`. Set positive `B` and the common padded sequence length
 `Q` from 1 to 1,024. Use the checkpoint’s pair encoding with its separator
 and final EOS tokens. Keep all IDs below 50,265.
 
@@ -74,7 +90,7 @@ and final EOS tokens. Keep all IDs below 50,265.
   the same number of EOS tokens per example. Right padding may move the
   final EOS to a different column in each row.
 
-The MNLI entry returns BF16 `logits[B,3]` in contradiction, neutral and
+Each MNLI entry returns BF16 `logits[B,3]` in contradiction, neutral and
 entailment order. The ranker returns a raw BF16 score in `logits[B,1]` per
 example. Score each pair independently. No state carries over.
 
@@ -82,13 +98,36 @@ example. Score each pair independently. No state carries over.
 
 ## Read hidden states
 
-For `facebook/bart-base` use `bart_base` with the generation input layout.
+For `facebook/bart-base` use `bart_base`. For `facebook/bart-large` use
+`bart_large`. Both use the generation input layout.
 Use positive `B`, `E` and `Q`, with both lengths at most 1,024. Token IDs
 are in 0–50,264. Supply a decoder sequence starting with ID 2.
 
-Read BF16 `encoded[B,E,768]` and `decoded[B,Q,768]` for downstream heads.
-The returned self and cross keys and values have shapes `[6,B,12,Q,64]`
-and `[6,B,12,E,64]`. This entry computes a full sequence in one call.
+Read BF16 `encoded[B,E,D]` and `decoded[B,Q,D]` for downstream heads.
+The returned self and cross keys and values have shapes `[L,B,H,Q,64]`
+and `[L,B,H,E,64]`. Base uses `D=768, L=6, H=12` and Large uses
+`D=1024, L=12, H=16`. Each call computes the full sequence.
 No continuation or vocabulary projection is required to extract features.
 
 <EntryInterfaces usage="read-hidden-states" />
+
+## Extract answer spans
+
+Use `bart_large_squad` for `valhalla/bart-large-finetuned-squadv1`.
+Set positive batch size `B` and padded question-plus-passage width `Q`
+up to 1,024. Prepare the pair with the checkpoint tokenizer and keep its
+token-to-character offsets.
+
+| Input | What to pass |
+| --- | --- |
+| `ids[B,Q]` | int64 pair IDs in 0–50,264, including separators and the final EOS |
+| `encoder_mask[B,Q]` | Boolean true for real tokens and false for right padding |
+| `decoder_ids[B,Q]` | int64 ID 2 followed by all but the last column of `ids` |
+| `decoder_bias[B,1,Q,Q]` | BF16 zero through the diagonal and the smallest finite BF16 value above it |
+
+Read BF16 `start_logits[B,Q]` and `end_logits[B,Q]`. Their positions
+index the original pair. Restrict span candidates to passage tokens,
+choose a start and an inclusive end at or after it, then use the original
+offsets to recover the text. No state carries into another example.
+
+<EntryInterfaces usage="extract-answer-spans" />
