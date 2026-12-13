@@ -1,0 +1,37 @@
+from vision.stable_diffusion.stable_diffusion_vae import sd_latent_encode;
+from svd_conditioning import svd_image;
+from svd_decoder import svd_decode;
+from svd_unet import svd_predict;
+
+static STAGES = [
+    {width: 320, heads: 5, attention: 1},
+    {width: 640, heads: 10, attention: 1},
+    {width: 1280, heads: 20, attention: 1},
+    {width: 1280, heads: 20, attention: 0}
+];
+
+module svd_14_step<B, H, W>(
+    in sample[B, 14, 8, H, W], in timestep[B], in context[B, 1, 1024], in time_ids[B, 3],
+    out prediction[B, 14, 4, H, W]) {
+    model = svd_predict<STAGES=STAGES, CONTEXT=1024, GROUPS=32, WIDTH=256>(
+        sample=sample, timestep=timestep, context=context, time_ids=time_ids, prediction=prediction);
+}
+
+static DOWN = [{width: 128}, {width: 256}, {width: 512}, {width: 512}];
+static UP = [{width: 512}, {width: 512}, {width: 256}, {width: 128}];
+
+module svd_14_image<B>(in pixels[B, 3, 224, 224], out embedding[B, 1024]) {
+    model = svd_image<IMAGE=224, D=1280, FFN=5120, PATCH=14, HEADS=16, LAYERS=32, PROJECTION=1024>(
+        pixels=pixels, embedding=embedding);
+}
+
+module svd_14_encode<B, H, W>(in pixels[B, 3, H, W],
+    out mean[B, 4, floor_div(H, 8), floor_div(W, 8)], out log_variance[B, 4, floor_div(H, 8), floor_div(W, 8)],
+    out deviation[B, 4, floor_div(H, 8), floor_div(W, 8)], out variance[B, 4, floor_div(H, 8), floor_div(W, 8)]) {
+    model = sd_latent_encode<LATENT=4, GROUPS=32, DEPTH=2, STAGES=DOWN>(
+        pixels=pixels, mean=mean, log_variance=log_variance, deviation=deviation, variance=variance);
+}
+
+module svd_14_decode<B, F, H, W>(in latent[B, F, 4, H, W], out pixels[B, F, 3, 8 * H, 8 * W]) {
+    model = svd_decode<LATENT=4, GROUPS=32, DEPTH=2, STAGES=UP>(latent=latent, pixels=pixels);
+}

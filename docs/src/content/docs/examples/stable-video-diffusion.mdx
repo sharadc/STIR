@@ -1,0 +1,94 @@
+---
+title: Stable Video Diffusion
+description: Prepare an opening image, predict a video update, and decode a clip or a sequence of chunks.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the four modules for the same checkpoint together. The caller
+prepares the image, supplies noise and runs the scheduler. `B` counts
+independent rows in a call. Use positive sizes throughout.
+
+| Release | Module prefix | Frames per denoiser call |
+| --- | --- | ---: |
+| [Image to video](https://huggingface.co/stabilityai/stable-video-diffusion-img2vid) | `svd_14` | 14 |
+| [Image to video XT](https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt) | `svd_xt_25` | 25 |
+
+For example, for an XT video at 576 by 1024, call `svd_xt_25_image` and
+`svd_xt_25_encode` once each. Then run `svd_xt_25_step` at each scheduler
+timestep with `H=72` and `W=128`. Finish with `svd_xt_25_decode`.
+
+## Project the opening image
+
+Set `B` to the number of opening images. Prepare RGB images in `[0,1]`.
+For the Diffusers PIL path, map them to `[-1,1]`, resize to 224 by 224
+using antialiased bicubic interpolation, and map back to `[0,1]`.
+Subtract the [CLIP channel means](https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt/blob/9e43909513c6714f1bc78bcb44d96e733cd242aa/feature_extractor/preprocessor_config.json)
+`(0.48145466, 0.4578275, 0.40821073)` and divide by
+`(0.26862954, 0.26130258, 0.27577711)`.
+
+Pass BF16 `pixels[B,3,224,224]`. Insert a length-one sequence axis into
+the returned BF16 `embedding[B,1024]` to make `context[B,1,1024]`.
+Keep this projection for every timestep. There is no extra vector normalization.
+
+<EntryInterfaces usage="project-the-opening-image" />
+
+## Encode the noisy reference
+
+Here `H` and `W` count **pixels**. Use multiples of 64 to feed the
+denoiser. Resize the same RGB image to the output resolution, map it to
+`[-1,1]` and add independent standard Gaussian noise multiplied by the
+augmentation strength. Use the same strength in `time_ids` below.
+
+Supply BF16 `pixels[B,3,H,W]`. Each output has BF16 layout
+`[B,4,H/8,W/8]`. The posterior returns `mean`, `log_variance`,
+`deviation` and `variance`. Use `mean` directly for the reference,
+with no random posterior sample and no scale factor. Repeat it across
+the clip's frame axis. Keep those reference channels fixed.
+
+<EntryInterfaces usage="encode-the-noisy-reference" />
+
+## Denoise a clip
+
+Set `H` and `W` to **latent** height and width, each a multiple of 8.
+In this section `F` denotes the checkpoint's fixed frame count.
+Initialize four latent channels of noise using the scheduler's starting
+scale. Prepare each input as follows.
+
+| Input | Contents |
+| --- | --- |
+| `sample[B,F,8,H,W]` | BF16. Channels 0–3 contain the noisy video after scheduler input scaling. Channels 4–7 contain the repeated reference mean. |
+| `context[B,1,1024]` | BF16 projected image in the same row order. |
+| `time_ids[B,3]` | BF16 values in order `(fps-1, motion_bucket_id, noise_aug_strength)`. For 7 fps with standard settings use `(6,127,0.02)`. |
+| `timestep[B]` | FP32 scheduler timestep for each clip. The value can be fractional. |
+
+Use BF16 `prediction[B,F,4,H,W]` to advance only the noisy video.
+
+| Mode | Batch and conditioning | Update |
+| --- | --- | --- |
+| Conditional | One row per video with both image inputs. | Use the prediction directly. |
+| Classifier-free guidance | Double `B`. Put rows with zero context and zero reference first, then their conditioned copies. Keep the noisy video and time inputs equal in each pair. | For each frame combine the pair as `unconditional + scale * (conditional - unconditional)`. |
+
+At `t₀` the scheduler consumes the prediction and the current unscaled
+latent. At `t₁` scale the updated latent for that timestep and concatenate
+the same reference again. Carry the current latent, scheduler state,
+context, reference and time IDs. There is no transformer cache.
+
+<EntryInterfaces usage="denoise-a-clip" />
+
+## Decode video chunks
+
+Use `B` for the number of clips, `H` and `W` for latent dimensions and
+`F` for the positive number of consecutive frames in this call.
+Divide the final latent video by `0.18215` before supplying BF16
+`latent[B,F,4,H,W]`. The result is raw BF16 RGB
+`pixels[B,F,3,8*H,8*W]`. Map each value `v` to `clamp(v/2+0.5,0,1)`
+for display.
+
+Decode the entire clip for full temporal context. Smaller chunks save
+memory and change the temporal context at each boundary. For example,
+decode frames 0–13 with `F=14`, then 14–24 with `F=11` and concatenate
+along the frame axis. No state passes between decoder calls. Keep
+different videos on separate batch rows.
+
+<EntryInterfaces usage="decode-video-chunks" />

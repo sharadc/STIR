@@ -1,0 +1,73 @@
+from vision.stable_diffusion.stable_diffusion_blocks import sd_residual;
+from vision.common.transformer_ops import biased_fc;
+from torch.temporal_video_ops import temporal_conv, group_norm3d;
+from torch.forecast_ops import ones_matrix;
+from torch.selection_ops import where;
+from torch.tensor_primitives import to_mask;
+from torch.unary_ops import sigmoid, silu;
+from torch.binary_ops import sub, add, mul;
+from torch.shape_ops import flatten, unflatten, unsqueeze, swap_axis;
+
+bundle temporal_parameters<C> {
+    weight[C, C, 3, 1, 1];
+    bias[C];
+}
+
+bundle temporal_affine<C> {
+    weight[C];
+    bias[C];
+}
+
+module svd_volume<B, F, C, H, W>(in x[B * F, C, H, W], out y[B, C, F, H, W]) {
+    clips = unflatten<AXIS=0, FACTOR=B>(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=clips.y, y=y);
+}
+
+module svd_frames<B, F, C, H, W>(in x[B, C, F, H, W], out y[B * F, C, H, W]) {
+    clips = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    frames = flatten<AXIS=0>(x=clips.y, y=y);
+}
+
+module svd_temporal_filter<B, F, C, H, W, GROUPS>(in x[B, C, F, H, W], out y[B, C, F, H, W]) {
+    const affine: temporal_affine<C>;
+    const epsilon[];
+    const parameters: temporal_parameters<C>;
+    norm = group_norm3d<GROUPS=GROUPS>(x=x, weight=affine.weight, bias=affine.bias, epsilon=epsilon);
+    active = silu(x=norm.y);
+    filter = temporal_conv(x=active.y, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module svd_blend_factor<B, F>(in image_only[B, F], out y[B, F]) {
+    const mix_factor[1];
+    mask = to_mask(x=image_only);
+    ones = ones_matrix<R=1, C=1>();
+    learned = sigmoid(x=mix_factor);
+    column = unsqueeze<AXIS=1>(x=learned.y);
+    factor = where(condition=mask.y, a=ones.y, b=column.y, y=y);
+}
+
+module svd_residual<B, F, CI, CO, E, H, W, GROUPS>(
+    in x[B * F, CI, H, W], in condition[B * F, E], in image_only[B, F], out y[B * F, CO, H, W]) {
+    const one[];
+    spatial = sd_residual<CO=CO, GROUPS=GROUPS>(x=x, condition=condition);
+    volume = svd_volume<B=B, F=F>(x=spatial.y);
+    first = svd_temporal_filter<GROUPS=GROUPS>(x=volume.y);
+    steps = unflatten<AXIS=0, FACTOR=B>(x=condition);
+    activated = silu(x=steps.y);
+    time = biased_fc<OUTPUT=CO>(x=activated.y);
+    rows = unsqueeze<AXIS=3>(x=time.y);
+    columns = unsqueeze<AXIS=4>(x=rows.y);
+    time_channels = swap_axis<AXIS0=1, AXIS1=2>(x=columns.y);
+    conditioned = add(a=first.y, b=time_channels.y);
+    second = svd_temporal_filter<GROUPS=GROUPS>(x=conditioned.y);
+    temporal = add(a=volume.y, b=second.y);
+    blend = svd_blend_factor(image_only=image_only);
+    channel = unsqueeze<AXIS=1>(x=blend.y);
+    row = unsqueeze<AXIS=3>(x=channel.y);
+    alpha = unsqueeze<AXIS=4>(x=row.y);
+    beta = sub(a=one, b=alpha.y);
+    local = mul(a=alpha.y, b=volume.y);
+    motion = mul(a=beta.y, b=temporal.y);
+    mixed = add(a=local.y, b=motion.y);
+    output = svd_frames(x=mixed.y, y=y);
+}

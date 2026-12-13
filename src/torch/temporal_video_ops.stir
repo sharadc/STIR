@@ -1,0 +1,9 @@
+// Preserve frame count by padding one frame of zeros at each end.
+primitive module temporal_conv<B, C, F, H, W>(
+    in x[B, C, F, H, W], in weight[C, C, 3, 1, 1], in bias[C],
+    out y[B, C, F, H, W]);
+
+// Normalize each group over its channels, frames and both spatial axes.
+primitive module group_norm3d<static GROUPS, B, CPG, F, H, W>(
+    in x[B, GROUPS * CPG, F, H, W], in weight[GROUPS * CPG], in bias[GROUPS * CPG],
+    in epsilon[], out y[B, GROUPS * CPG, F, H, W]);

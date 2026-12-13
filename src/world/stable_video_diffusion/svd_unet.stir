@@ -1,0 +1,101 @@
+from svd_residual import svd_residual;
+from svd_attention import svd_attention;
+from vision.stable_diffusion.stable_diffusion_conditioning import sd_step, sd_time_mlp, sd_frequencies;
+from torch.binary_ops import add;
+from torch.patch_sequence_ops import zero_matrix;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.flux2.vae_ops import vae_norm;
+from torch.shape_ops import cat, flatten, unflatten, repeat_interleave;
+from torch.unary_ops import silu;
+from torch.vae_primitives import nearest_scale2d;
+
+module svd_unit_block<B, F, CI, CO, H, W, K, C, E, GROUPS, HEADS, ATTEND>(
+    in x[B * F, CI, H, W], in image_only[B, F], in condition[B * F, E], in context[B * F, K, C], out y[B * F, CO, H, W]) {
+    residual = svd_residual<CO=CO, GROUPS=GROUPS>(x=x, condition=condition, image_only=image_only);
+    IF (ATTEND) {
+        attention = svd_attention<HEADS=HEADS, GROUPS=GROUPS>(
+            x=residual.y, context=context, image_only=image_only, y=y);
+    }
+    else {
+        y = residual.y;
+    }
+}
+
+module svd_down<B, F, CI, CO, H, W, K, C, E, GROUPS, HEADS, ATTEND, RESIZE>(
+    in x[B * F, CI, H, W], in image_only[B, F], in condition[B * F, E], in context[B * F, K, C],
+    out first[B * F, CO, H, W], out second[B * F, CO, H, W], out y) {
+    FOR blocks[j in 0:2] {
+        block = svd_unit_block<CO=CO, GROUPS=GROUPS, HEADS=HEADS, ATTEND=ATTEND>(
+            x=j == 0 ? x : blocks[j - 1].block.y, condition=condition, image_only=image_only, context=context);
+    }
+    first = blocks[0].block.y;
+    second = blocks[1].block.y;
+    IF (RESIZE) {
+        downsample = spatial_conv<OUTPUT=CO, KERNEL=3, STRIDE=2, PADDING=1, GROUPS=1>(x=second, y=y);
+    }
+    else {
+        y = second;
+    }
+}
+
+module svd_up<B, F, CI, SKIP, CO, H, W, K, C, E, GROUPS, HEADS, ATTEND, RESIZE>(
+    in x[B * F, CI, H, W], in image_only[B, F], in condition[B * F, E], in context[B * F, K, C],
+    in source[B * F, SKIP, H, W], in first[B * F, CO, H, W], in second[B * F, CO, H, W], out y) {
+    FOR blocks[j in 0:3] {
+        combined = cat<AXIS=1>(a=j == 0 ? x : blocks[j - 1].block.y,
+            b=j == 0 ? second : (j == 1 ? first : source));
+        block = svd_unit_block<CO=CO, GROUPS=GROUPS, HEADS=HEADS, ATTEND=ATTEND>(
+            x=combined.y, condition=condition, image_only=image_only, context=context);
+    }
+    IF (RESIZE) {
+        enlarged = nearest_scale2d<FACTOR=2>(x=blocks[2].block.y);
+        upsample = spatial_conv<OUTPUT=CO, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=enlarged.y, y=y);
+    }
+    else {
+        y = blocks[2].block.y;
+    }
+}
+
+module svd_denoiser<static STAGES, B, F, H, W, K, C, E, GROUPS>(
+    in sample[B * F, 8, H, W], in image_only[B, F], in condition[B * F, E], in context[B * F, K, C], out noise[B * F, 4, H, W]) {
+    input = spatial_conv<OUTPUT=STAGES[0].width, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=sample);
+    FOR downs[i in 0:len(STAGES)] {
+        stage = svd_down<CO=STAGES[i].width, GROUPS=GROUPS, HEADS=STAGES[i].heads,
+            ATTEND=STAGES[i].attention, RESIZE=(i < len(STAGES) - 1)>(
+            x=i == 0 ? input.y : downs[i - 1].stage.y, condition=condition, image_only=image_only, context=context);
+    }
+    middle = svd_unit_block<CO=STAGES[len(STAGES) - 1].width, GROUPS=GROUPS,
+        HEADS=STAGES[len(STAGES) - 1].heads, ATTEND=1>(
+        x=downs[len(STAGES) - 1].stage.y, condition=condition, image_only=image_only, context=context);
+    bridge = svd_residual<CO=STAGES[len(STAGES) - 1].width, GROUPS=GROUPS>(x=middle.y, condition=condition, image_only=image_only);
+    FOR ups[i in 0:len(STAGES)] {
+        stage = svd_up<CO=STAGES[len(STAGES) - 1 - i].width, GROUPS=GROUPS,
+            HEADS=STAGES[len(STAGES) - 1 - i].heads,
+            ATTEND=STAGES[len(STAGES) - 1 - i].attention, RESIZE=(i < len(STAGES) - 1)>(
+            x=i == 0 ? bridge.y : ups[i - 1].stage.y, condition=condition, image_only=image_only, context=context,
+            source=i == len(STAGES) - 1 ? input.y : downs[len(STAGES) - 2 - i].stage.y,
+            first=downs[len(STAGES) - 1 - i].stage.first, second=downs[len(STAGES) - 1 - i].stage.second);
+    }
+    norm = vae_norm<GROUPS=GROUPS>(x=ups[len(STAGES) - 1].stage.y);
+    activation = silu(x=norm.y);
+    output = spatial_conv<OUTPUT=4, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=activation.y, y=noise);
+}
+
+module svd_predict<static STAGES, B, F, H, W, CONTEXT, GROUPS, WIDTH>(
+    in sample[B, F, 8, H, W], in timestep[B], in context[B, 1, CONTEXT],
+    in time_ids[B, 3], out prediction[B, F, 4, H, W]) {
+    base = sd_step<D=STAGES[0].width>(timestep=timestep);
+    ids = flatten<AXIS=0>(x=time_ids);
+    encoding = sd_frequencies<D=WIDTH>(values=ids.y);
+    batch = unflatten<AXIS=0, FACTOR=B>(x=encoding.y);
+    values = flatten<AXIS=1>(x=batch.y);
+    embedding = sd_time_mlp<OUTPUT=4 * STAGES[0].width>(x=values.y);
+    step = add(a=base.y, b=embedding.y);
+    frames = flatten<AXIS=0>(x=sample);
+    per_frame = repeat_interleave<AXIS=0, REPEATS=F>(x=step.y);
+    repeated = repeat_interleave<AXIS=0, REPEATS=F>(x=context);
+    video = zero_matrix<R=B, C=F>();
+    network = svd_denoiser<STAGES=STAGES, GROUPS=GROUPS>(sample=frames.y,
+        image_only=video.y, condition=per_frame.y, context=repeated.y);
+    result = unflatten<AXIS=0, FACTOR=B>(x=network.noise, y=prediction);
+}

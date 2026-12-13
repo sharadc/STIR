@@ -1,0 +1,18 @@
+from multimodal.clip.clip_vision import clip_embeddings, vision_block;
+from multimodal.clip.clip_text_ops import clip_projection;
+from vision.common.transformer_ops import vision_norm;
+from vision.convnext.convnext_ops import channel_vector_norm;
+from torch.shape_ops import select;
+
+module svd_image<B, IMAGE, D, FFN, PATCH, HEADS, LAYERS, PROJECTION>(
+    in pixels[B, 3, IMAGE, IMAGE], out embedding[B, PROJECTION]) {
+    embeddings = clip_embeddings<D=D, PATCH=PATCH>(pixels=pixels);
+    pre_layrnorm = vision_norm(x=embeddings.y);
+    FOR layers[i in 0:LAYERS] {
+        block = vision_block<FFN=FFN, HEADS=HEADS, APPROXIMATE=0>(
+            x=i == 0 ? pre_layrnorm.y : layers[i - 1].block.y);
+    }
+    image_cls = select<AXIS=1, INDEX=0>(x=layers[LAYERS - 1].block.y);
+    image_norm = channel_vector_norm(x=image_cls.y);
+    image_projection = clip_projection<OUTPUT=PROJECTION>(x=image_norm.y, y=embedding);
+}

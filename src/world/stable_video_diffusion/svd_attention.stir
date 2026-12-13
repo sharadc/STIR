@@ -1,0 +1,69 @@
+from svd_residual import svd_blend_factor;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.flux2.vae_ops import vae_norm;
+from vision.stable_diffusion.stable_diffusion_blocks import sd_context_block;
+from vision.stable_diffusion.stable_diffusion_conditioning import sd_frequencies;
+from torch.creation_ops import arange;
+from torch.unary_ops import gelu, silu;
+from torch.binary_ops import add, mul, sub;
+from torch.shape_ops import repeat, expand, swap_axis, unsqueeze, flatten, unflatten, select, chunk;
+
+module svd_frame_position<B, F, D>(out y[B * F, 1, D]) {
+    indices = arange<N=F>();
+    row = unsqueeze<AXIS=0>(x=indices.y);
+    batch = repeat<REPEATS=(B, 1)>(x=row.y);
+    frames = flatten<AXIS=0>(x=batch.y);
+    encoding = sd_frequencies<D=D>(values=frames.y);
+    first = biased_fc<OUTPUT=4 * D>(x=encoding.y);
+    active = silu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=active.y);
+    tokens = unsqueeze<AXIS=1>(x=second.y, y=y);
+}
+
+module svd_temporal_attention<B, F, Q, D, K, C, HEADS>(
+    in x[B * F, Q, D], in context[B * F, K, C], out y[B * F, Q, D]) {
+    prompts = unflatten<AXIS=0, FACTOR=B>(x=context);
+    image = select<AXIS=1, INDEX=0>(x=prompts.y);
+    slot = unsqueeze<AXIS=1>(x=image.y);
+    repeated = expand<AXIS=1, SIZE=Q>(x=slot.y);
+    conditioning = flatten<AXIS=0>(x=repeated.y);
+    frames = unflatten<AXIS=0, FACTOR=B>(x=x);
+    space = swap_axis<AXIS0=1, AXIS1=2>(x=frames.y);
+    tracks = flatten<AXIS=0>(x=space.y);
+    norm = vision_norm(x=tracks.y);
+    pair = biased_fc<OUTPUT=8 * D>(x=norm.y);
+    split = chunk<AXIS=2>(x=pair.y);
+    gate = gelu<APPROXIMATE=0>(x=split.right);
+    product = mul(a=split.left, b=gate.y);
+    projection = biased_fc<OUTPUT=D>(x=product.y);
+    residual = add(a=projection.y, b=tracks.y);
+    temporal = sd_context_block<HEADS=HEADS>(x=residual.y, context=conditioning.y);
+    sites = unflatten<AXIS=0, FACTOR=B>(x=temporal.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=sites.y);
+    output = flatten<AXIS=0>(x=sequence.y, y=y);
+}
+
+module svd_attention<B, F, D, H, W, K, C, HEADS, GROUPS>(
+    in x[B * F, D, H, W], in context[B * F, K, C], in image_only[B, F], out y[B * F, D, H, W]) {
+    const one[];
+    norm = vae_norm<GROUPS=GROUPS>(x=x);
+    flattened = flatten<AXIS=2>(x=norm.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=flattened.y);
+    input = biased_fc<OUTPUT=D>(x=rows.y);
+    position = svd_frame_position<B=B, F=F, D=D>();
+    spatial = sd_context_block<HEADS=HEADS>(x=input.y, context=context);
+    positioned = add(a=spatial.y, b=position.y);
+    time = svd_temporal_attention<B=B, F=F, HEADS=HEADS>(x=positioned.y, context=context);
+    blend = svd_blend_factor(image_only=image_only);
+    factors = flatten<AXIS=0>(x=blend.y);
+    locations = unsqueeze<AXIS=1>(x=factors.y);
+    alpha = unsqueeze<AXIS=2>(x=locations.y);
+    beta = sub(a=one, b=alpha.y);
+    local = mul(a=alpha.y, b=spatial.y);
+    motion = mul(a=beta.y, b=time.y);
+    mixed = add(a=local.y, b=motion.y);
+    output = biased_fc<OUTPUT=D>(x=mixed.y);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=output.y);
+    image = unflatten<AXIS=2, FACTOR=H>(x=columns.y);
+    combined = add(a=image.y, b=x, y=y);
+}

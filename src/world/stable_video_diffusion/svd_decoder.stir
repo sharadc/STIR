@@ -1,0 +1,52 @@
+from svd_residual import svd_volume, svd_frames, svd_temporal_filter, temporal_parameters;
+from vision.flux2.vae_ops import vae_residual, vae_attention, vae_norm, vae_upsample;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.binary_ops import add, mul, sub;
+from torch.unary_ops import sigmoid, silu;
+from torch.temporal_video_ops import temporal_conv;
+from torch.shape_ops import flatten, unflatten;
+
+module svd_decoder_residual<B, F, CI, CO, H, W, GROUPS>(
+    in x[B * F, CI, H, W], out y[B * F, CO, H, W]) {
+    const one[];
+    const mix_factor[1];
+    spatial = vae_residual<CO=CO, GROUPS=GROUPS>(x=x);
+    volume = svd_volume<B=B, F=F>(x=spatial.y);
+    first = svd_temporal_filter<GROUPS=GROUPS>(x=volume.y);
+    second = svd_temporal_filter<GROUPS=GROUPS>(x=first.y);
+    temporal = add(a=volume.y, b=second.y);
+    // The temporal VAE reverses the denoiser's mixing convention.
+    learned = sigmoid(x=mix_factor);
+    alpha = sub(a=one, b=learned.y);
+    beta = sub(a=one, b=alpha.y);
+    local = mul(a=alpha.y, b=volume.y);
+    motion = mul(a=beta.y, b=temporal.y);
+    mixed = add(a=local.y, b=motion.y);
+    output = svd_frames(x=mixed.y, y=y);
+}
+
+module svd_decode<B, F, H, W, LATENT, GROUPS, DEPTH, static STAGES>(
+    in latent[B, F, LATENT, H, W], out pixels[B, F, 3, 8 * H, 8 * W]) {
+    const final: temporal_parameters<3>;
+    frames = flatten<AXIS=0>(x=latent);
+    input = spatial_conv<OUTPUT=STAGES[0].width, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=frames.y);
+    first = svd_decoder_residual<B=B, F=F, CO=STAGES[0].width, GROUPS=GROUPS>(x=input.y);
+    attention = vae_attention<GROUPS=GROUPS>(x=first.y);
+    second = svd_decoder_residual<B=B, F=F, CO=STAGES[0].width, GROUPS=GROUPS>(x=attention.y);
+    FOR stages[i in 0:len(STAGES)] {
+        FOR blocks[j in 0:DEPTH + 1] {
+            residual = svd_decoder_residual<B=B, F=F, CO=STAGES[i].width, GROUPS=GROUPS>(
+                x=j > 0 ? blocks[j - 1].residual.y : (i == 0 ? second.y : stages[i - 1].upsample.y));
+        }
+        IF (i < len(STAGES) - 1) {
+            upsample = vae_upsample(x=blocks[DEPTH].residual.y);
+        }
+    }
+    norm = vae_norm<GROUPS=GROUPS>(x=stages[len(STAGES) - 1].blocks[DEPTH].residual.y);
+    active = silu(x=norm.y);
+    rgb = spatial_conv<OUTPUT=3, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=active.y);
+    volume = svd_volume<B=B, F=F>(x=rgb.y);
+    smoothed = temporal_conv(x=volume.y, weight=final.weight, bias=final.bias);
+    output = svd_frames(x=smoothed.y);
+    clips = unflatten<AXIS=0, FACTOR=B>(x=output.y, y=pixels);
+}
