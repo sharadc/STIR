@@ -1,0 +1,107 @@
+from llm.qwen3_5.ops import qwen_rope_tables, unit_norm, routing_tensors, qwen3_5_moe;
+from llm.qwen3_5.qwen3_5_decoder import qwen3_5_block;
+from vision.common.transformer_ops import biased_fc;
+from torch.shape_ops import select, swap_axis, unsqueeze;
+from torch.binary_ops import add, mul;
+from torch.selection_ops import topk, gather;
+from torch.nn_ops import softmax, embedding, rms_norm, linear;
+from torch.advanced_index_2d import index_axis;
+from torch.linalg_ops import matmul;
+
+// The stored routing bias affects selection only. Weight the selected experts
+// with probabilities computed from the original scores.
+module haru_router<N, D, EXPERTS, TOP_K>(in x[N, D], out logits[N, EXPERTS],
+    out routing: routing_tensors<N, TOP_K>) {
+    const weight[EXPERTS, D];
+    const expert_bias[EXPERTS];
+    scores = linear(x=x, weight=weight, y=logits);
+    biased = add(a=scores.y, b=expert_bias);
+    chosen = topk<AXIS=1, K=TOP_K, SORTED=0>(x=biased.y, indices=routing.indices);
+    selected = gather<AXIS=1>(x=scores.y, indices=chosen.indices);
+    probabilities = softmax<AXIS=1>(x=selected.y, y=routing.weights);
+}
+
+module haru_mixture<B, Q, D, FFN, SHARED, EXPERTS, TOP_K>(in x[B, Q, D], out y[B, Q, D]) {
+    mix = qwen3_5_moe<MOE_DIM=FFN, SHARED_DIM=SHARED, EXPERTS=EXPERTS, TOP_K=TOP_K>(x=x, y=y);
+    replace mix.router with haru_router<EXPERTS=EXPERTS, TOP_K=TOP_K>;
+}
+
+module haru_project<B, Q, LATENT, D>(in x[B, Q, LATENT], in bias[], in scale[], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    shifted = add(a=x, b=bias);
+    normalized = mul(a=shifted.y, b=scale);
+    first = biased_fc<OUTPUT=D>(x=normalized.y);
+    norm = rms_norm(x=first.y, weight=weight, epsilon=epsilon);
+    second = biased_fc<OUTPUT=D>(x=norm.y, y=y);
+}
+
+module haru_streams<B, Q, D, LATENT>(
+    in model_latents[B, Q, LATENT], in user_latents[B, Q, LATENT],
+    out model_audio[B, Q, D], out user_audio[B, Q, D]) {
+    const latent_scale[];
+    const latent_bias[];
+    speaker = haru_project<D=D>(x=model_latents, bias=latent_bias, scale=latent_scale, y=model_audio);
+    listener = haru_project<D=D>(x=user_latents, bias=latent_bias, scale=latent_scale, y=user_audio);
+}
+
+module haru_decoder<B, Q, D, VOCAB, CACHED, static SPEC>(
+    in extent past[B], in tokens[B, Q], in model_audio[B, Q, D], in user_audio[B, Q, D],
+    out hidden[B, D], out logits[B, VOCAB], out stream_logits[B, 2]) {
+    const table[VOCAB, D];
+    const stream_ids[2];
+    const inv_freq[exact_div(SPEC.rope, 2)];
+    text = embedding(indices=tokens, weight=table);
+    speaker = add(a=text.y, b=model_audio);
+    combined = add(a=speaker.y, b=user_audio);
+    tables = qwen_rope_tables<Q=Q, D=SPEC.rope, H_SECTION=SPEC.h_section, W_SECTION=SPEC.w_section>(
+        past=past, inv_freq=inv_freq);
+    FOR layers[i in 0:SPEC.layers] {
+        block = qwen3_5_block<FFN_DIM=SPEC.ffn, QUERY_HEADS=SPEC.heads, KV_HEADS=SPEC.kv, HEAD_DIM=SPEC.hd,
+            ROPE_DIM=SPEC.rope, KH=SPEC.kh, VH=SPEC.vh, KD=SPEC.kd, VD=SPEC.vd, KERNEL=SPEC.kernel,
+            CHUNK=SPEC.chunk, MAX_T=SPEC.limit, DECODE=(Q == 1 ? CACHED : 0), CACHED=CACHED,
+            ATTENTION=(i % SPEC.group == SPEC.group - 1 ? 1 : 0)>(
+            past=past, rope=tables.rope, x=i == 0 ? combined.y : layers[i - 1].block.y);
+        IF (SPEC.experts > 0) {
+            replace block.ffn with haru_mixture<FFN=SPEC.ffn, SHARED=SPEC.shared,
+                EXPERTS=SPEC.experts, TOP_K=SPEC.top_k>;
+        }
+    }
+    final_norm = unit_norm(x=layers[SPEC.layers - 1].block.y);
+    last = select<AXIS=1, INDEX=Q - 1>(x=final_norm.y, y=hidden);
+    IF (SPEC.experts > 0) {
+        const output_table[VOCAB, D];
+        projection = output_table;
+    }
+    else {
+        projection = table;
+    }
+    columns = swap_axis<AXIS0=0, AXIS1=1>(x=projection);
+    scores = matmul(a=last.y, b=columns.y, y=logits);
+    pair = index_axis<AXIS=0>(x=projection, indices=stream_ids);
+    two = swap_axis<AXIS0=0, AXIS1=1>(x=pair.y);
+    precise = matmul(a=last.y, b=two.y, y=stream_logits);
+}
+
+module haru_prompt<B, Q, D, VOCAB, LATENT, CACHED, static SPEC>(
+    in extent past[B], in tokens[B, Q], in model_latents[B, Q, LATENT], in user_latents[B, Q, LATENT],
+    in model_mask[B, Q], in user_mask[B, Q],
+    out hidden[B, D], out logits[B, VOCAB], out stream_logits[B, 2]) {
+    audio = haru_streams<D=D>(model_latents=model_latents, user_latents=user_latents);
+    speaker = unsqueeze<AXIS=2>(x=model_mask);
+    listener = unsqueeze<AXIS=2>(x=user_mask);
+    model_part = mul(a=audio.model_audio, b=speaker.y);
+    user_part = mul(a=audio.user_audio, b=listener.y);
+    decoder = haru_decoder<VOCAB=VOCAB, CACHED=CACHED, SPEC=SPEC>(
+        past=past, tokens=tokens, model_audio=model_part.y, user_audio=user_part.y,
+        hidden=hidden, logits=logits, stream_logits=stream_logits);
+}
+
+module haru_frame<B, D, VOCAB, LATENT, static SPEC>(
+    in extent past[B], in tokens[B, 1], in model_latents[B, 1, LATENT], in user_latents[B, 1, LATENT],
+    out hidden[B, D], out logits[B, VOCAB], out stream_logits[B, 2]) {
+    audio = haru_streams<D=D>(model_latents=model_latents, user_latents=user_latents);
+    decoder = haru_decoder<VOCAB=VOCAB, CACHED=1, SPEC=SPEC>(
+        past=past, tokens=tokens, model_audio=audio.model_audio, user_audio=audio.user_audio,
+        hidden=hidden, logits=logits, stream_logits=stream_logits);
+}

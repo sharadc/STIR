@@ -1,0 +1,147 @@
+---
+title: Haru
+description: Run simultaneous listening and speech generation with separate audio streams and a shared dialogue cache.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Each [Haru](https://github.com/higurashi-ai/Haru) language-model position
+represents one 3,200-sample frame of mono audio at 24 kHz. A live call
+combines the previous model token, the model's previous audio and the
+latest microphone frame. One hidden vector drives both the next token
+and the next audio latent. The caller chooses the token and supplies
+random draws for audio.
+
+| Release | Module prefix | Hidden width `D` | Backbone | Layers with convolution / full attention |
+| --- | --- | ---: | --- | ---: |
+| [Haru 4B](https://huggingface.co/higurashi-ai/Haru-4B) | `haru_4b` | 2,560 | Dense, tied token weights | 24 / 8 |
+| [Haru 122B A10B Preview](https://huggingface.co/higurashi-ai/Haru-122B-A10B-Preview) | `haru_122b_a10b` | 3,072 | Eight of 256 experts plus a shared expert | 36 / 12 |
+
+Use one prefix throughout a conversation. The preview uses its learned
+bias only to select experts. It weights the chosen experts using their
+original scores. Both releases allow 262,144 positions including the
+prompt. Use a positive `B` throughout and keep rows in the same order.
+
+## Prefill a conversation
+
+Call `haru_4b_prompt` or `haru_122b_a10b_prompt`. Set `Q` to the
+number of new positions. The [reference session](https://github.com/higurashi-ai/Haru/blob/91b2450779f1afdf1a877d7e3ff08c519ab50995/haru/haru/session.py)
+sends at most 512 positions per call. Batch equal-length prompts without
+padding. The audio masks control which streams contribute to a position.
+They never remove a position from attention.
+
+| Call | Settings | Input state | Result |
+| --- | --- | --- | --- |
+| First prompt chunk | `CACHED=0`, `Q≥1` | `past[B]` all zero, empty caches | Create the cache for `Q` positions. |
+| More prompt positions | `CACHED=1`, `Q>1` | Prior cache and lengths | Extend the cache with a chunk of `Q` positions. |
+| Last single position | `CACHED=1`, `Q=1` | Prior cache and lengths | Use the recurrent update and append one position. |
+
+Pass int64 `tokens[B,Q]` in 0–248,319, FP32 `model_latents[B,Q,64]`
+and `user_latents[B,Q,64]` in raw codec units, and Boolean
+`model_mask[B,Q]` and `user_mask[B,Q]`. Supply zeros for missing audio.
+True enables the corresponding projection. Build the row in this order,
+following the [prompt builder](https://github.com/higurashi-ai/Haru/blob/91b2450779f1afdf1a877d7e3ff08c519ab50995/haru/haru/prompt.py).
+
+| Part | Tokens | Model audio | User audio |
+| --- | --- | --- | --- |
+| Optional system text | Tokenize `<\|im_start\|>system\n…<\|im_end\|>\n` without extra special tokens. | Disabled | Disabled |
+| Optional voice reference | PAD (248076) until EOP (248071) on the last frame. | Sampled reference latents | Disabled |
+| Model speaks first | Append PAD, EOP. | Room tone | Encoded silence |
+| Otherwise empty prompt | Use one PAD. | Encoded silence | Encoded silence |
+
+Use a separate encoder state for reference audio. The streaming entry
+takes complete frames. For a partial final frame, use the publisher's
+whole-clip encoder, which pads at each strided convolution. For silence,
+encode 16 all-zero frames from a fresh state and take the last mean.
+For room tone, use the sampled reference latent at the quietest complete
+frame, falling back to encoded silence.
+
+Read the final position's BF16 `hidden[B,D]`, FP32 `logits[B,248320]`
+and FP32 `stream_logits[B,2]`. Use the outputs of the **last** prompt
+chunk to [select the token](#advance-one-frame) and [sample the audio](#sample-the-next-latent).
+
+For example, after a first call with `B=1,Q=512,past=[0]`, pass the
+resulting state and `past=[512]` with `CACHED=1,Q=3`. The next frame
+begins at `past=[515]`. Keep the state of each logical layer.
+
+| Layer | State to carry for each row | Type |
+| --- | --- | --- |
+| First three in every four | `conv_cache` of shape `[8192,4]` for 4B or `[12288,4]` for the preview, and `recurrent_cache` of shape `[32,128,128]` or `[64,128,128]` | BF16 convolution history and FP32 recurrent matrix |
+| Every fourth | `cache.keys` and `cache.values`, each `[4,past,256]` for 4B or `[2,past,256]` for the preview | BF16 |
+
+The extent vector `past[B]` holds the number of prior positions per row.
+Start the convolution and recurrent buffers at zero. Retain the
+convolution tail across the switch to live frames.
+
+<EntryInterfaces usage="prefill-a-conversation" />
+
+## Advance one frame
+
+Call `haru_4b_frame<B>` or `haru_122b_a10b_frame<B>` with the prompt
+cache and a positive prefix length per sequence. Both streams are active.
+Use int64 `tokens[B,1]` with the last sampled token, FP32
+`model_latents[B,1,64]` with the last sampled **raw** model latent and
+FP32 `user_latents[B,1,64]` with a sampled microphone latent. The
+outputs have the same shapes and dtypes as the prompt's last position.
+
+1. Apply any repetition penalty to `logits`, then overwrite columns
+   248076 and 248071 with the two columns of `stream_logits`, in order.
+   These scores use an FP32 dot product for the close PAD/EOP decision.
+2. Apply any EOP bias. To force an opening text token, mask PAD, EOP
+   and EOS (248044) for that first draw. The reference defaults to
+   temperature 0.7, top 25 and top-p 1.
+3. Pass `hidden` to the sampler. Decode the returned latent for playback.
+   Keep the raw latent and sampled token, including on silent frames.
+
+After the example above, the first live call reads `past=[515]` and the
+prompt's layer buffers. The second reads `past=[516]` and all the
+updated buffers, along with the new token, raw model latent and the next
+microphone latent. Keep repetition history in the caller.
+
+<EntryInterfaces usage="advance-one-frame" />
+
+## Encode audio
+
+Use `haru_4b_encode<B,F>` or `haru_122b_a10b_encode<B,F>` for `F≥1`
+complete frames. Pass BF16 mono `audio[B,3200*F]` at 24 kHz in waveform
+units near −1 to 1. Read BF16 `mean[B,F,64]`.
+
+To reproduce the [codec's sampling step](https://github.com/higurashi-ai/Haru/blob/91b2450779f1afdf1a877d7e3ff08c519ab50995/haru/haru/models/vibevoice_codec.py),
+draw independent BF16 standard normals `scale[B,1,1]` and
+`noise[B,F,64]`. Compute `mean + scale * 0.625 * noise` in BF16 and
+cast to FP32. Use one scale per row per call. The live session calls
+with `F=1`.
+
+Start with zero state. For the next call carry all 34 `history` tensors.
+Each stores the last six input samples per channel for the stem, head
+and depthwise convolutions, or one stride of input for a downsampler.
+The six strides are 2, 2, 4, 5, 5 and 8. Start a fresh microphone
+stream after encoding a reference voice.
+
+<EntryInterfaces usage="encode-audio" />
+
+## Sample the next latent
+
+Call `haru_4b_sample<B>` or `haru_122b_a10b_sample<B>` with BF16
+`hidden[B,D]`, fresh BF16 standard normal `noise[B,64]` and FP32
+`guidance[B]` between 1 and 2. Use 1.5 for the publisher's default.
+The entry runs the released one-step MeanFlow schedule and undoes the
+latent normalization. It returns FP32 `latent[B,64]` in raw codec
+units. Save it for the next dialogue call. The sampler itself is stateless.
+
+<EntryInterfaces usage="sample-the-next-latent" />
+
+## Synthesize audio
+
+Call `haru_4b_decode<B,F>` or `haru_122b_a10b_decode<B,F>`. Add a frame
+axis to the sampled latent and cast to BF16. Pass `latents[B,F,64]` for
+`F≥1` consecutive frames. Read BF16 `audio[B,3200*F]`, convert to FP32
+and clip to [−1, 1] for mono playback at 24 kHz.
+
+Start with zeros. After decoding frame 0, pass all 28 `history` buffers
+and six `overlap` buffers into the call for frame 1. The histories hold
+six inputs per channel. Each transposed convolution carries one stride
+of output per channel, in order 8, 5, 5, 4, 2 and 2. Keep this state
+independent of the microphone encoder and dialogue caches.
+
+<EntryInterfaces usage="synthesize-audio" />

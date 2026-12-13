@@ -1,0 +1,67 @@
+from haru_codec import haru_encode, haru_decode;
+from haru_flow import haru_flow;
+from haru_dialogue import haru_prompt, haru_frame;
+
+module haru_122b_a10b_encode<B, F>(in audio[B, F * 3200], out mean[B, F, 64]) {
+    static PLAN = [
+        {channels: 32, stride: 1, depth: 3},
+        {channels: 64, stride: 2, depth: 3},
+        {channels: 128, stride: 2, depth: 3},
+        {channels: 256, stride: 4, depth: 3},
+        {channels: 512, stride: 5, depth: 3},
+        {channels: 1024, stride: 5, depth: 3},
+        {channels: 2048, stride: 8, depth: 8}
+    ];
+    model = haru_encode<B=B, F=F, HOP=3200, LATENT=64, PLAN=PLAN>(audio=audio, mean=mean);
+}
+
+module haru_122b_a10b_decode<B, F>(in latents[B, F, 64], out audio[B, F * 3200]) {
+    static PLAN = [
+        {channels: 2048, stride: 1, depth: 8},
+        {channels: 1024, stride: 8, depth: 3},
+        {channels: 512, stride: 5, depth: 3},
+        {channels: 256, stride: 5, depth: 3},
+        {channels: 128, stride: 4, depth: 3},
+        {channels: 64, stride: 2, depth: 3},
+        {channels: 32, stride: 2, depth: 3}
+    ];
+    model = haru_decode<B=B, F=F, HOP=3200, LATENT=64, PLAN=PLAN>(latents=latents, audio=audio);
+}
+
+module haru_122b_a10b_sample<B>(
+    in hidden[B, 3072], in noise[B, 64], in guidance[B], out latent[B, 64]) {
+    model = haru_flow<H=3072, LATENT=64, FFN=9216, LAYERS=4>(
+        hidden=hidden, noise=noise, guidance=guidance, latent=latent);
+}
+
+module haru_122b_a10b_prompt<B, Q, CACHED>(
+    in extent past[B], in tokens[B, Q], in model_latents[B, Q, 64], in user_latents[B, Q, 64],
+    in model_mask[B, Q], in user_mask[B, Q],
+    out hidden[B, 3072], out logits[B, 248320], out stream_logits[B, 2]) {
+    static SPEC = {
+        layers: 48, group: 4, ffn: 1024, heads: 32,
+        kv: 2, hd: 256, rope: 64, h_section: 11,
+        w_section: 10, kh: 16, vh: 64, kd: 128,
+        vd: 128, kernel: 4, chunk: 64, limit: 262144,
+        experts: 256, top_k: 8, shared: 1024
+    };
+    model = haru_prompt<D=3072, VOCAB=248320, LATENT=64, CACHED=CACHED, SPEC=SPEC>(
+        past=past, tokens=tokens, model_latents=model_latents, user_latents=user_latents,
+        model_mask=model_mask, user_mask=user_mask,
+        hidden=hidden, logits=logits, stream_logits=stream_logits);
+}
+
+module haru_122b_a10b_frame<B>(
+    in extent past[B], in tokens[B, 1], in model_latents[B, 1, 64], in user_latents[B, 1, 64],
+    out hidden[B, 3072], out logits[B, 248320], out stream_logits[B, 2]) {
+    static SPEC = {
+        layers: 48, group: 4, ffn: 1024, heads: 32,
+        kv: 2, hd: 256, rope: 64, h_section: 11,
+        w_section: 10, kh: 16, vh: 64, kd: 128,
+        vd: 128, kernel: 4, chunk: 64, limit: 262144,
+        experts: 256, top_k: 8, shared: 1024
+    };
+    model = haru_frame<D=3072, VOCAB=248320, LATENT=64, SPEC=SPEC>(
+        past=past, tokens=tokens, model_latents=model_latents, user_latents=user_latents,
+        hidden=hidden, logits=logits, stream_logits=stream_logits);
+}

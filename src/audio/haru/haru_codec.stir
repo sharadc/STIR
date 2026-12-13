@@ -1,0 +1,99 @@
+from vision.common.transformer_ops import biased_fc;
+from torch.nn_ops import conv1d, rms_norm;
+from torch.unbiased_conv_transpose1d import unbiased_conv_transpose1d;
+from torch.binary_ops import add, mul;
+from torch.shape_ops import cat, unsqueeze, squeeze, swap_axis, slice;
+from torch.unary_ops import gelu;
+
+module haru_conv<B, CI, T, CO, K, STRIDE, GROUPS>(
+    in x[B, CI, T], out y[B, CO, exact_div(T, STRIDE)]) {
+    const weight[CO, exact_div(CI, GROUPS), K];
+    const bias[CO];
+    state history[B, CI, K - STRIDE];
+    extended = cat<AXIS=2>(a=history, b=x);
+    convolved = conv1d<STRIDE=STRIDE, PADDING=0, DILATION=1, GROUPS=GROUPS>(
+        x=extended.y, weight=weight, bias=bias, y=y);
+    tail = slice<AXIS=2, START=T, STOP=T + K - STRIDE, STEP=1>(x=extended.y, y=next(history));
+}
+
+module haru_upsample<B, CI, T, CO, STRIDE>(in x[B, CI, T], out y[B, CO, T * STRIDE]) {
+    const weight[CI, CO, 2 * STRIDE];
+    const bias[CO];
+    state overlap[B, CO, STRIDE];
+    convolved = unbiased_conv_transpose1d<STRIDE=STRIDE, GROUPS=1, CIG=CI, COG=CO>(x=x, weight=weight);
+    whole = slice<AXIS=2, START=0, STOP=T * STRIDE, STEP=1>(x=convolved.y);
+    head = slice<AXIS=2, START=0, STOP=STRIDE, STEP=1>(x=whole.y);
+    rest = slice<AXIS=2, START=STRIDE, STOP=T * STRIDE, STEP=1>(x=whole.y);
+    combined = add(a=head.y, b=overlap);
+    assembled = cat<AXIS=2>(a=combined.y, b=rest.y);
+    offsets = unsqueeze<AXIS=1>(x=bias);
+    biased = add(a=assembled.y, b=offsets.y, y=y);
+    tail = slice<AXIS=2, START=T * STRIDE, STOP=(T + 1) * STRIDE, STEP=1>(
+        x=convolved.y, y=next(overlap));
+}
+
+module haru_codec_norm<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    scaled = mul(a=normalized.y, b=weight, y=y);
+}
+
+module haru_codec_block<B, C, T>(in x[B, C, T], out y[B, C, T]) {
+    const gamma[C];
+    const ffn_gamma[C];
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    norm = haru_codec_norm(x=rows.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=norm.y);
+    conv = haru_conv<CO=C, K=7, STRIDE=1, GROUPS=C>(x=channels.y);
+    factors = unsqueeze<AXIS=1>(x=gamma);
+    scaled = mul(a=conv.y, b=factors.y);
+    residual = add(a=x, b=scaled.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=residual.y);
+    ffn_norm = haru_codec_norm(x=tokens.y);
+    first = biased_fc<OUTPUT=4 * C>(x=ffn_norm.y);
+    activated = gelu<APPROXIMATE=0>(x=first.y);
+    second = biased_fc<OUTPUT=C>(x=activated.y);
+    weighted = mul(a=second.y, b=ffn_gamma);
+    back = swap_axis<AXIS0=1, AXIS1=2>(x=weighted.y);
+    output_sum = add(a=residual.y, b=back.y, y=y);
+}
+
+module haru_stage<B, C, T, DEPTH>(in x[B, C, T], out y[B, C, T]) {
+    FOR blocks[j in 0:DEPTH] {
+        block = haru_codec_block(x=j == 0 ? x : blocks[j - 1].block.y);
+    }
+    y = blocks[DEPTH - 1].block.y;
+}
+
+// The stream takes whole frames only. A new stream starts with zero history.
+module haru_encode<B, F, HOP, LATENT, static PLAN>(
+    in audio[B, F * HOP], out mean[B, F, LATENT]) {
+    mono = unsqueeze<AXIS=1>(x=audio);
+    stem = haru_conv<CO=PLAN[0].channels, K=7, STRIDE=1, GROUPS=1>(x=mono.y);
+    FOR stages[i in 0:len(PLAN)] {
+        static S = PLAN[i];
+        IF (i > 0) {
+            down = haru_conv<CO=S.channels, K=2 * S.stride, STRIDE=S.stride, GROUPS=1>(
+                x=stages[i - 1].stage.y);
+        }
+        stage = haru_stage<DEPTH=S.depth>(x=i == 0 ? stem.y : down.y);
+    }
+    head = haru_conv<CO=LATENT, K=7, STRIDE=1, GROUPS=1>(x=stages[len(PLAN) - 1].stage.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=head.y, y=mean);
+}
+
+module haru_decode<B, F, HOP, LATENT, static PLAN>(
+    in latents[B, F, LATENT], out audio[B, F * HOP]) {
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=latents);
+    stem = haru_conv<CO=PLAN[0].channels, K=7, STRIDE=1, GROUPS=1>(x=channels.y);
+    FOR stages[i in 0:len(PLAN)] {
+        static S = PLAN[i];
+        IF (i > 0) {
+            up = haru_upsample<CO=S.channels, STRIDE=S.stride>(x=stages[i - 1].stage.y);
+        }
+        stage = haru_stage<DEPTH=S.depth>(x=i == 0 ? stem.y : up.y);
+    }
+    head = haru_conv<CO=1, K=7, STRIDE=1, GROUPS=1>(x=stages[len(PLAN) - 1].stage.y);
+    mono = squeeze<AXIS=1>(x=head.y, y=audio);
+}

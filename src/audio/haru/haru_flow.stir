@@ -1,0 +1,76 @@
+from llm.qwen3_5.ops import fc, ffn;
+from torch.nn_ops import rms_norm;
+from torch.shape_ops import unsqueeze, cat, split, chunk;
+from torch.binary_ops import add, sub, mul, div;
+from torch.unary_ops import sin, cos, silu;
+from torch.creation_ops import full_like;
+
+module haru_scalar<B, H>(in value[B], out y[B, H]) {
+    const freqs[128];
+    column = unsqueeze<AXIS=1>(x=value);
+    angles = mul(a=column.y, b=freqs);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    features = cat<AXIS=1>(a=cosine.y, b=sine.y);
+    first = fc<OUTPUT_DIM=H>(x=features.y);
+    activated = silu(x=first.y);
+    second = fc<OUTPUT_DIM=H>(x=activated.y, y=y);
+}
+
+module haru_flow_norm<B, H>(in x[B, H], out y[B, H]) {
+    const epsilon[];
+    normalized = rms_norm(x=x, epsilon=epsilon, y=y);
+}
+
+module haru_flow_block<B, H, FFN>(in x[B, H], in condition[B, H], out y[B, H]) {
+    const weight[H];
+    factors = fc<OUTPUT_DIM=3 * H>(x=condition);
+    shift = split<AXIS=1, FIRST=H>(x=factors.y);
+    rest = chunk<AXIS=1>(x=shift.second);
+    normalized = haru_flow_norm(x=x);
+    weighted = mul(a=normalized.y, b=weight);
+    scale = add(a=1, b=rest.left);
+    scaled = mul(a=weighted.y, b=scale.y);
+    shifted = add(a=scaled.y, b=shift.first);
+    update = ffn<FFN_DIM=FFN>(x=shifted.y);
+    gated = mul(a=rest.right, b=update.y);
+    residual = add(a=x, b=gated.y, y=y);
+}
+
+// The two releases use one MeanFlow step from t = 0 with a learned guidance embedding.
+module haru_flow<B, H, LATENT, FFN, LAYERS>(
+    in hidden[B, H], in noise[B, LATENT], in guidance[B], out latent[B, LATENT]) {
+    const interval[];
+    const latent_scale[];
+    const latent_bias[];
+    condition = fc<OUTPUT_DIM=H>(x=hidden);
+    start = full_like(x=guidance, value=0);
+    gap = full_like(x=guidance, value=interval);
+    step = full_like(x=guidance, value=1);
+    inverse = div(a=1, b=guidance);
+    omega = sub(a=1, b=inverse.y);
+    time = haru_scalar<H=H>(value=start.y);
+    duration = haru_scalar<H=H>(value=gap.y);
+    length = haru_scalar<H=H>(value=step.y);
+    strength = haru_scalar<H=H>(value=omega.y);
+    timed = add(a=condition.y, b=time.y);
+    elapsed = add(a=timed.y, b=duration.y);
+    sized = add(a=elapsed.y, b=length.y);
+    guided = add(a=sized.y, b=strength.y);
+    active = silu(x=guided.y);
+    initial = fc<OUTPUT_DIM=H>(x=noise);
+    FOR layers[i in 0:LAYERS] {
+        block = haru_flow_block<FFN=FFN>(x=i == 0 ? initial.y : layers[i - 1].block.y, condition=active.y);
+    }
+    factors = fc<OUTPUT_DIM=2 * H>(x=active.y);
+    affine = chunk<AXIS=1>(x=factors.y);
+    normalized = haru_flow_norm(x=layers[LAYERS - 1].block.y);
+    scale = add(a=1, b=affine.right);
+    scaled = mul(a=normalized.y, b=scale.y);
+    shifted = add(a=scaled.y, b=affine.left);
+    velocity = fc<OUTPUT_DIM=LATENT>(x=shifted.y);
+    delta = mul(a=1, b=velocity.y);
+    updated = add(a=noise, b=delta.y);
+    unscaled = div(a=updated.y, b=latent_scale);
+    raw = sub(a=unscaled.y, b=latent_bias, y=latent);
+}
