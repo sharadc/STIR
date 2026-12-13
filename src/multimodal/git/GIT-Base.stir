@@ -1,0 +1,21 @@
+from git_vision import git_vision;
+from git_text import git_prefill, git_decode;
+from llm.t5.t5 import layer_cache;
+
+module git_base_vision<B>(in pixels[B, 3, 224, 224], out visual[B, 197, 768]) {
+    model = git_vision<PATCH=16, WIDTH=768, HEADS=12, FFN=3072, LAYERS=12, D=768>(
+        pixels=pixels, visual=visual);
+}
+
+module git_base<B, Q>(in visual[B, 197, 768], in ids[B, Q],
+    out logits[B, Q, 30522], out cache: layer_cache<6, B, 12, 197 + Q, 64>) {
+    model = git_prefill<D=768, H=12, L=6, FFN=3072, VOCAB=30522, LIMIT=1024>(
+        visual=visual, ids=ids, logits=logits, cache=cache);
+}
+
+module git_base_decode<B, P, Q>(
+    in ids[B, Q], in prefix: layer_cache<6, B, 12, 197 + P, 64>,
+    out logits[B, Q, 30522], out cache: layer_cache<6, B, 12, 197 + P + Q, 64>) {
+    model = git_decode<V=197, D=768, H=12, L=6, FFN=3072, VOCAB=30522, LIMIT=1024>(
+        ids=ids, prefix=prefix, logits=logits, cache=cache);
+}

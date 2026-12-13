@@ -1,0 +1,86 @@
+from multimodal.blip.blip_text import blip_embedding, blip_scores;
+from llm.bart.bart_attention import bart_causal, bart_cached;
+from llm.bart.bart import bart_ffn, bart_post_norm;
+from llm.t5.t5 import layer_cache;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, bitwise_or, le, lt;
+from torch.creation_ops import arange;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, select, slice, unsqueeze;
+
+// Each image row sees the whole image. Text sees the image and its causal text prefix.
+module git_mask<B, V, N, PREVIOUS>(out bias[B, 1, N, PREVIOUS + N]) {
+    const zero[];
+    const minimum[];
+    queries = arange<N=N>();
+    absolute = add(a=queries.y, b=PREVIOUS);
+    rows = unsqueeze<AXIS=1>(x=absolute.y);
+    columns = arange<N=PREVIOUS + N>();
+    causal = le(a=columns.y, b=rows.y);
+    prefix = lt(a=columns.y, b=V);
+    allowed = bitwise_or(a=causal.y, b=prefix.y);
+    masked = where(condition=allowed.y, a=zero, b=minimum);
+    per_head = unsqueeze<AXIS=0>(x=masked.y);
+    per_batch = unsqueeze<AXIS=0>(x=per_head.y);
+    broadcast = expand<AXIS=0, SIZE=B>(x=per_batch.y, y=bias);
+}
+
+module git_prefill<B, Q, V, D, H, L, FFN, VOCAB, LIMIT>(
+    in visual[B, V, D], in ids[B, Q],
+    out logits[B, Q, VOCAB], out cache: layer_cache<L, B, H, V + Q, exact_div(D, H)>) {
+    text = blip_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT>(ids=ids, past=0);
+    combined = cat<AXIS=1>(a=visual, b=text.y);
+    mask = git_mask<B=B, V=V, N=V + Q, PREVIOUS=0>();
+    FOR layers[i in 0:L] {
+        x = i == 0 ? combined.y : layers[i - 1].ffn.y;
+        attention = bart_causal<H=H>(x=x, bias=mask.bias);
+        replace attention.scores with blip_scores;
+        residual = bart_post_norm(x=x, update=attention.y);
+        ffn = bart_ffn<FFN=FFN>(x=residual.y);
+        key = unsqueeze<AXIS=0>(x=attention.cache.keys);
+        value = unsqueeze<AXIS=0>(x=attention.cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=layers[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=layers[i - 1].values, b=value.y, y=values);
+        }
+    }
+    cache.keys = layers[L - 1].keys;
+    cache.values = layers[L - 1].values;
+    last_text = slice<AXIS=1, START=V, STOP=V + Q, STEP=1>(x=layers[L - 1].ffn.y);
+    output = biased_fc<OUTPUT=VOCAB>(x=last_text.y, y=logits);
+}
+
+// P counts earlier text tokens. All V image rows remain at the start of every cache.
+module git_decode<B, P, Q, V, D, H, L, FFN, VOCAB, LIMIT>(
+    in ids[B, Q], in prefix: layer_cache<L, B, H, V + P, exact_div(D, H)>,
+    out logits[B, Q, VOCAB], out cache: layer_cache<L, B, H, V + P + Q, exact_div(D, H)>) {
+    text = blip_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT>(ids=ids, past=P);
+    mask = git_mask<B=B, V=V, N=Q, PREVIOUS=V + P>();
+    FOR layers[i in 0:L] {
+        before_key = select<AXIS=0, INDEX=i>(x=prefix.keys);
+        before_value = select<AXIS=0, INDEX=i>(x=prefix.values);
+        x = i == 0 ? text.y : layers[i - 1].ffn.y;
+        attention = bart_cached<H=H>(past=V + P, x=x, bias=mask.bias,
+            prefix.keys=before_key.y, prefix.values=before_value.y);
+        replace attention.scores with blip_scores;
+        residual = bart_post_norm(x=x, update=attention.y);
+        ffn = bart_ffn<FFN=FFN>(x=residual.y);
+        key = unsqueeze<AXIS=0>(x=attention.cache.keys);
+        value = unsqueeze<AXIS=0>(x=attention.cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=layers[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=layers[i - 1].values, b=value.y, y=values);
+        }
+    }
+    cache.keys = layers[L - 1].keys;
+    cache.values = layers[L - 1].values;
+    output = biased_fc<OUTPUT=VOCAB>(x=layers[L - 1].ffn.y, y=logits);
+}

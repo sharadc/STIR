@@ -1,0 +1,12 @@
+from multimodal.clip.clip_vision import clip_vision;
+from vision.common.transformer_ops import vision_norm, biased_fc;
+
+module git_vision<B, C, IMAGE, PATCH, WIDTH, HEADS, FFN, LAYERS, D>(
+    in pixels[B, C, IMAGE, IMAGE],
+    out visual[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH) + 1, D]) {
+    encoder = clip_vision<D=WIDTH, FFN=FFN, HEADS=HEADS, PATCH=PATCH, L=LAYERS, TAP=LAYERS - 1>(
+        pixels=pixels);
+    normalized = vision_norm(x=encoder.y);
+    projection = biased_fc<OUTPUT=D>(x=normalized.y);
+    projected = vision_norm(x=projection.y, y=visual);
+}

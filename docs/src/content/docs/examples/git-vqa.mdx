@@ -1,0 +1,88 @@
+---
+title: Microsoft GIT
+description: Encode a photograph, start a caption or a visual answer and continue with the cached image and text.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the three modules from the same checkpoint. Encode each image once.
+You can reuse the resulting visual rows for several questions. Each new
+question starts a fresh text cache.
+
+| Checkpoint | Image side | Patch side | Visual rows `V` | Generation module |
+| --- | ---: | ---: | ---: | --- |
+| GIT Base | 224 | 16 | 197 | `git_base` |
+| GIT Large COCO | 224 | 14 | 257 | `git_large_coco` |
+| GIT Base VQAv2 and Base TextVQA | 480 | 16 | 901 | `git_base_vqav2` |
+| GIT Large VQAv2 and Large TextVQA | 420 | 14 | 901 | `git_large_vqav2` |
+
+The TextVQA and VQAv2 versions of each size use the same modules.
+Bind the weights of the release you intend to use.
+
+## Encode an image
+
+Append `_vision` to the generation name in the table. For example,
+`git_base_vqav2_vision<B=2>` takes two photographs. Set `B` to the
+positive image count.
+
+1. Convert each image to RGB. Resize the short edge to the listed side
+   with bicubic interpolation, then take a square center crop.
+2. Divide the channels by 255. Subtract `[0.48145466, 0.4578275, 0.40821073]`
+   and divide by `[0.26862954, 0.26130258, 0.27577711]` in RGB order.
+3. Pass BF16 `pixels[B,3,side,side]` with channels first. If the
+   checkpoint processor already normalized the pixels, only cast them.
+
+The BF16 result `visual[B,V,768]` starts with a class row followed by
+patches in raster order. Keep every row, including the first.
+
+<EntryInterfaces usage="encode-an-image" />
+
+## Start generation
+
+Use the generation name from the table. Set `B` to the number of
+image and text pairs. Set `Q` to the number of text tokens in each
+row, including the initial token. Use 1–1,024 tokens and batch
+equal-length prompts without padding. Supply the BF16 `visual[B,V,768]`
+and int64 `ids[B,Q]` with IDs from 0 through 30,521.
+
+| Task | Prompt |
+| --- | --- |
+| Caption | Start with `[101]` and `Q=1`. |
+| Visual question answering | Tokenize the question without special tokens and prepend `101`. Leave off the final separator. |
+
+The image attends to itself. Each text row sees all image rows and
+the text up to and including that row. The model returns BF16
+`logits[B,Q,30522]` for the text rows. Sample the next ID from
+`logits[:, -1, :]` and stop at ID 102.
+
+Keep both `cache.keys` and `cache.values`. Each BF16 tensor has shape
+`[6,B,12,V+Q,64]` in layer, batch, head, position and channel order.
+Image positions come first. Only text consumes the learned text
+position table.
+
+<EntryInterfaces usage="start-generation" />
+
+## Continue generation
+
+Append `_decode` to the generation name. Set `P` to the previous
+**text** length, `Q` to the number of new tokens, and `B` to the
+original batch size. Both lengths must be positive and `P+Q` must
+be at most 1,024. A normal generation step has `Q=1`. Several
+known tokens can be appended in one call.
+
+Pass int64 `ids[B,Q]` and bind the previous cache tensors to
+`prefix.keys` and `prefix.values`, each `[6,B,12,V+P,64]`. The image
+is already in this cache. Retain the new `cache.keys` and `cache.values`
+of shape `[6,B,12,V+P+Q,64]` in place of the old pair. Increase `P`
+by `Q` before the next step. The BF16 `logits[B,Q,30522]` cover
+only the newly supplied text.
+
+For example, after encoding one GIT Base image, make these calls.
+
+| Call | Text input | State after the call |
+| --- | --- | --- |
+| `git_base<B=1,Q=1>` | ID 101 and the visual rows | Save both caches with 198 positions. Sample the first token. |
+| `git_base_decode<B=1,P=1,Q=1>` | First sampled ID and both saved caches | Save the new pair with 199 positions. Sample the next ID. |
+| `git_base_decode<B=1,P=2,Q=1>` | Second sampled ID and the 199-position pair | Save the 200-position pair if continuing. |
+
+<EntryInterfaces usage="continue-generation" />
