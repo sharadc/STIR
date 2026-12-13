@@ -1,0 +1,88 @@
+---
+title: MiniCPM-V and MiniCPM-V 2.0
+description: Turn image crops and tokens into a prompt and continue it with the MiniCPM text decoder.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the three entries from the same checkpoint. For a prompt with
+images, encode each crop once, fill the image placeholders, then run
+the decoder. A text-only prompt starts at [prompt assembly](#assemble-a-prompt).
+
+| Checkpoint | Crop encoder | Prompt assembly | Decoder |
+| --- | --- | --- | --- |
+| MiniCPM-V | `minicpm_v_vision` | `minicpm_v_prompt` | `minicpm_v_decoder` |
+| MiniCPM-V-2 | `minicpm_v_2_vision` | `minicpm_v_2_prompt` | `minicpm_v_2_decoder` |
+
+## Encode a crop
+
+Pass one channel-first RGB image as BF16 `pixels[3,H,W]`. Rescale
+the RGB channels to [0, 1] and normalize each with mean 0.5 and
+standard deviation 0.5. Both encoders return BF16 `features[64,2304]`
+for one crop. Keep the 64 rows in order. This call has no cache.
+
+| Checkpoint | How to prepare the image |
+| --- | --- |
+| MiniCPM-V | Resize to 448 × 448 with bicubic interpolation. The input size is fixed. |
+| MiniCPM-V-2 | Use the checkpoint's slice processor. Run the source image first, then its optional detail crops in row-major order. Set positive `H` and `W` separately for each call. |
+
+The second encoder pads the bottom and right edges with zeros to
+complete 14 × 14 patches. It uses the original vision position table for
+a 27 × 27 patch grid and resizes that table for other grids. The
+resampler generates its own positions for the padded grid. A rectangular
+crop still occupies exactly 64 prompt positions.
+
+<EntryInterfaces usage="encode-a-crop" />
+
+## Assemble a prompt
+
+Call `minicpm_v_prompt` or `minicpm_v_2_prompt` for a single sequence.
+Set `Q` to the token count **including** all image placeholders, and
+`I` to the number of encoded crops in that sequence.
+
+| Input | What to supply |
+| --- | --- |
+| `token_ids[Q]` | INT64 IDs in 0–122,752 from the checkpoint tokenizer. Include the prompt's special tokens. |
+| `features[I,64,2304]` | BF16 crop outputs in placeholder order. |
+| `image_rows[I,64]` | INT64, zero-based destination positions. Each row lists the 64 consecutive tokens between one pair of image delimiters. Exclude the delimiters. |
+
+The position ranges must be disjoint and inside the sequence. For
+example, with an opening delimiter at position 1 and the closing one
+at position 66, set the first row to `[2,3,…,65]`. The entry multiplies
+the token embeddings by 12 and replaces those 64 rows with crop
+features, leaving the image features at their original scale.
+
+For text or continuation tokens, use `I=0` and pass empty tensors of
+shape `[0,64,2304]` and `[0,64]`. The result in both modes is BF16
+`embeddings[Q,2304]`. Stack sequences of the same length to form a
+decoder batch.
+
+<EntryInterfaces usage="assemble-a-prompt" />
+
+## Run the decoder
+
+Call `minicpm_v_decoder` or `minicpm_v_2_decoder` with positive batch
+size `B` and new length `Q`. Pass `embeddings[B,Q,2304]` from the
+previous step. The INT64 extent `past` is a single scalar shared by
+the entire batch. Use unpadded sequences with the same prefix length,
+and keep `past + Q` at or below 4,096. Positions and causal attention
+are computed internally.
+
+| Call | Settings and input state | Result |
+| --- | --- | --- |
+| Prefill | `past=0`, `Q` prompt rows, empty keys and values | The cache holds `Q` positions. |
+| One token | `past=P`, `Q=1`, retained cache of length `P` | The new token can see the whole prefix. The cache grows to `P+1`. |
+| More than one token | `past=P`, `Q>1`, retained cache of length `P` | Each row sees the prefix and only the new rows through itself. The cache grows to `P+Q`. |
+
+The result contains FP32 `logits[B,Q,122753]`. Use the final row to
+choose the next token. Carry both `keys` and `values` for every one
+of the 40 layers, in BF16 `[B,36,past+Q,64]` order.
+
+For example, prefill `B=1`, `Q=68`, `past=0` with one encoded image
+and four other tokens. Save all 40 key/value pairs of shape
+`[1,36,68,64]`. Assemble the next token with `Q=1` and `I=0`. Run
+the decoder with `past=68`, the saved state and that single new row.
+The returned cache length is 69. Keep the new state for the next call
+without resending the image.
+
+<EntryInterfaces usage="run-the-decoder" />

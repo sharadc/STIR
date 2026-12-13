@@ -1,0 +1,77 @@
+from llm.llama.llama_decoder import llama_ffn;
+from llm.llama.ops import fc, rms_norm, rope_tensors;
+from llm.unlimited_svg.unlimited_svg_text import unlimited_svg_mha;
+from torch.binary_ops import add, div, mul;
+from torch.creation_ops import arange;
+from torch.masked_attention import causal_prefix_mask;
+from torch.nn_ops import embedding;
+from torch.selection_ops import scatter, where;
+from torch.shape_ops import expand, flatten, repeat, slice, unflatten, unsqueeze;
+
+// Assemble one unpadded prompt at a time. Scale only the original token embeddings.
+module minicpm_v_input<Q, I, R, D, VOCAB>(
+    in token_ids[Q], in features[I, R, D], in image_rows[I, R], out embeddings[Q, D]) {
+    const weight[VOCAB, D];
+    const scale[];
+    lookup = embedding(indices=token_ids, weight=weight);
+    text = mul(a=lookup.y, b=scale);
+    IF (I > 0) {
+        rows = flatten<AXIS=0>(x=image_rows);
+        column = unsqueeze<AXIS=1>(x=rows.y);
+        indices = repeat<REPEATS=(1, D)>(x=column.y);
+        vision = flatten<AXIS=0>(x=features);
+        combined = scatter<AXIS=0>(x=text.y, indices=indices.y, values=vision.y, y=embeddings);
+    } else {
+        embeddings = text.y;
+    }
+}
+
+module minicpm_v_layer<B, Q, D, H, HD, FFN, MAX_T>(
+    in extent past[], in x[B * Q, D], in rope: rope_tensors<B, Q, HD>,
+    in bias[B, 1, Q, past + Q], out y[B * Q, D]) {
+    const depth_scale[];
+    attention_norm = rms_norm(x=x);
+    attention = unlimited_svg_mha<H=H, HD=HD, MAX_T=MAX_T>(
+        past=past, x=attention_norm.y, rope=rope, bias=bias);
+    delta = mul(a=attention.y, b=depth_scale);
+    residual = add(a=x, b=delta.y);
+    ffn_norm = rms_norm(x=residual.y);
+    ffn = llama_ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    update = mul(a=ffn.y, b=depth_scale);
+    result = add(a=residual.y, b=update.y, y=y);
+}
+
+module minicpm_v_text<B, Q, D, H, HD, FFN, LAYERS, MAX_T, VOCAB>(
+    in extent past[], in embeddings[B, Q, D], out logits[B, Q, VOCAB]) {
+    const cosine[MAX_T, HD];
+    const sine[MAX_T, HD];
+    const zero[];
+    const minimum[];
+    const divisor[];
+
+    offsets = arange<N=Q>();
+    positions = add(a=offsets.y, b=past);
+    indices = unsqueeze<AXIS=0>(x=positions.y);
+    batched_indices = expand<AXIS=0, SIZE=B>(x=indices.y);
+    extent total = add(a=past, b=Q);
+    cosines = slice<AXIS=0, START=0, STOP=total.y, STEP=1>(x=cosine);
+    sines = slice<AXIS=0, START=0, STOP=total.y, STEP=1>(x=sine);
+    c = embedding(indices=batched_indices.y, weight=cosines.y);
+    s = embedding(indices=batched_indices.y, weight=sines.y);
+    allowed = causal_prefix_mask<Q=Q>(past=past);
+    bias = where(condition=allowed.mask, a=zero, b=minimum);
+    heads = unsqueeze<AXIS=0>(x=bias.y);
+    row = unsqueeze<AXIS=0>(x=heads.y);
+    mask = expand<AXIS=0, SIZE=B>(x=row.y);
+
+    packed = flatten<AXIS=0>(x=embeddings);
+    FOR layers[i in 0:LAYERS] {
+        block = minicpm_v_layer<H=H, HD=HD, FFN=FFN, MAX_T=MAX_T>(
+            past=past, x=(i == 0 ? packed.y : layers[i - 1].block.y),
+            rope.cosine=c.y, rope.sine=s.y, bias=mask.y);
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    scaled = div(a=final_norm.y, b=divisor);
+    readout = fc<OUTPUT_DIM=VOCAB>(x=scaled.y);
+    batched = unflatten<AXIS=0, FACTOR=B>(x=readout.y, y=logits);
+}

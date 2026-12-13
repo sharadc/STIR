@@ -1,0 +1,18 @@
+from minicpm_v_image import minicpm_v_image;
+from minicpm_v_language import minicpm_v_input, minicpm_v_text;
+
+module minicpm_v_decoder<B, Q>(in extent past[], in embeddings[B, Q, 2304], out logits[B, Q, 122753]) {
+    model = minicpm_v_text<D=2304, H=36, HD=64, FFN=5760, LAYERS=40, MAX_T=4096, VOCAB=122753>(
+        past=past, embeddings=embeddings, logits=logits);
+}
+
+module minicpm_v_prompt<Q, I>(in token_ids[Q], in features[I, 64, 2304],
+    in image_rows[I, 64], out embeddings[Q, 2304]) {
+    model = minicpm_v_input<R=64, D=2304, VOCAB=122753>(
+        token_ids=token_ids, features=features, image_rows=image_rows, embeddings=embeddings);
+}
+
+module minicpm_v_vision(in pixels[3, 448, 448], out features[64, 2304]) {
+    model = minicpm_v_image<PATCH=14, BASE=27, V=1152, VH=16, VFFN=4304, VL=26,
+        D=2304, HEADS=18, SIDE=8, ADAPTIVE=0>(pixels=pixels, features=features);
+}
