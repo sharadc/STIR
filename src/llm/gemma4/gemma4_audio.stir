@@ -1,0 +1,227 @@
+from ops import fc, norm, bare_norm;
+from torch.audio_sequence_ops import glu, to_float;
+from torch.binary_ops import add, bitwise_and, div, ge, lt, mul, ne, sub;
+from torch.cnn_primitives import conv2d;
+from torch.creation_ops import arange;
+from torch.layer_norm_no_bias import layer_norm_no_bias;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.scalar_creation import arange_interval;
+from torch.masked_selection import masked_fill;
+from torch.nn_ops import conv1d, linear, softmax;
+from torch.shape_ops import cat, flatten, pad, permute, slice, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp, cos, relu, silu, sin, softplus, tanh;
+from torch.window_ops import unfold;
+
+// The two stride-two convolutions sample the mask at the center of each kernel.
+module gemma_audio_subsample<T, F, CI, CO>(in x[1, CI, T, F], in valid[1, T],
+    out y[1, CO, floor_div(T + 1, 2), floor_div(F + 1, 2)], out mask[1, floor_div(T + 1, 2)]) {
+    const weight[CO, CI, 3, 3];
+    const scale[CO];
+    const epsilon[];
+    channels = unsqueeze<AXIS=1>(x=valid);
+    bins = unsqueeze<AXIS=3>(x=channels.y);
+    active = mul(a=x, b=bins.y);
+    convolution = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=CO>(
+        x=active.y, weight=weight);
+    rows = permute<ORDER=(0, 2, 3, 1)>(x=convolution.y);
+    sequence = flatten<AXIS=1>(x=rows.y);
+    normalized = layer_norm_no_bias(x=sequence.y, weight=scale, epsilon=epsilon);
+    grid = unflatten<AXIS=1, FACTOR=floor_div(T + 1, 2)>(x=normalized.y);
+    restored = permute<ORDER=(0, 3, 1, 2)>(x=grid.y);
+    activated = relu(x=restored.y, y=y);
+    sampled = slice<AXIS=1, START=0, STOP=T, STEP=2>(x=valid, y=mask);
+}
+
+module gemma_audio_front<T, CHANNELS, D>(in features[1, T, 128], in valid[1, T],
+    out y[1, floor_div(T + 3, 4), D], out mask[1, floor_div(T + 3, 4)]) {
+    input = unsqueeze<AXIS=1>(x=features);
+    first = gemma_audio_subsample<CO=128>(x=input.y, valid=valid);
+    second = gemma_audio_subsample<CO=CHANNELS>(x=first.y, valid=first.mask, mask=mask);
+    rows = permute<ORDER=(0, 2, 3, 1)>(x=second.y);
+    stacked = flatten<AXIS=2>(x=rows.y);
+    projection = fc<OUTPUT_DIM=D>(x=stacked.y, y=y);
+}
+
+module gemma_audio_linear<T, D, O>(in x[1, T, D], out y[1, T, O]) {
+    const input_min[];
+    const input_max[];
+    const output_min[];
+    const output_max[];
+    const weight[O, D];
+    bounded = clamp(x=x, minimum=input_min, maximum=input_max);
+    projected = linear(x=bounded.y, weight=weight);
+    clipped = clamp(x=projected.y, minimum=output_min, maximum=output_max, y=y);
+}
+
+module gemma_audio_ffn<T, D>(in x[1, T, D], out y[1, T, D]) {
+    const minimum[];
+    const maximum[];
+    const residual_scale[];
+    clipped = clamp(x=x, minimum=minimum, maximum=maximum);
+    before = norm(x=clipped.y);
+    up = gemma_audio_linear<O=4 * D>(x=before.y);
+    activated = silu(x=up.y);
+    down = gemma_audio_linear<O=D>(x=activated.y);
+    bounded = clamp(x=down.y, minimum=minimum, maximum=maximum);
+    after = norm(x=bounded.y);
+    scaled = mul(a=after.y, b=residual_scale);
+    residual = add(a=scaled.y, b=x, y=y);
+}
+
+module gemma_audio_conv<T, D, KERNEL>(in x[1, T, D], out y[1, T, D]) {
+    const minimum[];
+    const maximum[];
+    const weight[D, 1, KERNEL];
+    before = norm(x=x);
+    start = gemma_audio_linear<O=2 * D>(x=before.y);
+    gated = glu<AXIS=2>(x=start.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=gated.y);
+    causal = pad<AXIS=2, LEFT=KERNEL - 1, RIGHT=0>(x=channels.y, value=0);
+    depthwise = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=D>(x=causal.y, weight=weight);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=depthwise.y);
+    clipped = clamp(x=rows.y, minimum=minimum, maximum=maximum);
+    after = norm(x=clipped.y);
+    activated = silu(x=after.y);
+    finish = gemma_audio_linear<O=D>(x=activated.y);
+    residual = add(a=finish.y, b=x, y=y);
+}
+
+// One block of preceding keys and one current block. The left distance
+// bound is exclusive, so every query can see at most C keys including itself.
+module gemma_audio_block_mask<T, C>(in valid[1, T], out blocked[1, 1, floor_div(T + C - 1, C), C, 2 * C]) {
+    static N = floor_div(T + C - 1, C);
+    plane = unsqueeze<AXIS=1>(x=valid);
+    row = unsqueeze<AXIS=3>(x=plane.y);
+    padded = pad<AXIS=2, LEFT=C, RIGHT=C - 1>(x=row.y, value=0);
+    keys = unfold<AXIS=2, SIZE=2 * C, STEP=C>(x=padded.y);
+    q = arange<N=C>();
+    k = arange<N=2 * C>();
+    relative = add(a=q.y, b=C);
+    reference = unsqueeze<AXIS=1>(x=relative.y);
+    distance = sub(a=reference.y, b=k.y);
+    prior = ge(a=distance.y, b=0);
+    recent = lt(a=distance.y, b=C);
+    window = bitwise_and(a=prior.y, b=recent.y);
+    permitted = bitwise_and(a=keys.y, b=window.y);
+    all_queries = arange<N=N * C>();
+    active = lt(a=all_queries.y, b=T);
+    chunks = unflatten<AXIS=0, FACTOR=N>(x=active.y);
+    columns = unsqueeze<AXIS=2>(x=chunks.y);
+    allowed = bitwise_and(a=permitted.y, b=columns.y);
+    inverse = bitwise_not(x=allowed.y, y=blocked);
+}
+
+module gemma_audio_relative<C, D>(out y[1, C + 1, D]) {
+    const inverse_times[1, 1, exact_div(D, 2)];
+    reversed = arange_interval<START=C, N=C + 1, STEP=-1>();
+    column = unsqueeze<AXIS=1>(x=reversed.y);
+    scaled = mul(a=column.y, b=inverse_times);
+    sines = sin(x=scaled.y);
+    cosines = cos(x=scaled.y);
+    table = cat<AXIS=2>(a=sines.y, b=cosines.y, y=y);
+}
+
+module gemma_audio_context<T, H, HD, C>(in x[1, T, H, HD],
+    out y[1, floor_div(T + C - 1, C), 2 * C, H, HD]) {
+    padded = pad<AXIS=1, LEFT=C, RIGHT=C - 1>(x=x, value=0);
+    blocks = unfold<AXIS=1, SIZE=2 * C, STEP=C>(x=padded.y);
+    ordered = permute<ORDER=(0, 1, 4, 2, 3)>(x=blocks.y);
+    packed = contiguous(x=ordered.y, y=y);
+}
+
+module gemma_audio_attention<T, D, H, C>(in x[1, T, D], in positions[1, C + 1, D],
+    in blocked[1, 1, floor_div(T + C - 1, C), C, 2 * C], out y[1, T, D]) {
+    static N = floor_div(T + C - 1, C);
+    static HD = exact_div(D, H);
+    const query_scale[];
+    const key_scale[];
+    const per_dim[HD];
+    const cap[];
+    const invalid[];
+    q = gemma_audio_linear<O=D>(x=x);
+    k = gemma_audio_linear<O=D>(x=x);
+    v = gemma_audio_linear<O=D>(x=x);
+    q_float = to_float(x=q.y);
+    k_float = to_float(x=k.y);
+    v_float = to_float(x=v.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_float.y);
+    k_heads = unflatten<AXIS=2, FACTOR=H>(x=k_float.y);
+    v_heads = unflatten<AXIS=2, FACTOR=H>(x=v_float.y);
+    scaled_query = mul(a=q_heads.y, b=query_scale);
+    channel_scale = softplus(x=per_dim);
+    query = mul(a=scaled_query.y, b=channel_scale.y);
+    key = mul(a=k_heads.y, b=key_scale);
+    aligned = pad<AXIS=1, LEFT=0, RIGHT=N * C - T>(x=query.y, value=0);
+    chunks = unflatten<AXIS=1, FACTOR=N>(x=aligned.y);
+    queries = permute<ORDER=(0, 3, 1, 2, 4)>(x=chunks.y);
+    keys = gemma_audio_context<C=C>(x=key.y);
+    values = gemma_audio_context<C=C>(x=v_heads.y);
+    columns = permute<ORDER=(0, 3, 1, 4, 2)>(x=keys.y);
+    content = matmul(a=queries.y, b=columns.y);
+
+    // Project one relative table per layer and align its diagonal with each block.
+    relative_keys = fc<OUTPUT_DIM=D>(x=positions);
+    relative_rows = squeeze<AXIS=0>(x=relative_keys.y);
+    relative_heads = unflatten<AXIS=1, FACTOR=H>(x=relative_rows.y);
+    relative_float = to_float(x=relative_heads.y);
+    relative_columns = permute<ORDER=(1, 2, 0)>(x=relative_float.y);
+    flat = flatten<AXIS=2>(x=queries.y);
+    relative = matmul(a=flat.y, b=relative_columns.y);
+    grouped = unflatten<AXIS=2, FACTOR=N>(x=relative.y);
+    padded = pad<AXIS=4, LEFT=0, RIGHT=C>(x=grouped.y, value=0);
+    concatenated = flatten<AXIS=3>(x=padded.y);
+    trimmed = slice<AXIS=3, START=0, STOP=C * 2 * C, STEP=1>(x=concatenated.y);
+    shifted = unflatten<AXIS=3, FACTOR=C>(x=trimmed.y);
+    combined = add(a=content.y, b=shifted.y);
+    scaled = div(a=combined.y, b=cap);
+    saturated = tanh(x=scaled.y);
+    restored = mul(a=saturated.y, b=cap);
+    excluded = ne(a=blocked, b=0);
+    filtered = masked_fill(x=restored.y, mask=excluded.y, value=invalid);
+    rows = squeeze<AXIS=0>(x=filtered.y);
+    weights = softmax<AXIS=3>(x=rows.y);
+    batch = unsqueeze<AXIS=0>(x=weights.y);
+    value_heads = permute<ORDER=(0, 3, 1, 2, 4)>(x=values.y);
+    context = matmul(a=batch.y, b=value_heads.y);
+    ordered = permute<ORDER=(0, 2, 3, 1, 4)>(x=context.y);
+    tokens = flatten<AXIS=1>(x=ordered.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    cropped = slice<AXIS=1, START=0, STOP=T, STEP=1>(x=merged.y);
+    output = gemma_audio_linear<O=D>(x=cropped.y, y=y);
+}
+
+module gemma_audio_layer<T, D, H, C, KERNEL>(in x[1, T, D], in positions[1, C + 1, D],
+    in blocked[1, 1, floor_div(T + C - 1, C), C, 2 * C], out y[1, T, D]) {
+    const minimum[];
+    const maximum[];
+    first = gemma_audio_ffn(x=x);
+    limited = clamp(x=first.y, minimum=minimum, maximum=maximum);
+    before = norm(x=limited.y);
+    attention = gemma_audio_attention<H=H, C=C>(x=before.y, positions=positions, blocked=blocked);
+    bounded = clamp(x=attention.y, minimum=minimum, maximum=maximum);
+    after = norm(x=bounded.y);
+    residual = add(a=after.y, b=first.y);
+    conv = gemma_audio_conv<KERNEL=KERNEL>(x=residual.y);
+    second = gemma_audio_ffn(x=conv.y);
+    clipped = clamp(x=second.y, minimum=minimum, maximum=maximum);
+    finish = norm(x=clipped.y, y=y);
+}
+
+// The feature mask has a true prefix followed by any right padding.
+module gemma_audio_projection<T, D, static AUDIO>(
+    in features[1, T, 128], in valid[1, T], out projected[floor_div(T + 3, 4), D]) {
+    const weight[AUDIO.OUTPUT, AUDIO.D];
+    const bias[AUDIO.OUTPUT];
+    front = gemma_audio_front<CHANNELS=AUDIO.CHANNELS, D=AUDIO.D>(features=features, valid=valid);
+    positions = gemma_audio_relative<C=AUDIO.C, D=AUDIO.D>();
+    masks = gemma_audio_block_mask<C=AUDIO.C>(valid=front.mask);
+    FOR layers[i in 0:AUDIO.L] {
+        block = gemma_audio_layer<H=AUDIO.H, C=AUDIO.C, KERNEL=AUDIO.KERNEL>(
+            x=(i == 0 ? front.y : layers[i - 1].block.y), positions=positions.y, blocked=masks.blocked);
+    }
+    mapped = linear(x=layers[AUDIO.L - 1].block.y, weight=weight, bias=bias);
+    rows = squeeze<AXIS=0>(x=mapped.y);
+    normalized = bare_norm(x=rows.y);
+    output = fc<OUTPUT_DIM=D>(x=normalized.y, y=projected);
+}

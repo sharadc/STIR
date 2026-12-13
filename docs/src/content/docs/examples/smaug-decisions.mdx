@@ -1,0 +1,97 @@
+---
+title: Smaug Audio Decisions
+description: Score a fixed list of options for a text passage, an audio clip or a picture.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/gemma4/Smaug-Audio-Decisions-0.7B.stir?raw';
+
+`abacusai/Smaug-Audio-Decisions-0.7B` scores one question at a time.
+The entry you call depends on what you want it to examine. All three
+entries share a bidirectional text encoder and a scalar readout at
+each option marker. Each call is independent.
+
+## Text prompts
+
+Call `smaug_audio_decisions_text` for a passage. Use the release's
+`render` helper and processor to prepare a prompt like this one.
+
+```text
+task: decide | input: I left my umbrella on the train.
+question: Which item was lost?
+<unused0> umbrella
+<unused0> suitcase
+```
+
+Set `Q` to the length of the processed prompt, including special
+tokens, any media slots and padding. The reference renderer budgets
+1,536 tokens. Set `K` to the number of options, with `2 ≤ K ≤ Q`.
+Use a distinct label for each option.
+
+| Input | What to pass |
+| --- | --- |
+| `token_ids[1,Q]` | 64-bit integer token IDs in the range 0–262,143. Right-pad with ID 0 if necessary. |
+| `valid[1,Q]` | Boolean token mask. True includes that token in attention. Leave at least one valid token. |
+| `markers[K]` | The zero-based column of every `<unused0>` token (ID 6) in increasing order. Check that the processor kept every option. |
+
+All three outputs are FP32 vectors of length `K`, in marker order.
+`logits` holds the raw scores. Choose the probability vector that
+matches the question you rendered.
+
+| Question | Prompt | Result |
+| --- | --- | --- |
+| One answer | Use the ordinary question. | `choice` applies softmax across the options. For the example, `choice[0]` is the probability of “umbrella”. |
+| Multiple answers | Append `(select all that apply)` to the question. | `independent` applies sigmoid separately to each score. Several options can have high probability. |
+
+The question wording changes the encoded prompt. There is no mode flag
+and no cache to carry to the next call.
+
+<EntryInterfaces usage="text-prompts" />
+
+## Audio prompts
+
+Call `smaug_audio_decisions_audio` for one clip. Use the same `Q`, `K`,
+token ports and output conventions as [text prompts](#text-prompts).
+Render `<|audio|>` in the input field and let the processor expand it
+before finding the markers.
+
+Convert the signal to 16 kHz mono and keep the last 30 seconds of a
+longer recording. Set `T` to the positive frame count after processing
+and right padding. Pass the processor's FP32 log-mel frames in
+`features[1,T,128]` and its Boolean `feature_mask[1,T]`. True marks a
+real frame. All real frames must precede the padding.
+
+The two stride-two layers sample the mask at indices 0, 4, 8 and so on.
+Supply exactly one audio placeholder (ID 258881) for every true value
+in `feature_mask[0,::4]`. For example, 50 real frames padded to `T=61`
+need 13 placeholders. The opening and closing tokens count toward `Q`
+and stay outside those 13 slots.
+
+<EntryInterfaces usage="audio-prompts" />
+
+## Image prompts
+
+Call `smaug_audio_decisions_image` for one RGB image. Render `<|image|>`
+and compute `Q` and `markers` after processor expansion. Pass the same
+question and option ports and read the same three scores as for
+[text prompts](#text-prompts).
+
+Set `P` to the positive number of patch rows including right padding,
+a multiple of nine. The default processor allows 2,520 patches. Use a
+rectangular grid whose height and width in patches are multiples of
+three. Each complete 3 × 3 group supplies one image placeholder
+(ID 258880) in the prompt.
+
+| Input | What to pass |
+| --- | --- |
+| `pixels[1,P,768]` | FP32 values in [0, 1] from 16 × 16 patches in row-major order. Flatten each patch in row, column, RGB order. The module performs the centering. |
+| `positions[1,P,2]` | 64-bit integer pairs `(x,y)` starting at `(0,0)`, with `x` increasing across a row. Use `(-1,-1)` for padded rows. |
+
+For a 6 × 3 patch grid, use two image slots even if the processor
+appends nine padding rows and `P=27`. The extra rows never occupy text
+positions. Start a separate call for a different picture or clip.
+
+<EntryInterfaces usage="image-prompts" />
+
+<Code code={model} lang="stir" title="Smaug-Audio-Decisions-0.7B.stir" />
