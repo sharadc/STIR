@@ -1,0 +1,64 @@
+from omni_text import omni_language, omni_tokens, omni_feedback;
+from omni_depth import omni_depth;
+from omni_audio import omni_audio;
+from omni_vision import omni_vision;
+from omni_codec import omni_encode, omni_decode;
+
+module lfm3_omni_2b_language<B, Q, CACHED>(in extent past[B], in embeddings[B, Q, 2048],
+    out hidden[B, Q, 2048], out logits[B, Q, 128000]) {
+    static PLAN = [
+        {kind: 0}, {kind: 0}, {kind: 1}, {kind: 0}, {kind: 2}, {kind: 0},
+        {kind: 1}, {kind: 0}, {kind: 2}, {kind: 0}, {kind: 1}, {kind: 0},
+        {kind: 2}, {kind: 0}, {kind: 1}, {kind: 0}, {kind: 2}, {kind: 0},
+        {kind: 1}, {kind: 0}, {kind: 2}, {kind: 0}, {kind: 1}, {kind: 0}
+    ];
+    model = omni_language<CACHED=CACHED, D=2048, FFN=7680, H=16, KV=4, HD=128, VOCAB=128000,
+        KERNEL=7, WINDOW=256, MAX_T=128000, PLAN=PLAN>(
+        past=past, embeddings=embeddings, hidden=hidden, logits=logits);
+}
+
+module lfm3_omni_2b_tokens<B, Q>(in ids[B, Q], out embeddings[B, Q, 2048]) {
+    model = omni_tokens<VOCAB=128000, D=2048>(ids=ids, embeddings=embeddings);
+}
+
+module lfm3_omni_2b_feedback<N>(in codes[N, 12], out embeddings[N, 2048]) {
+    model = omni_feedback<BOOKS=12, SIZE=2017, D=2048>(codes=codes, embeddings=embeddings);
+}
+
+module lfm3_omni_2b_depth<N>(in hidden[N, 2048], in codes[N, 12], in masked[N, 12],
+    out logits[N, 12, 2017]) {
+    model = omni_depth<D=1024, FFN=2816, H=32, KV=8, HD=32, LAYERS=3, WIDTH=2048, SIZE=2017>(
+        hidden=hidden, codes=codes, masked=masked, logits=logits);
+}
+
+module lfm3_omni_2b_audio<B, T>(in mel[B, 128, T], in valid[B, T],
+    out embeddings[B, floor_div(T + 7, 8), 2048], out count[B]) {
+    static PLAN = [
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 0},
+        {attention: 1}, {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0},
+        {attention: 0}, {attention: 1}, {attention: 0}, {attention: 0}, {attention: 1},
+        {attention: 1}, {attention: 1}
+    ];
+    model = omni_audio<F=128, C=256, D=768, FFN=1792, H=8, KV=4, HD=96, KERNEL=3,
+        WINDOW=32, WIDTH=2048, PLAN=PLAN>(mel=mel, valid=valid, embeddings=embeddings, count=count);
+}
+
+module lfm3_omni_2b_vision<H, W>(in patches[H * W * 4, 1536], out embeddings[H * W, 2048]) {
+    static PLAN = [
+        {attention: 0}, {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1},
+        {attention: 0}, {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0},
+        {attention: 1}, {attention: 0}, {attention: 1}, {attention: 0}
+    ];
+    model = omni_vision<H=H, W=W, PATCH=1536, D=1024, FFN=2560, HEADS=16, KV=8,
+        HD=64, MID=4096, WIDTH=2048, PLAN=PLAN>(patches=patches, embeddings=embeddings);
+}
+
+module lfm3_omni_2b_encode<B, S>(in audio[B, S], out codes[B, 12, floor_div(S + 1919, 1920)]) {
+    model = omni_encode<FFT=1280, HOP=320, STACK=6, C=256, D=512, Z=256, FFN=2304, H=8, KV=2, HD=64>(
+        audio=audio, codes=codes);
+}
+
+module lfm3_omni_2b_decode<B, T>(in codes[B, 12, T], out audio[B, T * 1920]) {
+    model = omni_decode<FFT=1280, HOP=320, STACK=6, D=512, Z=256, FFN=2304, H=8, KV=2,
+        HD=64, WINDOW=30>(codes=codes, audio=audio);
+}

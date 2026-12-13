@@ -1,0 +1,48 @@
+from llm.lfm3.lfm3_decoder import lfm3_block;
+from llm.lfm2.ops import fc, norm;
+from llm.llama.ops import rope_tables;
+from torch.nn_ops import embedding;
+from torch.reduction_ops import sum;
+from torch.creation_ops import arange;
+from torch.binary_ops import minimum, mul, add;
+
+// Both kinds of prompt row enter the same sequence after caller-side placement.
+module omni_tokens<B, Q, VOCAB, D>(in ids[B, Q], out embeddings[B, Q, D]) {
+    const table[VOCAB, D];
+    text = embedding(indices=ids, weight=table, y=embeddings);
+}
+
+module omni_feedback<N, BOOKS, SIZE, D>(in codes[N, BOOKS], out embeddings[N, D]) {
+    const table[BOOKS * SIZE, D];
+    books = arange<N=BOOKS>();
+    offsets = mul(a=books.y, b=SIZE);
+    ids = add(a=codes, b=offsets.y);
+    vectors = embedding(indices=ids.y, weight=table);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=vectors.y, y=embeddings);
+}
+
+// Absolute positions continue even after a sliding layer reaches its window limit.
+module omni_language<B, Q, CACHED, D, FFN, H, KV, HD, VOCAB, KERNEL, WINDOW, MAX_T, static PLAN>(
+    in extent past[B], in embeddings[B, Q, D], out hidden[B, Q, D], out logits[B, Q, VOCAB]) {
+    const sliding_frequencies[exact_div(HD, 2)];
+    const full_frequencies[exact_div(HD, 2)];
+    local = rope_tables<Q=Q, D=HD>(past=past, inv_freq=sliding_frequencies);
+    global = rope_tables<Q=Q, D=HD>(past=past, inv_freq=full_frequencies);
+    extent local_past = minimum(a=past, b=WINDOW - 1);
+    extent local_total = add(a=local_past.y, b=Q);
+    extent local_keep = minimum(a=local_total.y, b=WINDOW - 1);
+    extent global_total = add(a=past, b=Q);
+    FOR layers[i in 0:len(PLAN)] {
+        static KIND = PLAN[i].kind;
+        block = lfm3_block<
+            FFN_DIM=FFN, H=H, KV=KV, HD=HD, KERNEL=KERNEL, WINDOW=WINDOW, MAX_T=MAX_T,
+            CACHED=CACHED, KIND=KIND>(
+            past=(KIND == 2 ? local_past.y : past),
+            total=(KIND == 2 ? local_total.y : global_total.y),
+            keep=(KIND == 2 ? local_keep.y : global_total.y),
+            x=(i == 0 ? embeddings : layers[i - 1].block.y),
+            rope=(KIND == 2 ? local.rope : global.rope));
+    }
+    normalization = norm(x=layers[len(PLAN) - 1].block.y, y=hidden);
+    output = fc<OUTPUT_DIM=VOCAB>(x=normalization.y, y=logits);
+}

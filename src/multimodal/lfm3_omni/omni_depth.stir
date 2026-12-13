@@ -1,0 +1,52 @@
+from omni_mix import omni_tables, omni_attention, omni_positions, omni_feed_forward;
+from llm.lfm2.ops import norm;
+from vision.common.transformer_ops import biased_fc;
+from torch.shape_ops import unflatten, unsqueeze, select;
+from torch.binary_ops import add;
+from torch.nn_ops import embedding, linear, rms_norm;
+from torch.stack_twelve import stack_twelve;
+from torch.selection_ops import where;
+
+module omni_depth_block<N, D, FFN, H, KV, HD>(
+    in x[N, 12, D], in rope: omni_positions<12, HD>, out y[N, 12, D]) {
+    operator_norm = norm(x=x);
+    attention = omni_attention<H=H, KV=KV, HD=HD, WINDOW=0, GATE=1, SPATIAL=0>(x=operator_norm.y, rope=rope);
+    result = omni_feed_forward<FFN=FFN>(x=x, update=attention.y, y=y);
+}
+
+// Each slot owns a separate table, shared between code lookup and score projection.
+module omni_depth<N, D, FFN, H, KV, HD, LAYERS, WIDTH, SIZE>(
+    in hidden[N, WIDTH], in codes[N, 12], in masked[N, 12], out logits[N, 12, SIZE]) {
+    const mask_embedding[D];
+    projection = biased_fc<OUTPUT=12 * D>(x=hidden);
+    slots = unflatten<AXIS=1, FACTOR=12>(x=projection.y);
+    FOR inputs[i in 0:12] {
+        const table[SIZE, D];
+        indices = select<AXIS=1, INDEX=i>(x=codes);
+        vector = embedding(indices=indices.y, weight=table);
+    }
+    vectors = stack_twelve(
+        a=inputs[0].vector.y, b=inputs[1].vector.y, c=inputs[2].vector.y, d=inputs[3].vector.y,
+        e=inputs[4].vector.y, f=inputs[5].vector.y, g=inputs[6].vector.y, h=inputs[7].vector.y,
+        i=inputs[8].vector.y, j=inputs[9].vector.y, k=inputs[10].vector.y, l=inputs[11].vector.y);
+    missing = unsqueeze<AXIS=2>(x=masked);
+    selected = where(condition=missing.y, a=mask_embedding, b=vectors.y);
+    combined = add(a=slots.y, b=selected.y);
+    positions = omni_tables<Q=12, HD=HD>();
+    FOR layers[i in 0:LAYERS] {
+        block = omni_depth_block<FFN=FFN, H=H, KV=KV, HD=HD>(
+            x=i == 0 ? combined.y : layers[i - 1].block.y, rope=positions.rope);
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    FOR heads[i in 0:12] {
+        const weight[D];
+        const epsilon[];
+        row = select<AXIS=1, INDEX=i>(x=final_norm.y);
+        normalized = rms_norm(x=row.y, weight=weight, epsilon=epsilon);
+        scores = linear(x=normalized.y, weight=inputs[i].table);
+    }
+    stacked = stack_twelve(
+        a=heads[0].scores.y, b=heads[1].scores.y, c=heads[2].scores.y, d=heads[3].scores.y,
+        e=heads[4].scores.y, f=heads[5].scores.y, g=heads[6].scores.y, h=heads[7].scores.y,
+        i=heads[8].scores.y, j=heads[9].scores.y, k=heads[10].scores.y, l=heads[11].scores.y, y=logits);
+}

@@ -1,0 +1,178 @@
+---
+title: LFM3 Omni
+description: Assemble a multimodal prompt, continue the hybrid decoder and convert speech between waveforms and codebooks.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+[LiquidAI/LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B)
+uses one sequence of 2,048-wide embeddings for language, images, video
+and speech. The caller runs the checkpoint processor and replaces
+placeholder rows before running the language backbone. For example,
+to transcribe a recording, embed the formatted prompt, replace its
+audio rows with the valid embeddings from [Encode audio](#encode-audio)
+and prefill the language backbone.
+
+| Source | Placeholder ID | Replacement |
+| --- | ---: | --- |
+| Image | 125030 | Projected rows in image order |
+| Video | 125029 | Projected rows in temporal order |
+| Input recording | 125031 | Valid audio rows in clip order |
+| Speech to continue | 125032 | One feedback vector per frame |
+
+Keep the surrounding control tokens. Replace each placeholder once
+with one row of the corresponding stream, in sequence order within
+each batch item. Do not add media vectors to token embeddings. The
+modules use BF16 features, int64 IDs and counts, and boolean masks.
+Waveform ports use FP32. All size parameters are positive integers.
+
+## Embed text
+
+Call `lfm3_omni_2b_tokens<B,Q>` on `ids[B,Q]` from the checkpoint
+tokenizer, including control tokens. IDs range from 0 to 127,999.
+The result `embeddings[B,Q,2048]` uses the same table as the language
+output projection. Use `Q=1` to embed an individual sampled text token.
+This call has no cache.
+
+<EntryInterfaces usage="embed-text" />
+
+## Encode images and video
+
+Call `lfm3_omni_2b_vision<H,W>` once per temporal patch. Set `H` and
+`W` to the numbers of **merged** rows and columns. A 256 × 384 input
+has `H=8` and `W=12`. The processor's corresponding spatial grid is
+16 × 24 before merging.
+
+Use the checkpoint processor's resized RGB frames, with dimensions
+divisible by 32. Map each channel from [0, 255] to [−1, 1] by dividing
+by 255, subtracting 0.5 and dividing by 0.5. Group two frames at a
+time, repeating a still image twice. Each row of `patches[4*H*W,1536]`
+flattens channels, the two time samples, then a 16 × 16 spatial patch.
+Visit the 2 × 2 patch groups in raster order and visit their four
+members in raster order before moving to the next group.
+
+Read `embeddings[H*W,2048]`. For the example above, pass 384 patch
+rows and receive 96 vectors. In a video, call again on the next frame
+pair and concatenate the outputs in time order. Each pair attends
+within its own spatial grid and retains no state across calls.
+
+<EntryInterfaces usage="encode-images-and-video" />
+
+## Encode audio
+
+Use the checkpoint feature extractor on mono audio at 16 kHz. It
+right-pads to complete a 400-sample window with a 160-sample hop and
+uses a Hann window without centering. Apply the 128-band Slaney
+filter bank to the power spectrum. Take a base-10 logarithm, clamp
+from below at −12, add 4 and divide by 4.
+
+Set `B` to the clip count and `T` to the longest frame count. Pass
+`mel[B,128,T]` and `valid[B,T]` to `lfm3_omni_2b_audio`. Right-pad
+shorter clips and set only real frames to true. Each row needs at
+least one valid frame. The output `embeddings[B,ceil(T/8),2048]` is
+padded. Read the first `count[b]` positions of clip `b`, where the
+count is its valid length rounded up after division by eight. With
+33 and 9 frames, for example, take five embeddings from the first row
+and two from the second. This entry encodes complete clips.
+
+<EntryInterfaces usage="encode-audio" />
+
+## Run the language backbone
+
+Set `B` to the number of sequences and `Q` to the number of new
+positions per sequence, including any media rows. Pass the assembled
+`embeddings[B,Q,2048]` and `past[B]`, the number of previously
+processed positions **per sequence**. Use unpadded rows and ensure
+`past[b] + Q ≤ 128000`. The elaboration selector `CACHED` says whether
+the call continues a previous sequence.
+
+| Call | Settings | Input state | Result |
+| --- | --- | --- | --- |
+| Prefill | `CACHED=0`, `Q≥1` | Zero past, empty attention caches and zero convolution histories | Initialize histories and write the prompt keys and values |
+| Continue a chunk | `CACHED=1`, `Q>1` | Saved state and the next rows | Append the whole chunk |
+| Decode | `CACHED=1`, `Q=1` | Saved state and one new vector per sequence | Advance one position |
+
+Every call returns `hidden[B,Q,2048]` and `logits[B,Q,128000]`.
+Use the final position to choose the next text token or to
+[predict speech codes](#predict-speech-codes). The caller owns token
+sampling, stopping and text/speech scheduling.
+
+For example, prefill a single 260-position prompt with `past=[0]`.
+Keep the following state from each layer, without permuting layer order.
+
+| Layer type | State carried into the next call |
+| --- | --- |
+| 13 short convolutions | `conv_cache[B,2048,7]` per layer, left-filled with zeros until seven positions are available |
+| Six full attention layers | `cache.keys` and `cache.values`, each `[B,4,260,128]` in this example |
+| Five sliding attention layers | The same pair with the most recent 255 positions, each `[B,4,255,128]` |
+
+Call again with `CACHED=1`, `Q=1`, `past=[260]` and the new vector.
+The full histories grow to 261 positions. The local histories keep the
+last 255, and each convolution retains the last seven inputs. Advance
+`past` to 261 even though the local caches are shorter.
+
+<EntryInterfaces usage="run-the-language-backbone" />
+
+## Predict speech codes
+
+Call `lfm3_omni_2b_depth<N>` on `N` speech frames. Each frame needs
+the language `hidden[N,2048]` immediately preceding it. Supply
+`codes[N,12]` and `masked[N,12]`. True means that slot is unknown.
+Every code must be in 0–2,016, including the values behind the mask.
+The result `logits[N,12,2017]` scores every slot independently of
+which slots you intend to reveal on this pass.
+
+Choose a random permutation of the 12 slots for each frame and keep
+it fixed across the three calls. Use the same hidden row throughout.
+
+| Pass | Codes and mask on entry | What to retain |
+| --- | --- | --- |
+| 1 | Zero codes, every slot masked | Sample the first four slots in the permutation |
+| 2 | Keep those four codes and clear their mask bits | Sample the next four |
+| 3 | Eight known codes, four masked | Sample the remaining four |
+
+Keep separate histories per sequence and codebook for repetition
+penalties. If any code is 2,016, replace the entire frame with
+twelve 2,016 values for the transition to text. Exclude that frame
+from the waveform. Otherwise save all 12 codes for synthesis.
+
+<EntryInterfaces usage="predict-speech-codes" />
+
+## Feed back speech
+
+Call `lfm3_omni_2b_feedback<N>` with completed `codes[N,12]` in
+codebook order. Supply the local IDs in 0–2,016. The entry applies
+the codebook offsets and sums the embeddings, returning
+`embeddings[N,2048]`. Use one vector per corresponding speech
+placeholder in a prompt. During generation, place a new frame at
+the next language position and call the cached backbone again.
+Carry the backbone caches and the sampled frame history separately.
+
+<EntryInterfaces usage="feed-back-speech" />
+
+## Encode reference speech
+
+Use `lfm3_omni_2b_encode<B,S>` for the 24 kHz speech codec. Pass
+finite mono `audio[B,S]` in [−1, 1]. Use equal sample counts within
+a batch. The entry zero-pads the last partial 1,920-sample frame and
+returns `codes[B,12,ceil(S/1920)]` in 0–2,015. Save the original
+sample count if you will reconstruct the clip. Transpose a clip
+to frame-major order before feeding it to the feedback entry.
+
+<EntryInterfaces usage="encode-reference-speech" />
+
+## Render speech
+
+Set `B` to the clip count and `T` to the number of completed frames
+per clip. Call `lfm3_omni_2b_decode` with `codes[B,12,T]` in
+0–2,015. Transpose frame-major predictions and remove any end
+frame first. At 12.5 frames per second, 25 frames return two seconds
+of mono `audio[B,48000]` at 24 kHz. In general the output contains
+`1920*T` samples per row.
+
+Both codec calls process complete clips. For a 4,801-sample reference,
+encode once, decode the three resulting frames together and trim
+the returned 5,760 samples to 4,801. Independent calls on adjacent
+chunks would reset the attention history and the overlap-add window.
+
+<EntryInterfaces usage="render-speech" />

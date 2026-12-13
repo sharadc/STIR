@@ -1,0 +1,102 @@
+from omni_mix import omni_tables, omni_attention, omni_positions, omni_feed_forward;
+from llm.lfm2.ops import norm, fc, conv_prefill;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.nn_ops import conv1d;
+from torch.cnn_primitives import conv2d;
+from torch.creation_ops import arange;
+from torch.binary_ops import add, floor_divide, mul, lt;
+from torch.unary_ops import neg, silu, gelu;
+from torch.shape_ops import flatten, swap_axis, unsqueeze, slice;
+from torch.reduction_ops import sum;
+
+module omni_clear_padding<B, C, F, T>(in x[B, C, F, T], in lengths[B], out y[B, C, F, T]) {
+    frames = arange<N=T>();
+    row = unsqueeze<AXIS=0>(x=frames.y);
+    limit = unsqueeze<AXIS=1>(x=lengths);
+    valid = lt(a=row.y, b=limit.y);
+    channel = unsqueeze<AXIS=1>(x=valid.y);
+    band = unsqueeze<AXIS=2>(x=channel.y);
+    masked = mul(a=x, b=band.y, y=y);
+}
+
+module omni_reduce_audio<B, C, F, T, WIDTH, GROUPS>(in x[B, C, F, T], in lengths[B],
+    out y[B, WIDTH, floor_div(F + 1, 2), floor_div(T + 1, 2)]) {
+    const weight[WIDTH, exact_div(C, GROUPS), 3, 3];
+    const bias[WIDTH];
+    padded = omni_clear_padding(x=x, lengths=lengths);
+    reduced = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=GROUPS, COG=exact_div(WIDTH, GROUPS)>(
+        x=padded.y, weight=weight, bias=bias);
+    IF (GROUPS > 1) {
+        const mix_weight[WIDTH, WIDTH, 1, 1];
+        const mix_bias[WIDTH];
+        combine = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1, COG=WIDTH>(
+            x=reduced.y, weight=mix_weight, bias=mix_bias, y=features);
+    }
+    else {
+        features = reduced.y;
+    }
+    activation = silu(x=features, y=y);
+}
+
+module omni_subsample<B, F, T, C, D>(in mel[B, F, T], in lengths[B], out y[B, floor_div(T + 7, 8), D]) {
+    const weight[D, C * exact_div(F, 8), 1];
+    const bias[D];
+    plane = unsqueeze<AXIS=1>(x=mel);
+    first = omni_reduce_audio<WIDTH=C, GROUPS=1>(x=plane.y, lengths=lengths);
+    up = add(a=lengths, b=1);
+    half = floor_divide(a=up.y, b=2);
+    second = omni_reduce_audio<WIDTH=C, GROUPS=C>(x=first.y, lengths=half.y);
+    up_again = add(a=half.y, b=1);
+    quarter = floor_divide(a=up_again.y, b=2);
+    third = omni_reduce_audio<WIDTH=C, GROUPS=C>(x=second.y, lengths=quarter.y);
+    bands = flatten<AXIS=1>(x=third.y);
+    projection = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=bands.y, weight=weight, bias=bias);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=projection.y, y=y);
+}
+
+module omni_audio_filter<B, Q, D, KERNEL>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D, 1, KERNEL];
+    input = fc<OUTPUT_DIM=3 * D>(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=input.y);
+    first = slice<AXIS=1, START=0, STOP=D, STEP=1>(x=channels.y);
+    second = slice<AXIS=1, START=D, STOP=2 * D, STEP=1>(x=channels.y);
+    last = slice<AXIS=1, START=2 * D, STOP=3 * D, STEP=1>(x=channels.y);
+    gated = mul(a=first.y, b=last.y);
+    filtered = conv_prefill<Q=Q>(x=gated.y, weight=weight);
+    selected = mul(a=second.y, b=filtered.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=selected.y);
+    output = fc<OUTPUT_DIM=D>(x=rows.y, y=y);
+}
+
+module omni_audio_block<B, Q, D, H, KV, HD, FFN, KERNEL, WINDOW, ATTENTION>(in x[B, Q, D],
+    in rope: omni_positions<Q, HD>, out y[B, Q, D]) {
+    operator_norm = norm(x=x);
+    IF (ATTENTION) {
+        attention = omni_attention<H=H, KV=KV, HD=HD, WINDOW=WINDOW, GATE=0, SPATIAL=0>(
+            x=operator_norm.y, rope=rope, y=update);
+    }
+    else {
+        filter = omni_audio_filter<KERNEL=KERNEL>(x=operator_norm.y, y=update);
+    }
+    result = omni_feed_forward<FFN=FFN>(x=x, update=update, y=y);
+}
+
+// Keep utterances separate. The caller takes the first count[b] rows for each clip.
+module omni_audio<B, F, T, C, D, FFN, H, KV, HD, KERNEL, WINDOW, WIDTH, static PLAN>(
+    in mel[B, F, T], in valid[B, T], out embeddings[B, floor_div(T + 7, 8), WIDTH], out count[B]) {
+    lengths = sum<AXIS=1, KEEPDIM=0>(x=valid);
+    negative = floor_divide(a=lengths.y, b=-8);
+    actual = neg(x=negative.y, y=count);
+    subsample = omni_subsample<C=C, D=D>(mel=mel, lengths=lengths.y);
+    positions = omni_tables<Q=floor_div(T + 7, 8), HD=HD>();
+    FOR layers[i in 0:len(PLAN)] {
+        block = omni_audio_block<H=H, KV=KV, HD=HD, FFN=FFN, KERNEL=KERNEL, WINDOW=WINDOW,
+            ATTENTION=PLAN[i].attention>(
+            x=i == 0 ? subsample.y : layers[i - 1].block.y, rope=positions.rope);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].block.y);
+    normalized = vision_norm(x=final_norm.y);
+    up = biased_fc<OUTPUT=WIDTH>(x=normalized.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=WIDTH>(x=activated.y, y=embeddings);
+}

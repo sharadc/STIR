@@ -1,0 +1,131 @@
+from llm.lfm2.ops import norm, fc, head_norm, ffn;
+from torch.shape_ops import unsqueeze, unflatten, swap_axis, cat, chunk, flatten, expand;
+from torch.creation_ops import arange;
+from torch.binary_ops import add, sub, mul, gt, le, bitwise_and;
+from torch.selection_ops import where;
+from torch.unary_ops import cos, sin, neg, sigmoid;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import repeat_interleave;
+
+bundle omni_positions<Q, HD> {
+    cosine[1, Q, HD];
+    sine[1, Q, HD];
+}
+
+// Frames in the encoder and the twelve slots of each depth pass start at position zero.
+module omni_tables<Q, HD>(out rope: omni_positions<Q, HD>) {
+    const frequencies[exact_div(HD, 2)];
+    const factor[];
+    indices = arange<N=Q>();
+    positions = add(a=indices.y, b=0);
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    column = unsqueeze<AXIS=2>(x=row.y);
+    angles = mul(a=column.y, b=frequencies);
+    repeated = cat<AXIS=2>(a=angles.y, b=angles.y);
+    cosines = cos(x=repeated.y);
+    sines = sin(x=repeated.y);
+    cosine = mul(a=cosines.y, b=factor, y=rope.cosine);
+    sine = mul(a=sines.y, b=factor, y=rope.sine);
+}
+
+module omni_rotate<B, H, Q, HD, SPATIAL>(
+    in x[B, (SPATIAL ? Q : H), (SPATIAL ? H : Q), HD], in rope: omni_positions<Q, HD>,
+    out y[B, (SPATIAL ? Q : H), (SPATIAL ? H : Q), HD]) {
+    static AXIS = SPATIAL ? 2 : 1;
+    cosine = unsqueeze<AXIS=AXIS>(x=rope.cosine);
+    sine = unsqueeze<AXIS=AXIS>(x=rope.sine);
+    halves = chunk<AXIS=3>(x=x);
+    negative = neg(x=halves.right);
+    rotated = cat<AXIS=3>(a=negative.y, b=halves.left);
+    first = mul(a=x, b=cosine.y);
+    second = mul(a=rotated.y, b=sine.y);
+    result = add(a=first.y, b=second.y, y=y);
+}
+
+module omni_scores<B, H, Q, HD>(in query[B, H, Q, HD], in keys[B, H, Q, HD], out y[B, H, Q, Q]) {
+    const scale[];
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
+    scores = matmul(a=query, b=transposed.y);
+    scaled = mul(a=scores.y, b=scale, y=y);
+}
+
+// WINDOW=-1 means full causal attention. WINDOW=0 bypasses the mask.
+module omni_window<B, H, Q, WINDOW>(in scores[B, H, Q, Q], out y[B, H, Q, Q]) {
+    const zero[];
+    const minimum[];
+    positions = arange<N=Q>();
+    row = unsqueeze<AXIS=1>(x=positions.y);
+    column = unsqueeze<AXIS=0>(x=positions.y);
+    causal = le(a=column.y, b=row.y);
+    IF (WINDOW > 0) {
+        start = sub(a=row.y, b=WINDOW);
+        recent = gt(a=column.y, b=start.y);
+        allowed = bitwise_and(a=causal.y, b=recent.y, y=visible);
+    }
+    else {
+        visible = causal.y;
+    }
+    bias = where(condition=visible, a=zero, b=minimum);
+    head = unsqueeze<AXIS=0>(x=bias.y);
+    row_bias = unsqueeze<AXIS=0>(x=head.y);
+    rows = expand<AXIS=0, SIZE=B>(x=row_bias.y);
+    masked = add(a=scores, b=rows.y, y=y);
+}
+
+// The audio encoder uses a causal local window. Speech codebooks see the entire
+// frame and use the LFM3 output gate after bidirectional attention.
+module omni_attention<B, Q, D, H, KV, HD, WINDOW, GATE, SPATIAL>(in x[B, Q, D], in rope: omni_positions<Q, HD>,
+    out y[B, Q, D]) {
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = head_norm(x=q_heads.y);
+    k_norm = head_norm(x=k_heads.y);
+    IF (SPATIAL) {
+        rq = omni_rotate<H=H, SPATIAL=1>(x=q_norm.y, rope=rope);
+        rk = omni_rotate<H=KV, SPATIAL=1>(x=k_norm.y, rope=rope);
+        q = swap_axis<AXIS0=1, AXIS1=2>(x=rq.y, y=query);
+        k = swap_axis<AXIS0=1, AXIS1=2>(x=rk.y, y=key);
+    }
+    else {
+        q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+        k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+        rq = omni_rotate<H=H, SPATIAL=0>(x=q.y, rope=rope, y=query);
+        rk = omni_rotate<H=KV, SPATIAL=0>(x=k.y, rope=rope, y=key);
+    }
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=key);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y);
+    scores = omni_scores(query=query, keys=keys.y);
+    IF (WINDOW != 0) {
+        masked = omni_window<WINDOW=WINDOW>(scores=scores.y, y=logits);
+    }
+    else {
+        logits = scores.y;
+    }
+    probabilities = softmax<AXIS=3>(x=logits);
+    context = matmul(a=probabilities.y, b=values.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    IF (GATE) {
+        gate_projection = fc<OUTPUT_DIM=H>(x=x);
+        gate = sigmoid(x=gate_projection.y);
+        column = unsqueeze<AXIS=3>(x=gate.y);
+        weighted = mul(a=rows.y, b=column.y, y=attended);
+    }
+    else {
+        attended = rows.y;
+    }
+    merged = flatten<AXIS=2>(x=attended);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module omni_feed_forward<B, Q, D, FFN>(in x[B, Q, D], in update[B, Q, D], out y[B, Q, D]) {
+    residual = add(a=update, b=x);
+    normalized = norm(x=residual.y);
+    feed_forward = ffn<FFN_DIM=FFN>(x=normalized.y);
+    result = add(a=residual.y, b=feed_forward.y, y=y);
+}

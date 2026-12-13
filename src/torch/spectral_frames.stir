@@ -1,0 +1,10 @@
+// Extend each waveform by reflection without including the endpoints twice.
+primitive module reflect_rows<B, T, LEFT, RIGHT>(in x[B, T], out y[B, LEFT + T + RIGHT]);
+
+// Uncentered short-time transform of a real batch, with an explicit window.
+primitive module frame_spectrum<B, T, FFT, HOP>(in x[B, T], in window[FFT],
+    out y[B, floor_div(FFT, 2) + 1, floor_div(T - FFT, HOP) + 1]);
+
+// Inverse real FFT over axis one and overlap-add using the frame stride.
+primitive module irfft_frames<B, FFT, T>(in x[B, floor_div(FFT, 2) + 1, T], out y[B, FFT, T]);
+primitive module fold_frames<B, FFT, T, HOP>(in x[B, FFT, T], out y[B, (T - 1) * HOP + FFT]);
