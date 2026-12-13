@@ -1,0 +1,42 @@
+---
+title: LeVJEPA
+description: Extract a pooled video representation and frame-by-frame patch features.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode a clip
+
+Use `levjepa_large<B,T,H,W>` for both
+[LeVJEPA 1.5 Large](https://huggingface.co/galilai-group/LeVJEPA-1.5-Large)
+and [VideoMix Large](https://huggingface.co/galilai-group/LeVJEPA-VideoMix-Large).
+Choose the checkpoint's parameters when binding. The two releases have
+the same call signature.
+
+Set `B` to a positive batch size and `T` to the positive number of
+frames. Set `H` and `W` to the image height and width in pixels, at least
+16 each. Choose multiples of 16 to include all pixels. Only complete
+16 by 16 patches contribute to the output. The published video setup
+uses 16 frames at approximately 7.5 frames per second, with each
+frame cropped to 224 by 224.
+
+Prepare RGB frames in the range 0 to 1. Subtract
+`[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]` in RGB
+order. Pass BF16 `pixels[B,3,T,H,W]`. For a still image, keep the time
+axis. Set `T=1` for a single-frame call or repeat the image 16 times to
+follow the publisher's image evaluation setup.
+
+Let `N = 1 + T * floor(H/16) * floor(W/16)`. Both outputs are BF16.
+
+| Output | Shape | Interpretation |
+| --- | --- | --- |
+| `last_hidden_state` | `[B,N,1024]` | A clip token, then patches in frame, row and column order. |
+| `pooler_output` | `[B,1024]` | The clip token at index 0, suitable as input to a downstream classifier. |
+
+For `B=1, T=16, H=W=224` the sequence has 3,137 tokens. The first
+frame occupies indices 1 through 196. Each patch attends to its own
+frame and earlier frames. Only the clip token can see the entire clip,
+and no patch reads that token. The encoder keeps no cache. To include
+past frames in another call, supply them again in `pixels`.
+
+<EntryInterfaces usage="encode-a-clip" />

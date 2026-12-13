@@ -1,0 +1,8 @@
+from levjepa import levjepa_encoder, levjepa_tokens;
+
+module levjepa_large<B, T, H, W>(
+    in pixels[B, 3, T, H, W],
+    out last_hidden_state[B, levjepa_tokens(T, H, W, 16), 1024], out pooler_output[B, 1024]) {
+    model = levjepa_encoder<PATCH=16, D=1024, HEADS=16, FFN=4096, LAYERS=24>(
+        pixels=pixels, last_hidden_state=last_hidden_state, pooler_output=pooler_output);
+}
