@@ -8,7 +8,7 @@ const useCases = [
     id: 'text-analysis', label: 'Text analysis and retrieval',
     guides: [
       'bert', 'clipstral-text', 'clm', 'deberta', 'distilbert-classification', 'electra',
-      'embedding-gemma-2', 'fnet', 'granite-embedding-r2', 'harrier-oss-v1-0-6b',
+      'embedding-gemma-2', 'fnet', 'granite-embedding-r2', 'gte', 'harrier-oss-v1-0-6b',
       'harrier-oss-v1-270m', 'harrier-oss-v1-27b', 'iris-content-guard', 'jina-reranker', 'lateon',
       'lateon-hpool-regularized', 'laya', 'lfm25-encoder', 'lfm25-pii', 'lfm25-policy',
       'lfm25-retrieval', 'lighton-denseon', 'medextractor', 'mixedbread-rerank', 'mlateon',
