@@ -5,7 +5,7 @@ description: Generate delayed audio codes from text, carry attention state and s
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
-Start from text or encode a short audio prompt first. Call the decoder
+Start from text, encode a short audio prompt or [condition on a melody](#start-with-a-melody). Call the decoder
 once per new column of audio codes, then remove the codebook delays
 before waveform synthesis.
 
@@ -120,6 +120,70 @@ as an adjacent left and right pair. Add the start column and use the
 encoder carries no state between calls.
 
 <EntryInterfaces usage="encode-an-audio-prompt" />
+
+## Start with a melody
+
+Use a Melody checkpoint when a sequence of pitch classes should guide
+the music. Choose the same prefix for `_prefill`, `_decode` and
+[`_waveform`](#synthesize-a-waveform). For example, start the mono
+model with `musicgen_melody_prefill`.
+
+| Module prefix | Channels | Codebooks K | Layers L | Heads H |
+| --- | ---: | ---: | ---: | ---: |
+| `musicgen_melody` | 1 | 4 | 48 | 24 |
+| `musicgen_melody_large` | 1 | 4 | 48 | 32 |
+| `musicgen_stereo_melody` | 2 | 8 | 48 | 24 |
+| `musicgen_stereo_melody_large` | 2 | 8 | 48 | 32 |
+
+Set positive sizes `B` for the batch, `E` for the padded T5 width,
+`M` for the supplied chroma frames and `Q` for the delayed audio
+columns. The first call uses `N = 235 + E + Q` positions. Keep
+`N` at most 2,048, including all padded text positions.
+
+| Input | What to pass |
+| --- | --- |
+| `ids[B, E]` | int64 T5 IDs in 0–32,127. Include the end token and right-pad with 0 |
+| `encoder_mask[B, E]` | Boolean, true for real tokens. The module zeroes projected text in padded positions |
+| `chroma[B, M, 12]` | BF16 chroma features in the processor's pitch-class order. For the default guide use `M=1` with bin 0 set to one and all others zero |
+| `codes[B, K, Q]` | int64 [delayed codes](#arrange-the-codebooks). To begin a new sequence use `Q=1` and fill the column with 2,048 |
+| `decoder_bias[B, 1, N, N]` | BF16 causal bias for the entire prefix. Use zero on and below the diagonal and the lowest finite BF16 value above it |
+
+The module repeats 1–234 chroma frames cyclically to fill 235 slots.
+At `M=235` it uses the frames directly. For larger `M` it keeps the
+first 235. Chroma comes first, then text, then delayed audio.
+
+The BF16 `logits[B * K, N, 2048]` include the prefix. Skip the first
+`235 + E` positions and use the last audio position to predict the next
+column. Row `b * K + k` belongs to codebook `k` in sequence `b`.
+Sample IDs 0–2,047 outside the module, preserving the reserved
+positions. Keep both BF16 tensors of `self_cache[L, B, H, N, 64]`.
+
+<EntryInterfaces usage="start-with-a-melody" />
+
+## Continue a melody
+
+Call the matching `_decode` module with the same `B` and a positive
+`Q` for the number of new delayed columns. Set the scalar int64
+extent `past` to the common cache length including chroma and padded
+text. Keep `past + Q` at most 2,048. The cache already contains the
+conditioning. Changing the text or melody requires a new prefill.
+
+Pass int64 `codes[B, K, Q]`, both BF16 tensors of
+`past_cache[L, B, H, past, 64]` and BF16
+`decoder_bias[B, 1, Q, past + Q]`. Give query `i` zero bias for
+keys through `past + i` and the lowest finite BF16 value after it.
+The BF16 outputs are `logits[B * K, Q, 2048]` for new columns and
+`self_cache` with `past + Q` positions.
+
+| Call | Pass | Keep |
+| --- | --- | --- |
+| 1. Prefill | `E=8`, `M=32`, `Q=1`, text, mask, chroma, all-start column and a 244-position bias | Both 244-position cache tensors and the next delayed column |
+| 2. Decode | `past=244`, `Q=1`, both tensors as `past_cache`, the new column and a 245-key bias | Both updated tensors for `past=245` and the next column |
+
+Keep a copy of the generated codes. Undo their delays before
+[synthesizing each channel](#synthesize-a-waveform).
+
+<EntryInterfaces usage="continue-a-melody" />
 
 ## Synthesize a waveform
 

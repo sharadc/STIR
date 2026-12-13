@@ -1,0 +1,123 @@
+from musicgen import musicgen_inputs, musicgen_heads, musicgen_causal, musicgen_cached;
+from llm.t5.t5 import attention_cache, layer_cache, t5_embedding, t5_encoder, fc;
+from llm.t5.t5_scaled import t5_relu_mlp;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.selection_ops import index_select;
+from torch.unary_ops import gelu;
+from torch.shape_ops import cat, repeat, select, slice, unsqueeze;
+
+module melody_prefix<B, E, Q, M, K, V, LIMIT, D, TD, FRAMES, BINS>(
+    in text[B, E, TD], in encoder_mask[B, E], in chroma[B, M, BINS], in codes[B, K, Q],
+    out y[B, FRAMES + E + Q, D]) {
+    const positions[LIMIT, D];
+    projection = biased_fc<OUTPUT=D>(x=text);
+    valid = unsqueeze<AXIS=2>(x=encoder_mask);
+    masked = mul(a=projection.y, b=valid.y);
+    notes = biased_fc<OUTPUT=D>(x=chroma);
+    IF (M < FRAMES) {
+        static REPEATS = floor_div(FRAMES + M - 1, M);
+        looped = repeat<REPEATS=(1, REPEATS, 1)>(x=notes.y, y=extended);
+    } else {
+        extended = notes.y;
+    }
+    audio = slice<AXIS=1, START=0, STOP=FRAMES, STEP=1>(x=extended);
+    prefix = cat<AXIS=1>(a=audio.y, b=masked.y);
+    FOR books[i in 0:K] {
+        code = select<AXIS=1, INDEX=i>(x=codes);
+        lookup = t5_embedding<VOCAB=V + 1, D=D>(ids=code.y);
+        active = add(a=i == 0 ? 0 : books[i - 1].active.y, b=lookup.y);
+    }
+    joined = cat<AXIS=1>(a=prefix.y, b=books[K - 1].active.y);
+    sequence = arange<N=FRAMES + E + Q>();
+    times = add(a=sequence.y, b=0);
+    position = index_select<AXIS=0>(x=positions, indices=times.y);
+    tokens = add(a=joined.y, b=position.y, y=y);
+}
+
+module melody_mlp<B, Q, D, FFN>(in x[B, Q, D], out y[B, Q, D]) {
+    mlp_norm = vision_norm(x=x);
+    up = fc<OUTPUT=FFN>(x=mlp_norm.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = fc<OUTPUT=D>(x=activated.y);
+    output = add(a=x, b=down.y, y=y);
+}
+
+module melody_block<B, Q, D, H, FFN>(in x[B, Q, D], in bias[B, 1, Q, Q], out y[B, Q, D],
+    out cache: attention_cache<B, H, Q, exact_div(D, H)>) {
+    self_norm = vision_norm(x=x);
+    self_attention = musicgen_causal<H=H>(x=self_norm.y, bias=bias, cache=cache);
+    residual = add(a=x, b=self_attention.y);
+    feed = melody_mlp<FFN=FFN>(x=residual.y, y=y);
+}
+
+module melody_cached_block<B, Q, D, H, FFN>(
+    in extent past[], in x[B, Q, D], in bias[B, 1, Q, past + Q],
+    in past_cache: attention_cache<B, H, past, exact_div(D, H)>,
+    out y[B, Q, D], out cache: attention_cache<B, H, past + Q, exact_div(D, H)>) {
+    self_norm = vision_norm(x=x);
+    self_attention = musicgen_cached<H=H>(past=past, x=self_norm.y, bias=bias, prefix=past_cache, cache=cache);
+    residual = add(a=x, b=self_attention.y);
+    feed = melody_mlp<FFN=FFN>(x=residual.y, y=y);
+}
+
+module melody_prefill<B, E, Q, M, FRAMES, BINS, K, V, LIMIT, D, H, FFN, L,
+    VOCAB, TD, TF, TH, HD, EL, BUCKETS>(
+    in ids[B, E], in encoder_mask[B, E], in chroma[B, M, BINS], in codes[B, K, Q],
+    in decoder_bias[B, 1, FRAMES + E + Q, FRAMES + E + Q],
+    out logits[B * K, FRAMES + E + Q, V],
+    out self_cache: layer_cache<L, B, H, FRAMES + E + Q, exact_div(D, H)>) {
+    encoder_tokens = t5_embedding<VOCAB=VOCAB, D=TD>(ids=ids);
+    encoder = t5_encoder<FFN=TF, H=TH, HD=HD, L=EL, BUCKETS=BUCKETS, APPROXIMATE=0>(
+        x=encoder_tokens.y, mask=encoder_mask);
+    FOR (i in 0:EL) {
+        replace encoder.layers[i].block.mlp with t5_relu_mlp<FFN=TF>;
+    }
+    target = melody_prefix<V=V, LIMIT=LIMIT, D=D, FRAMES=FRAMES>(
+        text=encoder.y, encoder_mask=encoder_mask, chroma=chroma, codes=codes);
+    FOR decoder[i in 0:L] {
+        block = melody_block<H=H, FFN=FFN>(
+            x=i == 0 ? target.y : decoder[i - 1].block.y, bias=decoder_bias);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    result = musicgen_heads<K=K, V=V>(x=decoder[L - 1].block.y, logits=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+}
+
+module melody_decode<B, Q, K, V, LIMIT, D, H, FFN, L>(
+    in extent past[], in codes[B, K, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<L, B, H, past, exact_div(D, H)>,
+    out logits[B * K, Q, V], out self_cache: layer_cache<L, B, H, past + Q, exact_div(D, H)>) {
+    target = musicgen_inputs<V=V, LIMIT=LIMIT, D=D>(past=past, codes=codes);
+    FOR decoder[i in 0:L] {
+        prefix_k = select<AXIS=0, INDEX=i>(x=past_cache.keys);
+        prefix_v = select<AXIS=0, INDEX=i>(x=past_cache.values);
+        block = melody_cached_block<H=H, FFN=FFN>(
+            past=past, x=i == 0 ? target.y : decoder[i - 1].block.y, bias=decoder_bias,
+            past_cache.keys=prefix_k.y, past_cache.values=prefix_v.y);
+        key = unsqueeze<AXIS=0>(x=block.cache.keys);
+        value = unsqueeze<AXIS=0>(x=block.cache.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    result = musicgen_heads<K=K, V=V>(x=decoder[L - 1].block.y, logits=logits);
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+}

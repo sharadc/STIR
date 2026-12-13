@@ -1,0 +1,27 @@
+from musicgen_melody import melody_prefill, melody_decode;
+from musicgen_codec import musicgen_waveform;
+from llm.t5.t5 import layer_cache;
+
+module musicgen_melody_large_prefill<B, E, Q, M>(
+    in ids[B, E], in encoder_mask[B, E], in chroma[B, M, 12], in codes[B, 4, Q],
+    in decoder_bias[B, 1, 235 + E + Q, 235 + E + Q],
+    out logits[B * 4, 235 + E + Q, 2048],
+    out self_cache: layer_cache<48, B, 32, 235 + E + Q, 64>) {
+    model = melody_prefill<K=4, V=2048, LIMIT=2048, D=2048, H=32, FFN=8192, L=48,
+        FRAMES=235, BINS=12, VOCAB=32128, TD=768, TF=3072, TH=12, HD=64, EL=12, BUCKETS=32>(
+        ids=ids, encoder_mask=encoder_mask, chroma=chroma, codes=codes, decoder_bias=decoder_bias,
+        logits=logits, self_cache=self_cache);
+}
+
+module musicgen_melody_large_decode<B, Q>(
+    in extent past[], in codes[B, 4, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<48, B, 32, past, 64>,
+    out logits[B * 4, Q, 2048], out self_cache: layer_cache<48, B, 32, past + Q, 64>) {
+    model = melody_decode<K=4, V=2048, LIMIT=2048, D=2048, H=32, FFN=8192, L=48>(
+        past=past, codes=codes, decoder_bias=decoder_bias, past_cache=past_cache,
+        logits=logits, self_cache=self_cache);
+}
+
+module musicgen_melody_large_waveform<B, T>(in codes[B, 4, T], out waveform[B, 1, 640 * T]) {
+    model = musicgen_waveform<FILTERS=64, D=128, V=2048>(codes=codes, waveform=waveform);
+}
