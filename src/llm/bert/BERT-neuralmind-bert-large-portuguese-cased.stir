@@ -1,0 +1,11 @@
+from bert_masked_lm import bert_masked_lm;
+
+module bert_neuralmind_bert_large_portuguese_cased<B, Q>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q],
+    out logits[B, Q, 29794]) {
+    model = bert_masked_lm<
+        VOCAB=29794, POSITIONS=512, TYPES=2, D=1024,
+        FFN=4096, HEADS=16, LAYERS=24>(
+        ids=ids, positions=positions, types=types, mask=mask,
+        logits=logits);
+}

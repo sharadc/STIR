@@ -10,7 +10,7 @@ import source from '../../../../../src/llm/bert/BERT-Compact.stir?raw';
 
 The BERT pretraining entries take token IDs, position IDs, segment IDs, and a
 Boolean padding mask, each with shape `[B, Q]`. They return masked-token logits
-of shape `[B, Q, 30522]` and next-sentence logits of shape `[B, 2]`.
+of shape `[B, Q, V]` and next-sentence logits of shape `[B, 2]`. The compact entries use `V=30522`.
 The caller tokenizes the input and supplies position and segment IDs. Set the
 mask to `true` for positions that remain visible to attention.
 
@@ -47,6 +47,28 @@ independent position rows, segment IDs, single-token inputs, and repeated
 encoder blocks. See the [Hugging Face Model Map](../../models/hugging-face/) for model IDs
 and entry points.
 
+## Pretraining heads
+
+Set `B` to the batch size and `Q` to the padded token count, including
+special tokens. Use the [four encoder inputs](#raw-bert-encoder) with the
+checkpoint's vocabulary and position limits below. To score a sentence
+pair, start with the classification token, separate the sentences with
+the tokenizer's separator, and use segment IDs 0 and 1 for the two parts.
+Keep the classification token and any masked words visible.
+
+Read `prediction[B,Q,V]` at the positions where you supplied a mask token.
+Read `relationship[B,2]` once per pair. Column 0 scores a continuation and
+column 1 scores an unrelated sentence. Both outputs contain raw BF16 logits.
+Pass the complete batch on each call. There is no cache.
+
+| Checkpoint | Vocabulary `V` | Maximum positions |
+| --- | ---: | ---: |
+| `cointegrated/rubert-tiny` | 29,564 | 512 |
+| `havocy28/VetBERT` | 28,996 | 512 |
+| `nlpaueb/legal-bert-base-uncased` | 30,522 | 512 |
+
+<EntryInterfaces usage="pretraining-heads" />
+
 ## Raw BERT encoder
 
 Set `B` to the number of sequences and `Q` to the number of input positions per
@@ -56,7 +78,7 @@ sequence. Pass the checkpoint tokenizer's integer `ids[B,Q]`, absolute
 | Port | Layout and dtype | Caller convention |
 | --- | --- | --- |
 | `ids` | `int64[B,Q]` | Use IDs from the checkpoint vocabulary. Supply a valid vocabulary ID at padded positions. |
-| `positions` | `int64[B,Q]` | Use learned absolute positions 0–511. Each sequence can have its own position row. |
+| `positions` | `int64[B,Q]` | Use positions from zero to the checkpoint’s position limit minus one. Each sequence can have its own position row. |
 | `types` | `int64[B,Q]` | Use segment IDs 0 and 1. Pass zeros for single-segment inputs. |
 | `mask` | `bool[B,Q]` | Set `true` for visible attention keys and `false` for padding. |
 | `last_hidden_state` | `bfloat16[B,Q,D]` | Final token representation for every input position. Select valid rows using `mask`. |
@@ -74,7 +96,11 @@ pooler.
 
 ### Raw encoder checkpoints
 
-The selected entry fixes `D`, the residual width returned for each token, and the vocabulary bound for `ids`.
+The selected entry fixes `D`, the residual width returned for each token, and
+the vocabulary bound for `ids`. The encoders in this table accept up to 512
+positions, except `oddadmix/Nawah-Router-BERT-6M-bilingual-pretrained`, which
+accepts 2,048. For `emilyalsentzer/Bio_ClinicalBERT`, use the encoder outputs
+directly. This entry leaves the archived pretraining heads unused.
 
 | Checkpoint | `D` | Vocabulary rows | Learned pooler |
 | --- | ---: | ---: | --- |
@@ -116,6 +142,14 @@ The selected entry fixes `D`, the residual width returned for each token, and th
 | MiniLM L6 Russian HNP Triplet | 384 | 30,522 | Yes |
 | MiniLM L12 Hungarian Legal | 384 | 250,037 | Yes |
 | Math Embed | 768 | 31,090 | Yes |
+| `cambridgeltl/SapBERT-from-PubMedBERT-fulltext` | 768 | 30,522 | Yes |
+| `emilyalsentzer/Bio_ClinicalBERT` | 768 | 28,996 | Yes |
+| `GanymedeNil/text2vec-large-chinese` | 1,024 | 21,128 | Yes |
+| `HuggingFaceM4/reachy-gestures` | 384 | 250,037 | Yes |
+| `monologg/kobert` | 768 | 8,002 | Yes |
+| `numind/NuNER-multilingual-v0.1` | 768 | 119,547 | Yes |
+| `oddadmix/Nawah-Router-BERT-6M-bilingual-pretrained` | 128 | 32,000 | Yes |
+| `uer/sbert-base-chinese-nli` | 768 | 21,128 | Yes |
 
 <EntryInterfaces usage="raw-bert-encoder" />
 
@@ -135,6 +169,12 @@ Use the checkpoint tokenizer and its offsets when mapping subword logits
 back to text spans. Select valid rows using `mask` before decoding labels.
 Thresholds, BIO span merging, and output redaction belong to the caller’s
 pipeline.
+
+For `StanfordAIMI/stanford-deidentifier-base`, the configuration lists
+`AutoModel`, but the checkpoint also supplies the eight-column token
+classifier. Index 0 is the outside label. The remaining columns score
+vendor, date, healthcare worker, hospital, identifier, patient and phone
+in that order. The caller decides what to redact.
 
 ### Token classifier checkpoints
 
@@ -171,6 +211,11 @@ pipeline.
 | `OpenMed/OpenMed-NER-OrganismDetect-BioMed-335M` | 30,522 | 0–511 | 3 |
 | `OpenMed/OpenMed-NER-OrganismDetect-BioPatient-108M` | 28,996 | 0–511 | 3 |
 | `OpenMed/OpenMed-NER-SpeciesDetect-ElectraMed-109M` | 30,522 | 0–511 | 3 |
+| `ckiplab/bert-base-chinese-ner` | 21,128 | 0–511 | 73 |
+| `felflare/bert-restore-punctuation` | 30,522 | 0–511 | 15 |
+| `language-ml-lab/postagger-azb` | 10,000 | 0–63 | 12 |
+| `StanfordAIMI/stanford-deidentifier-base` | 30,522 | 0–511 | 8 |
+| `tokeron/BEREL_Piyyut` | 128,000 | 0–511 | 3 |
 
 <EntryInterfaces usage="token-classification" />
 
@@ -185,6 +230,11 @@ the query and each candidate together as a sequence pair. Use the tokenizer’s
 segment IDs and pad to a common width within each batch. A one-column ranking
 head returns one raw score per pair. Rank candidates for the same query by
 that score. A softmax over one column would always give one.
+
+For `ncbi/MedCPT-Cross-Encoder`, put the query first and the article text
+second. Read `logits[:,0]` to rank articles. For `notdiamond/notdiamond-0001`,
+pass a prompt in each row. Its two columns correspond to `gpt-3.5-turbo` and
+`gpt-4` respectively.
 
 | Checkpoint | Vocabulary | Maximum positions | Labels |
 | --- | ---: | ---: | ---: |
@@ -225,6 +275,11 @@ that score. A softmax over one column would always give one.
 | `StephanAkkerman/FinTwitBERT-sentiment` | 30,875 | 512 | 3 |
 | `thoriqfy/indobert-emotion-classification` | 30,522 | 512 | 6 |
 | `unitary/toxic-bert` | 30,522 | 512 | 6 |
+| `ahmedrachid/FinancialBERT-Sentiment-Analysis` | 30,873 | 512 | 3 |
+| `christian-phu/bert-finetuned-japanese-sentiment` | 32,768 | 512 | 3 |
+| `iarfmoose/bert-base-cased-qa-evaluator` | 28,996 | 512 | 2 |
+| `ncbi/MedCPT-Cross-Encoder` | 30,522 | 512 | 1 |
+| `notdiamond/notdiamond-0001` | 119,547 | 512 | 2 |
 
 <EntryInterfaces usage="sequence-classification" />
 
@@ -252,6 +307,20 @@ positions, segment IDs, and the Boolean visibility mask. Read BF16 `start_logits
 | `khadija123it/BERT-Multilingual-QA` | 119,547 | 512 |
 | `mhdafifan/indobert-baseline-fiqhqa-ML-384` | 50,000 | 512 |
 | `Msoldier-ai/parsbert-qa` | 100,000 | 512 |
+| `Aleksandra/herbert-base-cased-finetuned-squad` | 50,000 | 514 |
+| `Alexander-Learn/bert-finetuned-squad` | 28,996 | 512 |
+| `AlirezaBaneshi/testPersianQA` | 100,000 | 512 |
+| `AnonymousSub/consert-techqa` | 30,522 | 512 |
+| `AnonymousSub/EManuals_BERT_squad2.0` / `AnonymousSub/bert-base-uncased_squad2.0` | 30,522 | 512 |
+| `dmis-lab/biobert-large-cased-v1.1-squad` | 58,996 | 512 |
+| `lserinol/bert-turkish-question-answering` | 32,000 | 512 |
+| `luhua/chinese_pretrain_mrc_macbert_large` | 21,128 | 512 |
+| `luhua/chinese_pretrain_mrc_roberta_wwm_ext_large` | 21,128 | 512 |
+| `mrm8488/distill-bert-base-spanish-wwm-cased-finetuned-spa-squad2-es` | 31,002 | 512 |
+| `NchuNLP/Chinese-Question-Answering` | 21,128 | 512 |
+| `pierreguillou/bert-base-cased-squad-v1.1-portuguese` | 29,794 | 512 |
+| `pierreguillou/bert-large-cased-squad-v1.1-portuguese` | 29,794 | 512 |
+| `uer/roberta-base-chinese-extractive-qa` | 21,128 | 512 |
 
 <EntryInterfaces usage="extractive-question-answering" />
 
@@ -294,10 +363,10 @@ Read `embedding[B,D]` in BF16. Each row is the L2-normalized final hidden state 
 
 ## Masked language modeling
 
-Choose a positive batch size `B` and a padded width `Q` from 1 to 512,
+Choose a positive batch size `B` and a padded width `Q` from 1 to the checkpoint limit,
 including special tokens. Tokenize with the selected checkpoint and put its
 `[MASK]` ID at each position to predict. Supply `int64[B,Q]` tensors for
-`ids`, absolute `positions` (0–511) and segment `types` (0 or 1). Use zero
+`ids`, zero-based absolute `positions` and segment `types` (0 or 1). Use zero
 segment IDs for a single sequence.
 
 The separate `bool[B,Q]` input `mask` controls which keys are visible.
@@ -311,6 +380,11 @@ choose token IDs from that row or apply softmax across its vocabulary.
 Multiple masked positions are predicted from the same input. To condition
 one prediction on another, replace the first token and submit the complete
 batch again. No state carries over.
+
+The BiomedBERT abstract and full-text variants share this interface.
+Select the tokenizer and learned weights for the intended release. The
+two Spanish whole-word masking checkpoints also share an entry, but
+tokenization must preserve each checkpoint's casing convention.
 
 | Checkpoint | Vocabulary `V` | Maximum positions |
 | --- | ---: | ---: |
@@ -326,6 +400,16 @@ batch again. No state carries over.
 | `google-bert/bert-large-cased` | 28,996 | 512 |
 | `google-bert/bert-large-uncased` | 30,522 | 512 |
 | `GroNLP/hateBERT` | 30,522 | 512 |
+| `dccuchile/bert-base-spanish-wwm-uncased` / `dccuchile/bert-base-spanish-wwm-cased` | 31,002 | 512 |
+| `faisalq/bert-base-arapoembert` | 50,000 | 32 |
+| `google/muril-base-cased` | 197,285 | 512 |
+| `hfl/minirbt-h256` | 21,128 | 512 |
+| `language-ml-lab/AzerBert` | 10,000 | 64 |
+| `microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract-fulltext` / `microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract` | 30,522 | 512 |
+| `neuralmind/bert-base-portuguese-cased` | 29,794 | 512 |
+| `neuralmind/bert-large-portuguese-cased` | 29,794 | 512 |
+| `recobo/agriculture-bert-uncased` | 31,090 | 512 |
+| `tohoku-nlp/bert-base-japanese-whole-word-masking` | 32,000 | 512 |
 
 <EntryInterfaces usage="masked-language-modeling" />
 

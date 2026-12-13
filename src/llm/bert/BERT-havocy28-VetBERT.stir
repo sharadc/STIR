@@ -1,0 +1,11 @@
+from bert import bert_pretraining;
+
+module bert_havocy28_vetbert<B, Q>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q],
+    out prediction[B, Q, 28996], out relationship[B, 2]) {
+    model = bert_pretraining<
+        VOCAB=28996, POSITIONS=512, TYPES=2, D=768,
+        FFN=3072, HEADS=12, LAYERS=12>(
+        ids=ids, positions=positions, types=types, mask=mask,
+        prediction=prediction, relationship=relationship);
+}

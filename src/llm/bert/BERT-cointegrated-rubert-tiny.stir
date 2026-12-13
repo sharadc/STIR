@@ -1,0 +1,11 @@
+from bert import bert_pretraining;
+
+module bert_cointegrated_rubert_tiny<B, Q>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q],
+    out prediction[B, Q, 29564], out relationship[B, 2]) {
+    model = bert_pretraining<
+        VOCAB=29564, POSITIONS=512, TYPES=2, D=312,
+        FFN=600, HEADS=12, LAYERS=3>(
+        ids=ids, positions=positions, types=types, mask=mask,
+        prediction=prediction, relationship=relationship);
+}
