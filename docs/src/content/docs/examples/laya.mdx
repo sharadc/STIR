@@ -13,6 +13,7 @@ state. Both models read the entire row in a single call.
 | Module | Tokenizer | Default token limit | Question and option budget | Vocabulary |
 | --- | --- | ---: | ---: | ---: |
 | `laya_decision` | [English](https://huggingface.co/convaiinnovations/laya) | 512 | 192 | 50,368 |
+| `laya_decision` | [Typed Decisions](https://huggingface.co/convaiinnovations/laya-typed-decisions) | 1,024 | 256 | 50,368 |
 | `laya_multilingual_decision` | [Multilingual](https://huggingface.co/convaiinnovations/laya-multilingual) | 1,024 | 256 | 256,000 |
 
 Set `B` to the positive row count and `Q` to the longest tokenized
@@ -50,6 +51,12 @@ name and count bucket (`2`, `3-5`, `6-10` or `11+`), for example
 | 0 | `choice` | Keep label order and choose the label with the highest probability |
 | 1 | `score` | Order levels from zero upwards and return the probability-weighted level |
 | 2 | `noul` | Supply false then true. The answer is `p[1]` |
+
+For `convaiinnovations/laya-typed-decisions`, use that release's
+`rl_agent_config.json`. The option-count table takes precedence over
+its fitted per-type values. The publisher reports overconfidence
+for this checkpoint. Check calibration on held-out examples before
+using the resulting probabilities as confidence thresholds.
 
 Apply a separate FP32 softmax across the two action logits. Column 0
 is the probability of acting and column 1 is the probability of
