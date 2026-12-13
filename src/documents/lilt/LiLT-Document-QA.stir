@@ -1,0 +1,8 @@
+from lilt import lilt_document_qa;
+
+module lilt_document_question_answering<B, Q>(
+    in ids[B, Q], in boxes[B, Q, 4], in mask[B, Q],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    model = lilt_document_qa<D=768, FFN=3072, H=12, L=12, VOCAB=50265, POSITIONS=514, GRID=1024, SHRINK=4>(
+        ids=ids, boxes=boxes, mask=mask, start_logits=start_logits, end_logits=end_logits);
+}

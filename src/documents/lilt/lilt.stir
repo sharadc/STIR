@@ -1,0 +1,84 @@
+from documents.layoutlmv2.layoutlmv2 import layoutlmv2_spatial;
+from documents.layoutlmv3.layout_embeddings import document_positions;
+from llm.bert.bert_ops import bert_embeddings, bert_linear, bert_norm, bert_padding, sequence_embedding;
+from torch.binary_ops import add, div;
+from torch.creation_ops import full_like;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import flatten, split, squeeze, swap_axis, unflatten;
+from torch.unary_ops import gelu;
+
+// The language and layout streams use the same head count at different widths.
+module lilt_scores<B, Q, D, H>(in x[B, Q, D], out y[B, H, Q, Q]) {
+    const divisor[];
+    query = bert_linear<OUTPUT=D>(x=x);
+    key = bert_linear<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = div(a=product.y, b=divisor, y=y);
+}
+
+module lilt_update<B, Q, D, H, FFN>(
+    in x[B, Q, D], in own[B, H, Q, Q], in other[B, H, Q, Q],
+    in bias[B, 1, Q, Q], in all_valid[], out y[B, Q, D]) {
+    value = bert_linear<OUTPUT=D>(x=x);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    combined = add(a=own, b=other);
+    if (all_valid) {
+        scores = combined.y;
+    } else {
+        masked = add(a=combined.y, b=bias, y=scores);
+    }
+    probabilities = softmax<AXIS=3>(x=scores);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    projected = bert_linear<OUTPUT=D>(x=merged.y);
+    residual = add(a=projected.y, b=x);
+    attention_norm = bert_norm(x=residual.y);
+    intermediate = bert_linear<OUTPUT=FFN>(x=attention_norm.y);
+    activated = gelu<APPROXIMATE=0>(x=intermediate.y);
+    output = bert_linear<OUTPUT=D>(x=activated.y);
+    combined_output = add(a=output.y, b=attention_norm.y);
+    output_norm = bert_norm(x=combined_output.y, y=y);
+}
+
+module lilt_document_qa<B, Q, VOCAB, POSITIONS, GRID, D, FFN, H, L, SHRINK>(
+    in ids[B, Q], in boxes[B, Q, 4], in mask[B, Q],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    positions = document_positions(ids=ids);
+    types = full_like(x=ids, value=0);
+    text = bert_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=1, D=D>(
+        ids=ids, positions=positions.y, types=types.y);
+    spatial = layoutlmv2_spatial<GRID=GRID, XY=floor_div(D, 6), WH=floor_div(D, 6)>(boxes=boxes);
+    projected = bert_linear<OUTPUT=floor_div(D, SHRINK)>(x=spatial.y);
+    order = sequence_embedding<ROWS=POSITIONS, D=floor_div(D, SHRINK)>(ids=positions.y);
+    positioned = add(a=projected.y, b=order.y);
+    layout = bert_norm(x=positioned.y);
+    padding = bert_padding(mask=mask);
+    FOR layers[i in 0:L] {
+        words = i == 0 ? text.y : layers[i - 1].language.y;
+        geometry = i == 0 ? layout.y : layers[i - 1].page.y;
+        word_scores = lilt_scores<H=H>(x=words);
+        page_scores = lilt_scores<H=H>(x=geometry);
+        language = lilt_update<FFN=FFN>(x=words, own=word_scores.y, other=page_scores.y,
+            bias=padding.bias, all_valid=padding.all_valid);
+        // The answer head consumes only language states. The last layer still needs both score matrices.
+        IF (i + 1 < L) {
+            page = lilt_update<FFN=floor_div(FFN, SHRINK)>(x=geometry, own=page_scores.y,
+                other=word_scores.y, bias=padding.bias, all_valid=padding.all_valid);
+        }
+    }
+    answer = bert_linear<OUTPUT=2>(x=layers[L - 1].language.y);
+    columns = split<AXIS=2, FIRST=1>(x=answer.y);
+    start = squeeze<AXIS=2>(x=columns.first);
+    end = squeeze<AXIS=2>(x=columns.second);
+    start_scores = contiguous(x=start.y, y=start_logits);
+    end_scores = contiguous(x=end.y, y=end_logits);
+}

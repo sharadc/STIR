@@ -1,0 +1,39 @@
+---
+title: LiLT
+description: Find an answer in a document using OCR words and their boxes.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score answer spans
+
+Call `lilt_document_question_answering<B,Q>` with one question and one
+page of recognized text per row. Set `B` to the positive batch size.
+Choose `Q` from 1 to 512 to cover the question, special tokens, document
+tokens and any padding. Keep room for at least one document word.
+
+Use the [LiLT Document QA tokenizer](https://huggingface.co/TusharGoel/LiLT-Document-QA)
+with `add_prefix_space=True`. Supply the question first and the list of
+OCR words with their boxes second. Retain the sequence and word index
+for every token. Split long documents into windows of words, repeating
+the question for each window.
+
+| Input | Shape and type | What to supply |
+| --- | --- | --- |
+| `ids` | INT64 `[B,Q]` | Token IDs from 0 through 50,264. Right-pad with 1. |
+| `boxes` | INT64 `[B,Q,4]` | Left, top, right and bottom in that order. Scale horizontal coordinates by page width and vertical coordinates by page height into the integer range 0–1,000. |
+| `mask` | Boolean `[B,Q]` | True for question, document and special tokens. False for padding. Keep at least one visible token per row. |
+
+Keep left at or before right and top at or above bottom. Repeat each
+word's box for every subword and use `[0,0,0,0]` for the question,
+special tokens and padding. For a 2,000 by 1,000 page, the pixel box
+`[200,50,600,110]` becomes `[100,50,300,110]`. The entry derives
+positions from `ids` and uses segment zero throughout. The caller
+performs OCR separately.
+
+Read BF16 `start_logits[B,Q]` and `end_logits[B,Q]`. Among document
+tokens in the same row, select a start and an inclusive end at or after
+that start. One scoring rule adds the two logits. Map the chosen token
+indices back to OCR words to recover the answer. Calls share no state.
+
+<EntryInterfaces usage="score-answer-spans" />
