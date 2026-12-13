@@ -1,0 +1,163 @@
+// MiniMax H3 image denoiser. Reference images precede the target in the image stream.
+from vision.common.transformer_ops import biased_fc;
+from vision.stable_diffusion.stable_diffusion_conditioning import sd_frequencies;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import linear, rms_norm;
+from torch.shape_ops import cat, chunk, split, swap_axis, unflatten, flatten, unsqueeze, slice;
+from torch.selection_ops import index_select;
+from torch.unary_ops import cos, sin, neg, silu;
+from torch.vae_primitives import sdpa;
+
+module h3_image_norm<Q, D>(in x[1, Q, D], out y[1, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module h3_image_norm<Q, H, K>(in x[1, Q, H, K], out y[1, Q, H, K]) {
+    const weight[K];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module h3_image_linear<Q, D, OUTPUT>(in x[1, Q, D], out y[1, Q, OUTPUT]) {
+    const weight[OUTPUT, D];
+    projected = linear(x=x, weight=weight, y=y);
+}
+
+module h3_image_ff<Q, D, F>(in x[1, Q, D], out y[1, Q, D]) {
+    up = h3_image_linear<OUTPUT=2 * F>(x=x);
+    halves = chunk<AXIS=2>(x=up.y);
+    gate = silu(x=halves.right);
+    gated = mul(a=halves.left, b=gate.y);
+    down = h3_image_linear<OUTPUT=D>(x=gated.y, y=y);
+}
+
+module h3_image_heads<Q, D, H, K>(
+    in x[1, Q, D], out query[1, Q, H, K], out key[1, Q, H, K], out value[1, Q, H, K]) {
+    q = h3_image_linear<OUTPUT=H * K>(x=x);
+    k = h3_image_linear<OUTPUT=H * K>(x=x);
+    v = h3_image_linear<OUTPUT=H * K>(x=x);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    keys = unflatten<AXIS=2, FACTOR=H>(x=k.y);
+    values = unflatten<AXIS=2, FACTOR=H>(x=v.y, y=value);
+    norm_q = h3_image_norm(x=queries.y, y=query);
+    norm_k = h3_image_norm(x=keys.y, y=key);
+}
+
+module h3_image_attention<Q, D, H, K>(
+    in query[1, Q, H, K], in key[1, Q, H, K], in value[1, Q, H, K], out y[1, Q, D]) {
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value);
+    dense = sdpa<CAUSAL=0>(query=q.y, key=k.y, value=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=dense.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = h3_image_linear<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module h3_image_refine<T, D, F, H, K, LAYERS>(in x[1, T, D], out y[1, T, D]) {
+    FOR layers[i in 0:LAYERS] {
+        input = i == 0 ? x : layers[i - 1].result.y;
+        before = h3_image_norm(x=input);
+        heads = h3_image_heads<H=H, K=K>(x=before.y);
+        mixed = h3_image_attention<D=D>(query=heads.query, key=heads.key, value=heads.value);
+        joined = add(a=input, b=mixed.y);
+        after = h3_image_norm(x=joined.y);
+        ff = h3_image_ff<F=F>(x=after.y);
+        result = add(a=joined.y, b=ff.y);
+    }
+    output = h3_image_norm(x=layers[LAYERS - 1].result.y, y=y);
+}
+
+module h3_image_angles<Q, R>(
+    in positions[Q, 3], out cosine[1, Q, 1, 6 * R], out sine[1, Q, 1, 6 * R]) {
+    const frequencies[R];
+    column = unsqueeze<AXIS=2>(x=positions);
+    phases = mul(a=column.y, b=frequencies);
+    axes = flatten<AXIS=1>(x=phases.y);
+    both = cat<AXIS=1>(a=axes.y, b=axes.y);
+    c = cos(x=both.y);
+    s = sin(x=both.y);
+    c_rows = unsqueeze<AXIS=0>(x=c.y);
+    s_rows = unsqueeze<AXIS=0>(x=s.y);
+    c_heads = unsqueeze<AXIS=2>(x=c_rows.y, y=cosine);
+    s_heads = unsqueeze<AXIS=2>(x=s_rows.y, y=sine);
+}
+
+module h3_image_rotate<Q, H, K, A>(
+    in x[1, Q, H, K], in cosine[1, Q, 1, A], in sine[1, Q, 1, A], out y[1, Q, H, K]) {
+    part = split<AXIS=3, FIRST=A>(x=x);
+    pair = chunk<AXIS=3>(x=part.first);
+    negative = neg(x=pair.right);
+    turn = cat<AXIS=3>(a=negative.y, b=pair.left);
+    original = mul(a=part.first, b=cosine);
+    rotated = mul(a=turn.y, b=sine);
+    sum = add(a=original.y, b=rotated.y);
+    full = cat<AXIS=3>(a=sum.y, b=part.second, y=y);
+}
+
+module h3_image_modulate<Q, D, U>(
+    in x[1, Q, D], in affine[U, 2 * D], in indices[Q], out y[1, Q, D]) {
+    const one[];
+    params = chunk<AXIS=1>(x=affine);
+    rows = index_select<AXIS=0>(x=params.right, indices=indices);
+    shifts = index_select<AXIS=0>(x=params.left, indices=indices);
+    scale = add(a=one, b=rows.y);
+    norm = h3_image_norm(x=x);
+    scaled = mul(a=norm.y, b=scale.y);
+    shifted = add(a=scaled.y, b=shifts.y, y=y);
+}
+
+module h3_image_block<Q, D, U, F, H, K, A, E>(
+    in x[1, Q, D], in step[U, E], in indices[Q],
+    in cosine[1, Q, 1, A], in sine[1, Q, 1, A], out y[1, Q, D]) {
+    activation = silu(x=step);
+    params = biased_fc<OUTPUT=18 * D>(x=activation.y);
+    modalities = unflatten<AXIS=1, FACTOR=3>(x=params.y);
+    rows = flatten<AXIS=0>(x=modalities.y);
+    halves = chunk<AXIS=1>(x=rows.y);
+    attn = split<AXIS=1, FIRST=2 * D>(x=halves.left);
+    dense = split<AXIS=1, FIRST=2 * D>(x=halves.right);
+    before = h3_image_modulate(x=x, affine=attn.first, indices=indices);
+    heads = h3_image_heads<H=H, K=K>(x=before.y);
+    q = h3_image_rotate(x=heads.query, cosine=cosine, sine=sine);
+    k = h3_image_rotate(x=heads.key, cosine=cosine, sine=sine);
+    mixed = h3_image_attention<D=D>(query=q.y, key=k.y, value=heads.value);
+    gates = index_select<AXIS=0>(x=attn.second, indices=indices);
+    gated = mul(a=gates.y, b=mixed.y);
+    joined = add(a=x, b=gated.y);
+    after = h3_image_modulate(x=joined.y, affine=dense.first, indices=indices);
+    ff = h3_image_ff<F=F>(x=after.y);
+    weights = index_select<AXIS=0>(x=dense.second, indices=indices);
+    weighted = mul(a=weights.y, b=ff.y);
+    result = add(a=joined.y, b=weighted.y, y=y);
+}
+
+module minimax_h3_image_model<N, T, U, C, W, D, F, H, K, R, E, REFINERS, LAYERS>(
+    in latent[1, N, C], in text[1, T, W], in positions[T + N, 3],
+    in tags[T + N], in timesteps[U], in time_rows[T + N], out velocity[1, N, C]) {
+    const modalities[];
+    angles = h3_image_angles<R=R>(positions=positions);
+    image = biased_fc<OUTPUT=D>(x=latent);
+    context = biased_fc<OUTPUT=D>(x=text);
+    refined = h3_image_refine<F=F, H=H, K=K, LAYERS=REFINERS>(x=context.y);
+    sequence = cat<AXIS=1>(a=refined.y, b=image.y);
+    encoding = sd_frequencies<D=256>(values=timesteps);
+    time_in = biased_fc<OUTPUT=D>(x=encoding.y);
+    active = silu(x=time_in.y);
+    step = biased_fc<OUTPUT=E>(x=active.y);
+    base = mul(a=time_rows, b=modalities);
+    indices = add(a=base.y, b=tags);
+    FOR layers[i in 0:LAYERS] {
+        input = i == 0 ? sequence.y : layers[i - 1].block.y;
+        block = h3_image_block<F=F, H=H, K=K>(
+            x=input, step=step.y, indices=indices.y, cosine=angles.cosine, sine=angles.sine);
+    }
+    activated = silu(x=step.y);
+    final_params = biased_fc<OUTPUT=2 * D>(x=activated.y);
+    output = h3_image_modulate(x=layers[LAYERS - 1].block.y, affine=final_params.y, indices=time_rows);
+    // Bind this projection to the matching prediction head for each denoising step.
+    prediction = biased_fc<OUTPUT=C>(x=output.y);
+    selected = slice<AXIS=1, START=T, STOP=T + N, STEP=1>(x=prediction.y, y=velocity);
+}

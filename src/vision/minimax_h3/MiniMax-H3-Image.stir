@@ -1,0 +1,10 @@
+from minimax_h3_image import minimax_h3_image_model;
+
+module minimax_h3_image<N, T, U>(
+    in latent[1, N, 96], in text[1, T, 5120], in positions[T + N, 3],
+    in tags[T + N], in timesteps[U], in time_rows[T + N], out velocity[1, N, 96]) {
+    model = minimax_h3_image_model<C=96, W=5120, D=5376, F=14336, H=56, K=128,
+        R=16, E=2688, REFINERS=2, LAYERS=50>(
+        latent=latent, text=text, positions=positions, tags=tags,
+        timesteps=timesteps, time_rows=time_rows, velocity=velocity);
+}

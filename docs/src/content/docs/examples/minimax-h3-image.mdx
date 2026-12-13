@@ -1,0 +1,67 @@
+---
+title: MiniMax H3 Image
+description: Pack a text prompt, optional references and a target canvas for six denoising steps.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Predict image velocity
+
+Call `minimax_h3_image` for the diffusion transformer in the
+[MiniMax H3 Image modular pipeline](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/modular_model_index.json).
+The caller runs the Qwen3-VL prompt encoder and image VAE, chooses
+the matching prediction head and updates the target with the scheduler.
+Each call processes a single request.
+
+### Pack one request
+
+Set `T` to the positive number of prompt rows, including any reference
+labels and vision placeholders. Use `hidden_states[50]` from the
+release's Qwen3-VL encoder. Set `N` to the total number of image rows
+in all references and the target. Each side of the target canvas must
+be a multiple of 32 pixels. A 1024 by 1024 canvas contributes 1,024
+rows from a 64 by 64 latent grid.
+
+| Input | Layout |
+| --- | --- |
+| `text[1,T,5120]` | BF16 prompt features without padding. |
+| `latent[1,N,96]` | FP32 reference patches in prompt order followed by the noisy target. Traverse each grid by rows. Within each 2 by 2 patch, flatten the 24 channels, then row, then column. |
+| `positions[T+N,3]` | FP32 time, height and width coordinates in packed order. |
+| `tags[T+N]` | Int64. Use 1 for text and 0 for the reference vision blocks inside the prompt and all image rows. |
+| `timesteps[U]` | FP32 distinct times, sorted in increasing order. |
+| `time_rows[T+N]` | Int64 indices into `timesteps` for the prompt rows followed by image rows. |
+
+For prompt row `j` use `(j, 0, 0)`. Each image occupies one time
+coordinate, from `T` for the first image through `T + number_of_references`
+for the target. For an image with latent dimensions `h` and `w`, compute
+each spatial axis separately. For an axis of length `d` set
+`r = d / sqrt(h * w)`. The coordinates are
+`32 * linspace((1-r)/2, (1+r)/2, d/2, endpoint=False)`.
+Make the grid in float64 and cast to FP32 before the call.
+
+### Select a mode and step
+
+Use the six head indices 0 through 5 in order. For step `i` bind the
+output projection to `pdd_proj_out[i]`. All other weights stay fixed.
+The head is a binding choice. The first six values of the published
+[noise schedule](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/pdd_config.json)
+give `t = 1 - sigmas[i]`.
+
+| Mode | Settings and inputs | Output to update |
+| --- | --- | --- |
+| Generate from text | `U=1`, `timesteps=[t]` and all `time_rows=0`. Start with target noise alone. | All `N` rows. |
+| Edit with references | `U=2`, `timesteps=[t,0.999]`. Use index 1 only for the reference latent patches. The prompt and target use index 0. | Only the target rows after the references. |
+
+For editing, mix each normalized reference latent with noise once,
+using `0.999 * reference + 0.001 * noise`. Keep that result fixed.
+
+1. With head 0 and `t=0`, read FP32 `velocity[1,N,96]`. Update the
+   target slice using `target + (sigmas[0] - sigmas[1]) * velocity_target`.
+2. With head 1, use the updated target and `t=1-sigmas[1]`. Keep the
+   prompt, reference patches, positions, tags and row indices unchanged.
+   Advance through head 5 and use the terminal zero sigma for the final
+   update. Unpack only the target and decode it with the VAE.
+
+The updated target is the only denoising state passed between calls.
+
+<EntryInterfaces usage="predict-image-velocity" />
