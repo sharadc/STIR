@@ -1,0 +1,11 @@
+from timm_convnext import timm_convnext;
+
+module timm_convnext_large_features<B, H, W>(in pixels[B, 3, H, W],
+    out features[B, 1536, floor_div(H, 32), floor_div(W, 32)], out pooled[B, 1536]) {
+    model = timm_convnext<PATCH=4, GRN=0, CLASSES=0, PLAN=[
+            {width: 192, depth: 3},
+            {width: 384, depth: 3},
+            {width: 768, depth: 27},
+            {width: 1536, depth: 3}]>(
+        pixels=pixels, features=features, y=pooled);
+}

@@ -1,0 +1,82 @@
+from convnext_ops import spatial_conv, channels_first_norm, channels_last_norm, pointwise_fc, classifier_projection;
+from torch.binary_ops import add, mul, div;
+from torch.pointwise_ops import addcmul;
+from torch.reduction_ops import norm, mean;
+from torch.shape_ops import permute, unsqueeze, flatten;
+from torch.unary_ops import gelu;
+
+module timm_global_response<B, H, W, C>(in x[B, H, W, C], out y[B, H, W, C]) {
+    const weight[C];
+    const bias[C];
+    const epsilon[];
+    magnitude = norm<AXIS=(1, 2), KEEPDIM=1>(x=x);
+    average = mean<AXIS=3, KEEPDIM=1>(x=magnitude.y);
+    denominator = add(a=average.y, b=epsilon);
+    relative = div(a=magnitude.y, b=denominator.y);
+    response = mul(a=x, b=relative.y);
+    affine = addcmul(x=bias, a=weight, b=response.y);
+    combined = add(a=x, b=affine.y, y=y);
+}
+
+module timm_convnext_block<B, C, H, W, GRN>(
+    in x[B, C, H, W], out y[B, C, H, W]) {
+    depthwise = spatial_conv<OUTPUT=C, KERNEL=7, STRIDE=1, PADDING=3, GROUPS=C>(x=x);
+    rows = permute<ORDER=(0, 2, 3, 1)>(x=depthwise.y);
+    before = channels_last_norm(x=rows.y);
+    up = pointwise_fc<OUTPUT=4 * C>(x=before.y);
+    activation = gelu<APPROXIMATE=0>(x=up.y);
+    IF (GRN) {
+        response = timm_global_response(x=activation.y, y=hidden);
+    }
+    else {
+        hidden = activation.y;
+    }
+    down = pointwise_fc<OUTPUT=C>(x=hidden);
+    channels = permute<ORDER=(0, 3, 1, 2)>(x=down.y);
+    IF (GRN) {
+        branch = channels.y;
+    }
+    else {
+        const gamma[C];
+        column = unsqueeze<AXIS=1>(x=gamma);
+        spatial = unsqueeze<AXIS=2>(x=column.y);
+        scale = unsqueeze<AXIS=0>(x=spatial.y);
+        scaled = mul(a=channels.y, b=scale.y, y=branch);
+    }
+    residual = add(a=branch, b=x, y=y);
+}
+
+module timm_convnext_stage<B, C, H, W, WIDTH, DEPTH, DOWNSAMPLE, GRN>(in x[B, C, H, W], out y) {
+    IF (DOWNSAMPLE) {
+        norm = channels_first_norm(x=x);
+        reduce = spatial_conv<OUTPUT=WIDTH, KERNEL=2, STRIDE=2, PADDING=0, GROUPS=1>(x=norm.y, y=initial);
+    }
+    else {
+        initial = x;
+    }
+    FOR blocks[j in 0:DEPTH] {
+        block = timm_convnext_block<GRN=GRN>(x=j == 0 ? initial : blocks[j - 1].block.y);
+    }
+    y = blocks[DEPTH - 1].block.y;
+}
+
+module timm_convnext<B, C, H, W, PATCH, GRN, CLASSES, static PLAN>(
+    in pixels[B, C, H, W], out features, out y) {
+    patches = spatial_conv<OUTPUT=PLAN[0].width, KERNEL=PATCH, STRIDE=PATCH, PADDING=0, GROUPS=1>(x=pixels);
+    norm = channels_first_norm(x=patches.y);
+    FOR stages[i in 0:len(PLAN)] {
+        stage = timm_convnext_stage<WIDTH=PLAN[i].width, DEPTH=PLAN[i].depth, DOWNSAMPLE=(i > 0), GRN=GRN>(
+            x=i == 0 ? norm.y : stages[i - 1].stage.y);
+    }
+    features = stages[len(PLAN) - 1].stage.y;
+    pool = mean<AXIS=(2, 3), KEEPDIM=1>(x=features);
+    head = channels_first_norm(x=pool.y);
+    width = flatten<AXIS=1>(x=head.y);
+    vector = flatten<AXIS=1>(x=width.y);
+    IF (CLASSES > 0) {
+        fc = classifier_projection<OUTPUT=CLASSES>(x=vector.y, y=y);
+    }
+    else {
+        y = vector.y;
+    }
+}

@@ -1,6 +1,6 @@
 ---
-title: ConvNeXt image classifiers
-description: ConvNeXt and ConvNeXt V2 image classification in STIR.
+title: ConvNeXt image classifiers and features
+description: Classify images and extract spatial or pooled features from ConvNeXt and ConvNeXt V2.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -10,7 +10,7 @@ import base from '../../../../../src/vision/convnext/ConvNeXt-Base.stir?raw';
 
 ## Usage
 
-The entry points take preprocessed pixels in `[B, 3, H, W]` order. They return
+The classifier entry points take preprocessed pixels in `[B, 3, H, W]` order. They return
 `logits` with one row per image and one column per class. ConvNeXt V2 also
 returns the last spatial feature map before pooling.
 
@@ -24,6 +24,50 @@ Set `B`, `H`, and `W` to the batch size and the input height and width. Supply t
 Use `convnext_base_fashionmnist` for ConvNeXt Base FashionMNIST. Pass 224 × 224 preprocessed RGB pixels in BF16. Convert grayscale FashionMNIST images to three RGB channels before processing. Use a 0.875 crop ratio and ImageNet channel normalization. The entry returns `[B, 10]` logits in checkpoint label order.
 
 <EntryInterfaces />
+
+## timm classification
+
+Pass a positive batch of normalized RGB `pixels[B, 3, H, W]` in BF16.
+Set `H` and `W` to the post-crop dimensions, both at least 32. The
+call returns ImageNet `logits[B, 1000]` and the last unpooled
+`features[B, D, floor(H/32), floor(W/32)]`. An incomplete stride is
+discarded at the bottom or right edge. There is no state between calls.
+
+| Checkpoint under `timm/` | Channels D | Default side / crop fraction | Test side / crop fraction |
+| --- | --- | --- | --- |
+| `convnext_tiny.in12k_ft_in1k` | 768 | 224 / 0.95 | 288 / 1.0 |
+| `convnext_tiny.fb_in22k_ft_in1k` | 768 | 224 / 0.875 | 288 / 1.0 |
+| `convnext_base.fb_in22k_ft_in1k` | 1,024 | 224 / 0.875 | 288 / 1.0 |
+| `convnextv2_tiny.fcmae_ft_in1k` | 768 | 224 / 0.875 | 288 / 1.0 |
+| `convnextv2_large.fcmae_ft_in22k_in1k_384` | 1,536 | 384 / 1.0 | Same |
+
+Use bicubic interpolation to set the shorter edge to
+`floor(side / crop fraction)`. Center crop to the chosen side.
+For these entries and the feature extractors below, scale RGB values
+to `[0, 1]`, subtract `(0.485, 0.456, 0.406)`, and divide by
+`(0.229, 0.224, 0.225)` per channel.
+
+<EntryInterfaces usage="timm-classification" />
+
+## timm feature extraction
+
+The `dinov3_lvd1689m` ConvNeXt checkpoints return a pooled image vector
+and a spatial map. Pass the same BF16 RGB layout and normalization as
+above. Use `B` for the positive batch size and `H` and `W` for the
+processed image dimensions, each at least 32. The default preprocessing
+uses a 224-pixel shorter edge and a 224 × 224 center crop.
+
+| Variant | Channels D | Default `features` shape |
+| --- | --- | --- |
+| Tiny and Small | 768 | `[B, 768, 7, 7]` |
+| Base | 1,024 | `[B, 1024, 7, 7]` |
+| Large | 1,536 | `[B, 1536, 7, 7]` |
+
+For other sizes the last two dimensions are `floor(H/32)` and
+`floor(W/32)`. Use `pooled[B, D]` for the normalized result of
+global average pooling. Each call is independent.
+
+<EntryInterfaces usage="timm-feature-extraction" />
 
 ## ConvNeXt V1 variants
 

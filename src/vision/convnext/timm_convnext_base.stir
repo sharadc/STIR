@@ -1,0 +1,11 @@
+from timm_convnext import timm_convnext;
+
+module timm_convnext_base<B, H, W>(in pixels[B, 3, H, W],
+    out features[B, 1024, floor_div(H, 32), floor_div(W, 32)], out logits[B, 1000]) {
+    model = timm_convnext<PATCH=4, GRN=0, CLASSES=1000, PLAN=[
+            {width: 128, depth: 3},
+            {width: 256, depth: 3},
+            {width: 512, depth: 27},
+            {width: 1024, depth: 3}]>(
+        pixels=pixels, features=features, y=logits);
+}
