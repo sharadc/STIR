@@ -1,0 +1,26 @@
+from smolvla_camera import smolvla_camera;
+from smolvla_context import smolvla_context;
+from smolvla_velocity import smolvla_velocity;
+
+module smolvla_base_camera<B>(in pixels[B, 3, 512, 512], out features[B, 64, 960]) {
+    model = smolvla_camera<G=32, WIDTH=768, HEADS=12, LAYERS=12, FFN=3072, D=960>(
+        pixels=pixels, features=features);
+}
+
+module smolvla_base_context<B, CAMERAS, Q>(
+    in features[CAMERAS, B, 64, 960], in present[CAMERAS, B],
+    in ids[B, Q], in valid[B, Q], in state[B, 32],
+    out encoded[B, CAMERAS * 64 + Q + 1, 960], out prefix_valid[B, CAMERAS * 64 + Q + 1],
+    out prefix_keys[16, B, 5, CAMERAS * 64 + Q + 1, 64], out prefix_values[16, B, 5, CAMERAS * 64 + Q + 1, 64]) {
+    model = smolvla_context<T=64, V=49280, D=960, S=32, L=16, H=15, KV=5, HD=64, FFN=2560>(
+        features=features, present=present, ids=ids, valid=valid, state=state,
+        encoded=encoded, prefix_valid=prefix_valid, prefix_keys=prefix_keys, prefix_values=prefix_values);
+}
+
+module smolvla_base_velocity<B, P>(
+    in prefix_valid[B, P], in prefix_keys[16, B, 5, P, 64], in prefix_values[16, B, 5, P, 64],
+    in actions[B, 50, 32], in time[B], out velocity[B, 50, 32]) {
+    model = smolvla_velocity<K=50, A=32, E=720, H=15, KV=5, HD=64, EF=2048, L=16>(
+        prefix_valid=prefix_valid, prefix_keys=prefix_keys, prefix_values=prefix_values,
+        actions=actions, time=time, velocity=velocity);
+}

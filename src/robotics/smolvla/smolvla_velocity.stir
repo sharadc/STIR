@@ -1,0 +1,107 @@
+from llm.qwen3_5.ops import fc;
+from vision.common.transformer_ops import biased_fc;
+from smolvla_attention import smolvla_attention, smolvla_residual, smolvla_norm, smolvla_rotate;
+from smolvla_context import smolvla_layout;
+from torch.binary_ops import add, mul, pow, sub;
+from torch.forecast_ops import ones_matrix;
+from torch.reduction_ops import sum, cumsum, amin;
+from torch.shape_ops import cat, expand, flatten, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, reciprocal, silu, sin;
+from torch.window_ops import linspace;
+
+module smolvla_time<B, E>(in time[B], out y[B, E]) {
+    const minimum_period[];
+    const period_ratio[];
+    const pi[];
+    grid = linspace<N=E / 2>(start=0, stop=1);
+    geometric = pow(a=period_ratio, b=grid.y);
+    periods = mul(a=minimum_period, b=geometric.y);
+    inverse = reciprocal(x=periods.y);
+    frequency = mul(a=inverse.y, b=1);
+    doubled = mul(a=frequency.y, b=2);
+    radians = mul(a=doubled.y, b=pi);
+    steps = unsqueeze<AXIS=1>(x=time);
+    phase = mul(a=steps.y, b=radians.y);
+    sine = sin(x=phase.y);
+    cosine = cos(x=phase.y);
+    result = cat<AXIS=1>(a=sine.y, b=cosine.y, y=y);
+}
+
+module smolvla_expert_layer<B, P, K, E, H, KV, HD, EF, CROSS>(
+    in x[B, K, E], in keys[B, KV, P, HD], in values[B, KV, P, HD],
+    in visible[B, K, P + K], in prefix[B, K, P],
+    in positions[B, K], in relative[B, K], out y[B, K, E]) {
+    before = smolvla_norm(x=x);
+    q = fc<OUTPUT_DIM=H * HD>(x=before.y);
+    query = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    rotated = smolvla_rotate(x=query.y, positions=CROSS ? relative : positions);
+    IF (CROSS) {
+        cached_key = swap_axis<AXIS0=1, AXIS1=2>(x=keys);
+        cached_value = swap_axis<AXIS0=1, AXIS1=2>(x=values);
+        flat_key = flatten<AXIS=2>(x=cached_key.y, y=ks);
+        flat_value = flatten<AXIS=2>(x=cached_value.y, y=vs);
+    }
+    else {
+        ks = before.y;
+        vs = before.y;
+    }
+    k = fc<OUTPUT_DIM=KV * HD>(x=ks);
+    v = fc<OUTPUT_DIM=KV * HD>(x=vs);
+    key = unflatten<AXIS=2, FACTOR=KV>(x=k.y);
+    value = unflatten<AXIS=2, FACTOR=KV>(x=v.y);
+    IF (CROSS) {
+        all_keys = key.y;
+        all_values = value.y;
+    }
+    else {
+        memory = smolvla_rotate(x=key.y, positions=positions);
+        stored_k = swap_axis<AXIS0=1, AXIS1=2>(x=memory.y);
+        stored_v = swap_axis<AXIS0=1, AXIS1=2>(x=value.y);
+        full_k = cat<AXIS=2>(a=keys, b=stored_k.y);
+        full_v = cat<AXIS=2>(a=values, b=stored_v.y);
+        sequence_k = swap_axis<AXIS0=1, AXIS1=2>(x=full_k.y, y=all_keys);
+        sequence_v = swap_axis<AXIS0=1, AXIS1=2>(x=full_v.y, y=all_values);
+    }
+    attended = smolvla_attention(query=rotated.y, key=all_keys, value=all_values, visible=CROSS ? prefix : visible);
+    result = smolvla_residual<FFN=EF>(x=x, attended=attended.y, y=y);
+}
+
+// Even layers attend to the prefix and the causal action chunk. Odd layers
+// reproject the prefix only. The prefix tensors are read-only across steps.
+module smolvla_velocity<B, P, K, A, E, H, KV, HD, EF, L>(
+    in prefix_valid[B, P], in prefix_keys[L, B, KV, P, HD], in prefix_values[L, B, KV, P, HD],
+    in actions[B, K, A], in time[B], out velocity[B, K, A]) {
+    const markers[K];
+    projected = biased_fc<OUTPUT=E>(x=actions);
+    step = smolvla_time<E=E>(time=time);
+    column = unsqueeze<AXIS=1>(x=step.y);
+    repeated = expand<AXIS=1, SIZE=K>(x=column.y);
+    combined = cat<AXIS=2>(a=projected.y, b=repeated.y);
+    up = biased_fc<OUTPUT=E>(x=combined.y);
+    active = silu(x=up.y);
+    mixed = biased_fc<OUTPUT=E>(x=active.y);
+
+    valid = ones_matrix<R=B, C=K>();
+    boundaries = unsqueeze<AXIS=0>(x=markers);
+    groups = expand<AXIS=0, SIZE=B>(x=boundaries.y);
+    causal = smolvla_layout(valid=valid.y, groups=groups.y);
+    row = unsqueeze<AXIS=1>(x=prefix_valid);
+    prefix = expand<AXIS=1, SIZE=K>(x=row.y);
+    visible = cat<AXIS=2>(a=prefix.y, b=causal.visible);
+    count = sum<AXIS=1, KEEPDIM=0>(x=prefix_valid);
+    offset = unsqueeze<AXIS=1>(x=count.y);
+    order = cumsum<AXIS=1>(x=valid.y);
+    counts = add(a=offset.y, b=order.y);
+    positions = sub(a=counts.y, b=1);
+    minimum = amin<AXIS=1, KEEPDIM=1>(x=positions.y);
+    relative = sub(a=positions.y, b=minimum.y);
+    FOR layers[i in 0:L] {
+        keys = select<AXIS=0, INDEX=i>(x=prefix_keys);
+        values = select<AXIS=0, INDEX=i>(x=prefix_values);
+        block = smolvla_expert_layer<H=H, EF=EF, CROSS=(i % 2)>(
+            x=i == 0 ? mixed.y : layers[i - 1].block.y, keys=keys.y, values=values.y,
+            visible=visible.y, prefix=prefix.y, positions=positions.y, relative=relative.y);
+    }
+    norm = smolvla_norm(x=layers[L - 1].block.y);
+    output = biased_fc<OUTPUT=A>(x=norm.y, y=velocity);
+}

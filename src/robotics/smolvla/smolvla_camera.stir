@@ -1,0 +1,20 @@
+from multimodal.siglip.siglip_vision import siglip_vision;
+from torch.nn_ops import linear;
+from torch.shape_ops import flatten, unflatten, swap_axis;
+
+// Pack the sixteen neighboring patch vectors in each 4 by 4 tile into a single token.
+module smolvla_camera<B, G, WIDTH, LAYERS, HEADS, FFN, D>(
+    in pixels[B, 3, 16 * G, 16 * G], out features[B, G * G / 16, D]) {
+    const projection[D, 16 * WIDTH];
+    vision = siglip_vision<D=WIDTH, FFN=FFN, HEADS=HEADS, PATCH=16, LAYERS=LAYERS, APPROXIMATE=1>(
+        pixel_values=pixels);
+    grid = unflatten<AXIS=1, FACTOR=G>(x=vision.features);
+    stripes = unflatten<AXIS=2, FACTOR=exact_div(G, 4)>(x=grid.y);
+    wide = flatten<AXIS=3>(x=stripes.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=wide.y);
+    groups = unflatten<AXIS=2, FACTOR=exact_div(G, 4)>(x=transposed.y);
+    square = flatten<AXIS=3>(x=groups.y);
+    spatial = swap_axis<AXIS0=1, AXIS1=2>(x=square.y);
+    rows = flatten<AXIS=1>(x=spatial.y);
+    image = linear(x=rows.y, weight=projection, y=features);
+}

@@ -1,0 +1,82 @@
+---
+title: SmolVLA
+description: Encode camera views, prepare a cached observation and sample a 50-action SmolVLA chunk.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+SmolVLA predicts 50 actions from one observation and a task description.
+Bind the same checkpoint to all three entries. Use `B` for the positive
+batch size throughout. Each batch row represents one observation.
+
+| LeRobot checkpoint | Usual camera slots | State width | Action width | Actions used before replanning |
+| --- | --- | --- | --- | --- |
+| [Base](https://huggingface.co/lerobot/smolvla_base) | 3 | 6 | 6 | 50 |
+| [LIBERO](https://huggingface.co/lerobot/smolvla_libero/blob/1611e7bf8e0769ca05e39c7604fdee32a96dd82d/config.json) | 2 | 8 | 7 | 10 |
+| [LIBERO Plus](https://huggingface.co/lerobot/smolvla_libero_plus) | 2 real and 2 empty | 8 | 7 | 50 |
+| [Meta-World](https://huggingface.co/lerobot/smolvla_metaworld) | 1 | 4 | 4 | 50 |
+| [VLABench](https://huggingface.co/lerobot/smolvla_vlabench) | 3 | 7 | 7 | 50 |
+
+## Encode a camera
+
+Call `smolvla_base_camera` once per view. Take the latest RGB frame,
+convert bytes to FP32 in `[0, 1]` and resize the longer side to 512.
+Use bilinear interpolation without aligning corners. Round the shorter
+size down and pad to a square with zeros on the **top or left**.
+Map the padded image to `[-1, 1]` with `2 * image - 1`. In the BF16
+binding pass `pixels[B, 3, 512, 512]` as BF16, channels first.
+
+Keep the 64 projected BF16 tokens in `features[B, 64, 960]` in output
+order. The entry has no state. Stack the returned tensors along a new
+leading camera axis in configuration order.
+
+<EntryInterfaces usage="encode-a-camera" />
+
+## Cache the observation
+
+Call `smolvla_base_context` once for the whole observation. Set
+`CAMERAS` to the number of stacked slots, between 1 and 4. Include
+available views in order, then any empty slots. For LIBERO Plus, append
+two views encoded from pixels filled with `-1` and mark both absent.
+At least one view must be present. Set `Q` to the padded instruction
+length, normally 48.
+
+| Input | What to pass |
+| --- | --- |
+| `features[CAMERAS, B, 64, 960]` | Stacked BF16 camera outputs. The entry applies the embedding scale. |
+| `present[CAMERAS, B]` | Boolean, true for a valid view. A false slot still occupies 64 positions. |
+| `ids[B, Q]` | End the task with a newline. Use the SmolVLM2-500M-Video-Instruct tokenizer and right padding. Supply int64 IDs from 0 to 49,279. |
+| `valid[B, Q]` | Boolean, true for instruction tokens and false for padding. |
+| `state[B, 32]` | Standardize the current state using the checkpoint's per-channel mean and standard deviation. Append FP32 zeros to reach 32 channels. |
+
+Set `P = 64 * CAMERAS + Q + 1`. The tokens appear in camera,
+instruction and state order. `encoded[B, P, 960]` is the BF16
+context representation. For sampling, keep `prefix_valid[B, P]` and
+both BF16 tensors `prefix_keys` and `prefix_values`, each laid out
+as `[16, B, 5, P, 64]` (layer, batch, KV head, position, channel).
+Use the complete length, including masked positions. For example,
+two cameras and 48 tokens give `P=177`.
+
+<EntryInterfaces usage="cache-the-observation" />
+
+## Predict action velocity
+
+Set `P` to the cached length and call `smolvla_base_velocity` ten
+times with the same `prefix_valid`, `prefix_keys` and `prefix_values`.
+Pass FP32 `actions[B, 50, 32]` and `time[B]`. The output is a velocity
+with the same shape and dtype as `actions`. Apply the Euler update
+outside the entry.
+
+| Call | `time` per row | `actions` | Carry forward |
+| --- | --- | --- | --- |
+| First | 1.0 | Independent standard normal noise | `x1 = actions - 0.1 * velocity` |
+| Second | 0.9 | `x1` | `x2 = x1 - 0.1 * velocity` |
+| Third through tenth | 0.8 down to 0.1 | Latest sample | Subtract `0.1 * velocity` each time |
+
+After the tenth update, slice to the action width in the table and
+undo action standardization with the checkpoint statistics. Use the
+first indicated number of predictions. For a new observation, replace
+the cache and start a fresh sample. No action tokens accumulate in
+the prefix.
+
+<EntryInterfaces usage="predict-action-velocity" />

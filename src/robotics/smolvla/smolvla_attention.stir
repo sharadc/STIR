@@ -1,0 +1,76 @@
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, div, mul, pow, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import rms_norm, softmax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, expand, flatten, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, silu, sin;
+
+module smolvla_norm<B, Q, D>(in x[B, Q, D], out y[B, Q, D]) {
+    const weight[D];
+    const epsilon[];
+    norm = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module smolvla_rotate<B, Q, H, HD>(in x[B, Q, H, HD], in positions[B, Q], out y[B, Q, H, HD]) {
+    const step[];
+    const base[];
+    index = arange<N=HD / 2>();
+    exponent = mul(a=step, b=index.y);
+    scale = pow(a=base, b=exponent.y);
+    row = unsqueeze<AXIS=0>(x=scale.y);
+    columns = unsqueeze<AXIS=0>(x=row.y);
+    ids = unsqueeze<AXIS=2>(x=positions);
+    angles = div(a=ids.y, b=columns.y);
+    expanded = unsqueeze<AXIS=2>(x=angles.y);
+    sine = sin(x=expanded.y);
+    cosine = cos(x=expanded.y);
+    halves = chunk<AXIS=3>(x=x);
+    first = mul(a=halves.left, b=cosine.y);
+    second = mul(a=halves.right, b=sine.y);
+    third = mul(a=halves.right, b=cosine.y);
+    fourth = mul(a=halves.left, b=sine.y);
+    left = sub(a=first.y, b=second.y);
+    right = add(a=third.y, b=fourth.y);
+    joined = cat<AXIS=3>(a=left.y, b=right.y, y=y);
+}
+
+module smolvla_repeat<B, T, H, KV, HD>(in x[B, T, KV, HD], out y[B, T, H, HD]) {
+    group = unsqueeze<AXIS=3>(x=x);
+    expanded = expand<AXIS=3, SIZE=exact_div(H, KV)>(x=group.y);
+    merged = flatten<AXIS=2>(x=expanded.y, y=y);
+}
+
+module smolvla_attention<B, Q, T, H, KV, HD>(
+    in query[B, Q, H, HD], in key[B, T, KV, HD], in value[B, T, KV, HD],
+    in visible[B, Q, T], out y[B, Q, H * HD]) {
+    const scale[];
+    const minimum_score[];
+    keys = smolvla_repeat<H=H>(x=key);
+    values = smolvla_repeat<H=H>(x=value);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    dot = matmul(a=q.y, b=transposed.y);
+    scaled = mul(a=dot.y, b=scale);
+    mask = unsqueeze<AXIS=1>(x=visible);
+    masked = where(condition=mask.y, a=scaled.y, b=minimum_score);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+    weighted = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=weighted.y);
+    merged = flatten<AXIS=2>(x=rows.y, y=y);
+}
+
+module smolvla_residual<B, Q, D, WIDTH, FFN>(in x[B, Q, D], in attended[B, Q, WIDTH], out y[B, Q, D]) {
+    output = fc<OUTPUT_DIM=D>(x=attended);
+    skip = add(a=output.y, b=x);
+    after = smolvla_norm(x=skip.y);
+    gate = fc<OUTPUT_DIM=FFN>(x=after.y);
+    up = fc<OUTPUT_DIM=FFN>(x=after.y);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=up.y);
+    down = fc<OUTPUT_DIM=D>(x=product.y);
+    result = add(a=down.y, b=skip.y, y=y);
+}

@@ -1,0 +1,113 @@
+from llm.qwen3_5.ops import fc;
+from vision.common.transformer_ops import biased_fc;
+from smolvla_attention import smolvla_attention, smolvla_residual, smolvla_norm, smolvla_rotate;
+from torch.binary_ops import bitwise_and, le, mul, sub;
+from torch.forecast_ops import ones_matrix;
+from torch.nn_ops import embedding;
+from torch.quantile_ops import cat_three;
+from torch.join_features import cat_four, cat_five, cat_six;
+from torch.reduction_ops import cumsum;
+from torch.shape_ops import cat, expand, pad, select, swap_axis, unflatten, unsqueeze;
+
+module smolvla_layout<B, Q>(in valid[B, Q], in groups[B, Q], out visible[B, Q, Q]) {
+    block = cumsum<AXIS=1>(x=groups);
+    keys = unsqueeze<AXIS=1>(x=block.y);
+    queries = unsqueeze<AXIS=2>(x=block.y);
+    prior = le(a=keys.y, b=queries.y);
+    present = unsqueeze<AXIS=1>(x=valid);
+    active = unsqueeze<AXIS=2>(x=valid);
+    pair = mul(a=present.y, b=active.y);
+    allowed = bitwise_and(a=prior.y, b=pair.y, y=visible);
+}
+
+module smolvla_prefix_layer<B, P, D, H, KV, HD, FFN>(
+    in x[B, P, D], in visible[B, P, P], in positions[B, P],
+    out keys[B, KV, P, HD], out values[B, KV, P, HD], out y[B, P, D]) {
+    before = smolvla_norm(x=x);
+    q = fc<OUTPUT_DIM=H * HD>(x=before.y);
+    k = fc<OUTPUT_DIM=KV * HD>(x=before.y);
+    v = fc<OUTPUT_DIM=KV * HD>(x=before.y);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    key = unflatten<AXIS=2, FACTOR=KV>(x=k.y);
+    value = unflatten<AXIS=2, FACTOR=KV>(x=v.y);
+    rotated = smolvla_rotate(x=queries.y, positions=positions);
+    memory = smolvla_rotate(x=key.y, positions=positions);
+    save_key = swap_axis<AXIS0=1, AXIS1=2>(x=memory.y, y=keys);
+    save_value = swap_axis<AXIS0=1, AXIS1=2>(x=value.y, y=values);
+    // Read attention inputs back in token order from the exported cache view.
+    cache_k = swap_axis<AXIS0=1, AXIS1=2>(x=keys);
+    cache_v = swap_axis<AXIS0=1, AXIS1=2>(x=values);
+    attended = smolvla_attention(query=rotated.y, key=cache_k.y, value=cache_v.y, visible=visible);
+    result = smolvla_residual<FFN=FFN>(x=x, attended=attended.y, y=y);
+}
+
+// All camera and instruction tokens can see one another. Only the final
+// observation token sees the projected state. Each layer exports K/V once.
+module smolvla_context<B, CAMERAS, Q, T, V, D, S, L, H, KV, HD, FFN>(
+    in features[CAMERAS, B, T, D], in present[CAMERAS, B], in ids[B, Q], in valid[B, Q], in state[B, S],
+    out encoded[B, CAMERAS * T + Q + 1, D], out prefix_valid[B, CAMERAS * T + Q + 1],
+    out prefix_keys[L, B, KV, CAMERAS * T + Q + 1, HD], out prefix_values[L, B, KV, CAMERAS * T + Q + 1, HD]) {
+    const tokens[V, D];
+    const feature_gain[];
+    const language_gain[];
+    static P = CAMERAS * T + Q + 1;
+    FOR views[i in 0:CAMERAS] {
+        selected = select<AXIS=0, INDEX=i>(x=features);
+        image = mul(a=selected.y, b=feature_gain);
+        used = select<AXIS=0, INDEX=i>(x=present);
+        column = unsqueeze<AXIS=1>(x=used.y);
+        keep = expand<AXIS=1, SIZE=T>(x=column.y);
+    }
+    words = embedding(indices=ids, weight=tokens);
+    language = mul(a=words.y, b=language_gain);
+    observation = biased_fc<OUTPUT=D>(x=state);
+    last = unsqueeze<AXIS=1>(x=observation.y);
+    state_mask = ones_matrix<R=B, C=1>();
+    IF (CAMERAS == 1) {
+        joined = cat_three<AXIS=1>(a=views[0].image.y, b=language.y, c=last.y, y=inputs);
+        mask = cat_three<AXIS=1>(a=views[0].keep.y, b=valid, c=state_mask.y, y=prefix_valid);
+    }
+    else {
+        IF (CAMERAS == 2) {
+            joined = cat_four<AXIS=1>(a=views[0].image.y, b=views[1].image.y, c=language.y, d=last.y, y=inputs);
+            mask = cat_four<AXIS=1>(a=views[0].keep.y, b=views[1].keep.y, c=valid, d=state_mask.y, y=prefix_valid);
+        }
+        else {
+            IF (CAMERAS == 3) {
+                joined = cat_five<AXIS=1>(a=views[0].image.y, b=views[1].image.y, c=views[2].image.y,
+                    d=language.y, e=last.y, y=inputs);
+                mask = cat_five<AXIS=1>(a=views[0].keep.y, b=views[1].keep.y, c=views[2].keep.y,
+                    d=valid, e=state_mask.y, y=prefix_valid);
+            }
+            else {
+                joined = cat_six<AXIS=1>(a=views[0].image.y, b=views[1].image.y, c=views[2].image.y,
+                    d=views[3].image.y, e=language.y, f=last.y, y=inputs);
+                mask = cat_six<AXIS=1>(a=views[0].keep.y, b=views[1].keep.y, c=views[2].keep.y,
+                    d=views[3].keep.y, e=valid, f=state_mask.y, y=prefix_valid);
+            }
+        }
+    }
+    marker = ones_matrix<R=1, C=1>();
+    boundaries = pad<AXIS=1, LEFT=P - 1, RIGHT=0>(x=marker.y, value=0);
+    groups = expand<AXIS=0, SIZE=B>(x=boundaries.y);
+    layout = smolvla_layout(valid=prefix_valid, groups=groups.y);
+    count = cumsum<AXIS=1>(x=prefix_valid);
+    positions = sub(a=count.y, b=1);
+    FOR layers[i in 0:L] {
+        block = smolvla_prefix_layer<H=H, KV=KV, HD=HD, FFN=FFN>(
+            x=i == 0 ? inputs : layers[i - 1].block.y, visible=layout.visible, positions=positions.y);
+        key = unsqueeze<AXIS=0>(x=block.keys);
+        value = unsqueeze<AXIS=0>(x=block.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            extend_k = cat<AXIS=0>(a=layers[i - 1].keys, b=key.y, y=keys);
+            extend_v = cat<AXIS=0>(a=layers[i - 1].values, b=value.y, y=values);
+        }
+    }
+    norm = smolvla_norm(x=layers[L - 1].block.y, y=encoded);
+    prefix_keys = layers[L - 1].keys;
+    prefix_values = layers[L - 1].values;
+}
