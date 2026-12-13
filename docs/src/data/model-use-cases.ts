@@ -13,9 +13,9 @@ const useCases = [
       'lateon-hpool-regularized', 'laya', 'lfm25-encoder', 'lfm25-pii', 'lfm25-policy',
       'lfm25-retrieval', 'lighton-denseon', 'medextractor', 'mixedbread-rerank', 'mlateon',
       'mlateon-unsupervised', 'mmbert', 'mpnet', 'nemotron-3-embed', 'neomme-text', 'nomic-embed',
-      'privacy-filter', 'qwen3-embedding-0-6b', 'qwen3-embedding-4b', 'qwen3-embedding-8b',
-      'skill-venus', 'tencent-r3-embedding-0-6b', 'trident-text', 'xlm-roberta-qa',
-      'yuanbao-reranker',
+      'pii-tracer', 'privacy-filter', 'qwen3-embedding-0-6b', 'qwen3-embedding-4b',
+      'qwen3-embedding-8b', 'skill-venus', 'tencent-r3-embedding-0-6b', 'trident-text',
+      'xlm-roberta-qa', 'yuanbao-reranker',
     ],
   },
   {
@@ -29,8 +29,8 @@ const useCases = [
     id: 'decisions', label: 'Decisions and routing',
     guides: [
       'artemis-decision', 'd3-decisions', 'gev-26b-decide', 'karpo', 'lemondecider-4b-preview',
-      'lfm25-router', 'liquid-d1-3b', 'pplx-decider-early', 'pplx-decider-v1-2', 'pplx-decider-v1-3',
-      'strands-decider', 'vlx-decide',
+      'lfm25-router', 'liquid-d1-3b', 'livekit-turn', 'pplx-decider-early', 'pplx-decider-v1-2',
+      'pplx-decider-v1-3', 'strands-decider', 'vlx-decide',
     ],
   },
   { id: 'multimodal', label: 'Multimodal models', root: 'multimodal' },
