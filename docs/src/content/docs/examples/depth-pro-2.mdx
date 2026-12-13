@@ -1,0 +1,93 @@
+---
+title: Depth Pro 2
+description: Estimate focal-normalized inverse depth from a still image, a complete clip or a live video stream.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Choose one checkpoint and one encoder. Send the four feature grids for
+each frame to the matching frame decoder. A clip lets later frames
+inform earlier predictions. The streaming encoder uses only frames
+already received, including the current one.
+
+| Checkpoint | Still or clip | Live video | Frame decoder | Channels `D` | Cross-frame blocks, zero-based |
+| --- | --- | --- | --- | ---: | --- |
+| S | `depthpro2_s_encoder` | `depthpro2_s_stream` | `depthpro2_s_frame` | 384 | 5, 7, 9, 11 |
+| B | `depthpro2_b_encoder` | `depthpro2_b_stream` | `depthpro2_b_frame` | 768 | 5, 7, 9, 11 |
+| L | `depthpro2_l_encoder` | `depthpro2_l_stream` | `depthpro2_l_frame` | 1,024 | Odd blocks from 9 through 23 |
+| H | `depthpro2_h_encoder` | `depthpro2_h_stream` | `depthpro2_h_frame` | 1,280 | Odd blocks from 11 through 31 |
+
+## Prepare the frames
+
+Use RGB samples in [0, 1]. Subtract `[0.485, 0.456, 0.406]` and divide
+by `[0.229, 0.224, 0.225]` in channel order. Replicate the right and
+bottom edges to the next multiple of 32 pixels on each axis. Keep the
+original dimensions for cropping and depth conversion.
+
+Set `H` and `W` to the padded height and width **in 16-pixel patches**.
+Both must be positive and even. For example, 360 × 640 pixels pads to
+384 × 640, so use `H=24, W=40`. Use the same grid for both calls.
+
+## Encode a clip
+
+Set `T` to the positive frame count. For a single photograph use
+`T=1`. The frames in a longer clip attend to one another. Process
+unrelated images in separate calls.
+
+Pass normalized FP32 `pixels[T,3,16*H,16*W]` in temporal order.
+The four FP32 results `first`, `second`, `third` and `fourth` each
+have shape `[T,H,W,D]`. These are patch features with the class and
+register tokens removed. At frame `j`, take index `j` along the first
+axis of **all four** tensors for the decoder. No encoder state persists.
+
+<EntryInterfaces usage="encode-a-clip" />
+
+## Stream one frame
+
+Set `WINDOW` to the positive number of frames to retain, including
+the incoming frame. Keep `H`, `W` and `WINDOW` fixed for the stream.
+Pass normalized FP32 `pixels[1,3,16*H,16*W]` and two scalar integer
+extents. For zero-based frame `j` use `slot = j % WINDOW` and
+`live = min(j + 1, WINDOW)`. The slot is a physical write index.
+The count of visible frames includes that write.
+
+The four outputs have shape `[1,H,W,D]` and dtype FP32. Decode
+index 0 of each together. Carry the following three states for each
+cross-frame block `i` under `model.blocks[i].cached`. Here `A` is
+6 heads for S, 12 for B, 16 for L and 20 for H.
+
+| State | Shape | Type |
+| --- | --- | --- |
+| `prefixes.storage` | `[WINDOW,1,5,D]` | FP32 |
+| `past_keys.frames.storage` | `[WINDOW,A,H*W,64]` | BF16 |
+| `past_values.frames.storage` | `[WINDOW,A,H*W,64]` | BF16 |
+
+For a two-frame window, the caller uses this sequence.
+
+| Frame | `slot` | `live` | State supplied | State returned |
+| ---: | ---: | ---: | --- | --- |
+| 0 | 0 | 1 | Zero-initialize all three tensors per block | Frame 0 in slot 0 |
+| 1 | 1 | 2 | All states from call 0 | Frames 0 and 1 |
+| 2 | 0 | 2 | All states from call 1, in their original slots | Frame 2 replaces frame 0 |
+
+Pass every returned state to the next call without reordering the slots.
+Restart the count and clear the state at a new sequence, checkpoint,
+grid or window size.
+
+<EntryInterfaces usage="stream-one-frame" />
+
+## Decode one frame
+
+Use the encoder's `H` and `W`. Supply the same frame's `first`,
+`second`, `third` and `fourth` grids as FP32 `[H,W,D]` tensors in
+channels-last order. The decoder is stateless. It returns FP32
+`inverse_depth[16*H,16*W]`. Crop the right and bottom padding.
+
+All four checkpoints return focal-normalized inverse depth. To obtain depth
+along the optical axis in meters, supply the focal length in pixels for
+the original image and compute
+`depth_m = focal_px / (original_width_px * inverse_depth)`.
+Zero inverse depth represents infinity. Without a focal length, keep
+the inverse-depth map.
+
+<EntryInterfaces usage="decode-one-frame" />

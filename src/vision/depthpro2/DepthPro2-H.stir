@@ -1,0 +1,38 @@
+from depthpro2_encoder import depthpro2_encoder;
+from depthpro2_frame import depthpro2_frame;
+from depthpro2_stream import depthpro2_stream;
+
+// H and W count patches on the padded image. Both counts must be even.
+module depthpro2_h_encoder<T, H, W>(in pixels[T, 3, H * 16, W * 16],
+    out first[T, H, W, 1280], out second[T, H, W, 1280], out third[T, H, W, 1280], out fourth[T, H, W, 1280]) {
+    model = depthpro2_encoder<H=H, W=W, D=1280, HEADS=20, FFN=5120, GATED=1,
+        PLAN=[{joint: 0}, {joint: 0}, {joint: 0}, {joint: 0}, {joint: 0}, {joint: 0},
+              {joint: 0}, {joint: 0}, {joint: 0}, {joint: 0}, {joint: 0}, {joint: 1},
+              {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1},
+              {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1},
+              {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1},
+              {joint: 0}, {joint: 1}],
+        TAPS=[{layer: 7}, {layer: 15}, {layer: 23}, {layer: 31}]>(
+        pixels=pixels, first=first, second=second, third=third, fourth=fourth);
+}
+
+module depthpro2_h_stream<H, W, WINDOW>(in extent slot[], in extent live[], in pixels[1, 3, H * 16, W * 16],
+    out first[1, H, W, 1280], out second[1, H, W, 1280], out third[1, H, W, 1280], out fourth[1, H, W, 1280]) {
+    model = depthpro2_stream<H=H, W=W, WINDOW=WINDOW, D=1280, HEADS=20, FFN=5120, GATED=1,
+        PLAN=[{joint: 0}, {joint: 0}, {joint: 0}, {joint: 0}, {joint: 0}, {joint: 0},
+              {joint: 0}, {joint: 0}, {joint: 0}, {joint: 0}, {joint: 0}, {joint: 1},
+              {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1},
+              {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1},
+              {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1}, {joint: 0}, {joint: 1},
+              {joint: 0}, {joint: 1}],
+        TAPS=[{layer: 7}, {layer: 15}, {layer: 23}, {layer: 31}]>(
+        slot=slot, live=live, pixels=pixels, first=first, second=second, third=third, fourth=fourth);
+}
+
+module depthpro2_h_frame<H, W>(in first[H, W, 1280], in second[H, W, 1280], in third[H, W, 1280],
+    in fourth[H, W, 1280], out inverse_depth[H * 16, W * 16]) {
+    model = depthpro2_frame<WIDTH=256,
+        LEVELS=[{width: 256, scale: 4}, {width: 512, scale: 2},
+              {width: 1024, scale: 1}, {width: 1024, scale: 0}]>(
+        first=first, second=second, third=third, fourth=fourth, inverse_depth=inverse_depth);
+}
