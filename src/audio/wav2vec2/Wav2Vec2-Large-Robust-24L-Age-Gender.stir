@@ -1,0 +1,16 @@
+from audeering import audeering_age_gender;
+
+static FEATURES = [
+    {width: 512, kernel: 10, stride: 5, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 2, stride: 2, norm: 2},
+    {width: 512, kernel: 2, stride: 2, norm: 2}
+];
+
+module audeering_robust_24l_age_gender<B, T>(in waveform[B, T], out pooled[B, 1024], out age[B, 1], out probabilities[B, 3]) {
+    model = audeering_age_gender<D=1024, FFN=4096, H=16, L=24, POSITION_KERNEL=128, GROUPS=16, PLAN=FEATURES>(
+        waveform=waveform, pooled=pooled, age=age, probabilities=probabilities);
+}

@@ -245,3 +245,37 @@ valid frames out of four. Decode or align each valid prefix independently.
 No state passes between calls.
 
 <EntryInterfaces usage="score-xlsr-frames-with-padding" />
+
+## Score emotion dimensions
+
+Use `audeering_robust_12l_emotion` for one score vector per recording.
+Set `B` to the number of equal-length, unpadded recordings and `T` to
+the samples per recording (at least 400). For each mono 16 kHz waveform,
+subtract its mean and divide by `sqrt(population variance + 1e-7)`
+in FP32. Pass the resulting BF16 `waveform[B,T]`. Every frame counts
+toward the mean, so batch different lengths separately.
+
+Read the mean of the final encoder frames as BF16 `pooled[B,1024]`.
+The BF16 `scores[B,3]` columns are arousal, dominance and valence.
+They are independent regression outputs, typically near the 0 to 1 range.
+Do not apply softmax. Each call is independent.
+
+<EntryInterfaces usage="score-emotion-dimensions" />
+
+## Read age and class scores
+
+Choose `audeering_robust_6l_age_gender` for the six-layer backbone
+or `audeering_robust_24l_age_gender` for 24 layers. Use the same
+[recording lengths, normalization and BF16 waveform](#score-emotion-dimensions)
+for either entry. Neither accepts a padding mask or carries state.
+
+Read BF16 `pooled[B,1024]` and the two predictions per recording.
+Multiply `age[B,1]` by 100 for an approximate age in years.
+`probabilities[B,3]` already includes softmax. Keep the original
+column order. Both releases list `female`, `male` and `child` in
+`config.json`, while the six-layer model card shows `child` first.
+Confirm that release’s column labels before assigning names to the scores.
+These predictions describe model outputs and cannot establish a speaker’s
+age or identity.
+
+<EntryInterfaces usage="read-age-and-class-scores" />

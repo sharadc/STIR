@@ -1,0 +1,16 @@
+from audeering import audeering_emotion;
+
+static FEATURES = [
+    {width: 512, kernel: 10, stride: 5, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 3, stride: 2, norm: 2},
+    {width: 512, kernel: 2, stride: 2, norm: 2},
+    {width: 512, kernel: 2, stride: 2, norm: 2}
+];
+
+module audeering_robust_12l_emotion<B, T>(in waveform[B, T], out pooled[B, 1024], out scores[B, 3]) {
+    model = audeering_emotion<D=1024, FFN=4096, H=16, L=12, POSITION_KERNEL=128, GROUPS=16, PLAN=FEATURES>(
+        waveform=waveform, pooled=pooled, scores=scores);
+}

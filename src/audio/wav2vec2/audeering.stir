@@ -1,0 +1,46 @@
+from wav2vec2_ops import waveform_positions;
+from wav2vec2_stable_heads import wav2vec2_stable_features, wav2vec2_stable_ffn;
+from vision.common.attention_ops import vision_attention;
+from vision.common.transformer_ops import vision_norm, biased_fc;
+from torch.binary_ops import add;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import mean;
+from torch.unary_ops import tanh;
+
+module audeering_pool<B, T, D, FFN, H, L, POSITION_KERNEL, GROUPS, static PLAN>(
+    in waveform[B, T], out pooled[B, D]) {
+    features = wav2vec2_stable_features<F=1 + floor_div(T - 400, 320), D=D, PLAN=PLAN>(waveform=waveform);
+    positions = waveform_positions<KERNEL=POSITION_KERNEL, GROUPS=GROUPS>(x=features.y);
+    positioned = add(a=features.y, b=positions.y);
+    FOR layers[i in 0:L] {
+        x = i == 0 ? positioned.y : layers[i - 1].block.y;
+        attention_norm = vision_norm(x=x);
+        attention = vision_attention<HEADS=H>(x=attention_norm.y);
+        residual = add(a=x, b=attention.y);
+        block = wav2vec2_stable_ffn<FFN=FFN, ADAPTER=0>(x=residual.y);
+    }
+    encoder_norm = vision_norm(x=layers[L - 1].block.y);
+    average = mean<AXIS=1, KEEPDIM=0>(x=encoder_norm.y, y=pooled);
+}
+
+module audeering_regression<B, D, N>(in x[B, D], out y[B, N]) {
+    dense = biased_fc<OUTPUT=D>(x=x);
+    activated = tanh(x=dense.y);
+    head = biased_fc<OUTPUT=N>(x=activated.y, y=y);
+}
+
+module audeering_emotion<B, T, D, FFN, H, L, POSITION_KERNEL, GROUPS, static PLAN>(
+    in waveform[B, T], out pooled[B, D], out scores[B, 3]) {
+    encoder = audeering_pool<D=D, FFN=FFN, H=H, L=L, POSITION_KERNEL=POSITION_KERNEL, GROUPS=GROUPS, PLAN=PLAN>(
+        waveform=waveform, pooled=pooled);
+    emotion = audeering_regression<N=3>(x=pooled, y=scores);
+}
+
+module audeering_age_gender<B, T, D, FFN, H, L, POSITION_KERNEL, GROUPS, static PLAN>(
+    in waveform[B, T], out pooled[B, D], out age[B, 1], out probabilities[B, 3]) {
+    encoder = audeering_pool<D=D, FFN=FFN, H=H, L=L, POSITION_KERNEL=POSITION_KERNEL, GROUPS=GROUPS, PLAN=PLAN>(
+        waveform=waveform, pooled=pooled);
+    estimate = audeering_regression<N=1>(x=pooled, y=age);
+    gender = audeering_regression<N=3>(x=pooled);
+    distribution = softmax<AXIS=1>(x=gender.y, y=probabilities);
+}
