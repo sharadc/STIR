@@ -1,0 +1,60 @@
+---
+title: Artemis Decision
+description: Encode a shared text state once and score independent choice or yes-or-no questions with Artemis Decision 9B.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the checkpoint's OneJev rendering to split a request into a shared
+state and one suffix per question. Keep the published answer-slot order.
+The runtime accepts up to 32,768 tokens for the state plus the longest
+suffix, and up to 65,536 tokens for a request. Training examples used up
+to 16,384 tokens. Reject overlong inputs before the call.
+
+## Encode the shared prefix
+
+<EntryInterfaces usage="encode-the-shared-prefix" />
+
+Call `artemis_decision_9b_prefix` once. Set `Q` to the positive length
+of the state in tokens and pass unpadded int64 `ids[1,Q]` with IDs
+0–248,319. Start with empty state. The entry returns BF16
+`hidden[1,Q,4096]` and builds the per-layer state for the question call.
+Save the key and value histories of the full-attention layers and both
+the convolution history and recurrent matrix of the linear-attention
+layers. Retain the prefix length separately.
+
+The state tokens attend to one another in both directions at the
+full-attention layers. A change anywhere in that state requires a fresh
+prefix call.
+
+## Score question branches
+
+<EntryInterfaces usage="score-question-branches" />
+
+Call `artemis_decision_9b_questions` with `B` independent questions about
+the same prefix. Set `Q` to the longest question suffix in this batch,
+including the formatted options and readout position. Both dimensions
+must be positive. Copy the saved prefix state along the batch axis once
+for each question.
+
+| Input | What to pass |
+| --- | --- |
+| `ids[B,Q]` | Int64 suffix IDs only. Pad on the right with a valid token ID. |
+| `past[B]` | The same saved prefix length in every row. |
+| `lengths[B]` | Valid suffix tokens per row, from 1 through `Q`. The last valid token supplies the readout. |
+| `slot_counts[B]` | Active answer slots per row, from 1 through 256. Use the renderer's two slots for a yes-or-no question. |
+
+Read the first `slot_counts[b]` values of `probabilities[b,:]` in
+the order of the original options. The FP64 row sums to one and unused
+columns are zero. `slot_mass[B]` is the FP32 probability assigned to
+those slots over the whole vocabulary, before renormalization.
+
+| Call | Parameters and inputs | State after the call |
+| --- | --- | --- |
+| Prefix | `Q=4`, four state IDs | Save all four kinds of history for the shared prefix. |
+| Questions | `B=2`, `Q=3`, `past=[4,4]`, `lengths=[3,2]`, `slot_counts=[3,2]` | Read three choices for the first question and two for the second. Discard the question-specific state. |
+
+For more questions about the same state, copy the original prefix
+snapshot again. Do not append one question to another. A one-token
+suffix uses the cached single-token recurrent update. Longer suffixes
+use the masked block update.

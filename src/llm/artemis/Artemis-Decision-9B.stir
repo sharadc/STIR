@@ -1,0 +1,27 @@
+from multimodal.qwen3_5.joey_decision import joey_shared_prefix, joey_question_suffix;
+
+static TEXT = {VOCAB: 248320, D: 4096, FFN: 12288, H: 16, KV: 4, HD: 256, ROPE_DIM: 64,
+    KH: 16, VH: 32, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64,
+    MAX_T: 262144, MROPE_H: 11, MROPE_W: 10};
+static PLAN = [
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1},
+    {attention: 0}, {attention: 0}, {attention: 0}, {attention: 1}
+];
+
+module artemis_decision_9b_prefix<Q>(in ids[1, Q], out hidden[1, Q, 4096]) {
+    model = joey_shared_prefix<TEXT=TEXT, PLAN=PLAN>(ids=ids, hidden=hidden);
+}
+
+module artemis_decision_9b_questions<B, Q>(
+    in extent past[B], in extent lengths[B], in ids[B, Q], in slot_counts[B],
+    out probabilities[B, 256], out slot_mass[B]) {
+    model = joey_question_suffix<SLOTS=256, TEXT=TEXT, PLAN=PLAN>(
+        past=past, lengths=lengths, ids=ids, slot_counts=slot_counts,
+        probabilities=probabilities, slot_mass=slot_mass);
+}
