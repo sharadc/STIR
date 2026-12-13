@@ -1,0 +1,7 @@
+// Each token uses each expert's own channel projection (td,edf -> tef).
+primitive module expert_expand<T, D, E, F>(
+    in x[T, D], in weight[E, D, F], out y[T, E, F]);
+
+// Sum over both the expert and feature axes (tef,efd -> td).
+primitive module expert_reduce<T, E, F, D>(
+    in x[T, E, F], in weight[E, F, D], out y[T, D]);

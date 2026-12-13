@@ -1,0 +1,41 @@
+---
+title: DoZero
+description: Encode Portuguese queries and documents for token-level retrieval.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode a query or document
+
+Call `dozero_embed_pt_1_5m` independently for each batch. This entry
+includes the encoder and the bias-free `1_Dense` projection from the
+[search release](https://huggingface.co/tardellirs/DoZero-Embed-PT-1.5M/tree/5768670d6eb14563c6de3b45b51c5a161d6df16c).
+The separately published `single-vector` revision uses a different readout.
+
+Set `B` to the number of texts and `Q` to the padded width, including
+markers and special tokens. Both are positive. Keep `Q` at most 512.
+Use the same settings for both input tensors.
+
+| Call | Preparation | Mask |
+| --- | --- | --- |
+| Query | Prefix `[Q] `, including the trailing space. Expand to `Q=32` with `[MASK]` tokens. | Mark the expansion positions false for key attention. Retain the query vectors at those positions for MaxSim. |
+| Document | Prefix `[D] `. Truncate to at most 512 tokens and pad on the right. | Mark only real tokens true. |
+
+Pass `ids[B,Q]` as integer token IDs from the release tokenizer and
+`valid[B,Q]` as a Boolean mask. Each row needs at least one visible key.
+For example, `[Q] receita` starts with `[2, 16000, 1006, 3]` before mask
+expansion. The document marker maps to `16001`. Check the IDs emitted by
+the tokenizer. The raw added-token records list `30000` and `30001`,
+which exceed the 16,002 embedding rows.
+
+Both outputs are `[B,Q,128]` in batch, token, feature order. `hidden` is
+the final normalized encoder state. `vectors` is the learned projection
+before length normalization. For MaxSim, L2-normalize each projected
+vector, exclude document padding and skipped punctuation, and take the
+largest document dot product per query token. Sum these maxima for the
+pair. Masking a key does not zero its query output.
+
+You can store the processed document vectors for subsequent queries.
+There is no recurrent state or attention cache between calls.
+
+<EntryInterfaces usage="encode-a-query-or-document" />
