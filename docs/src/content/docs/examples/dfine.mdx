@@ -1,0 +1,43 @@
+---
+title: D-FINE object detection
+description: Prepare a batch for a D-FINE COCO detector and turn its refined boxes and class scores into detections at the original image size.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Detect objects
+
+Choose the entry by checkpoint size. Each decoder refines four corner
+distributions and uses their confidence to adjust the class scores.
+The Objects365 variants use the same entry as their COCO counterparts.
+
+| Checkpoints under `ustc-community/` | Entry | Feature strides | Refinement stages |
+| --- | --- | --- | ---: |
+| `dfine-nano-coco` | `dfine_nano` | 16, 32 | 3 |
+| `dfine-small-coco`, `dfine-small-obj2coco` | `dfine_small` | 8, 16, 32 | 3 |
+| `dfine-medium-coco`, `dfine-medium-obj2coco` | `dfine_medium` | 8, 16, 32 | 4 |
+| `dfine-large-coco` | `dfine_large` | 8, 16, 32 | 6 |
+| `dfine-xlarge-coco`, `dfine-xlarge-obj2coco` | `dfine_xlarge` | 8, 16, 32 | 6 |
+
+Set `B` to the positive number of images at elaboration. Save each
+image’s original width and height. Convert to RGB, resize the entire
+image to 640 × 640 with bilinear interpolation and divide 8-bit values
+by 255. Skip padding and mean subtraction. Pass BF16 `pixels[B,3,640,640]`
+with channels first. Each batch is independent and carries no state.
+
+| BF16 output | Interpretation |
+| --- | --- |
+| `logits[B,300,80]` | Final scores for 80 classes per query. Apply sigmoid independently to each score. |
+| `boxes[B,300,4]` | Normalized center x, center y, width and height per query, after the last refinement. |
+
+For each image, take the top 300 scores across the flattened query and
+class axes, then filter by your score threshold. For example, index 161
+uses query `161 // 80 = 2` and class `161 % 80 = 1`. Use the checkpoint’s
+`id2label` for the class name. A query can supply more than one label.
+
+Convert the center and size to corners by subtracting and adding half
+the size. Scale x coordinates by the original width and y coordinates
+by the original height. A box can extend past the image edges, so clip
+the corners before using them as crop boundaries.
+
+<EntryInterfaces usage="detect-objects" />

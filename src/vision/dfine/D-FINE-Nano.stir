@@ -1,0 +1,14 @@
+from dfine import dfine_detector;
+
+module dfine_nano<B>(in pixels[B, 3, 640, 640], out logits[B, 300, 80], out boxes[B, 300, 4]) {
+    model = dfine_detector<H=20, W=20, STEM=16, START=16, STEPS=3, AFFINE=1, E=128,
+        INNER=21, BLOCKS=2, EHEADS=8, EFFN=512, D=128, HEADS=8, FFN=512,
+        LAYERS=3, Q=300, LABELS=80, HIDDEN=64,
+        PLAN=[{mid: 16, width: 64, count: 1},
+              {mid: 32, width: 256, count: 1},
+              {mid: 64, width: 512, count: 2},
+              {mid: 128, width: 1024, count: 1}],
+        LEVELS=[{size: 2, start: 0, points: 6, offset: 0},
+              {size: 1, start: 4, points: 6, offset: 6}]>(
+        pixels=pixels, logits=logits, boxes=boxes);
+}

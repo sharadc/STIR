@@ -1,0 +1,41 @@
+from dfine_hybrid import dfine_pyramid;
+from dfine_attention import dfine_decoder;
+from dfine_boxes import dfine_support, dfine_distribution, dfine_integral, dfine_distance, dfine_confidence;
+from vision.hgnet_v2.hgnet_v2 import hgnet_v2;
+from vision.rt_detr.rt_detr import rt_candidates, rt_update, rt_box_head;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add;
+
+module dfine_detector<B, H, W, STEM, START, STEPS, AFFINE, static PLAN, static LEVELS, E, INNER, BLOCKS,
+    EHEADS, EFFN, D, HEADS, FFN, LAYERS, Q, LABELS, HIDDEN>(
+    in pixels[B, 3, H * 32, W * 32], out logits[B, Q, LABELS], out boxes[B, Q, 4]) {
+    const up[1];
+    const reg_scale[1];
+    tower = hgnet_v2<H=H, W=W, STEM=STEM, START=START, STEPS=STEPS, AFFINE=AFFINE, PLAN=PLAN>(pixels=pixels);
+    hybrid = dfine_pyramid<E=E, INNER=INNER, BLOCKS=BLOCKS, HEADS=EHEADS, FFN=EFFN, D=D, LEVELS=len(LEVELS)>(
+        fine=tower.fine, middle=tower.middle, coarse=tower.coarse);
+    proposals = rt_candidates<Q=Q, LABELS=LABELS>(memory=hybrid.memory);
+    support = dfine_support(up=up, reg_scale=reg_scale);
+
+    // Refinements accumulate distribution logits. Every integral is relative to the same first prediction.
+    FOR layers[i in 0:LAYERS] {
+        block = dfine_decoder<H=H, W=W, HEADS=HEADS, FFN=FFN, PLAN=LEVELS>(
+            x=i == 0 ? proposals.target : layers[i - 1].block.hidden,
+            boxes=i == 0 ? proposals.boxes : layers[i - 1].localized.y, memory=hybrid.memory);
+        IF (i == 0) {
+            initial_offsets = rt_box_head(x=block.hidden);
+            initial = rt_update(boxes=proposals.boxes, offsets=initial_offsets.y);
+            reference = initial.y;
+        } else {
+            reference = layers[i - 1].reference;
+        }
+        combined = add(a=block.hidden, b=i == 0 ? 0 : layers[i - 1].block.hidden);
+        distribution = dfine_distribution(x=combined.y);
+        corners = add(a=distribution.y, b=i == 0 ? 0 : layers[i - 1].corners.y);
+        integral = dfine_integral(corners=corners.y, project=support.y);
+        localized = dfine_distance(reference=reference, distance=integral.distance, reg_scale=reg_scale);
+    }
+    scores = biased_fc<OUTPUT=LABELS>(x=layers[LAYERS - 1].block.hidden);
+    confidence = dfine_confidence<HIDDEN=HIDDEN>(scores=scores.y, corners=layers[LAYERS - 1].corners.y, y=logits);
+    boxes = layers[LAYERS - 1].localized.y;
+}

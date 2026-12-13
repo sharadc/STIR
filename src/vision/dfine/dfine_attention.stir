@@ -1,0 +1,89 @@
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.rt_detr.rt_hybrid import rt_attention;
+from torch.binary_ops import add, mul, sub;
+from torch.deformable_sampling import grid_sample_bilinear_zero;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import softmax;
+from torch.quantile_ops import cat_three;
+from torch.reduction_ops import sum;
+from torch.shape_ops import cat, chunk, flatten, permute, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import clamp, relu, sigmoid;
+
+module dfine_samples<B, Q, N, D, H, W, HEADS, static PLAN>(
+    in x[B, Q, D], in boxes[B, Q, 4], in memory[B, N, D], out y[B, Q, D]) {
+    const point_scale[12];
+    const half[];
+    per_head = unflatten<AXIS=2, FACTOR=HEADS>(x=memory);
+    offsets = biased_fc<OUTPUT=HEADS * 12 * 2>(x=x);
+    heads = unflatten<AXIS=2, FACTOR=HEADS>(x=offsets.y);
+    pairs = unflatten<AXIS=3, FACTOR=12>(x=heads.y);
+    scores = biased_fc<OUTPUT=HEADS * 12>(x=x);
+    scores_by_head = unflatten<AXIS=2, FACTOR=HEADS>(x=scores.y);
+    weights = softmax<AXIS=3>(x=scores_by_head.y);
+    centers_sizes = split<AXIS=2, FIRST=2>(x=boxes);
+    centers = unsqueeze<AXIS=2>(x=centers_sizes.first);
+    sizes = unsqueeze<AXIS=2>(x=centers_sizes.second);
+    center_row = unsqueeze<AXIS=3>(x=centers.y);
+    size_row = unsqueeze<AXIS=3>(x=sizes.y);
+    scales = unsqueeze<AXIS=1>(x=point_scale);
+    relative = mul(a=pairs.y, b=scales.y);
+    scaled = mul(a=relative.y, b=size_row.y);
+    delta = mul(a=scaled.y, b=half);
+    points = add(a=center_row.y, b=delta.y);
+    twice = mul(a=points.y, b=2);
+    grids = sub(a=twice.y, b=1);
+    ordered_grids = permute<ORDER=(0, 2, 1, 3, 4)>(x=grids.y);
+    batched_grids = flatten<AXIS=0>(x=ordered_grids.y);
+    ordered_values = permute<ORDER=(0, 2, 3, 1)>(x=per_head.y);
+    batched_values = flatten<AXIS=0>(x=ordered_values.y);
+
+    // The middle scale always uses six points. Nano splits twelve points evenly.
+    FOR maps[i in 0:len(PLAN)] {
+        static HEIGHT = PLAN[i].size * H;
+        static START = PLAN[i].start * H * W;
+        static STOP = START + HEIGHT * PLAN[i].size * W;
+        level = slice<AXIS=2, START=START, STOP=STOP, STEP=1>(x=batched_values.y);
+        sampling = slice<AXIS=2, START=PLAN[i].offset, STOP=PLAN[i].offset + PLAN[i].points, STEP=1>(x=batched_grids.y);
+        image = unflatten<AXIS=2, FACTOR=HEIGHT>(x=level.y);
+        sampled = grid_sample_bilinear_zero(x=image.y, grid=sampling.y);
+    }
+    IF (len(PLAN) == 3) {
+        combined = cat_three<AXIS=3>(a=maps[0].sampled.y, b=maps[1].sampled.y, c=maps[2].sampled.y, y=all_points);
+    } else {
+        combined = cat<AXIS=3>(a=maps[0].sampled.y, b=maps[1].sampled.y, y=all_points);
+    }
+    head_weights = swap_axis<AXIS0=1, AXIS1=2>(x=weights.y);
+    batch_weights = flatten<AXIS=0>(x=head_weights.y);
+    weighted_row = unsqueeze<AXIS=1>(x=batch_weights.y);
+    weighted = mul(a=all_points, b=weighted_row.y);
+    summed = sum<AXIS=3, KEEPDIM=0>(x=weighted.y);
+    grouped = unflatten<AXIS=0, FACTOR=B>(x=summed.y);
+    merged = flatten<AXIS=1>(x=grouped.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=merged.y);
+    aligned = contiguous(x=tokens.y, y=y);
+}
+
+module dfine_decoder<B, Q, N, D, H, W, HEADS, FFN, static PLAN>(
+    in x[B, Q, D], in boxes[B, Q, 4], in memory[B, N, D], out hidden[B, Q, D]) {
+    first = biased_fc<OUTPUT=2 * D>(x=boxes);
+    active = relu(x=first.y);
+    position = biased_fc<OUTPUT=D>(x=active.y);
+    limited = clamp(x=position.y, minimum=-10, maximum=10);
+    attention = rt_attention<HEADS=HEADS>(x=x, positions=limited.y);
+    input = add(a=attention.y, b=limited.y);
+    cross = dfine_samples<H=H, W=W, HEADS=HEADS, PLAN=PLAN>(x=input.y, boxes=boxes, memory=memory);
+    combined = cat<AXIS=2>(a=attention.y, b=cross.y);
+    gate = biased_fc<OUTPUT=2 * D>(x=combined.y);
+    values = sigmoid(x=gate.y);
+    gates = chunk<AXIS=2>(x=values.y);
+    left = mul(a=gates.left, b=attention.y);
+    right = mul(a=gates.right, b=cross.y);
+    joined = add(a=left.y, b=right.y);
+    norm = vision_norm(x=joined.y);
+    up = biased_fc<OUTPUT=FFN>(x=norm.y);
+    activated = relu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    residual = add(a=norm.y, b=down.y);
+    bounded = clamp(x=residual.y, minimum=-65504, maximum=65504);
+    final = vision_norm(x=bounded.y, y=hidden);
+}

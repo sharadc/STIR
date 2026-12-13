@@ -1,0 +1,15 @@
+from dfine import dfine_detector;
+
+module dfine_xlarge<B>(in pixels[B, 3, 640, 640], out logits[B, 300, 80], out boxes[B, 300, 4]) {
+    model = dfine_detector<H=20, W=20, STEM=32, START=64, STEPS=6, AFFINE=0, E=384,
+        INNER=192, BLOCKS=3, EHEADS=8, EFFN=2048, D=256, HEADS=8, FFN=1024,
+        LAYERS=6, Q=300, LABELS=80, HIDDEN=64,
+        PLAN=[{mid: 64, width: 128, count: 1},
+              {mid: 128, width: 512, count: 2},
+              {mid: 256, width: 1024, count: 5},
+              {mid: 512, width: 2048, count: 2}],
+        LEVELS=[{size: 4, start: 0, points: 3, offset: 0},
+              {size: 2, start: 16, points: 6, offset: 3},
+              {size: 1, start: 20, points: 3, offset: 9}]>(
+        pixels=pixels, logits=logits, boxes=boxes);
+}
