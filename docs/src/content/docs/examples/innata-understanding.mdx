@@ -1,5 +1,5 @@
 ---
-title: BAAI Innata-0 Understanding
+title: Qwen3-VL and Innata-0 Understanding
 description: Encode an image or video prompt with DeepStack features and continue generation from KV state.
 ---
 
@@ -16,21 +16,52 @@ from layers 8, 16, and 24. The decoder adds those features at the
 corresponding media tokens in its first three layers.
 [Innata-0 Understanding model card](https://huggingface.co/BAAI/Innata-0-Understanding)
 
-Use `innata_0_prefill` for an image or video prompt. Bind the
-placeholder token ID for the selected modality. Supply the packed patches,
-span boundaries, interpolation data, and rotary positions from the
-processor. For two video frames with four patches each, pass two spans
-with boundaries `[0, 4, 8]`.
+Choose one prefix for the whole request. A release fixes the number
+of decoder layers and vocabulary columns. Set `B` to the positive
+number of unpadded sequences and `Q` to the positive token count in
+this call, including media placeholders. Use equal lengths within
+a batch. Keep `past + Q ≤ 262144`.
 
-Use `innata_0_continue` for a text prompt or a cached continuation.
-Start prefill at `past=0` with empty state. For the next call, supply all
-72 returned key and value tensors and advance `past` by the number of
-tokens consumed. Carry the processor's rotary offset from the media prompt
-when building continuation positions.
+| Release or size | Module prefix | Layers | Vocabulary |
+| --- | --- | ---: | ---: |
+| Innata-0 Understanding | `innata_0` | 36 | 151,936 |
+| 2B, including Zero-To-CAD | `qwen3_vl_2b` | 28 | 151,936 |
+| 4B | `qwen3_vl_4b` | 36 | 151,936 |
+| 8B, including OneThinker | `qwen3_vl_8b` | 36 | 151,936 |
+| PhysBrain1.5-8B | `physbrain_1_5_8b` | 36 | 168,576 |
+| 32B | `qwen3_vl_32b` | 64 | 151,936 |
 
-The entries take a causal bias and return one vocabulary-logit row per
-input token. The BF16 review uses synthetic weights and covers image and
-video prefill, text, and continuation from each media prompt's own cache.
+| Call | Suffix | State and inputs |
+| --- | --- | --- |
+| Text prompt | [`_continue`](#continue-generation) | `past=0`, empty cache, text only |
+| Image or video prompt | `_prefill` | `past=0`, empty cache, one modality's packed patches |
+| Image and video together | [`_mixed`](#prefill-mixed-media) | `past=0`, empty cache, two patch streams when this entry is listed |
+| Next token or text chunk | [`_continue`](#continue-generation) | Set `past` to the cache length, `Q=1` for a token or `Q>1` for a chunk |
+
+Pass INT64 `ids[B,Q]` and `positions[3,B,Q]`. The three planes hold
+temporal, height and width rotary positions from the media processor.
+For plain text they all carry the same absolute positions. Pass an
+additive BF16 `bias[B,1,Q,past+Q]`, zero for visible keys and the
+minimum finite BF16 value for future keys. Use a scalar INT64 `past`
+shared by all sequences. The result is BF16 `logits[B,Q,vocabulary]`
+and updated keys and values for every decoder layer.
+
+For one modality, set `N` to the total number of unmerged patches,
+a positive multiple of four. Keep patches in processor order across
+the batch, with each spatial 2 by 2 merge group contiguous. Include
+one placeholder per group in `ids`. Pass the following arrays.
+
+| Port | Type and shape | Contents |
+| --- | --- | --- |
+| `pixels` | BF16 `[N,1536]` | Normalized patches flattened over 3 channels, 2 temporal samples and 16 by 16 pixels |
+| `segments` and `boundaries` | INT64 scalar and INT32 `[segments+1]` | Positive number of attention spans and cumulative patch counts, starting at 0 and ending at `N` |
+| `vision_positions` | INT64 `[N,2]` | Row and column of each patch in its spatial grid |
+| `interp_indices` and `interp_weights` | INT64 and FP32 `[N,4]` | Four neighboring table rows and bilinear weights from the grid with aligned corners |
+
+For example, a video grid with two temporal slices and four patches
+per slice has `N=8`, `segments=2`, `boundaries=[0,4,8]` and two
+video placeholders. Use the [cache handoff](#continue-generation)
+to generate text from this prompt.
 
 <Code code={model} lang="stir" title="Innata-0-Understanding.stir" />
 
@@ -38,32 +69,77 @@ video prefill, text, and continuation from each media prompt's own cache.
 
 ## Continue generation
 
+Use the `_continue` entry for both plain text and the next text call
+after [media prefill](#usage). Follow the same prefix and vocabulary
+table throughout. Each layer has BF16 keys and values in
+`[B,8,past,128]` order. Store the updated tensors and the processor's
+per-sequence rotary offset.
+
+For example, call `qwen3_vl_8b_prefill` with `B=1`, `Q=5` and `past=0`.
+Pick a token from the last logit row. Call `qwen3_vl_8b_continue` with
+`Q=1`, that token, `past=5` and all 36 pairs of cache tensors. Set
+each position plane to 5 plus the saved offset, and supply bias of
+shape `[1,1,1,6]`. The resulting cache has six positions per layer.
+For several new tokens, advance positions and the causal bias one
+row at a time within the chunk.
+
 <EntryInterfaces usage="continue-generation" />
 
 ## Call `qwen3_vl_2b_mixed`
+
+Use the [two-stream inputs](#prefill-mixed-media) and the 2B [cache layout](#continue-generation).
 
 <EntryInterfaces usage="call-qwen3_vl_2b_mixed" />
 
 ## Call `qwen3_vl_8b_mixed`
 
+Use the [two-stream inputs](#prefill-mixed-media) and the 8B [cache layout](#continue-generation).
+
 <EntryInterfaces usage="call-qwen3_vl_8b_mixed" />
 
 ## Call `qwen3_vl_4b_mixed`
+
+Use the [two-stream inputs](#prefill-mixed-media) and the 4B [cache layout](#continue-generation).
 
 <EntryInterfaces usage="call-qwen3_vl_4b_mixed" />
 
 ## Call `qwen3_vl_32b_mixed`
 
+Use the [two-stream inputs](#prefill-mixed-media) and the 32B [cache layout](#continue-generation).
+
 <EntryInterfaces usage="call-qwen3_vl_32b_mixed" />
 
 ## Prefill mixed media
+
+Use the [single-modality packing](#usage) independently for image
+and video. Set `NI` and `NV` to their positive patch counts. Give
+each stream its own segment count, cumulative boundaries, packed
+pixels, coordinates, interpolation indices and weights. Use one
+shared token sequence and rotary position tensor in prompt order.
+For example, `NI=16` and `NV=8` require four image placeholders
+and two video placeholders. Feed the returned cache to the matching
+[continuation entry](#continue-generation).
 
 <EntryInterfaces usage="prefill-mixed-media" />
 
 ## Call `qwen3_vl_4b_prefill`
 
+Use the [image or video inputs](#usage) and save the [cache for generation](#continue-generation).
+
 <EntryInterfaces usage="call-qwen3_vl_4b_prefill" />
 
 ## Call `qwen3_vl_8b_prefill`
 
+Use the [image or video inputs](#usage) and save the [cache for generation](#continue-generation).
+
 <EntryInterfaces usage="call-qwen3_vl_8b_prefill" />
+
+## PhysBrain media prompts
+
+Use `physbrain_1_5_8b_prefill` with the [single-modality inputs](#usage)
+and `physbrain_1_5_8b_mixed` with the [two streams](#prefill-mixed-media).
+Keep the extended vocabulary for the entire request, including
+[`physbrain_1_5_8b_continue`](#continue-generation). Preserve all
+168,576 logit columns when selecting the next token.
+
+<EntryInterfaces usage="physbrain-media-prompts" />

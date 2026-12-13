@@ -1,5 +1,5 @@
 ---
-title: ZwZ hidden states
+title: ZwZ and MechVL hidden states
 description: Run prepared text or image prompts and carry the verified Qwen3-VL key and value state.
 ---
 
@@ -13,7 +13,7 @@ import entries from '../../../../../src/multimodal/qwen3_vl/ZwZ-Prefix.stir?raw'
 | Release | Text and continuation | Image prompt | Hidden width |
 | --- | --- | --- | ---: |
 | ZwZ 2B | `zwz_2b_hidden` | `zwz_2b_image_hidden` | 2,048 |
-| ZwZ 4B | `zwz_4b_hidden` | `zwz_4b_image_hidden` | 2,560 |
+| ZwZ 4B, MechVL-4B-RL | `zwz_4b_hidden` | `zwz_4b_image_hidden` | 2,560 |
 
 Supply token IDs, the three rotary position planes, and the causal attention
 bias. Set `past` to the number of cached token positions. For a new request,
@@ -26,7 +26,7 @@ three DeepStack features to the text decoder. Use the text entry for
 subsequent token positions from the updated cache.
 
 The entries return the final normalized hidden states. The released configs
-declare tied embeddings, and both checkpoints store an additional vocabulary
+declare tied embeddings, and all three checkpoints store an additional vocabulary
 tensor. Vocabulary projection is outside this verified component.
 
 <Code code={entries} lang="stir" title="ZwZ-Prefix.stir" />
@@ -38,5 +38,17 @@ tensor. Vocabulary projection is outside this verified component.
 <EntryInterfaces usage="call-zwz_2b_image_hidden" />
 
 ## Call `zwz_4b_image_hidden`
+
+MechVL-4B-RL uses the same 4B backbone. Follow the [Qwen3-VL patch
+and token layout](../innata-understanding/#usage) with image ID
+151655. For a single 2 by 2 patch grid, use `B=1`, `N=4`,
+`segments=1`, `boundaries=[0,4]` and one image placeholder in a
+prompt of `Q` tokens. Set `past=0` with empty state.
+
+Use `zwz_4b_hidden` for the next token with `past` equal to the
+prompt length and a new `Q=1`. Carry 36 pairs of keys and values,
+each BF16 `[B,8,past,128]`, and the processor's rotary offset.
+Both calls return BF16 `hidden[B,Q,2560]`. Supply the next token
+externally because this entry stops before the vocabulary head.
 
 <EntryInterfaces usage="call-zwz_4b_image_hidden" />
