@@ -1,0 +1,61 @@
+---
+title: Martelo
+description: Run Portuguese pt-codes-v1 prompts and combine the scores for choice, yes or no, and ordered questions.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/llm/martelo/Martelo-1.stir?raw';
+
+## Score answer codes
+
+Call `martelo_1` once for each batch of complete Portuguese prompts.
+Use the checkpoint's `pt-codes-v1` template. Fence the state with the
+same mark at both ends, add the question and lettered options, then
+apply the chat template with the generation prompt enabled and
+thinking disabled. Include each option order you want to evaluate
+as its own row.
+
+Set `B` to the number of rows and `Q` to the token width after left
+padding. Both must be positive. The model configuration allows up to
+262,144 positions. The release example normally batches up to eight
+prompts and aims to stay within 32,768 padded tokens per batch.
+
+| Input | Caller convention |
+| --- | --- |
+| `ids[B,Q]` | 64-bit integer token IDs in `[0,248320)`. Left-pad with 248044 and keep the final position valid. |
+| `padding[B]` | One leading pad count per row, between 0 and `Q - 1`. The first real token starts at position 0. |
+
+Use `MASK_GDN=0` when all counts are zero. If any row has padding,
+use `MASK_GDN=1` so the recurrent layers skip its padded inputs. The
+full-attention layers use causal attention in both cases.
+
+The result is `logits[B,26]` in FP32. Each row scores A through Z at
+the final prompt token using rows 32 through 57 of the tied embedding.
+For a three-way question, use columns 0 through 2 and ignore the other
+23. No decoder state carries into the next call.
+
+<EntryInterfaces usage="score-answer-codes" />
+
+### Recover a decision
+
+Use these temperatures from `calibration.json` with the checkpoint's
+Transformers example. For each order, map the columns back to the
+original options and apply softmax to the valid logits divided by the
+temperature. Average the resulting probabilities across orders.
+
+| Question | Prompt orders | Temperature | Answer |
+| --- | --- | ---: | --- |
+| `choice` | Up to four distinct circular shifts. For fewer than four distinct shifts, also include the reverse if new. | 1.3907232396733429 | Highest mean probability |
+| `noul` | Yes then no, and no then yes | 2.1431502305422274 | Highest mean probability |
+| `score` | 2 to 10 levels in ascending order | 1.3447778557498002 | First level whose cumulative probability reaches 0.5 |
+
+For more than 26 choices, the release example splits options into
+groups of 20 and folds a final group of one or two into its predecessor.
+Score each group once with temperature 1. Keep up to three candidates
+from each group, take the 26 highest group probabilities at most,
+then restore original option order for a final prompt. Apply the
+choice temperature to that final call. Excluded options receive zero
+probability.
+
+<Code code={model} lang="stir" title="Martelo-1.stir" />

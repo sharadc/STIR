@@ -1,0 +1,63 @@
+from llm.perplexity.pplx_decider_early import early_causal_scores;
+from llm.perplexity.pplx_decider_flash_v1_2_text import pplx_flash_v12_layer, pplx_flash_v12_masks;
+from llm.qwen3_5.ops import unit_norm;
+from multimodal.vlx_decide.vlx_decide import vlx_position_tables;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import sub;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding;
+from torch.reduction_ops import cumsum;
+from torch.shape_ops import expand, select, slice, squeeze, swap_axis, unsqueeze;
+from torch.unary_ops import clamp_min;
+
+// Left padding does not advance the rotary coordinates.
+module martelo_positions<B, Q>(in valid[B, Q, 1], out positions[3, B, Q]) {
+    mask = squeeze<AXIS=2>(x=valid);
+    total = cumsum<AXIS=1>(x=mask.y);
+    offset = sub(a=total.y, b=1);
+    index = clamp_min(x=offset.y, minimum=0);
+    plane = unsqueeze<AXIS=0>(x=index.y);
+    // The first plane is the text position. The next three drive interleaved RoPE.
+    indexed = expand<AXIS=0, SIZE=4>(x=plane.y);
+    axes = slice<AXIS=0, START=1, STOP=4, STEP=1>(x=indexed.y, y=positions);
+}
+
+module martelo_decoder<B, Q, static TEXT, MASK_GDN>(in extent padding[B], in x[B, Q, TEXT.D],
+    out hidden[B, Q, TEXT.D]) {
+    masks = pplx_flash_v12_masks<Q=Q>(padding=padding);
+    coordinates = martelo_positions(valid=masks.recurrent_mask);
+    tables = vlx_position_tables<ROPE_DIM=TEXT.ROPE_DIM, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W>(
+        positions=coordinates.positions);
+    FOR layers[i in 0:TEXT.LAYERS] {
+        block = pplx_flash_v12_layer<FFN=TEXT.FFN, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD,
+            ROPE_DIM=TEXT.ROPE_DIM, KH=TEXT.KH, VH=TEXT.VH, KD=TEXT.KD, VD=TEXT.VD, KERNEL=TEXT.KERNEL,
+            CHUNK=TEXT.CHUNK, FULL=((i + 1) % TEXT.GROUP == 0 ? 1 : 0), MASK_GDN=MASK_GDN>(
+            key_mask=masks.key_mask, recurrent_mask=masks.recurrent_mask,
+            x=(i == 0 ? x : layers[i - 1].block.y), rope=tables.rope);
+        IF ((i + 1) % TEXT.GROUP == 0) {
+            replace block.mixer.scores with early_causal_scores;
+        }
+    }
+    final_norm = unit_norm(x=layers[TEXT.LAYERS - 1].block.y, y=hidden);
+}
+
+// The codebook is the 26 answer rows of the shared token embedding.
+module martelo_codes<B, Q, static TEXT, MASK_GDN>(in ids[B, Q], in extent padding[B],
+    out logits[B, 26]) {
+    const weight[TEXT.VOCAB, TEXT.D];
+    tokens = embedding(indices=ids, weight=weight);
+    decoder = martelo_decoder<TEXT=TEXT, MASK_GDN=MASK_GDN>(padding=padding, x=tokens.y);
+    last = select<AXIS=1, INDEX=Q - 1>(x=decoder.hidden);
+    vector = to_float(x=last.y);
+    rows = slice<AXIS=0, START=32, STOP=58, STEP=1>(x=weight);
+    codes = to_float(x=rows.y);
+    columns = swap_axis<AXIS0=0, AXIS1=1>(x=codes.y);
+    scores = matmul(a=vector.y, b=columns.y, y=logits);
+}
+
+module martelo_1<B, Q, MASK_GDN>(in ids[B, Q], in extent padding[B], out logits[B, 26]) {
+    static TEXT = {VOCAB: 248320, D: 2560, FFN: 9216, H: 16, KV: 4, HD: 256, ROPE_DIM: 64,
+        KH: 16, VH: 32, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, LAYERS: 32, GROUP: 4,
+        MROPE_H: 11, MROPE_W: 10};
+    model = martelo_codes<TEXT=TEXT, MASK_GDN=MASK_GDN>(ids=ids, padding=padding, logits=logits);
+}
