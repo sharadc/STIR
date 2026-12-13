@@ -1,0 +1,61 @@
+---
+title: Qwen2.5 Math reward models
+description: Score individual reasoning steps or compare complete answers to one question.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use a process reward model (PRM) to locate a weak step. Use the
+outcome reward model (RM) to rank complete candidate answers for the
+same question. Each call scores a complete sequence and retains no
+cache. When adding another step, send the full conversation again.
+
+| Checkpoint | Entry | Result |
+| --- | --- | --- |
+| Qwen2.5-Math-PRM-7B | `qwen2_5_math_prm_7b` | Two logits per position |
+| Qwen2.5-Math-PRM-72B | `qwen2_5_math_prm_72b` | Two logits per position |
+| Qwen2.5-Math-RM-72B | `qwen2_5_math_rm_72b` | One score per call |
+
+## Prepare the conversation
+
+Apply the checkpoint chat template to the user question and the
+completed assistant response. Disable the generation prompt and
+tokenize without adding another set of special tokens. Set `Q` to
+the resulting length including any padding, from 1 through 4,096.
+
+- `ids[B, Q]` contains int64 token IDs from 0 through 152,063. Choose
+  actual tokens from the checkpoint tokenizer.
+- `positions[B, Q]` contains int64 position indices. Start each row at
+  zero and count up to `Q - 1`.
+- `bias[B, 1, Q, Q]` is an additive BF16 causal mask shared across
+  heads. At query `i`, allow each non-padding key `j <= i` with zero.
+  Use the most negative finite BF16 value for future or padded keys.
+  Keep at least one key visible to each query.
+
+## Score reasoning steps
+
+For either PRM, append the single marker token `<extra_0>` to **each**
+assistant step, including the last, before applying the template.
+Set `B` to the positive number of candidates. Right-pad shorter rows
+to the common length and mask those keys.
+
+Pass `ids`, `positions` and `bias` as described above. Read BF16
+`scores[B, Q, 2]` at marker positions only. Softmax over the two
+classes and keep class 1 for each step. For example, if the markers
+in one tokenized row are at positions 34 and 57, read
+`softmax(scores[0, [34, 57], :].float(), dim=-1)[:, 1]`. This gives
+two probabilities in step order. Exclude padded positions from the
+selection.
+
+<EntryInterfaces usage="score-reasoning-steps" />
+
+## Score a complete answer
+
+For the outcome RM, use an ordinary completed answer without step
+markers. Set only `Q`. The batch is fixed at one, with no padding.
+Pass `ids[1, Q]`, `positions[1, Q]` and `bias[1, 1, Q, Q]`. Read the
+raw BF16 reward from `scores[0, 0]`, which uses the last token.
+To compare candidates, repeat for each complete answer and select
+the highest score.
+
+<EntryInterfaces usage="score-a-complete-answer" />

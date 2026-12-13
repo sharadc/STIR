@@ -1,0 +1,54 @@
+from "Qwen2.5-CascadeRL-RM-72B.stir" import qwen2_reward_block;
+from llm.llama.ops import embedding, rms_norm, rope_tensors;
+from vision.common.transformer_ops import biased_fc;
+from torch.advanced_index_2d import index_axis;
+from torch.attention_tables import index_rows;
+from torch.binary_ops import div;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import flatten, select, slice, swap_axis, unflatten;
+from torch.unary_ops import relu;
+
+// This release divides by sqrt(head_dim) before adding the causal bias.
+module qwen2_math_scores<B, H, Q, HD>(in extent total[], in q[B, H, Q, HD],
+    in k[B, H, total, HD], out y[B, H, Q, total]) {
+    const divisor[];
+    keys = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    product = matmul(a=q, b=keys.y);
+    scaled = div(a=product.y, b=divisor, y=y);
+}
+
+module qwen2_math_rope<B, Q, HD, LIMIT>(in positions[B, Q], out rope: rope_tensors<B, Q, HD>) {
+    const cosine[LIMIT, HD];
+    const sine[LIMIT, HD];
+    cos_grid = slice<AXIS=0, START=0, STOP=Q, STEP=1>(x=cosine);
+    sin_grid = slice<AXIS=0, START=0, STOP=Q, STEP=1>(x=sine);
+    selected_cos = index_rows(x=cos_grid.y, indices=positions, y=rope.cosine);
+    selected_sin = index_rows(x=sin_grid.y, indices=positions, y=rope.sine);
+}
+
+// Process reward keeps both class logits per token. The outcome model
+// returns the scalar at the last token of a single unpadded conversation.
+module qwen2_math_reward<B, Q, D, VOCAB, FFN, H, KV, HD, LAYERS, LIMIT, LABELS>(
+    in ids[B, Q], in positions[B, Q], in bias[B, 1, Q, Q], out scores) {
+    tokens = flatten<AXIS=0>(x=ids);
+    words = embedding<ROWS=VOCAB, D=D>(indices=tokens.y);
+    FOR layers[i in 0:LAYERS] {
+        rotary = qwen2_math_rope<HD=HD, LIMIT=LIMIT>(positions=positions);
+        block = qwen2_reward_block<FFN=FFN, H=H, KV=KV, HD=HD>(
+            x=i == 0 ? words.y : layers[i - 1].block.y, rope=rotary.rope, bias=bias);
+        replace block.attention.scores with qwen2_math_scores;
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    states = unflatten<AXIS=0, FACTOR=B>(x=final_norm.y);
+    hidden = biased_fc<OUTPUT=D>(x=states.y);
+    active = relu(x=hidden.y);
+    head = biased_fc<OUTPUT=LABELS>(x=active.y);
+    IF (LABELS == 1) {
+        last = select<AXIS=1, INDEX=Q - 1>(x=head.y);
+        batch = arange<N=B>();
+        chosen = index_axis<AXIS=0>(x=last.y, indices=batch.y, y=scores);
+    } else {
+        scores = head.y;
+    }
+}
