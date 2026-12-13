@@ -119,12 +119,26 @@ the first token using the checkpoint’s threshold.
 
 ## Encode tokens
 
-Use a single text or a pair with the matching Italian tokenizer. Read
+Use a single text or a pair with the tokenizer for the chosen release.
+For the multilingual checkpoint, use the mDeBERTa vocabulary. Read
 `tokens[B,Q,D]` for the final contextual vectors. Use `valid` when
 selecting or pooling rows. Padding positions need not contain zeros.
 
 | Checkpoint | Vocabulary | Maximum Q | Width D |
-| --- | ---: | ---: | --- |
+| --- | ---: | ---: | ---: |
 | `osiria/deberta-base-italian` | 50,256 | 512 | 768 |
+| `microsoft/deberta-v3-xsmall` | 128,100 | 512 | 384 |
+| `microsoft/deberta-v3-small` | 128,100 | 512 | 768 |
+| `microsoft/deberta-v3-base` | 128,100 | 512 | 768 |
+| `microsoft/deberta-v3-large` | 128,100 | 512 | 1,024 |
+| `microsoft/mdeberta-v3-base` | 251,000 | 512 | 768 |
+
+These Microsoft entries follow the base encoder contract. The
+[DeBERTa v3 releases](https://huggingface.co/microsoft/deberta-v3-base)
+also store training heads. For these calls the output is the final
+hidden state. To classify tokens or score a vocabulary, pass those
+vectors to a separate task head. For example, with `B=2, Q=32` the
+Small and Base modules both return `tokens[2,32,768]`. Select the
+matching module because Small uses 6 encoder layers and Base uses 12.
 
 <EntryInterfaces usage="encode-tokens" />
