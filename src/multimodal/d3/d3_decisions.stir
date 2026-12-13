@@ -1,0 +1,87 @@
+from llm.perplexity.pplx_decider_flash_v1_2_text import pplx_flash_v12_layer, pplx_flash_v12_masks;
+from llm.qwen3_5.ops import fc, unit_norm;
+from multimodal.qwen3_5.qwen35_multimodal import multimodal_rope, qwen35_embeddings;
+from multimodal.vlx_decide.vlx_decide import vlx_packed_vision, vlx_position_tables;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import bitwise_or, eq, ge;
+from torch.creation_ops import arange;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.selection_ops import where;
+from torch.shape_ops import expand, select, unsqueeze;
+
+// The trained FP32 code matrix scores the final prompt position.
+// Each request admits its own prefix of the ordered codebook.
+module d3_readout<B, Q, D>(in hidden[B, Q, D], in counts[B], out logits[B, 255]) {
+    const blocked[];
+    last = select<AXIS=1, INDEX=Q - 1>(x=hidden);
+    prompt = to_float(x=last.y);
+    codes = fc<OUTPUT_DIM=255>(x=prompt.y);
+    index = arange<N=255>();
+    width = unsqueeze<AXIS=1>(x=counts);
+    invalid = ge(a=index.y, b=width.y);
+    masked = where(condition=invalid.y, a=blocked, b=codes.y, y=logits);
+}
+
+// D3 Edge switches to consecutive attention blocks at layer 8 (zero-based).
+// Other releases maintain the same group size throughout the stack.
+module d3_decoder<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL,
+    CHUNK, LAYERS, GROUP, FULL_FROM, MROPE_H, MROPE_W, MASK_GDN>(
+    in extent padding[B], in x[B, Q, D], in positions[3, B, Q], out hidden[B, Q, D]) {
+    tables = multimodal_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=positions);
+    masks = pplx_flash_v12_masks<Q=Q>(padding=padding);
+    FOR layers[i in 0:LAYERS] {
+        block = pplx_flash_v12_layer<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, VH=VH,
+            KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK,
+            FULL=(i >= FULL_FROM ? 1 : ((i + 1) % GROUP == 0 ? 1 : 0)),
+            MASK_GDN=MASK_GDN>(key_mask=masks.key_mask, recurrent_mask=masks.recurrent_mask,
+            x=i == 0 ? x : layers[i - 1].block.y, rope=tables.rope);
+    }
+    final_norm = unit_norm(x=layers[LAYERS - 1].block.y, y=hidden);
+}
+
+module d3_text_request<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL,
+    CHUNK, LAYERS, GROUP, FULL_FROM, MROPE_H, MROPE_W, VOCAB, MASK_GDN>(
+    in extent padding[B], in ids[B, Q], in counts[B], out logits[B, 255]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    token_index = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=token_index.y);
+    batch = expand<AXIS=0, SIZE=B>(x=row.y);
+    plane = unsqueeze<AXIS=0>(x=batch.y);
+    coordinates = expand<AXIS=0, SIZE=3>(x=plane.y);
+    decoder = d3_decoder<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH,
+        VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, LAYERS=LAYERS, GROUP=GROUP,
+        FULL_FROM=FULL_FROM, MROPE_H=MROPE_H, MROPE_W=MROPE_W, MASK_GDN=MASK_GDN>(
+        padding=padding, x=embedded.y, positions=coordinates.y);
+    decision = d3_readout(hidden=decoder.hidden, counts=counts, logits=logits);
+}
+
+// Pack patches in the same order as merged image and video placeholders.
+// Each temporal slice is an independent packed vision attention segment.
+module d3_media_request<B, Q, N, D, FFN, H, KV, HD, ROPE_DIM, KH, VH, KD, VD, KERNEL,
+    CHUNK, LAYERS, GROUP, FULL_FROM, MROPE_H, MROPE_W, VOCAB, MASK_GDN,
+    VC, VTP, PATCH, VDIM, VFFN, VHEADS, VLAYERS, TABLE, MERGE>(
+    in extent padding[B], in ids[B, Q], in counts[B],
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VC * VTP * PATCH * PATCH], in vision_positions[N, 2],
+    in interp_indices[N, 4], in interp_weights[N, 4], in positions[3, B, Q],
+    out logits[B, 255]) {
+    const image_id[];
+    const video_id[];
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    vision = vlx_packed_vision<
+        C=VC, TP=VTP, PATCH=PATCH, D=VDIM, FFN=VFFN, H=VHEADS, L=VLAYERS, TABLE=TABLE, MERGE=MERGE,
+        OUTPUT=D>(
+        segments=segments, boundaries=boundaries, pixels=pixels, positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights);
+    image = eq(a=ids, b=image_id);
+    video = eq(a=ids, b=video_id);
+    media = bitwise_or(a=image.y, b=video.y);
+    mask = unsqueeze<AXIS=2>(x=media.y);
+    merged = masked_scatter(x=embedded.y, mask=mask.y, source=vision.merged);
+    decoder = d3_decoder<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH,
+        VH=VH, KD=KD, VD=VD, KERNEL=KERNEL, CHUNK=CHUNK, LAYERS=LAYERS, GROUP=GROUP,
+        FULL_FROM=FULL_FROM, MROPE_H=MROPE_H, MROPE_W=MROPE_W, MASK_GDN=MASK_GDN>(
+        padding=padding, x=merged.y, positions=positions);
+    replace decoder.tables with vlx_position_tables<ROPE_DIM=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>;
+    decision = d3_readout(hidden=decoder.hidden, counts=counts, logits=logits);
+}

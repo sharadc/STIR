@@ -1,0 +1,117 @@
+---
+title: D3 decisions
+description: Score a question against its ordered options with a text, image or video state.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+D3 returns a score for each answer code in one pass. Prepare **one
+question per row** with the selected release's prompt builder, tokenizer
+and ordered codebook. Preserve the order of the options. The last prompt
+position must be the readout position. Supply the checkpoint's trained
+FP32 readout along with its BF16 backbone.
+
+| Release | Text entry | Media entry | Full attention reads |
+| --- | --- | --- | --- |
+| D3 Edge | `d3_edge_text` | `d3_edge_media` | The complete prompt |
+| D3 Lite | `d3_lite_text` | `d3_lite_media` | The complete prompt |
+| D3 Nano | `d3_nano_text` | `d3_nano_media` | The complete prompt |
+| D3 Mini | `d3_mini_text` | `d3_mini_media` | The complete prompt |
+| D3 Flash | `d3_flash_text` | `d3_flash_media` | The complete prompt |
+| D3 | `d3_text` | `d3_media` | The complete prompt |
+| D3.1 Nano | `d3_1_nano_text` | `d3_1_nano_media` | [Two blocks](#score-prefix-text) |
+| D3 Turbo and Ultra | `d3_27b_prefix_text` | `d3_27b_prefix_media` | [Two blocks](#score-prefix-text) |
+
+All four calls below are stateless. A new question needs its full state
+again. The entries return masked logits. Apply any calibration or
+option-order averaging in the caller.
+
+## Score text options
+
+<EntryInterfaces usage="score-text-options" />
+
+Set `B` to the number of questions and `Q` to the longest complete prompt
+in tokens. Both are positive. Respect the configured 262,144-position
+limit and any smaller application limit. Left-pad every shorter row to
+`Q`. The recurrent layers pad their final internal block automatically.
+
+| Batch | `MASK_GDN` | `padding[B]` |
+| --- | ---: | --- |
+| All prompts fill `Q` | 0 | All zeros |
+| At least one shorter prompt | 1 | Number of leading pads in each row, from zero through `Q - 1` |
+
+Pass int64 `ids[B,Q]` with valid vocabulary indices from 0 through
+248,319 and int64 `counts[B]` with 1 to 255 options per row. The
+output `logits[B,255]` is FP32. In row `b`, use only the first
+`counts[b]` columns. The remaining columns contain negative infinity.
+Apply softmax across the last axis and pair the valid probabilities
+with the original options.
+
+For example, for a ten-token question with three options and a
+twelve-token question with two options, set `B=2`, `Q=12` and
+`MASK_GDN=1`. Pass `padding=[2,0]` and `counts=[3,2]`. Read columns
+0–2 of the first row and 0–1 of the second.
+
+## Score image and video options
+
+<EntryInterfaces usage="score-image-and-video-options" />
+
+Use the [text call](#score-text-options) with the expanded prompt
+width and the same output interpretation. Set `N` to the total number
+of patches before spatial merging. Normalize and pack patches using
+the checkpoint processor and the [Qwen3.5 layout](../qwen3-5-multimodal/).
+A segment is one still image or one temporal slice of a video. Each
+segment needs even, positive patch-grid dimensions. Every 2 by 2 patch
+block occupies one placeholder token in `ids`. The image ID is 248056
+and the video ID is 248057.
+
+| Extra input | Layout and units |
+| --- | --- |
+| `segments[]`, `boundaries[segments + 1]` | A positive count and strictly increasing integer patch offsets from zero to `N`. |
+| `pixels[N,1536]` | BF16 flattened patches with 3 channels, 2 temporal samples and a 16 by 16 spatial grid. |
+| `vision_positions[N,2]` | Integer patch row and column in the segment. |
+| `interp_indices[N,4]`, `interp_weights[N,4]` | Four integer indices into the learned 48 by 48 grid, with matching FP32 interpolation weights. |
+| `positions[3,B,Q]` | Integer time, height and width coordinates for all expanded prompt positions. |
+
+Pack the segments in placeholder order across the whole batch. For
+example, two images with 8 and 16 patches require `N=24`, `segments=2`,
+`boundaries=[0,8,24]` and six image placeholders. Use the text call
+when there is no media.
+
+## Score prefix text
+
+<EntryInterfaces usage="score-prefix-text" />
+
+Use the [text inputs and padding rules](#score-text-options) and add
+`states[B]`. Each element counts the **unpadded state tokens** of one
+row. Obtain the boundary from the release's prompt builder. The state
+must include at least one token, and the question must retain at least
+one token after it. State tokens attend to the entire state. Question
+tokens attend to the state and the entire question.
+
+For `Q=12`, `padding=[2,0]` and `states=[6,7]`, row 0 uses positions
+2–7 as its state and 8–11 as its question. Row 1 uses positions 0–6
+and 7–11. The output uses the same FP32 option layout as the text call.
+
+| Release | Caller settings |
+| --- | --- |
+| D3.1 Nano | Use the D3.1 split after formatting. The backbone has 262,144 positions. |
+| D3 Turbo | Stay within the publisher's validated 32,768 tokens. Use its state boundary and unit temperature. |
+| D3 Ultra | Use the `header-v1` layout and the publisher's validated 131,072 tokens. For a request with one question divide its logits by 1.046 before softmax. For multiple questions use unit temperature. Count questions in the original request, independently of `B`. |
+
+Turbo and Ultra share a module. Bind the selected release's own
+weights and use its own prompt builder. The original D3 uses full
+prompt attention even though its backbone dimensions also match.
+
+## Score prefix media
+
+<EntryInterfaces usage="score-prefix-media" />
+
+Combine the [media ports](#score-image-and-video-options) with the
+[per-row state lengths and calibration](#score-prefix-text). Compute
+`Q` and `states` **after** expanding all media placeholders. Every
+placeholder belongs to the state. For example, when expansion replaces
+one state token with six image placeholders, increase that row's state
+length by five and recompute the batch width and padding. Return the
+same FP32 `logits[B,255]`. This call scores answer options. Box and
+track extraction with multiple readout positions is outside its scope.
