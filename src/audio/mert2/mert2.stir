@@ -1,0 +1,123 @@
+from mert2_audio import mert2_mel, mert2_stage, mert2_subsample;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from torch.nn_ops import conv1d;
+from torch.audio_sequence_ops import glu;
+from torch.vae_primitives import sdpa;
+from torch.unary_ops import cos, sin, neg, gelu, reciprocal;
+from torch.binary_ops import add, mul, div, pow;
+from torch.creation_ops import arange;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import cat, slice, unsqueeze, swap_axis, flatten, unflatten;
+
+// The short-context release regenerates the frequencies on each cache miss.
+// FullSong supplies the same numbers as a non-persistent FP32 buffer.
+module mert2_positions<F, HD, static GENERATED>(
+    out cosine[1, F, 1, HD], out sine[1, F, 1, HD]) {
+    IF (GENERATED) {
+        const width[];
+        const base[];
+        const one[];
+        evens = arange_interval<START=0, N=exact_div(HD, 2), STEP=2>();
+        exponents = div(a=evens.y, b=width);
+        period = pow(a=base, b=exponents.y);
+        inverse = reciprocal(x=period.y);
+        scaled = mul(a=inverse.y, b=one, y=frequencies);
+    }
+    else {
+        const inv_freq[exact_div(HD, 2)];
+        frequencies = inv_freq;
+    }
+    steps = arange<N=F>();
+    row = unsqueeze<AXIS=1>(x=steps.y);
+    column = unsqueeze<AXIS=0>(x=frequencies);
+    phase = mul(a=row.y, b=column.y);
+    angles = cat<AXIS=1>(a=phase.y, b=phase.y);
+    c = cos(x=angles.y);
+    s = sin(x=angles.y);
+    cos_heads = unsqueeze<AXIS=1>(x=c.y);
+    sin_heads = unsqueeze<AXIS=1>(x=s.y);
+    cos_batch = unsqueeze<AXIS=0>(x=cos_heads.y, y=cosine);
+    sin_batch = unsqueeze<AXIS=0>(x=sin_heads.y, y=sine);
+}
+
+module mert2_rotate<B, F, H, HD>(in x[B, F, H, HD],
+    in cosine[1, F, 1, HD], in sine[1, F, 1, HD], out y[B, H, F, HD]) {
+    first = slice<AXIS=3, START=0, STOP=exact_div(HD, 2), STEP=1>(x=x);
+    second = slice<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=x);
+    negative = neg(x=second.y);
+    rotated = cat<AXIS=3>(a=negative.y, b=first.y);
+    direct = mul(a=x, b=cosine);
+    swapped = mul(a=rotated.y, b=sine);
+    combined = add(a=direct.y, b=swapped.y);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=combined.y, y=y);
+}
+
+module mert2_attention<B, F, D, H>(in x[B, F, D],
+    in cosine[1, F, 1, exact_div(D, H)], in sine[1, F, 1, exact_div(D, H)], out y[B, F, D]) {
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    q = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    k = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    v = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    queries = mert2_rotate(x=q.y, cosine=cosine, sine=sine);
+    keys = mert2_rotate(x=k.y, cosine=cosine, sine=sine);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=v.y);
+    attended = sdpa<CAUSAL=0>(query=queries.y, key=keys.y, value=values.y);
+    time = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=time.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module mert2_convolution<B, F, D, K>(in x[B, F, D], out y[B, F, D]) {
+    const up[2 * D, D, 1];
+    const weight[D, 1, K];
+    const down[D, D, 1];
+    normalized = vision_norm(x=x);
+    input = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y);
+    expanded = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=input.y, weight=up);
+    gated = glu<AXIS=1>(x=expanded.y);
+    filtered = conv1d<STRIDE=1, PADDING=exact_div(K - 1, 2), DILATION=1, GROUPS=D>(x=gated.y, weight=weight);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=filtered.y);
+    channels = vision_norm(x=sequence.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=channels.y);
+    activated = gelu<APPROXIMATE=0>(x=transposed.y);
+    contracted = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=1>(x=activated.y, weight=down);
+    output = swap_axis<AXIS0=1, AXIS1=2>(x=contracted.y, y=y);
+}
+
+module mert2_half_step<B, F, D, FFN>(in x[B, F, D], out y[B, F, D]) {
+    const half[];
+    norm = vision_norm(x=x);
+    ffn = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=norm.y);
+    update = mul(a=ffn.y, b=half);
+    residual = add(a=x, b=update.y, y=y);
+}
+
+module mert2_block<B, F, D, FFN, H, K>(in x[B, F, D],
+    in cosine[1, F, 1, exact_div(D, H)], in sine[1, F, 1, exact_div(D, H)], out y[B, F, D]) {
+    first = mert2_half_step<FFN=FFN>(x=x);
+    normalized = vision_norm(x=first.y);
+    attention = mert2_attention<H=H>(x=normalized.y, cosine=cosine, sine=sine);
+    residual = add(a=attention.y, b=first.y);
+    local = mert2_convolution<K=K>(x=residual.y);
+    joined = add(a=local.y, b=residual.y);
+    second = mert2_half_step<FFN=FFN>(x=joined.y);
+    final_norm = vision_norm(x=second.y, y=y);
+}
+
+module mert2_encoder<B, T, FFT, HOP, M, MID, D, HIGH_DEPTH, MID_DEPTH, LOW_DEPTH, L, H, FFN, K, static GENERATED>(
+    in waveform[B, T], out last_hidden_state[B, floor_div(T, 4 * HOP), D]) {
+    mel = mert2_mel<FFT=FFT, HOP=HOP, M=M>(waveform=waveform);
+    high = mert2_stage<DEPTH=HIGH_DEPTH>(x=mel.y);
+    halve = mert2_subsample<OUT=MID>(x=high.y);
+    middle = mert2_stage<DEPTH=MID_DEPTH>(x=halve.y);
+    reduce = mert2_subsample<OUT=D>(x=middle.y);
+    low = mert2_stage<DEPTH=LOW_DEPTH>(x=reduce.y);
+    positions = mert2_positions<F=floor_div(T, 4 * HOP), HD=exact_div(D, H), GENERATED=GENERATED>();
+    FOR layers[i in 0:L] {
+        block = mert2_block<FFN=FFN, H=H, K=K>(
+            x=i == 0 ? low.y : layers[i - 1].block.y, cosine=positions.cosine, sine=positions.sine);
+    }
+    last_hidden_state = layers[L - 1].block.y;
+}

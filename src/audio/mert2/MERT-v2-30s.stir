@@ -1,0 +1,7 @@
+from mert2 import mert2_encoder;
+
+module mert2_30s<B, T>(in waveform[B, T], out last_hidden_state[B, floor_div(T, 960), 1024]) {
+    model = mert2_encoder<FFT=2048, HOP=240, M=128, MID=512, D=1024, HIGH_DEPTH=3,
+        MID_DEPTH=4, LOW_DEPTH=5, L=24, H=16, FFN=4096, K=31, GENERATED=1>(
+        waveform=waveform, last_hidden_state=last_hidden_state);
+}

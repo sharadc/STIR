@@ -1,0 +1,37 @@
+---
+title: MERT2 music features
+description: Extract 25 frame representations per second from unpadded 24 kHz recordings.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode equal-length recordings
+
+| Entry | Checkpoint | Training context | Frames in that context |
+| --- | --- | ---: | ---: |
+| `mert2_full_song` | [MERT v2 FullSong](https://huggingface.co/m-a-p/MERT-v2-FullSong) | 360 seconds | 9,000 |
+| `mert2_30s` | [MERT v2 30s](https://huggingface.co/m-a-p/MERT-v2-30s) | 30 seconds | 750 |
+
+Set `B` to the number of recordings in this call and `T` to their
+common number of samples. Use `B≥1` and `T≥1025`. Resample to 24 kHz
+mono. Pass finite FP32 `waveform[B,T]` samples at their original scale.
+The encoder computes the reflected, centered power spectrum and applies
+the checkpoint's log-mel normalization before the BF16 network.
+
+Read `last_hidden_state[B,F,1024]` in BF16, with `F = floor(T / 960)`.
+For example, one second gives 25 rows. All returned frames are valid.
+The context durations above describe the two releases. The output
+length follows the actual sample count.
+
+When recordings have different lengths, group them **by valid sample
+count**. Trim each group to that count and make a separate call. Restore
+the original recording order and right-pad the outputs with zeros only
+if a downstream consumer needs a dense batch. For 48,000 and 24,000
+samples, keep 50 and 25 rows respectively. A dense output mask would
+mark the last 25 rows of the second recording false.
+
+Each call uses the complete clip for attention and normalization.
+There is no caller-managed cache. Splitting a long song into independent
+segments changes the context available to each frame.
+
+<EntryInterfaces usage="encode-equal-length-recordings" />

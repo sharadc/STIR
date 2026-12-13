@@ -1,0 +1,88 @@
+from audio.aurora_tts.aurora_tts_ops import log10;
+from torch.spectral_frames import frame_spectrum;
+from torch.codec_primitives import reflect_pad1d;
+from torch.binary_ops import add, sub, mul, div, pow;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import swap_axis, slice, unsqueeze, squeeze;
+from torch.nn_ops import conv1d;
+from torch.unary_ops import abs, clamp_min, gelu;
+from torch.reduction_ops import norm, mean;
+from vision.common.transformer_ops import vision_norm, biased_fc;
+
+// Retain the first floor(T / HOP) frames of the centered power spectrum.
+module mert2_mel<B, T, FFT, HOP, M>(in waveform[B, T], out y[B, floor_div(T, HOP), M]) {
+    const window[FFT];
+    const bank[1 + floor_div(FFT, 2), M];
+    const center[M];
+    const spread[M];
+    const power[];
+    const floor_power[];
+    const db_scale[];
+    const reference[];
+    const min_spread[];
+
+    rows = unsqueeze<AXIS=0>(x=waveform);
+    reflected = reflect_pad1d<LEFT=exact_div(FFT, 2), RIGHT=exact_div(FFT, 2)>(x=rows.y);
+    padded = squeeze<AXIS=0>(x=reflected.y);
+    spectrum = frame_spectrum<FFT=FFT, HOP=HOP>(x=padded.y, window=window);
+    magnitude = abs(x=spectrum.y);
+    energy = pow(a=magnitude.y, b=power);
+    frames = swap_axis<AXIS0=1, AXIS1=2>(x=energy.y);
+    filtered = matmul(a=frames.y, b=bank);
+    bins = swap_axis<AXIS0=1, AXIS1=2>(x=filtered.y);
+    clipped = clamp_min(x=bins.y, minimum=floor_power);
+    logarithm = log10(x=clipped.y);
+    decibels = mul(a=logarithm.y, b=db_scale);
+    relative = sub(a=decibels.y, b=reference);
+    trimmed = slice<AXIS=2, START=0, STOP=floor_div(T, HOP), STEP=1>(x=relative.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=trimmed.y);
+    shifted = sub(a=sequence.y, b=center);
+    denominator = clamp_min(x=spread, minimum=min_spread);
+    normalized = div(a=shifted.y, b=denominator.y, y=y);
+}
+
+module mert2_response<B, F, D>(in x[B, F, D], out y[B, F, D]) {
+    const weight[1, 1, D];
+    const bias[1, 1, D];
+    const epsilon[];
+    lengths = norm<AXIS=1, KEEPDIM=1>(x=x);
+    average = mean<AXIS=2, KEEPDIM=1>(x=lengths.y);
+    denominator = add(a=average.y, b=epsilon);
+    scale = div(a=lengths.y, b=denominator.y);
+    normalized = mul(a=x, b=scale.y);
+    weighted = mul(a=weight, b=normalized.y);
+    shifted = add(a=weighted.y, b=bias);
+    residual = add(a=shifted.y, b=x, y=y);
+}
+
+module mert2_convnext<B, F, D>(in x[B, F, D], out y[B, F, D]) {
+    const weight[D, 1, 7];
+    const bias[D];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    filtered = conv1d<STRIDE=1, PADDING=3, DILATION=1, GROUPS=D>(
+        x=channels.y, weight=weight, bias=bias);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=filtered.y);
+    normalized = vision_norm(x=sequence.y);
+    up = biased_fc<OUTPUT=4 * D>(x=normalized.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    response = mert2_response(x=activated.y);
+    down = biased_fc<OUTPUT=D>(x=response.y);
+    residual = add(a=x, b=down.y, y=y);
+}
+
+module mert2_stage<B, F, D, DEPTH>(in x[B, F, D], out y[B, F, D]) {
+    FOR blocks[i in 0:DEPTH] {
+        layer = mert2_convnext(x=i == 0 ? x : blocks[i - 1].layer.y);
+    }
+    y = blocks[DEPTH - 1].layer.y;
+}
+
+module mert2_subsample<B, F, D, OUT>(in x[B, F, D], out y[B, floor_div(F, 2), OUT]) {
+    const weight[OUT, D, 2];
+    const bias[OUT];
+    normalized = vision_norm(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y);
+    filtered = conv1d<STRIDE=2, PADDING=0, DILATION=1, GROUPS=1>(
+        x=channels.y, weight=weight, bias=bias);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=filtered.y, y=y);
+}
