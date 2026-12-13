@@ -1,0 +1,11 @@
+// Replace complete rows selected by a Boolean mask with a scalar.
+primitive module index_put_rows<B, T, D>(in x[B, T, D], in mask[B, T], in value[], out y[B, T, D]);
+
+// Concatenate the input representation and twelve layer outputs along a new last axis.
+primitive module stack_thirteen<T, B, D>(
+    in a[T, B, D], in b[T, B, D], in c[T, B, D], in d[T, B, D], in e[T, B, D],
+    in f[T, B, D], in g[T, B, D], in h[T, B, D], in i[T, B, D], in j[T, B, D],
+    in k[T, B, D], in l[T, B, D], in m[T, B, D], out y[T, B, D, 13]);
+
+// Contract the layer axis and return batch-first features (tbcl,l -> btc).
+primitive module layer_einsum<T, B, C, L>(in x[T, B, C, L], in weight[L], out y[B, T, C]);

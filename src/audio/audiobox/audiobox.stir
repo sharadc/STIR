@@ -1,0 +1,161 @@
+from audio.hubert.hubert_classifier import hubert_waveform_projection;
+from audio.wav2vec2.wav2vec2_ops import waveform_positions;
+from audio.wavlm.wavlm_base import wavlm_attention_heads, wavlm_gate, wavlm_padding_bias;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+from torch.audio_layer_ops import index_put_rows, layer_einsum, stack_thirteen;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, div, gt, lt, minimum, mul, sub;
+from torch.creation_ops import arange, full_like;
+from torch.headwise_sdpa import headwise_sdpa;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding, layer_norm, linear, softmax;
+from torch.reduction_ops import all, norm, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import expand, flatten, permute, repeat, slice, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import abs, bitwise_not, clamp_min, gelu, log;
+
+// The original WavLM implementation truncates the logarithmic term before
+// adding the exact-distance range. Preserve that conversion order.
+module audiobox_relative<B, H, F, BUCKETS>(out y[B * H, F, F]) {
+    const table[BUCKETS, H];
+    const log_extent[];
+    queries = arange<N=F>();
+    keys = arange<N=F>();
+    column = unsqueeze<AXIS=1>(x=queries.y);
+    row = unsqueeze<AXIS=0>(x=keys.y);
+    distance = sub(a=row.y, b=column.y);
+    forward = gt(a=distance.y, b=0);
+    direction = to_index(x=forward.y);
+    section = mul(a=direction.y, b=exact_div(BUCKETS, 2));
+    // The publisher starts the bucket accumulator at integer zero.
+    offset = add(a=section.y, b=0);
+    magnitude = abs(x=distance.y);
+    near = lt(a=magnitude.y, b=exact_div(BUCKETS, 4));
+    fp = to_float(x=magnitude.y);
+    ratio = div(a=fp.y, b=exact_div(BUCKETS, 4));
+    logarithm = log(x=ratio.y);
+    normalized = div(a=logarithm.y, b=log_extent);
+    scaled = mul(a=normalized.y, b=exact_div(BUCKETS, 4));
+    truncated = to_index(x=scaled.y);
+    shifted = add(a=truncated.y, b=exact_div(BUCKETS, 4));
+    largest = full_like(x=shifted.y, value=exact_div(BUCKETS, 2) - 1);
+    far = minimum(a=shifted.y, b=largest.y);
+    bucket = where(condition=near.y, a=magnitude.y, b=far.y);
+    combined = add(a=offset.y, b=bucket.y);
+    gathered = embedding(indices=combined.y, weight=table);
+    heads = permute<ORDER=(2, 0, 1)>(x=gathered.y);
+    batch = unsqueeze<AXIS=0>(x=heads.y);
+    copies = repeat<REPEATS=(B, 1, 1, 1)>(x=batch.y);
+    bias = flatten<AXIS=0>(x=copies.y, y=y);
+}
+
+// The padding mask is partitioned into F equal contiguous groups. A frame
+// is absent only when every sample in its group is padding.
+module audiobox_missing<B, S, F>(in valid[B, S], out y[B, F]) {
+    invalid = bitwise_not(x=valid);
+    IF (S % F > 0) {
+        trim = slice<AXIS=1, START=0, STOP=S - S % F, STEP=1>(x=invalid.y, y=aligned);
+    } else {
+        aligned = invalid.y;
+    }
+    groups = unflatten<AXIS=1, FACTOR=F>(x=aligned);
+    missing = all<AXIS=2, KEEPDIM=0>(x=groups.y, y=y);
+}
+
+module audiobox_block<B, F, D, H, FFN>(
+    in x[F, B, D], in bias[B * H, F, F], in missing[B, F], out y[F, B, D]) {
+    rows = swap_axis<AXIS0=0, AXIS1=1>(x=x);
+    gated = wavlm_gate<H=H>(x=rows.y, bias=bias);
+    padding = wavlm_padding_bias(missing=missing);
+    heads = unsqueeze<AXIS=1>(x=padding.y);
+    row = unsqueeze<AXIS=2>(x=heads.y);
+    broadcast = expand<AXIS=1, SIZE=H>(x=row.y);
+    padding_bias = flatten<AXIS=0>(x=broadcast.y);
+    combined = add(a=gated.y, b=padding_bias.y);
+    masks = unflatten<AXIS=0, FACTOR=B>(x=combined.y);
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    q_rows = wavlm_attention_heads<H=H>(x=query.y);
+    k_rows = wavlm_attention_heads<H=H>(x=key.y);
+    v_rows = wavlm_attention_heads<H=H>(x=value.y);
+    q = unflatten<AXIS=0, FACTOR=B>(x=q_rows.y);
+    k = unflatten<AXIS=0, FACTOR=B>(x=k_rows.y);
+    v = unflatten<AXIS=0, FACTOR=B>(x=v_rows.y);
+    attended = headwise_sdpa(query=q.y, key=k.y, value=v.y, bias=masks.y);
+    time = permute<ORDER=(2, 0, 1, 3)>(x=attended.y);
+    ready = contiguous(x=time.y);
+    samples = flatten<AXIS=0>(x=ready.y);
+    channels = flatten<AXIS=1>(x=samples.y);
+    projected = biased_fc<OUTPUT=D>(x=channels.y);
+    shaped = unflatten<AXIS=0, FACTOR=F>(x=projected.y);
+    residual = add(a=x, b=shaped.y);
+    attention_norm = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=attention_norm.y);
+    restored = add(a=attention_norm.y, b=mlp.y);
+    final_norm = vision_norm(x=restored.y, y=y);
+}
+
+module audiobox_hidden<B, D>(in x[B, D], out y[B, D]) {
+    const weight[D, D];
+    const bias[D];
+    const gain[D];
+    const offset[D];
+    const epsilon[];
+    projection = linear(x=x, weight=weight, bias=bias);
+    normalized = layer_norm(x=projection.y, weight=gain, bias=offset, epsilon=epsilon);
+    active = gelu<APPROXIMATE=0>(x=normalized.y, y=y);
+}
+
+module audiobox_axis<B, F, D, DEPTH>(in layers[F, B, D, 13], in missing[B, F], out y[B]) {
+    const layer_weights[13];
+    const epsilon[];
+    const weight[1, D];
+    const bias[1];
+    mixture = softmax(x=layer_weights);
+    frames = layer_einsum(x=layers, weight=mixture.y);
+    valid = bitwise_not(x=missing);
+    padded = unsqueeze<AXIS=2>(x=valid.y);
+    mask = to_float(x=padded.y);
+    weighted = mul(a=frames.y, b=mask.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=weighted.y);
+    count = sum<AXIS=1, KEEPDIM=0>(x=mask.y);
+    divisor = clamp_min(x=count.y, minimum=1);
+    pooled = div(a=total.y, b=divisor.y);
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=pooled.y);
+    nonzero = clamp_min(x=magnitude.y, minimum=epsilon);
+    lengths = expand<AXIS=1, SIZE=D>(x=nonzero.y);
+    unit = div(a=pooled.y, b=lengths.y);
+    FOR stages[i in 0:DEPTH - 1] {
+        hidden = audiobox_hidden(x=i == 0 ? unit.y : stages[i - 1].hidden.y);
+    }
+    prediction = linear(x=stages[DEPTH - 2].hidden.y, weight=weight, bias=bias);
+    score = squeeze<AXIS=1>(x=prediction.y, y=y);
+}
+
+module audiobox_aesthetics_model<B, S, D, H, FFN, KERNEL, GROUPS, BUCKETS, DEPTH, static PLAN>(
+    in waveform[B, S], in valid[B, S], out ce[B], out cu[B], out pc[B], out pq[B]) {
+    static F = 1 + floor_div(S - 400, 320);
+    const zero[];
+    features = hubert_waveform_projection<F=F, D=D, FEATURE_NORM=1, PLAN=PLAN>(waveform=waveform);
+    mask = audiobox_missing<F=F>(valid=valid);
+    cleaned = index_put_rows(x=features.y, mask=mask.y, value=zero);
+    positions = waveform_positions<KERNEL=KERNEL, GROUPS=GROUPS>(x=cleaned.y);
+    combined = add(a=cleaned.y, b=positions.y);
+    norm = vision_norm(x=combined.y);
+    rows = swap_axis<AXIS0=0, AXIS1=1>(x=norm.y);
+    bias = audiobox_relative<B=B, H=H, F=F, BUCKETS=BUCKETS>();
+    FOR layers[i in 0:12] {
+        block = audiobox_block<H=H, FFN=FFN>(
+            x=i == 0 ? rows.y : layers[i - 1].block.y, bias=bias.y, missing=mask.y);
+    }
+    all_layers = stack_thirteen(a=rows.y, b=layers[0].block.y, c=layers[1].block.y,
+        d=layers[2].block.y, e=layers[3].block.y, f=layers[4].block.y, g=layers[5].block.y,
+        h=layers[6].block.y, i=layers[7].block.y, j=layers[8].block.y, k=layers[9].block.y,
+        l=layers[10].block.y, m=layers[11].block.y);
+    enjoyment = audiobox_axis<DEPTH=DEPTH>(layers=all_layers.y, missing=mask.y, y=ce);
+    usefulness = audiobox_axis<DEPTH=DEPTH>(layers=all_layers.y, missing=mask.y, y=cu);
+    complexity = audiobox_axis<DEPTH=DEPTH>(layers=all_layers.y, missing=mask.y, y=pc);
+    quality = audiobox_axis<DEPTH=DEPTH>(layers=all_layers.y, missing=mask.y, y=pq);
+}

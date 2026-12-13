@@ -1,0 +1,41 @@
+---
+title: Audiobox Aesthetics
+description: Score enjoyment, usefulness, production complexity and production quality for a mono audio clip.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score an audio window
+
+Call `audiobox_aesthetics` once per batch of mono windows. The entry
+returns four standardized scores per window. It has no recurrent state.
+
+1. Resample the audio to 16 kHz and average the channels. Keep the
+   original amplitude scale. A float recording normalized to the range
+   from −1 to 1 can be used directly.
+2. For the release's scoring protocol, split each recording into
+   consecutive ten-second windows. Pad the last window on the right
+   with zeros. Set `B` to the positive number of windows and `S=160000`.
+3. Supply BF16 `waveform[B,S]` and Boolean `valid[B,S]`. Use true for
+   real samples, including silence, and false for padding. Keep the
+   number of real samples in each row for aggregation.
+
+The encoder also accepts shorter windows of at least 400 samples.
+It creates `F = 1 + floor((S − 400) / 320)` frames. If `S` is not a
+multiple of `F`, the mask path discards the final `S % F` mask entries
+before grouping. Each of the `F` groups is valid when it contains at
+least one real sample. The waveform convolution uses all `S` samples.
+
+| BF16 output | Meaning | Mean | Standard deviation |
+| --- | --- | ---: | ---: |
+| `ce[B]` | Content enjoyment | 5.06865 | 1.93029 |
+| `cu[B]` | Content usefulness | 5.73633 | 1.75669 |
+| `pc[B]` | Production complexity | 3.18591 | 1.86637 |
+| `pq[B]` | Production quality | 6.57505 | 1.51466 |
+
+For each score, compute `standardized × standard_deviation + mean`
+using its row of the table. Combine windows from one recording with a
+weighted mean based on the number of real samples. For a twelve-second
+recording, use weights 10 and 2, then divide the weighted sum by 12.
+
+<EntryInterfaces usage="score-an-audio-window" />

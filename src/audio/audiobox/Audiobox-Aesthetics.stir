@@ -1,0 +1,13 @@
+from audiobox import audiobox_aesthetics_model;
+
+// One score on each standardized axis for every mono window.
+module audiobox_aesthetics<B, S>(in waveform[B, S], in valid[B, S],
+    out ce[B], out cu[B], out pc[B], out pq[B]) {
+    model = audiobox_aesthetics_model<D=768, H=12, FFN=3072, KERNEL=128, GROUPS=16,
+        BUCKETS=320, DEPTH=5,
+        PLAN=[{width: 512, kernel: 10, stride: 5, norm: 1},
+              {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0},
+              {width: 512, kernel: 3, stride: 2, norm: 0}, {width: 512, kernel: 3, stride: 2, norm: 0},
+              {width: 512, kernel: 2, stride: 2, norm: 0}, {width: 512, kernel: 2, stride: 2, norm: 0}]>(
+        waveform=waveform, valid=valid, ce=ce, cu=cu, pc=pc, pq=pq);
+}
