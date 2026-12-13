@@ -1,0 +1,44 @@
+from ace_music_flow import ace_music_velocity;
+from ace_music_tower import ace_music_condition;
+from ace_music_waveform import ace_music_waveform;
+from ace_music_lm import ace_music_language;
+
+module ace_music_v1_flash_tokens<B, Q, DEPTH, DECODE, CACHED>(
+    in extent past[B], in ids[B, Q], out logits[B, Q, 280845]) {
+    model = ace_music_language<D=2048, FFN=6144, H=8, KV=2, HD=256, ROPE_DIM=64,
+        KH=16, VH=16, KD=128, VD=128, KERNEL=4, CHUNK=64, VOCAB=280845, MAX_T=24576,
+        MROPE_H=11, MROPE_W=10, DEPTH=DEPTH, DECODE=DECODE, CACHED=CACHED>(
+        past=past, ids=ids, logits=logits);
+}
+
+static SYNTHESIS = [
+    {width: 8, time: 2, frequency: 2},
+    {width: 4, time: 2, frequency: 2},
+    {width: 4, time: 1, frequency: 2},
+    {width: 4, time: 1, frequency: 2},
+    {width: 2, time: 1, frequency: 4},
+    {width: 2, time: 1, frequency: 2},
+    {width: 1, time: 1, frequency: 2}
+];
+
+module ace_music_v1_flash_waveform<T>(in latent[T, 128], out pcm[1920 * T, 2]) {
+    model = ace_music_waveform<D=128, C=128, PLAN=SYNTHESIS>(latent=latent, pcm=pcm);
+}
+
+module ace_music_v1_flash_prompt<Q>(in ids[1, Q], out context[1, Q, 1024]) {
+    model = ace_music_condition<D=1024, FFN=3584, H=8, KV=2, HD=256, ROPE_DIM=64,
+        KH=16, KD=128, KERNEL=4, CHUNK=64, L=24, VOCAB=248320, MH=11, MW=10>(ids=ids, context=context);
+}
+
+module ace_music_v1_flash_lyrics<Q>(in ids[1, Q], out context[1, Q, 1024]) {
+    model = ace_music_condition<D=1024, FFN=3584, H=8, KV=2, HD=256, ROPE_DIM=64,
+        KH=16, KD=128, KERNEL=4, CHUNK=64, L=24, VOCAB=248320, MH=11, MW=10>(ids=ids, context=context);
+}
+
+module ace_music_v1_flash_velocity<P, M, T>(
+    in extent frames[], in state_value[T, 128], in codes[T], in time[1],
+    in prompt[1, P, 1024], in lyrics[1, M, 1024], out velocity[T, 128]) {
+    model = ace_music_velocity<TEXT_D=1024, D=2048, FFN=6144, H=8, KV=2, HD=256, ROPE_DIM=64,
+        KH=16, KD=128, KERNEL=4, CHUNK=64, L=24, MH=11, MW=10>(
+        frames=frames, state_value=state_value, codes=codes, time=time, prompt=prompt, lyrics=lyrics, velocity=velocity);
+}

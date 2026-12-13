@@ -1,0 +1,114 @@
+---
+title: ACE Music V1 Flash
+description: Generate music tokens, encode a prompt and lyrics, denoise one song and decode stereo audio.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the unquantized Flash modules together or start from prepared music
+codes. One code corresponds to 40 ms of sound. A ten-second clip uses
+250 codes, 250 latent frames and 480,000 stereo sample pairs at 48 kHz.
+
+## Generate music tokens
+
+Call `ace_music_v1_flash_tokens` with IDs from the language tokenizer
+and the release’s formatted prompt. Set `B` to the number of unpadded
+sequences at the same position. Pass Int64 `ids[B,Q]` and Int64
+`past[B]`. Each prefix length counts tokens already processed in that
+row. All lengths must agree because the first core visit selects its
+initial state using the first row. Keep `past[0] + Q` at most 24,576.
+
+Use `DEPTH=2` for the default loop. Eight initial layers and eight
+final layers surround an eight-layer core. `DEPTH` counts visits to
+this core, so 1, 2 and 3 give 24, 32 and 40 logical layers. Repeated
+layers share learned tensors. **Each visit needs its own cache.** Keep
+the same depth for a sequence’s lifetime.
+
+| Call | DECODE | CACHED | Q | Input and result |
+| --- | --- | --- | --- | --- |
+| Prefill | 0 | 0 | Prompt length | Use zero prefixes, zero recurrent and convolution state, and empty key and value tensors. Save every layer’s new state. |
+| Decode | 1 | 1 | 1 | Pass the sampled token and saved state. Increase each prefix length by one. |
+| Extend | 0 | 1 | Chunk length | Pass the new tokens and saved state. Increase the lengths by the chunk width. |
+
+Read BF16 `logits[B,Q,280845]`. For example, prefill one 32-token
+prompt with `past=[0]`. Sample the final logit row outside STIR.
+Pass its ID as `ids[1,1]` with `past=[32]` and the following state
+from the first call. Replace that state with the returned tensors and
+use `past=[33]` for the next token.
+
+| Layers in each four-layer group | State after processing `n` tokens |
+| --- | --- |
+| First three | BF16 `conv_cache[B,6144,4]` and FP32 `recurrent_cache[B,16,128,128]` per visit |
+| Fourth | BF16 `key_cache[B,2,n,256]` and `value_cache[B,2,n,256]` per visit |
+
+To obtain music codes, find the tokenizer IDs for `<|00000|>` and
+`<|32767|>`. Keep only sampled IDs in that inclusive range and subtract
+the first ID. This gives raw codes from 0 to 32,767. Use 25 codes per
+second and at most 15,000 codes.
+
+<EntryInterfaces usage="generate-music-tokens" />
+
+## Encode the prompt and lyrics
+
+Use the diffusion model’s tokenizer with no added special tokens. Encode
+one formatted caption and one formatted lyric string in separate calls.
+Each call reads unpadded Int64 `ids[1,Q]` and returns BF16
+`context[1,Q,1024]`. The two modules have separate trained weights.
+
+| Entry | Q | Pass the result to |
+| --- | --- | --- |
+| `ace_music_v1_flash_prompt` | 1 to 512 | `prompt` |
+| `ace_music_v1_flash_lyrics` | 1 to 2,048 | `lyrics` |
+
+Keep both complete sequences for all velocity calls with this conditioning.
+Neither encoder carries state between calls.
+
+<EntryInterfaces usage="encode-the-prompt-and-lyrics" />
+
+## Predict the latent velocity
+
+Call `ace_music_v1_flash_velocity` once per solver evaluation. Use
+`P` caption tokens and `M` lyric tokens. The input lengths must match
+the encoder results, including their leading batch dimension of one.
+Pass the count of real codes for this song as the Int64 scalar `frames`.
+Set `T` to the number of rows supplied to the solver.
+
+| Mode | T | Input preparation |
+| --- | --- | --- |
+| Full song | `frames + frames % 2` | Repeat the final code once for an odd-length song. The module replaces the extra latent row with silence. |
+| Streaming window | `frames` | Use the current window’s codes. The caller blends any retained overlap and noise before each evaluation. |
+
+Pass Int64 `codes[T]`, FP32 `state_value[T,128]`, FP32 `time[1]`
+between 1 and 0, and the two BF16 contexts. The model reads both
+directions of the packed sequence. It returns FP32 `velocity[T,128]`
+at guidance scale 1. Only the final six layers read the learned refiner
+rows, and they update the audio positions alone.
+
+For an Euler step from `t=1` to `t=0.98`, start from seeded Gaussian
+noise `x`, call with `time=[1]` and retain `x - 0.02 * velocity`.
+Pass that result as `state_value` with `time=[0.98]`. Keep the same
+codes, lengths and text contexts. For a continuation, reapply the
+locked overlap at the next noise level. At time zero discard every
+row beyond `frames`. There is no decoder cache for this stage.
+
+<EntryInterfaces usage="predict-the-latent-velocity" />
+
+## Decode a stereo window
+
+Pass `T` consecutive FP32 latent rows as `latent[T,128]` to
+`ace_music_v1_flash_waveform`. Use 1 to 128 frames per call. Read
+FP32 `pcm[1920 * T,2]` in sample order with left first and right
+second. The spectral head reconstructs each channel with a centered
+4,096-point inverse transform. Each latent row produces 1,920 sample
+pairs at 48 kHz.
+
+For long recordings use 128-frame windows with a 96-frame stride.
+Keep the first 112 decoded frames from a nonfinal window. For example,
+after decoding frames 0 through 127, retain the latent rows starting
+at 96. Start the next call there and drop the first 16 decoded frames
+because samples through frame 111 have already been emitted. Align the
+final window to the last 128 frames, skip any already emitted samples
+and keep the rest. Carry the latent overlap and the emitted sample
+count. The waveform module has no hidden state.
+
+<EntryInterfaces usage="decode-a-stereo-window" />

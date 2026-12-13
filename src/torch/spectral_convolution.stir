@@ -1,0 +1,7 @@
+// Stack the two channels into interleaved stereo samples.
+primitive module stack_columns<T>(in a[T], in b[T], out y[T, 2]);
+
+// Transpose convolution with separate height and width strides, no output padding.
+primitive module conv_transpose2d_axes<static SH, static SW, static PH, static PW, B, CI, CO, H, W, KH, KW>(
+    in x[B, CI, H, W], in weight[CI, CO, KH, KW], in bias[CO],
+    out y[B, CO, (H - 1) * SH + KH - 2 * PH, (W - 1) * SW + KW - 2 * PW]);

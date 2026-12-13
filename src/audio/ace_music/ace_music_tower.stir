@@ -1,0 +1,181 @@
+from llm.qwen3_5.ops import fc, ffn, partial_rope, rope_tensors_3, unit_norm;
+from multimodal.qwen3_5.qwen35_multimodal import multimodal_rope, qwen35_embeddings;
+from multimodal.singvl.singvl_decision import cold_prompt_delta;
+from torch.advanced_index_3d import index_axis as scan_order;
+from torch.advanced_index_4d import index_axis as head_order;
+from torch.audio_primitives import flip;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.grouped_sdpa import grouped_sdpa;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import conv1d, linear;
+from torch.shape_ops import cat, chunk, expand, flatten, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid, silu;
+from torch.vae_primitives import sdpa;
+
+module ace_music_attention<B, Q, D, H, KV, HD, ROPE_DIM, CAUSAL>(
+    in x[B, Q, D], in rope: rope_tensors_3<B, Q, ROPE_DIM>, out y[B, Q, D]) {
+    q_projection = fc<OUTPUT_DIM=H * HD * 2>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_gate_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    query_gate = chunk<AXIS=3>(x=query_gate_heads.y);
+    gate = flatten<AXIS=2>(x=query_gate.right);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = unit_norm(x=query_gate.left);
+    k_norm = unit_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_full = partial_rope(x=q.y, rope=rope);
+    k_full = partial_rope(x=k.y, rope=rope);
+    scores = grouped_sdpa<CAUSAL=CAUSAL, GROUP=exact_div(H, KV)>(query=q_full.y, key=k_full.y, value=v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=scores.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_sigmoid = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=gate_sigmoid.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+// The refiner reads queries before the output gate. Keep the same learned projection.
+module ace_music_attention_query<B, Q, D, H, HD, ROPE_DIM>(
+    in x[B, Q, D], in rope: rope_tensors_3<B, Q, ROPE_DIM>, out y[B, Q, H, HD]) {
+    q_projection = fc<OUTPUT_DIM=H * HD * 2>(x=x);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    query = slice<AXIS=3, START=0, STOP=HD, STEP=1>(x=heads.y);
+    q_norm = unit_norm(x=query.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    rotated = partial_rope(x=transposed.y, rope=rope);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=rotated.y, y=y);
+}
+
+module ace_music_delta_query<B, Q, D, KH, KD, KERNEL>(
+    in x[B, Q, D], out y[B, Q, KH, KD]) {
+    static WIDTH = KH * KD;
+    const projection[3 * WIDTH, D];
+    const kernel[3 * WIDTH, 1, KERNEL];
+    query_rows = slice<AXIS=0, START=0, STOP=WIDTH, STEP=1>(x=projection);
+    query_filters = slice<AXIS=0, START=0, STOP=WIDTH, STEP=1>(x=kernel);
+    projected = linear(x=x, weight=query_rows.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=projected.y);
+    convolution = conv1d<STRIDE=1, PADDING=KERNEL - 1, DILATION=1, GROUPS=WIDTH>(
+        x=channels.y, weight=query_filters.y);
+    trimmed = slice<AXIS=2, START=0, STOP=Q, STEP=1>(x=convolution.y);
+    activated = silu(x=trimmed.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y);
+    heads = unflatten<AXIS=2, FACTOR=KH>(x=rows.y, y=y);
+}
+
+module ace_music_refiner<B, Q, H, HD, T>(
+    in x[B, Q, H * HD], in query[B, Q, H, HD], out y[B, Q, H * HD]) {
+    const key[16, H * HD];
+    const value[16, H * HD];
+    const scale[];
+    key_heads = unflatten<AXIS=1, FACTOR=H>(x=key);
+    value_heads = unflatten<AXIS=1, FACTOR=H>(x=value);
+    keys = swap_axis<AXIS0=0, AXIS1=1>(x=key_heads.y);
+    values = swap_axis<AXIS0=0, AXIS1=1>(x=value_heads.y);
+    key_row = unsqueeze<AXIS=0>(x=keys.y);
+    value_row = unsqueeze<AXIS=0>(x=values.y);
+    batches_k = expand<AXIS=0, SIZE=B>(x=key_row.y);
+    batches_v = expand<AXIS=0, SIZE=B>(x=value_row.y);
+    audio = slice<AXIS=1, START=Q - T, STOP=Q, STEP=1>(x=query);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=audio.y);
+    cq = contiguous(x=q.y);
+    ck = contiguous(x=batches_k.y);
+    cv = contiguous(x=batches_v.y);
+    attended = sdpa<CAUSAL=0>(query=cq.y, key=ck.y, value=cv.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    delta = mul(a=scale, b=merged.y);
+    text = slice<AXIS=1, START=0, STOP=Q - T, STEP=1>(x=x);
+    tail = slice<AXIS=1, START=Q - T, STOP=Q, STEP=1>(x=x);
+    update = add(a=tail.y, b=delta.y);
+    output = cat<AXIS=1>(a=text.y, b=update.y, y=y);
+}
+
+module ace_music_block<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, KD, KERNEL, CHUNK, T, FULL, REFINE, REVERSE, CAUSAL>(
+    in x[B, Q, D], in rope: rope_tensors_3<B, Q, ROPE_DIM>, in order[Q], out y[B, Q, D]) {
+    // Backbone layers reverse the entire row sequence. Refiner layers
+    // reverse only the mixer and keep the audio suffix in its original order.
+    IF (REVERSE == 1) {
+        reversed = scan_order<AXIS=1>(x=x, indices=order, y=hidden);
+    }
+    else {
+        hidden = x;
+    }
+    attention_norm = unit_norm(x=hidden);
+    IF (FULL) {
+        mixer = ace_music_attention<H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, CAUSAL=CAUSAL>(
+            x=attention_norm.y, rope=rope, y=mixed);
+        IF (REFINE) {
+            read_q = ace_music_attention_query<H=H, HD=HD, ROPE_DIM=ROPE_DIM>(
+                x=attention_norm.y, rope=rope, y=queries);
+        }
+    }
+    else {
+        IF (REVERSE == 2) {
+            reverse_input = scan_order<AXIS=1>(x=attention_norm.y, indices=order);
+        }
+        linear_attention = cold_prompt_delta<KH=KH, VH=KH, KD=KD, VD=KD, KERNEL=KERNEL, CHUNK=CHUNK>(
+            x=(REVERSE == 2 ? reverse_input.y : attention_norm.y));
+        IF (REVERSE == 2) {
+            restore = scan_order<AXIS=1>(x=linear_attention.y, indices=order, y=mixed);
+        }
+        else {
+            mixed = linear_attention.y;
+        }
+        IF (REFINE) {
+            read_delta = ace_music_delta_query<KH=KH, KD=KD, KERNEL=KERNEL>(
+                x=(REVERSE == 2 ? reverse_input.y : attention_norm.y));
+            IF (REVERSE == 2) {
+                restore_heads = head_order<AXIS=1>(x=read_delta.y, indices=order, y=queries);
+            }
+            else {
+                queries = read_delta.y;
+            }
+        }
+    }
+    IF (REFINE) {
+        update = ace_music_refiner<T=T>(x=mixed, query=queries);
+    }
+    residual = add(a=hidden, b=(REFINE ? update.y : mixed));
+    ffn_norm = unit_norm(x=residual.y);
+    mlp = ffn<FFN_DIM=FFN>(x=ffn_norm.y);
+    updated = add(a=residual.y, b=mlp.y);
+    IF (REVERSE == 1) {
+        returned = scan_order<AXIS=1>(x=updated.y, indices=order, y=y);
+    }
+    else {
+        y = updated.y;
+    }
+}
+
+module ace_music_tower<B, Q, D, FFN, H, KV, HD, ROPE_DIM, KH, KD, KERNEL, CHUNK, T, L, CAUSAL, MH, MW>(
+    in x[B, Q, D], out y[B, Q, D]) {
+    index = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=index.y);
+    batches = expand<AXIS=0, SIZE=B>(x=row.y);
+    plane = unsqueeze<AXIS=0>(x=batches.y);
+    lattice = expand<AXIS=0, SIZE=3>(x=plane.y);
+    tables = multimodal_rope<ROPE_DIM=ROPE_DIM, MROPE_H=MH, MROPE_W=MW>(positions=lattice.y);
+    IF (CAUSAL == 0) {
+        reverse = flip<AXIS=0>(x=index.y);
+    }
+    FOR layers[i in 0:L] {
+        block = ace_music_block<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, KD=KD,
+            KERNEL=KERNEL, CHUNK=CHUNK, T=T, FULL=(i % 4 == 3 ? 1 : 0),
+            REFINE=(CAUSAL ? 0 : (i >= 18 ? 1 : 0)), CAUSAL=CAUSAL,
+            REVERSE=(CAUSAL ? 0 : (i % 4 == 1 ? (i >= 18 ? 2 : 1) : 0))>(
+            x=(i == 0 ? x : layers[i - 1].block.y), rope=tables.rope, order=(CAUSAL ? index.y : reverse.y));
+    }
+    final_norm = unit_norm(x=layers[L - 1].block.y, y=y);
+}
+
+module ace_music_condition<Q, D, FFN, H, KV, HD, ROPE_DIM, KH, KD, KERNEL, CHUNK, L, VOCAB, MH, MW>(
+    in ids[1, Q], out context[1, Q, D]) {
+    embedded = qwen35_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    decoder = ace_music_tower<FFN=FFN, H=H, KV=KV, HD=HD, ROPE_DIM=ROPE_DIM, KH=KH, KD=KD, KERNEL=KERNEL,
+        CHUNK=CHUNK, L=L, T=0, CAUSAL=1, MH=MH, MW=MW>(x=embedded.y, y=context);
+}
