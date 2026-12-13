@@ -1,0 +1,49 @@
+---
+title: Jina Reranker
+description: Score a list of passages in one Qwen3 prompt and reuse the query and document vectors.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Rank a list
+
+<EntryInterfaces usage="rank-a-list" />
+
+One row holds an entire list and one query. Use the corresponding
+checkpoint's `format_docs_prompts_func` with `no_thinking=True` and its
+tokenizer. The formatter removes reserved marker strings from the text.
+Keep a document marker (`<|embed_token|>`, ID 151670) after each passage
+and one query marker (`<|rerank_token|>`, ID 151671) after the query.
+The markers are part of the prompt. Truncate the text before formatting
+so that every marker fits.
+
+| Checkpoint | Module | Attention | Query and passage truncation in the publisher's reranker |
+| --- | --- | --- | --- |
+| v3 | `jina_reranker_v3` | Full causal | Defaults of 512 and 2,048 tokens |
+| v3.5 | `jina_reranker_v3_5` | Full causal and a 1,024-token sliding window | 1,024 and 8,192 tokens |
+
+Set `B` to the positive number of lists and `Q` to the padded prompt
+width, including all markers. Keep `Q` within 131,072 and the tokenizer
+limit for the release. Supply the positive scalar extent `count` with the
+number of passages **per row**. Use a separate batch for a different
+count. Every row must have exactly `count` document markers and one
+query marker. The selector reads IDs even at masked positions.
+
+| Port | What to pass |
+| --- | --- |
+| `ids[B,Q]` | int64 token IDs from 0 through 151935. Left-pad with the tokenizer's pad ID. |
+| `attention_mask[B,Q]` | int64 values, 1 for visible tokens and 0 for padding. |
+| `positions[B,Q]` | int64 rotary indices from 0 through 131071. For ordinary forward calls repeat the zero-based column indices in each row. |
+
+Read BF16 `scores[B,count]` in passage order. The final axis stays present
+for a single passage. The same call returns the unnormalized BF16
+projections `documents[B,count,512]` and `query[B,1,512]`. The score is
+their cosine similarity. No decoder state carries across calls.
+
+For example, a row with three passages needs `count=3`. Compare its three
+scores and select the largest. When reproducing the publisher's multi-block
+ranking, partition passages before calling the module. Keep the document
+vectors and one query vector per block. Weight each block's query vector
+by its largest `(1 + score) / 2`, then use the weighted mean to recompute
+cosines against all document vectors in float32. Sort the resulting scores
+in descending order.

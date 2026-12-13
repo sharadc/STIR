@@ -1,0 +1,73 @@
+from llm.gemma3.gemma3_ops import gemma_rope;
+from llm.granite.ops import norm as qwen_norm;
+from llm.deepseek.v4_ops import fc;
+from multimodal.qwen3_vl.qwen3_vl import token_embeddings;
+from multimodal.qwen3_vl.qwen3_vl_text import qwen_block;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import retrieval_attention, retrieval_mask;
+from torch.binary_ops import div, eq, gt, mul, sub;
+from torch.creation_ops import arange;
+from torch.masked_row_ops import masked_rows;
+from torch.reduction_ops import norm, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import expand, unflatten, unsqueeze;
+from torch.unary_ops import clamp_min, relu;
+
+module jina_recent_keys<B, Q, WINDOW>(in bias[B, 1, Q, Q], out y[B, 1, Q, Q]) {
+    const minimum[];
+    slots = arange<N=Q>();
+    column = unsqueeze<AXIS=0>(x=slots.y);
+    row = unsqueeze<AXIS=1>(x=slots.y);
+    boundary = sub(a=row.y, b=WINDOW);
+    recent = gt(a=column.y, b=boundary.y);
+    masked = where(condition=recent.y, a=bias, b=minimum, y=y);
+}
+
+module jina_project<B, D>(in extent size[], in hidden[B, size, D], out y[B, size, 512]) {
+    first = fc<OUTPUT_DIM=exact_div(D, 2)>(size=size, x=hidden);
+    positive = relu(x=first.y);
+    second = fc<OUTPUT_DIM=512>(size=size, x=positive.y, y=y);
+}
+
+module jina_unit<B>(in extent size[], in x[B, size, 512], out y[B, size, 512]) {
+    const epsilon[];
+    length = norm<AXIS=2, KEEPDIM=1>(x=x);
+    safe = clamp_min(x=length.y, minimum=epsilon);
+    scaled = div(a=x, b=safe.y, y=y);
+}
+
+module jina_ranking<B, Q, VOCAB, D, FFN, H, KV, HD, WINDOW, static PLAN>(
+    in extent count[], in ids[B, Q], in attention_mask[B, Q], in positions[B, Q],
+    out scores[B, count], out documents[B, count, 512], out query[B, 1, 512]) {
+    const document_marker[];
+    const query_marker[];
+    words = token_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    mask = retrieval_mask(attention_mask=attention_mask);
+    IF (WINDOW > 0) {
+        recent = jina_recent_keys<WINDOW=WINDOW>(bias=mask.bias, y=local_bias);
+    }
+    else {
+        local_bias = mask.bias;
+    }
+    rope = gemma_rope<HD=HD>(positions=positions);
+    FOR layers[i in 0:len(PLAN)] {
+        static LAYER = PLAN[i];
+        block = qwen_block<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=Q>(
+            past=0, x=i == 0 ? words.y : layers[i - 1].block.y,
+            rope=rope.rope, bias=LAYER.local ? local_bias : mask.bias);
+        replace block.attention with retrieval_attention<H=H, KV=KV, HD=HD, MAX_T=Q>;
+    }
+    final_norm = qwen_norm(x=layers[len(PLAN) - 1].block.y);
+    marked = eq(a=ids, b=document_marker);
+    question = eq(a=ids, b=query_marker);
+    candidates = masked_rows<N=B * count>(x=final_norm.y, mask=marked.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=candidates.y);
+    selected = masked_rows<N=B>(x=final_norm.y, mask=question.y);
+    one = unsqueeze<AXIS=1>(x=selected.y);
+    doc_head = jina_project(size=count, hidden=rows.y, y=documents);
+    query_head = jina_project(size=1, hidden=one.y, y=query);
+    repeated = expand<AXIS=1, SIZE=count>(x=query);
+    left = jina_unit(size=count, x=documents);
+    right = jina_unit(size=count, x=repeated.y);
+    product = mul(a=left.y, b=right.y);
+    similarity = sum<AXIS=2, KEEPDIM=0>(x=product.y, y=scores);
+}

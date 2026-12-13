@@ -1,0 +1,17 @@
+from jina_ranking import jina_ranking;
+
+static LAYERS = [
+    {local: 1}, {local: 0}, {local: 0}, {local: 1}, {local: 1}, {local: 1}, {local: 0},
+    {local: 0}, {local: 1}, {local: 1}, {local: 1}, {local: 0}, {local: 0}, {local: 1},
+    {local: 1}, {local: 1}, {local: 0}, {local: 0}, {local: 1}, {local: 1}, {local: 1},
+    {local: 0}, {local: 0}, {local: 1}, {local: 1}, {local: 1}, {local: 0}, {local: 0}
+];
+
+module jina_reranker_v3_5<B, Q>(
+    in extent count[], in ids[B, Q], in attention_mask[B, Q], in positions[B, Q],
+    out scores[B, count], out documents[B, count, 512], out query[B, 1, 512]) {
+    model = jina_ranking<
+        VOCAB=151936, D=1024, FFN=3072, H=16, KV=8, HD=128, WINDOW=1024, PLAN=LAYERS>(
+        count=count, ids=ids, attention_mask=attention_mask, positions=positions,
+        scores=scores, documents=documents, query=query);
+}
