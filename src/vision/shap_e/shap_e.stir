@@ -1,0 +1,73 @@
+from vision.stable_diffusion.stable_diffusion_text import sd_text_prompt, sd_attention;
+from vision.stable_diffusion.stable_diffusion_conditioning import sd_frequencies;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from multimodal.clip.clip_text_ops import clip_projection;
+from multimodal.clip.clip_vision import clip_vision;
+from torch.binary_ops import add, div, mul;
+from torch.unary_ops import gelu;
+from torch.reduction_ops import norm;
+from torch.shape_ops import slice, unsqueeze, pad;
+from torch.creation_ops import full_like;
+from torch.quantile_ops import cat_three;
+
+module shap_e_prompt<B, POSITIONS, VOCAB, D, FFN, HEADS, LAYERS, WIDTH>(
+    in ids[B, POSITIONS], out context[B, 1, WIDTH]) {
+    const scale[];
+    text = sd_text_prompt<VOCAB=VOCAB, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS, PROJECT=0>(ids=ids);
+    projected = clip_projection<OUTPUT=WIDTH>(x=text.pooled);
+    length = norm<AXIS=1, KEEPDIM=1>(x=projected.y);
+    unit = div(a=projected.y, b=length.y);
+    rescaled = mul(a=scale, b=unit.y);
+    row = unsqueeze<AXIS=1>(x=rescaled.y, y=context);
+}
+
+module shap_e_image<B, IMAGE, PATCH, D, FFN, HEADS, LAYERS>(
+    in pixels[B, 3, IMAGE, IMAGE], out context[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH), D]) {
+    vision = clip_vision<D=D, FFN=FFN, HEADS=HEADS, PATCH=PATCH, L=LAYERS, TAP=LAYERS - 1>(pixels=pixels);
+    patches = slice<AXIS=1, START=1, STOP=1 + exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH), STEP=1>(
+        x=vision.y, y=context);
+}
+
+module shap_e_prior_block<B, Q, D, HEADS>(in x[B, Q, D], out y[B, Q, D]) {
+    const output_scale[];
+    attention_norm = vision_norm(x=x);
+    attention = sd_attention<HEADS=HEADS, CAUSAL=0>(x=attention_norm.y, context=attention_norm.y);
+    scaled = div(a=attention.y, b=output_scale);
+    residual = add(a=scaled.y, b=x);
+    mlp_norm = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=4 * D, APPROXIMATE=0>(x=mlp_norm.y);
+    result = add(a=mlp.y, b=residual.y, y=y);
+}
+
+module shap_e_prior<B, Q, C, WIDTH, D, H, LAYERS, STEP, NORMALIZE>(
+    in sample[B, Q, D], in timestep[B], in context[B, C, WIDTH], out prediction[B, Q, D]) {
+    const position[1, Q, D];
+    const zero[];
+    ones = full_like(x=timestep, value=1);
+    repeated = mul(a=timestep, b=ones.y);
+    encoding = sd_frequencies<D=D>(values=repeated.y);
+    first = biased_fc<OUTPUT=STEP>(x=encoding.y);
+    active = gelu<APPROXIMATE=0>(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=active.y);
+    time = unsqueeze<AXIS=1>(x=second.y);
+    IF (NORMALIZE) {
+        cond_norm = vision_norm(x=context, y=inputs);
+    }
+    else {
+        inputs = context;
+    }
+    projection = biased_fc<OUTPUT=D>(x=inputs);
+    latents = biased_fc<OUTPUT=D>(x=sample);
+    combined = cat_three<AXIS=1>(a=projection.y, b=time.y, c=latents.y);
+    offsets = pad<AXIS=1, LEFT=C + 1, RIGHT=0>(x=position, value=zero);
+    located = add(a=combined.y, b=offsets.y);
+    initial_norm = vision_norm(x=located.y);
+    FOR layers[i in 0:LAYERS] {
+        block = shap_e_prior_block<HEADS=H>(
+            x=i == 0 ? initial_norm.y : layers[i - 1].block.y);
+    }
+    final_norm = vision_norm(x=layers[LAYERS - 1].block.y);
+    content = slice<AXIS=1, START=C + 1, STOP=C + 1 + Q, STEP=1>(x=final_norm.y);
+    parameters = biased_fc<OUTPUT=2 * D>(x=content.y);
+    mean = slice<AXIS=2, START=0, STOP=D, STEP=1>(x=parameters.y, y=prediction);
+}

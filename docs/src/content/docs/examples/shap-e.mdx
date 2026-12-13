@@ -1,0 +1,104 @@
+---
+title: Shap-E
+description: Condition a 3D object on a prompt or an image, denoise its latents and query the learned field.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Choose the row that matches your input. Keep that checkpoint and module prefix
+throughout the call sequence. For example, the text path starts with
+`shap_e_from_text_prompt` and continues with `shap_e_from_text_prior`.
+
+| Checkpoint | Prefix | First call | Prior context per object |
+| --- | --- | --- | --- |
+| [Text](https://huggingface.co/openai/shap-e) | `shap_e_from_text_` | `prompt` | One vector of width 768 |
+| [Image](https://huggingface.co/openai/shap-e-img2img) | `shap_e_from_image_` | `encode` | 256 vectors of width 1,024 |
+
+Set `B` to a positive batch size. Use BF16 for features and scene tensors,
+int64 for token IDs and FP32 for timesteps. The caller manages the scheduler,
+ray sampling, compositing and mesh extraction. The entries retain no hidden state.
+
+## Encode text
+
+Pass `ids[B,77]` to `shap_e_from_text_prompt`. Use the checkpoint's CLIP
+tokenizer with start and end tokens, truncate to 77 positions and right-pad
+to that width with zero. The end token has the highest ID in the row.
+The entry projects that position, normalizes it and multiplies by the
+square root of 768. Keep `context[B,1,768]` for all prior calls.
+
+<EntryInterfaces usage="encode-text" />
+
+## Encode an image
+
+Resize the shorter edge of an RGB image to 224 with bicubic interpolation
+and center-crop a 224-pixel square. Convert channels to [0, 1], subtract
+`[0.48145466, 0.4578275, 0.40821073]` and divide by
+`[0.26862954, 0.26130258, 0.27577711]`. Call `shap_e_from_image_encode`
+with channel-first `pixels[B,3,224,224]`. The returned `context[B,256,1024]`
+contains the 16 × 16 patch rows in raster order with the class token removed.
+
+<EntryInterfaces usage="encode-an-image" />
+
+## Denoise object latents
+
+Run `prior` once per scheduler evaluation with `sample[B,1024,1024]`,
+`timestep[B]` and the context from the first call. Supply the scheduler's
+actual timestep for each row, including fractional values. Use its scaled
+model input. The returned `prediction[B,1024,1024]` is the sample estimate
+from the first half of the prior output.
+
+For one guided object, set `B=2`. Duplicate the scaled sample and timestep,
+place zeros in context row 0 and the encoded condition in row 1. Combine the
+predictions as `p0 + guidance * (p1 - p0)`. Without guidance, use just the
+conditional row and `B=1`.
+
+1. Initialize the latent with Gaussian noise scaled by the scheduler's initial
+   sigma. At the first timestep call `prior`, then pass the estimate, timestep
+   and original unscaled latent to the checkpoint's Heun scheduler.
+2. Carry the returned latent, the same scheduler instance and the context into
+   the next evaluation. Scale the new latent for that timestep and call `prior`
+   again. Follow the scheduler's complete timestep sequence, including repeats.
+
+<EntryInterfaces usage="denoise-object-latents" />
+
+## Project a scene
+
+Call `project` once with the final `latents[B,1024,1024]`. Here `B` counts
+objects after guidance. Keep `w0[B,256,93]` and `w1`, `w2`, `w3`, each
+`[B,256,256]`. To query object `i`, pass row `i` of all four matrices,
+dropping the batch axis. These matrices are reused for every point chunk
+and every view of that object.
+
+All three field calls take those same matrices and `points[N,3]`, with `N`
+a positive point count in object coordinates. The volume spans −1 to 1
+on each axis. Each returns nonnegative `density[N,1]`, `signed_distance[N,1]`
+in [−1, 1] and `color[N,3]` in [0, 1]. No viewing direction is supplied.
+
+<EntryInterfaces usage="project-a-scene" />
+
+## Query the coarse field
+
+Use `coarse` for the initial points along each camera ray. Keep their
+depths and use the returned densities to compute sampling weights.
+The RGB channels here describe the coarse radiance field.
+
+<EntryInterfaces usage="query-the-coarse-field" />
+
+## Query the fine field
+
+Draw additional depths using the coarse weights. Combine and sort both
+sets, convert them to object coordinates and call `fine` with the same
+four matrices. Recompute `N` for the combined points. Composite the fine
+colors using the fine densities and spacing along each ray.
+
+<EntryInterfaces usage="query-the-fine-field" />
+
+## Query the surface field
+
+For a mesh, call `surface` on a regular 3D grid. Reshape the signed
+distances to the grid, extract the zero surface and call `surface` again
+with the resulting vertices as `points`. Reuse the object's matrices
+and set `N` to the vertex count for this second call. Use the returned
+surface colors as vertex RGB.
+
+<EntryInterfaces usage="query-the-surface-field" />

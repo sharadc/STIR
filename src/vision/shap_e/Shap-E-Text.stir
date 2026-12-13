@@ -1,0 +1,42 @@
+from shap_e import shap_e_prompt, shap_e_prior;
+from shap_e_field import shap_e_project, shap_e_field;
+
+module shap_e_from_text_prompt<B>(in ids[B, 77], out context[B, 1, 768]) {
+    model = shap_e_prompt<POSITIONS=77, VOCAB=49408, D=768, FFN=3072, HEADS=12, LAYERS=12, WIDTH=768>(
+        ids=ids, context=context);
+}
+
+module shap_e_from_text_prior<B>(in sample[B, 1024, 1024], in timestep[B],
+    in context[B, 1, 768], out prediction[B, 1024, 1024]) {
+    model = shap_e_prior<Q=1024, C=1, WIDTH=768, D=1024, H=16, LAYERS=24, STEP=4096, NORMALIZE=0>(
+        sample=sample, timestep=timestep, context=context, prediction=prediction);
+}
+
+module shap_e_from_text_project<B>(in latents[B, 1024, 1024], out w0[B, 256, 93],
+    out w1[B, 256, 256], out w2[B, 256, 256], out w3[B, 256, 256]) {
+    model = shap_e_project<D=1024, V=256>(latents=latents, w0=w0, w1=w1, w2=w2, w3=w3);
+}
+
+module shap_e_from_text_coarse<N>(
+    in points[N, 3], in w0[256, 93], in w1[256, 256], in w2[256, 256], in w3[256, 256],
+    out density[N, 1], out signed_distance[N, 1], out color[N, 3]) {
+    model = shap_e_field<V=256, FINE=0, SURFACE=0>(
+        points=points, w0=w0, w1=w1, w2=w2, w3=w3,
+        density=density, signed_distance=signed_distance, color=color);
+}
+
+module shap_e_from_text_fine<N>(
+    in points[N, 3], in w0[256, 93], in w1[256, 256], in w2[256, 256], in w3[256, 256],
+    out density[N, 1], out signed_distance[N, 1], out color[N, 3]) {
+    model = shap_e_field<V=256, FINE=1, SURFACE=0>(
+        points=points, w0=w0, w1=w1, w2=w2, w3=w3,
+        density=density, signed_distance=signed_distance, color=color);
+}
+
+module shap_e_from_text_surface<N>(
+    in points[N, 3], in w0[256, 93], in w1[256, 256], in w2[256, 256], in w3[256, 256],
+    out density[N, 1], out signed_distance[N, 1], out color[N, 3]) {
+    model = shap_e_field<V=256, FINE=1, SURFACE=1>(
+        points=points, w0=w0, w1=w1, w2=w2, w3=w3,
+        density=density, signed_distance=signed_distance, color=color);
+}

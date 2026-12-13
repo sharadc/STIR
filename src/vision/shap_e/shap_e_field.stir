@@ -1,0 +1,80 @@
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.nn_ops import linear;
+from torch.linalg_ops import bmm;
+from torch.creation_ops import arange, full_like;
+from torch.shape_ops import unsqueeze, unflatten, swap_axis, flatten, slice, cat;
+from torch.binary_ops import add, mul, pow;
+from torch.unary_ops import silu, sin, sigmoid, tanh, relu;
+
+module shap_e_matrix<B, V, D, C>(in x[B, V, D], out y[B, V, C]) {
+    const weight[V * C, D];
+    const bias[V * C];
+    per_row = unflatten<AXIS=0, FACTOR=V>(x=weight);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=per_row.y);
+    rows = swap_axis<AXIS0=0, AXIS1=1>(x=x);
+    values = bmm(a=rows.y, b=columns.y);
+    batches = swap_axis<AXIS0=0, AXIS1=1>(x=values.y);
+    normalized = vision_norm(x=batches.y);
+    offsets = unflatten<AXIS=0, FACTOR=V>(x=bias);
+    shifted = add(a=normalized.y, b=offsets.y, y=y);
+}
+
+// Project once per object. Each of the four groups of rows parameterizes
+// one dense layer in the field queried at many points below.
+module shap_e_project<B, V, D>(in latents[B, 4 * V, D],
+    out w0[B, V, 93], out w1[B, V, V], out w2[B, V, V], out w3[B, V, V]) {
+    first = slice<AXIS=1, START=0, STOP=V, STEP=1>(x=latents);
+    second = slice<AXIS=1, START=V, STOP=2 * V, STEP=1>(x=latents);
+    third = slice<AXIS=1, START=2 * V, STOP=3 * V, STEP=1>(x=latents);
+    fourth = slice<AXIS=1, START=3 * V, STOP=4 * V, STEP=1>(x=latents);
+    entry = shap_e_matrix<C=93>(x=first.y, y=w0);
+    middle = shap_e_matrix<C=V>(x=second.y, y=w1);
+    hidden = shap_e_matrix<C=V>(x=third.y, y=w2);
+    final = shap_e_matrix<C=V>(x=fourth.y, y=w3);
+}
+
+module shap_e_coordinates<N, K>(in x[N, 3], out y[N, 3 + 6 * K]) {
+    const half_pi[];
+    bins = arange<N=K>();
+    scales = pow(a=2, b=bins.y);
+    frequencies = unsqueeze<AXIS=1>(x=scales.y);
+    values = unsqueeze<AXIS=1>(x=x);
+    grid = mul(a=values.y, b=frequencies.y);
+    angles = flatten<AXIS=1>(x=grid.y);
+    offset = add(a=angles.y, b=half_pi);
+    both = cat<AXIS=1>(a=angles.y, b=offset.y);
+    features = sin(x=both.y);
+    rows = cat<AXIS=1>(a=x, b=features.y, y=y);
+}
+
+module shap_e_dynamic<N, C, V>(in x[N, C], in weight[V, C], out y[N, V]) {
+    const bias[V];
+    mixed = linear(x=x, weight=weight, bias=bias);
+    activation = silu(x=mixed.y, y=y);
+}
+
+// The standard mesh and ray decoders both query the field without a view direction.
+module shap_e_field<N, V, FINE, SURFACE>(
+    in points[N, 3], in w0[V, 93], in w1[V, V], in w2[V, V], in w3[V, V],
+    out density[N, 1], out signed_distance[N, 1], out color[N, 3]) {
+    positions = shap_e_coordinates<K=15>(x=points);
+    first = shap_e_dynamic(x=positions.y, weight=w0);
+    second = shap_e_dynamic(x=first.y, weight=w1);
+    third = shap_e_dynamic(x=second.y, weight=w2);
+    fourth = shap_e_dynamic(x=third.y, weight=w3);
+    directions = shap_e_coordinates<K=8>(x=points);
+    zero = full_like(x=directions.y, value=0);
+    joined = cat<AXIS=1>(a=fourth.y, b=zero.y);
+    fifth = biased_fc<OUTPUT=V>(x=joined.y);
+    active = silu(x=fifth.y);
+    sixth = biased_fc<OUTPUT=V>(x=active.y);
+    refined = silu(x=sixth.y);
+    scores = biased_fc<OUTPUT=12>(x=refined.y);
+    static CHANNEL = SURFACE ? 3 : (FINE ? 9 : 6);
+    raw_distance = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=scores.y);
+    raw_density = slice<AXIS=1, START=1 + FINE, STOP=2 + FINE, STEP=1>(x=scores.y);
+    raw_color = slice<AXIS=1, START=CHANNEL, STOP=CHANNEL + 3, STEP=1>(x=scores.y);
+    positive = relu(x=raw_density.y, y=density);
+    distance = tanh(x=raw_distance.y, y=signed_distance);
+    rgb = sigmoid(x=raw_color.y, y=color);
+}
