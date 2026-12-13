@@ -1,0 +1,38 @@
+from llm.bert.bert_ops import bert_embeddings, bert_block, bert_linear;
+from torch.binary_ops import mul, sub;
+from torch.creation_ops import full_like;
+from torch.forecast_ops import ones_matrix;
+from torch.shape_ops import expand, unsqueeze;
+from torch.triangular_matrix import tril;
+
+// Zero lookahead here means unrestricted attention over all unpadded keys.
+module sat_mask<B, Q, AHEAD>(in mask[B, Q], out bias[B, 1, Q, Q]) {
+    const one[];
+    const minimum[];
+    head = unsqueeze<AXIS=1>(x=mask);
+    keys = unsqueeze<AXIS=2>(x=head.y);
+    IF (AHEAD == 0) {
+        visible = expand<AXIS=2, SIZE=Q>(x=keys.y);
+        allowed = visible.y;
+    } else {
+        full = ones_matrix<R=Q, C=Q>();
+        window = tril<DIAGONAL=AHEAD>(x=full.y);
+        bounded = mul(a=keys.y, b=window.y);
+        allowed = bounded.y;
+    }
+    invalid = sub(a=one, b=allowed);
+    penalty = mul(a=invalid.y, b=minimum, y=bias);
+}
+
+module sat_boundaries<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, LABELS, AHEAD>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, Q, LABELS]) {
+    types = full_like(x=ids, value=0);
+    embeddings = bert_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=1, D=D>(
+        ids=ids, positions=positions, types=types.y);
+    attention = sat_mask<AHEAD=AHEAD>(mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = bert_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, bias=attention.bias, all_valid=0);
+    }
+    classifier = bert_linear<OUTPUT=LABELS>(x=layers[LAYERS - 1].block.y, y=logits);
+}

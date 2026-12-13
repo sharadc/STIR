@@ -1,0 +1,57 @@
+---
+title: Segment Any Text
+description: Score sentence boundaries in multilingual text with SaT and merge predictions across overlapping chunks.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score sentence boundaries
+
+Choose a SaT entry and set `B` to the positive number of text chunks.
+Use `Q` from 2 to 512 for their common padded token count, including
+the two special tokens. The checkpoint fixes the number of output
+columns `N` and how far each layer can see to the right.
+
+| Release | Entry | Layers | Future tokens per layer | `N` |
+| --- | --- | ---: | --- | ---: |
+| sat-1l-sm | `sat_1l_sm` | 1 | Entire chunk | 1 |
+| sat-3l-sm | `sat_3l_sm` | 3 | Entire chunk | 1 |
+| sat-6l-sm | `sat_6l_sm` | 6 | Entire chunk | 1 |
+| sat-12l-sm | `sat_12l_sm` | 12 | Entire chunk | 1 |
+| sat-1l | `sat_1l` | 1 | 48 | 111 |
+| sat-3l | `sat_3l` | 3 | 16 | 111 |
+| sat-6l | `sat_6l` | 6 | 8 | 111 |
+| sat-12l | `sat_12l` | 12 | 4 | 111 |
+
+Tokenize with XLM-RoBERTa Base and keep the character offsets for
+each subword. Split long text into overlapping chunks of at most
+510 content tokens. Prepare three tensors of shape `[B,Q]`.
+
+| Port | Type | Contents |
+| --- | --- | --- |
+| `ids` | INT64 | Start with ID 0, append content IDs, end with ID 2, then right-pad with ID 1. Valid IDs range from 0 through 250,001. |
+| `positions` | INT64 | Number tokens from 2, including the start and end markers. Set padding positions to 1. |
+| `mask` | Boolean | Set true for all visible keys, including special tokens. Set false for padding. |
+
+For example, one chunk with three subwords and two padding slots has
+`ids=[0,41,82,99,2,1,1]`, `positions=[2,3,4,5,6,1,1]` and
+`mask=[true,true,true,true,true,false,false]`.
+
+Read the BF16 output `logits[B,Q,N]`. Discard padding and the two
+special tokens. Use **column 0** for the boundary score in both
+variants. The other 110 columns in the larger heads are auxiliary
+predictions. The boundary score is independent of them.
+
+When a subword appears in multiple chunks, combine its scores using
+a weighted mean of the raw logits. Apply sigmoid to the result. Assign
+that probability to the final character of the subword, at offset
+`end - 1` for an exclusive end offset. The standard splitter starts
+with a cutoff of `0.25` for `-sm` and `0.025` for the other entries.
+Split after a character when its score exceeds the cutoff.
+
+Calls are independent. For bounded-lookahead entries, a prediction
+can depend on up to 48 future tokens across all layers. Provide enough
+right context at chunk boundaries. There is no KV cache to carry
+between calls.
+
+<EntryInterfaces usage="score-sentence-boundaries" />
