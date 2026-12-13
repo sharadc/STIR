@@ -1,0 +1,6 @@
+from granite_patches import granite_patch_transformer;
+
+module granite_patchtst_forecast<B>(in values[B, 512, 7], in observed[B, 512, 7], out forecast[B, 96, 7]) {
+    model = granite_patch_transformer<C=7, T=512, HORIZON=96, PATCH=12, D=128, LAYERS=3, HEADS=16, FFN=512>(
+        values=values, observed=observed, forecast=forecast);
+}

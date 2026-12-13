@@ -1,0 +1,74 @@
+from time_series.granite_ttm.time_mixer import ttm_scale, ttm_projection, ttm_stack;
+from torch.binary_ops import add, mul;
+from torch.conformer_primitives import batch_norm1d;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import cat, expand, flatten, select, slice, swap_axis, unfold, unflatten;
+from vision.common.attention_ops import vision_attention;
+from vision.common.transformer_ops import biased_fc, vision_mlp;
+
+module granite_patch_mixer<B, C, T, PATCH, D, LAYERS, EXPANSION, HORIZON>(
+    in values[B, T, C], in observed[B, T, C], out forecast[B, HORIZON, C]) {
+    scaled = ttm_scale(values=values, observed=observed);
+    windows = unfold<AXIS=1, SIZE=PATCH, STEP=PATCH>(x=scaled.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=windows.y);
+    packed = contiguous(x=channels.y);
+    tokens = ttm_projection<OUT=D>(x=packed.y);
+    encoder = ttm_stack<DEPTH=LAYERS, EXPANSION=EXPANSION>(x=tokens.y);
+    rows = flatten<AXIS=2>(x=encoder.y);
+    head = biased_fc<OUTPUT=HORIZON>(x=rows.y);
+    steps = swap_axis<AXIS0=1, AXIS1=2>(x=head.y);
+    restored = mul(a=steps.y, b=scaled.scale);
+    prediction = add(a=restored.y, b=scaled.center, y=forecast);
+}
+
+module granite_patch_norm<B, N, D>(in x[B, N, D], out y[B, N, D]) {
+    const weight[D];
+    const bias[D];
+    const running_mean[D];
+    const running_var[D];
+    const epsilon[];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    normalized = batch_norm1d(x=channels.y, weight=weight, bias=bias,
+        running_mean=running_mean, running_var=running_var, epsilon=epsilon);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=normalized.y, y=y);
+}
+
+module granite_patch_positions<B, C, P, D>(in x[B, C, P, D], out y[B, C, P + 1, D]) {
+    const positions[P + 1, D];
+    const cls[1, 1, 1, D];
+    sequence = slice<AXIS=0, START=1, STOP=P + 1, STEP=1>(x=positions);
+    patches = add(a=x, b=sequence.y);
+    first = slice<AXIS=0, START=0, STOP=1, STEP=1>(x=positions);
+    pooling = add(a=cls, b=first.y);
+    batch = expand<AXIS=0, SIZE=B>(x=pooling.y);
+    copies = expand<AXIS=1, SIZE=C>(x=batch.y);
+    tokens = cat<AXIS=2>(a=copies.y, b=patches.y, y=y);
+}
+
+module granite_patch_transformer<B, C, T, PATCH, D, HEADS, LAYERS, FFN, HORIZON>(
+    in values[B, T, C], in observed[B, T, C], out forecast[B, HORIZON, C]) {
+    // Normalize the entire history before right-aligning the complete patches.
+    scaled = ttm_scale(values=values, observed=observed);
+    suffix = slice<AXIS=1, START=T % PATCH, STOP=T, STEP=1>(x=scaled.y);
+    windows = unfold<AXIS=1, SIZE=PATCH, STEP=PATCH>(x=suffix.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=windows.y);
+    packed = contiguous(x=channels.y);
+    tokens = ttm_projection<OUT=D>(x=packed.y);
+    positioned = granite_patch_positions(x=tokens.y);
+    sequences = flatten<AXIS=0>(x=positioned.y);
+    FOR layers[i in 0:LAYERS] {
+        source = i == 0 ? sequences.y : layers[i - 1].output.y;
+        norm1 = granite_patch_norm(x=source);
+        attn = vision_attention<HEADS=HEADS>(x=norm1.y);
+        residual = add(a=source, b=attn.y);
+        norm3 = granite_patch_norm(x=residual.y);
+        mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=norm3.y);
+        output = add(a=residual.y, b=mlp.y);
+    }
+    split = unflatten<AXIS=0, FACTOR=B>(x=layers[LAYERS - 1].output.y);
+    pooled = select<AXIS=2, INDEX=0>(x=split.y);
+    head = biased_fc<OUTPUT=HORIZON>(x=pooled.y);
+    steps = swap_axis<AXIS0=1, AXIS1=2>(x=head.y);
+    restored = mul(a=steps.y, b=scaled.scale);
+    prediction = add(a=restored.y, b=scaled.center, y=forecast);
+}

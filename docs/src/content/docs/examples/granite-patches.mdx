@@ -1,0 +1,34 @@
+---
+title: Granite patch forecasts
+description: Call IBM Granite PatchTSMixer or PatchTST with 512 steps of seven aligned series and get the next 96 steps.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Forecast seven channels
+
+<EntryInterfaces usage="forecast-seven-channels" />
+
+Set `B` to the positive number of examples. Both checkpoints take 512
+uniformly spaced measurements on each of seven channels. They forecast
+the next 96 steps independently for each channel.
+
+| Entry | What happens to the history |
+| --- | --- |
+| `granite_patchtsmixer_forecast` | Splits all 512 normalized samples into 32 patches of 16. |
+| `granite_patchtst_forecast` | Uses all 512 samples for normalization, then builds 42 patches of 12 from the last 504. The first eight samples still affect the prediction. |
+
+| Port | BF16 layout | What to supply or read |
+| --- | --- | --- |
+| `values` | `[B,512,7]` | Time runs from oldest to newest along the middle axis. Replace missing measurements with zero. |
+| `observed` | `[B,512,7]` | Use 1 for a measured sample, including a measured zero, and 0 for a missing sample. |
+| `forecast` | `[B,96,7]` | The first step follows the history immediately. Each channel uses its original units. |
+
+The observation mask selects which values contribute to the mean and
+scale. The patch encoder still sees the normalized placeholders, so use
+the specified fill value and avoid NaNs.
+
+For two examples, supply `values[2,512,7]` and `observed[2,512,7]`.
+Read the next prediction for channel 3 of the first example from
+`forecast[0,0,3]`. Neither model returns a cache. To advance one step,
+drop the first time row of each input and append the new readings and flags.
