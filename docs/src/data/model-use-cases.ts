@@ -28,9 +28,9 @@ const useCases = [
   {
     id: 'decisions', label: 'Decisions and routing',
     guides: [
-      'artemis-decision', 'd3-decisions', 'gev-26b-decide', 'karpo', 'lemondecider-4b-preview',
-      'lfm25-router', 'liquid-d1-3b', 'livekit-turn', 'pplx-decider-early', 'pplx-decider-v1-2',
-      'pplx-decider-v1-3', 'qwen2-math-rewards', 'strands-decider', 'vlx-decide',
+      'artemis-decision', 'd3-decisions', 'gev-26b-decide', 'hdatf', 'karpo',
+      'lemondecider-4b-preview', 'lfm25-router', 'liquid-d1-3b', 'livekit-turn', 'pplx-decider-early',
+      'pplx-decider-v1-2', 'pplx-decider-v1-3', 'qwen2-math-rewards', 'strands-decider', 'vlx-decide',
     ],
   },
   { id: 'multimodal', label: 'Multimodal models', root: 'multimodal' },
