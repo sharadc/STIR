@@ -1,0 +1,221 @@
+from llm.t5.t5 import attention_cache, layer_cache;
+from llm.bart.bart import bart_ffn, bart_post_norm, bart_language_head;
+from llm.bart.bart_attention import bart_heads;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.forecast_ops import ones_matrix;
+from torch.prompt_primitives import full;
+from torch.creation_ops import arange;
+from torch.sequence_ranges import arange_from, zero_columns;
+from torch.relative_position_ops import masked_fill;
+from torch.audio_sequence_ops import masked_zero, to_float;
+from torch.tensor_primitives import to_mask;
+from torch.binary_ops import add, sub, mul, lt;
+from torch.nn_ops import embedding, softmax;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import bmm;
+from torch.shape_ops import expand, unsqueeze, swap_axis, flatten, unflatten, cat, select;
+
+module florence_positions<B, N, D, LIMIT>(in extent past[], in x[B, N, D], out y[B, N, D]) {
+    const positions[LIMIT + 2, D];
+    sequence = arange_from<N=N>(start=past);
+    row = unsqueeze<AXIS=0>(x=sequence.y);
+    grid = expand<AXIS=0, SIZE=B>(x=row.y);
+    shifted = add(a=grid.y, b=2);
+    position = embedding(indices=shifted.y, weight=positions);
+    combined = add(a=x, b=position.y);
+    norm = vision_norm(x=combined.y, y=y);
+}
+
+module florence_image_mask<B, K, Q>(in valid[B, K], out y[B, 1, Q, K]) {
+    const one[];
+    const negative[];
+    head = unsqueeze<AXIS=1>(x=valid);
+    rows = unsqueeze<AXIS=2>(x=head.y);
+    expanded = expand<AXIS=2, SIZE=Q>(x=rows.y);
+    invalid = sub(a=one, b=expanded.y);
+    masked = to_mask(x=invalid.y);
+    bias = masked_fill(x=invalid.y, mask=masked.y, value=negative, y=y);
+}
+
+module florence_causal_bias<B, Q, static CACHED>(in extent past[], out y[B, 1, Q, past + Q]) {
+    const negative[];
+    grid = full<A0=Q, A1=Q>(value=negative);
+    steps = arange<N=Q>();
+    last = add(a=steps.y, b=1);
+    cutoff = unsqueeze<AXIS=1>(x=last.y);
+    valid = lt(a=steps.y, b=cutoff.y);
+    triangle = masked_zero(x=grid.y, mask=valid.y);
+    IF (CACHED) {
+        prefix = zero_columns<R=Q>(width=past);
+        joined = cat<AXIS=1>(a=prefix.y, b=triangle.y, y=columns);
+    } else {
+        columns = triangle.y;
+    }
+    head = unsqueeze<AXIS=0>(x=columns);
+    row = unsqueeze<AXIS=0>(x=head.y);
+    batch = expand<AXIS=0, SIZE=B>(x=row.y, y=y);
+}
+
+module florence_kv<B, K, D, H>(in x[B, K, D], out kv: attention_cache<B, H, K, exact_div(D, H)>) {
+    key = bart_heads<H=H>(x=x);
+    value = bart_heads<H=H>(x=x);
+    k = contiguous(x=key.y, y=kv.keys);
+    v = contiguous(x=value.y, y=kv.values);
+}
+
+module florence_scores<B, Q, D, H>(in extent total[], in x[B, Q, D],
+    in keys[B, H, total, exact_div(D, H)], out y[B, H, Q, total]) {
+    const scale[];
+    query = biased_fc<OUTPUT=D>(x=x);
+    scaled = mul(a=query.y, b=scale);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=scaled.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y);
+    packed = contiguous(x=rows.y);
+    q = flatten<AXIS=0>(x=packed.y);
+    k = flatten<AXIS=0>(x=keys);
+    kt = swap_axis<AXIS0=1, AXIS1=2>(x=k.y);
+    dot = bmm(a=q.y, b=kt.y);
+    scores = unflatten<AXIS=0, FACTOR=B>(x=dot.y, y=y);
+}
+
+module florence_mix<B, H, Q, HD>(in extent total[], in scores[B, H, Q, total],
+    in x_residual[B, Q, H * HD], in values[B, H, total, HD], out y[B, Q, H * HD]) {
+    flat = flatten<AXIS=0>(x=scores);
+    weights = softmax<AXIS=2>(x=flat.y);
+    v = flatten<AXIS=0>(x=values);
+    weighted = bmm(a=weights.y, b=v.y);
+    heads = unflatten<AXIS=0, FACTOR=B>(x=weighted.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=H * HD>(x=merged.y);
+    norm = bart_post_norm(x=x_residual, update=output.y, y=y);
+}
+
+module florence_context<B, K, Q, D, H>(in x[B, Q, D], in bias[B, 1, Q, K],
+    in kv: attention_cache<B, H, K, exact_div(D, H)>, out y[B, Q, D]) {
+    scores = florence_scores<H=H>(total=K, x=x, keys=kv.keys);
+    masked = add(a=scores.y, b=bias);
+    result = florence_mix(total=K, x_residual=x, scores=masked.y, values=kv.values, y=y);
+}
+
+module florence_target<B, Q, VOCAB, D, LIMIT>(in extent past[], in ids[B, Q], out y[B, Q, D]) {
+    const tokens[VOCAB, D];
+    const scale[];
+    words = embedding(indices=ids, weight=tokens);
+    scaled = mul(a=words.y, b=scale);
+    position = florence_positions<LIMIT=LIMIT>(past=past, x=scaled.y, y=y);
+}
+
+module florence_logits<B, Q, D, VOCAB>(in x[B, Q, D], out logits[B, Q, VOCAB]) {
+    scores = bart_language_head<VOCAB=VOCAB>(x=x);
+    promoted = to_float(x=scores.y, y=logits);
+}
+
+module florence2_prefill<B, E, Q, I, D, VOCAB, LIMIT, H, FFN, L>(
+    in image_features[B, I, D], in ids[B, E], in decoder_ids[B, Q],
+    out logits[B, Q, VOCAB],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, I + E, exact_div(D, H)>) {
+    const tokens[VOCAB, D];
+    words = embedding(indices=ids, weight=tokens);
+    inputs = cat<AXIS=1>(a=image_features, b=words.y);
+    vision_mask = ones_matrix<R=B, C=I>();
+    task_mask = ones_matrix<R=B, C=E>();
+    mask = cat<AXIS=1>(a=vision_mask.y, b=task_mask.y);
+    source = florence_positions<LIMIT=LIMIT>(past=0, x=inputs.y);
+    encoder_bias = florence_image_mask<Q=I + E>(valid=mask.y);
+    FOR encoder[i in 0:L] {
+        x = i == 0 ? source.y : encoder[i - 1].ffn.y;
+        keys = florence_kv<H=H>(x=x);
+        attention = florence_context<H=H>(x=x, kv=keys.kv, bias=encoder_bias.y);
+        ffn = bart_ffn<FFN=FFN>(x=attention.y);
+    }
+    cross_bias = florence_image_mask<Q=Q>(valid=mask.y);
+    target = florence_target<D=D, VOCAB=VOCAB, LIMIT=LIMIT>(past=0, ids=decoder_ids);
+    IF (Q > 1) {
+        causal = florence_causal_bias<B=B, Q=Q, CACHED=0>(past=0, y=bias);
+    }
+    FOR decoder[i in 0:L] {
+        x = i == 0 ? target.y : decoder[i - 1].ffn.y;
+        current = florence_kv<H=H>(x=x);
+        scores = florence_scores<H=H>(total=Q, x=x, keys=current.kv.keys);
+        IF (Q > 1) {
+            masked = add(a=scores.y, b=bias, y=weights);
+        } else {
+            weights = scores.y;
+        }
+        attention = florence_mix(total=Q, x_residual=x, scores=weights, values=current.kv.values);
+        context = florence_kv<H=H>(x=encoder[L - 1].ffn.y);
+        cross = florence_context<H=H>(x=attention.y, kv=context.kv, bias=cross_bias.y);
+        ffn = bart_ffn<FFN=FFN>(x=cross.y);
+        key = unsqueeze<AXIS=0>(x=current.kv.keys);
+        value = unsqueeze<AXIS=0>(x=current.kv.values);
+        context_key = unsqueeze<AXIS=0>(x=context.kv.keys);
+        context_value = unsqueeze<AXIS=0>(x=context.kv.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+            cross_keys = context_key.y;
+            cross_values = context_value.y;
+        } else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+            append_cross_key = cat<AXIS=0>(a=decoder[i - 1].cross_keys, b=context_key.y, y=cross_keys);
+            append_cross_value = cat<AXIS=0>(a=decoder[i - 1].cross_values, b=context_value.y, y=cross_values);
+        }
+    }
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = decoder[L - 1].cross_keys;
+    cross_cache.values = decoder[L - 1].cross_values;
+    head = florence_logits<VOCAB=VOCAB>(x=decoder[L - 1].ffn.y, logits=logits);
+}
+
+module florence2_decode<B, E, Q, I, D, VOCAB, LIMIT, H, FFN, L>(
+    in extent past[], in decoder_ids[B, Q],
+    in past_cache: layer_cache<L, B, H, past, exact_div(D, H)>,
+    in context_cache: layer_cache<L, B, H, I + E, exact_div(D, H)>,
+    out logits[B, Q, VOCAB],
+    out self_cache: layer_cache<L, B, H, past + Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, I + E, exact_div(D, H)>) {
+    extent length = add(a=past, b=Q);
+    mask = ones_matrix<R=B, C=I + E>();
+    cross_bias = florence_image_mask<Q=Q>(valid=mask.y);
+    target = florence_target<D=D, VOCAB=VOCAB, LIMIT=LIMIT>(past=past, ids=decoder_ids);
+    IF (Q > 1) {
+        causal = florence_causal_bias<B=B, Q=Q, CACHED=1>(past=past, y=bias);
+    }
+    FOR decoder[i in 0:L] {
+        x = i == 0 ? target.y : decoder[i - 1].ffn.y;
+        current = florence_kv<H=H>(x=x);
+        prefix_k = select<AXIS=0, INDEX=i>(x=past_cache.keys);
+        prefix_v = select<AXIS=0, INDEX=i>(x=past_cache.values);
+        joined_k = cat<AXIS=2>(a=prefix_k.y, b=current.kv.keys);
+        joined_v = cat<AXIS=2>(a=prefix_v.y, b=current.kv.values);
+        scores = florence_scores<H=H>(total=length.y, x=x, keys=joined_k.y);
+        IF (Q > 1) {
+            masked = add(a=scores.y, b=bias, y=weights);
+        } else {
+            weights = scores.y;
+        }
+        attention = florence_mix(total=length.y, x_residual=x, scores=weights, values=joined_v.y);
+        context_k = select<AXIS=0, INDEX=i>(x=context_cache.keys);
+        context_v = select<AXIS=0, INDEX=i>(x=context_cache.values);
+        cross = florence_context<H=H>(x=attention.y, kv.keys=context_k.y, kv.values=context_v.y, bias=cross_bias.y);
+        ffn = bart_ffn<FFN=FFN>(x=cross.y);
+        key = unsqueeze<AXIS=0>(x=joined_k.y);
+        value = unsqueeze<AXIS=0>(x=joined_v.y);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        } else {
+            append_key = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_value = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    self_cache.keys = decoder[L - 1].keys;
+    self_cache.values = decoder[L - 1].values;
+    cross_cache.keys = context_cache.keys;
+    cross_cache.values = context_cache.values;
+    head = florence_logits<VOCAB=VOCAB>(x=decoder[L - 1].ffn.y, logits=logits);
+}

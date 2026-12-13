@@ -1,0 +1,29 @@
+from florence2 import florence2_prefill, florence2_decode;
+from llm.t5.t5 import layer_cache;
+from davit import florence2_vision;
+
+module florence2_large_vision<B>(in pixels[B, 3, 768, 768], out image_features[B, 577, 1024]) {
+    model = florence2_vision<G=24, W=12, C=256, H=8, L=9, D=1024>(pixels=pixels, image_features=image_features);
+}
+
+module florence2_large_prefill<B, E, Q>(
+    in image_features[B, 577, 1024], in ids[B, E], in decoder_ids[B, Q],
+    out logits[B, Q, 51289],
+    out self_cache: layer_cache<12, B, 16, Q, 64>,
+    out cross_cache: layer_cache<12, B, 16, 577 + E, 64>) {
+    model = florence2_prefill<I=577, D=1024, VOCAB=51289, LIMIT=4096, H=16, FFN=4096, L=12>(
+        image_features=image_features, ids=ids, decoder_ids=decoder_ids,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module florence2_large_decode<B, E, Q>(
+    in extent past[], in decoder_ids[B, Q],
+    in past_cache: layer_cache<12, B, 16, past, 64>,
+    in context_cache: layer_cache<12, B, 16, 577 + E, 64>,
+    out logits[B, Q, 51289],
+    out self_cache: layer_cache<12, B, 16, past + Q, 64>,
+    out cross_cache: layer_cache<12, B, 16, 577 + E, 64>) {
+    model = florence2_decode<I=577, D=1024, VOCAB=51289, LIMIT=4096, H=16, FFN=4096, L=12>(
+        past=past, decoder_ids=decoder_ids, past_cache=past_cache, context_cache=context_cache,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}

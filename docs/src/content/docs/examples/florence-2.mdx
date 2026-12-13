@@ -1,0 +1,93 @@
+---
+title: Florence-2
+description: Encode a picture and generate captions, text or location tokens with Florence-2.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Encode an image once. Start a response with that image and a task
+prompt, then use the decoder to extend the response. Use the same
+checkpoint for all three calls.
+
+| Checkpoint | Module prefix | Feature width D | Layers L | Heads H | Maximum prompt E | Maximum response |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Base or Base-FT | `florence2_base` | 768 | 6 | 12 | 447 | 1,024 |
+| Large | `florence2_large` | 1,024 | 12 | 16 | 3,519 | 4,096 |
+| Large-FT | `florence2_large_ft` | 1,024 | 12 | 16 | 447 | 1,024 |
+
+The encoder uses 577 positions for the image. The decoder has a
+separate position table. Base and Base-FT use the same modules with
+their respective bindings. Large-FT has shorter position tables than
+Large.
+
+## Encode an image
+
+Set `B` to the positive number of images. Call `_vision` with BF16
+`pixels[B, 3, 768, 768]` in RGB channel order. Resize to a 768 by 768
+square with bicubic sampling, scale 8-bit values by `1/255`, subtract
+`[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]` per
+channel.
+
+The BF16 output `image_features[B, 577, D]` contains a pooled row
+followed by a 24 by 24 patch grid in row-major order. Pass all 577
+rows to prefill. The vision module keeps no state. You can reuse
+its output for several prompts about the same image.
+
+<EntryInterfaces usage="encode-an-image" />
+
+## Start a response
+
+Use `_prefill`. Set `B` to the image batch size, `E` to the number of
+task tokens including special tokens and `Q` to the number of known
+response tokens. Use positive counts within the checkpoint limits.
+
+| Input | What to pass |
+| --- | --- |
+| `image_features[B, 577, D]` | The BF16 result of the vision call |
+| `ids[B, E]` | int64 task token IDs. Use the checkpoint processor to expand a task such as `<CAPTION>` into a prompt, then tokenize it |
+| `decoder_ids[B, Q]` | int64 response prefix beginning with decoder start ID 2. Use `Q=1` and just that ID to begin |
+
+Use IDs 0–51,288. Every position participates in attention, including
+the full prompt. Batch examples with the same lengths and omit padding.
+The module joins image features and task tokens internally. With `Q=1`
+the single query sees itself. Larger `Q` adds a causal mask over the
+response prefix.
+
+The last row of FP32 `logits[B, Q, 51289]` scores the next token.
+Choose it outside the module. Keep both keys and values of each BF16
+cache.
+
+| Output | Shape of each tensor | Next input |
+| --- | --- | --- |
+| `self_cache` | `[L, B, H, Q, 64]` | `past_cache` |
+| `cross_cache` | `[L, B, H, 577 + E, 64]` | `context_cache` |
+
+<EntryInterfaces usage="start-a-response" />
+
+## Continue a response
+
+Use `_decode`. Keep `B` and `E` fixed. Set `Q` to the positive number
+of new response tokens and pass those int64 IDs as `decoder_ids[B, Q]`.
+Pass `past` as an int64 scalar extent equal to the number of response
+tokens already in the self cache. Its value is shared by the batch.
+Exclude image and prompt positions. Keep `past + Q` within the response
+limit.
+
+Pass the previous `self_cache` as `past_cache[L, B, H, past, 64]` and
+the previous `cross_cache` as `context_cache[L, B, H, 577 + E, 64]`.
+Both inputs contain BF16 keys and values. With `Q=1` the new token can
+attend to every previous token and itself. Larger chunks also mask
+later tokens within the chunk.
+
+| Call | Settings and inputs | What to keep |
+| --- | --- | --- |
+| 1. Prefill | `B=1`, `E=8`, `Q=1`, image features, eight prompt IDs and `[[2]]` | One self row and 585 cross rows per layer and head. Choose the next ID from the last logit row |
+| 2. Decode | `B=1`, `E=8`, `Q=1`, `past=1`, both cache pairs and the chosen ID | Two self rows and the same 585 cross rows. Use `past=2` on the next call |
+
+The FP32 `logits[B, Q, 51289]` cover only the new positions. Replace
+the self cache with the returned `self_cache` and keep the unchanged
+`cross_cache`. A new image or task requires fresh prefill. Decode the
+output IDs and convert location tokens to coordinates using the
+checkpoint processor and the original image dimensions.
+
+<EntryInterfaces usage="continue-a-response" />
