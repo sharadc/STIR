@@ -1,0 +1,71 @@
+from llm.perplexity.pplx_decider_early import early_decider_decoder, early_decider_readout, early_vision_segment;
+from multimodal.qwen3_5.qwen35_media import qwen35_insert_media;
+from multimodal.qwen3_5.qwen35_multimodal import qwen35_embeddings;
+from multimodal.qwen3_5.qwen35_prompt_hidden import qwen35_text_positions;
+from multimodal.vlx_decide.vlx_decide import vlx_position_tables;
+from torch.shape_ops import unsqueeze;
+from torch.vision_primitives import index2d;
+
+static TEXT = {VOCAB: 248320, D: 2560, FFN: 9216, H: 16, KV: 4, HD: 256, ROPE_DIM: 64,
+    KH: 16, VH: 32, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, LAYERS: 32, GROUP: 4, MROPE_H: 11, MROPE_W: 10};
+static VISION = {C: 3, TP: 2, PATCH: 16, D: 1024, FFN: 4096, H: 16, L: 24, TABLE: 2304, MERGE: 2};
+
+// One left-padded sequence may contain any number of inline question
+// markers. Calibrate each selected row over its own valid option prefix.
+module thx_text<B, Q, M, static TEXT, MASK_GDN>(
+    in ids[B, Q], in extent padding[B],
+    in rows[M], in columns[M], in extent option_counts[M],
+    out logits[M, 255], out probabilities[M, 255]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    positions = qwen35_text_positions<B=B, Q=Q>();
+    decoder = early_decider_decoder<TEXT=TEXT, CAUSAL=0, MASK_GDN=MASK_GDN>(
+        padding=padding, x=embedded.y, positions=positions.positions);
+    marked = index2d(x=decoder.hidden, rows=rows, columns=columns);
+    questions = unsqueeze<AXIS=1>(x=marked.y);
+    scores = early_decider_readout(hidden=questions.y, option_counts=option_counts,
+        logits=logits, probabilities=probabilities);
+}
+
+module thx_image<B, Q, M, N, static TEXT, static VISION, MASK_GDN>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], in extent padding[B],
+    in rows[M], in columns[M], in extent option_counts[M],
+    out logits[M, 255], out probabilities[M, 255]) {
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    media = qwen35_insert_media<VC=VISION.C, VTP=VISION.TP, PATCH=VISION.PATCH, VDIM=VISION.D, VFFN=VISION.FFN,
+        VHEADS=VISION.H, VLAYERS=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE>(segments=segments,
+        boundaries=boundaries, pixels=pixels, vision_positions=vision_positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, ids=ids, x=embedded.y);
+    FOR layers[i in 0:VISION.L] {
+        replace media.vision.blocks[i].block.attention.packed.spans[*].attention with early_vision_segment;
+    }
+    decoder = early_decider_decoder<TEXT=TEXT, CAUSAL=0, MASK_GDN=MASK_GDN>(
+        padding=padding, x=media.y, positions=positions);
+    replace decoder.tables with vlx_position_tables<
+        ROPE_DIM=TEXT.ROPE_DIM, MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W>;
+    marked = index2d(x=decoder.hidden, rows=rows, columns=columns);
+    questions = unsqueeze<AXIS=1>(x=marked.y);
+    scores = early_decider_readout(hidden=questions.y, option_counts=option_counts,
+        logits=logits, probabilities=probabilities);
+}
+
+module thx_02_text<B, Q, M, MASK_GDN>(in ids[B, Q], in extent padding[B],
+    in rows[M], in columns[M], in extent option_counts[M],
+    out logits[M, 255], out probabilities[M, 255]) {
+    model = thx_text<TEXT=TEXT, MASK_GDN=MASK_GDN>(ids=ids, padding=padding,
+        rows=rows, columns=columns, option_counts=option_counts, logits=logits, probabilities=probabilities);
+}
+
+module thx_02_image<B, Q, M, N, MASK_GDN>(in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in vision_positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    in ids[B, Q], in positions[3, B, Q], in extent padding[B],
+    in rows[M], in columns[M], in extent option_counts[M],
+    out logits[M, 255], out probabilities[M, 255]) {
+    model = thx_image<TEXT=TEXT, VISION=VISION, MASK_GDN=MASK_GDN>(
+        segments=segments, boundaries=boundaries, pixels=pixels, vision_positions=vision_positions,
+        interp_indices=interp_indices, interp_weights=interp_weights, ids=ids, positions=positions,
+        padding=padding, rows=rows, columns=columns, option_counts=option_counts,
+        logits=logits, probabilities=probabilities);
+}

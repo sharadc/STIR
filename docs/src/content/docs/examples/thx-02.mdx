@@ -1,0 +1,90 @@
+---
+title: THX-02
+description: Score several questions together over shared text or images and decode the valid answer probabilities.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/thx/THX-02.stir?raw';
+
+`HAL-X-AI/THX-02` can answer several questions about the same input
+in one forward pass. These entries implement the direct decision path.
+They have no thought-generation step or adapter inputs. Start each
+call with complete sequences. There is no KV cache or other state to
+pass to a subsequent call.
+
+## Joint text questions
+
+Use `thx_02_text`. Format the shared state and the ordered questions
+with the release's version 3 joint template. The processor appends an
+inline `<|fim_suffix|>` marker (ID 248062) immediately after the
+options for each question. Use the release's ordered answer codes,
+starting again at `A` for each question. Apply the chat template with
+a generation prompt and thinking disabled.
+
+Set `B` to the positive number of encoded sequences, `Q` to the
+longest sequence length after processing and `M` to the total number
+of questions. Each sequence needs at least one marker. The default
+context limit is 262,144 tokens. When splitting a long request, repeat
+its shared state in each chunk and compute marker locations afresh.
+
+| Batch layout | `MASK_GDN` | `padding[B]` |
+| --- | --- | --- |
+| Every row has `Q` valid tokens | `0` | All zeros |
+| At least one shorter row | `1` | Per-row counts of leading pads, each in `[0, Q)` |
+
+The full-attention layers see all valid keys in a sequence. The gated
+DeltaNet layers process tokens causally. Setting `MASK_GDN=1` masks
+the padding in those layers too.
+
+| Port | What to pass or read |
+| --- | --- |
+| `ids[B,Q]` | 64-bit integer token IDs below 248,320. Left-pad shorter sequences with ID 248044. |
+| `rows[M]`, `columns[M]` | 64-bit integer coordinates of the markers in sequence and question order. Use zero-based indices **after padding**. The marker itself is the readout position. |
+| `option_counts[M]` | Integer number of valid answer codes per marker. |
+| `logits[M,255]` | FP32 logits. Unavailable codes have value `-1e9`. |
+| `probabilities[M,255]` | FP32 softmax over each valid prefix after division by the saved temperature `1.5539092221462472`. Unavailable codes have zero probability. |
+
+For example, suppose `B=2`, `Q=128` and the first row has 16 leading
+pads. Two markers at unpadded columns 80 and 100 in that row move to
+96 and 116. If the second row has a marker at 120, use `M=3`,
+`rows=[0,0,1]` and `columns=[96,116,120]`. For `option_counts=[2,4,3]`
+read the first two, four and three probabilities respectively.
+
+| Answer type | Options | How to use the probabilities |
+| --- | --- | --- |
+| `choice` | 1–255 in the order of the criteria | Return the label with the highest probability. |
+| `noul` | Two, false followed by true | Return the probability at index 1. |
+| `score` | 2–255 levels from lowest to highest | Return the sum of each zero-based level index times its probability. |
+
+<EntryInterfaces usage="joint-text-questions" />
+
+## Joint image questions
+
+Use `thx_02_image` when at least one sequence has an image. Supply the
+same ports and settings as for [joint text questions](#joint-text-questions),
+including markers calculated **after** expanding images. The output
+rows still correspond to questions. A row with two images and one
+question produces one set of scores.
+
+Convert each image to RGB. Use the release processor to resize, rescale
+bytes by `1/255` and normalize each channel with mean and standard
+deviation `0.5`. Repeat each still over two temporal samples. Pack
+16 × 16 patches in 2 × 2 merge order. Grid heights and widths in
+patches must be positive and even.
+
+Set `N` to the total patch count before merging. Keep images in batch
+and prompt order. Reserve an image placeholder (ID 248056) per four
+patches. Text-only rows contribute no patches or boundaries.
+
+| Additional input | What to pass |
+| --- | --- |
+| `segments`, `boundaries[segments+1]` | 64-bit image count and 32-bit cumulative patch offsets from 0 to `N`. Two grids of 2 × 4 and 4 × 4 use `N=24`, `segments=2`, `boundaries=[0,8,24]` and six image slots. |
+| `pixels[N,1536]` | BF16 patches flattened in channel, time, height, width order. |
+| `vision_positions[N,2]` | Integer row and column coordinates in the original patch grid, reset for each image. |
+| `interp_indices[N,4]`, `interp_weights[N,4]` | Four integer indices into the 48 × 48 learned position table and four FP32 bilinear interpolation weights for each patch. |
+| `positions[3,B,Q]` | Integer temporal, height and width coordinates from the processor. Advance all axes together for text and use zero at padded positions. |
+
+<EntryInterfaces usage="joint-image-questions" />
+
+<Code code={model} lang="stir" title="THX-02.stir" />
