@@ -1,0 +1,81 @@
+from torch.binary_ops import add, div, mul, pow;
+from torch.nn_ops import linear;
+from torch.reduction_ops import mean;
+from torch.shape_ops import chunk;
+from torch.unary_ops import reciprocal, silu, sqrt;
+
+// The fan-in scales apply after projection, including the bias where present.
+module scaled_affine<N, T, D, OUTPUT>(in x[N, T, D], out y[N, T, OUTPUT]) {
+    const weight[OUTPUT, D];
+    const bias[OUTPUT];
+    const scale[];
+    projected = linear(x=x, weight=weight, bias=bias);
+    scaled = mul(a=projected.y, b=scale, y=y);
+}
+
+module scaled_affine<N, V, T, D, OUTPUT>(in x[N, V, T, D], out y[N, V, T, OUTPUT]) {
+    const weight[OUTPUT, D];
+    const bias[OUTPUT];
+    const scale[];
+    projected = linear(x=x, weight=weight, bias=bias);
+    scaled = mul(a=projected.y, b=scale, y=y);
+}
+
+module scaled_linear<N, T, D, OUTPUT>(in x[N, T, D], out y[N, T, OUTPUT]) {
+    const weight[OUTPUT, D];
+    const scale[];
+    projected = linear(x=x, weight=weight);
+    scaled = mul(a=projected.y, b=scale, y=y);
+}
+
+// Both patch projections use a residual MLP. The readout has different fan-in scaling.
+module patch_mlp<N, V, T, D, HIDDEN, OUTPUT>(in x[N, V, T, D], out y[N, V, T, OUTPUT]) {
+    const gain[];
+    const balance[];
+    up = scaled_affine<OUTPUT=HIDDEN>(x=x);
+    activated = silu(x=up.y);
+    boosted = mul(a=activated.y, b=gain);
+    down = scaled_affine<OUTPUT=OUTPUT>(x=boosted.y);
+    direct = scaled_affine<OUTPUT=OUTPUT>(x=x);
+    residual = mul(a=down.y, b=balance);
+    skip = mul(a=direct.y, b=balance);
+    result = add(a=residual.y, b=skip.y, y=y);
+}
+
+module unit_rms<N, T, D>(in x[N, T, D], out y[N, T, D]) {
+    const two[];
+    const epsilon[];
+    squares = pow(a=x, b=two);
+    average = mean<AXIS=2, KEEPDIM=1>(x=squares.y);
+    shifted = add(a=average.y, b=epsilon);
+    rms = sqrt(x=shifted.y);
+    normalized = div(a=x, b=rms.y, y=y);
+}
+
+module depth_residual<N, T, D>(in update[N, T, D], in skip[N, T, D], out y[N, T, D]) {
+    const tau[];
+    const one[];
+    const two[];
+    const half[];
+    squared = pow(a=tau, b=two);
+    stable = add(a=squared.y, b=one);
+    magnitude = pow(a=stable.y, b=half);
+    coefficient = div(a=tau, b=magnitude.y);
+    delta = mul(a=coefficient.y, b=update);
+    inverse = reciprocal(x=magnitude.y);
+    factor = mul(a=inverse.y, b=one);
+    original = mul(a=factor.y, b=skip);
+    result = add(a=delta.y, b=original.y, y=y);
+}
+
+module layer_output<N, T, D, FFN>(in x[N, T, D], in context[N, T, D], out y[N, T, D]) {
+    projection = scaled_affine<OUTPUT=D>(x=context);
+    attention = depth_residual(update=projection.y, skip=x);
+    normalized = unit_rms(x=attention.y);
+    up = scaled_linear<OUTPUT=2 * FFN>(x=normalized.y);
+    halves = chunk<AXIS=2>(x=up.y);
+    gate = silu(x=halves.right);
+    hidden = mul(a=halves.left, b=gate.y);
+    down = scaled_linear<OUTPUT=D>(x=hidden.y);
+    mlp = depth_residual(update=down.y, skip=attention.y, y=y);
+}

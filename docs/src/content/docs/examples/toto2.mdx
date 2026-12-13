@@ -1,0 +1,63 @@
+---
+title: Toto 2.0
+description: Forecast groups of related time series with Datadog’s Toto 2.0 models and convert nine quantile predictions back to the original units.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Predict quantiles
+
+Choose an entry, then set `B` to the number of batches of related series,
+`V` to the number of series per batch item and `S` to the number of
+32-sample patches. Count any future placeholders in `S`. Both `B` and
+`V` must be positive. The rotary tables support `1 ≤ S ≤ 8192`.
+
+| Datadog checkpoint | Entry | Width | Heads | Time layers |
+| --- | --- | ---: | ---: | ---: |
+| `Toto-2.0-4m` | `toto2_4m` | 256 | 4 | 3 |
+| `Toto-2.0-22m` | `toto2_22m` | 512 | 8 | 5 |
+| `Toto-2.0-313m` | `toto2_313m` | 1,024 | 16 | 23 |
+| `Toto-2.0-1B` | `toto2_1b` | 1,536 | 24 | 35 |
+| `Toto-2.0-2.5B` | `toto2_2_5b` | 2,048 | 32 | 47 |
+
+The time layers attend causally within each series. With `S=1`, a single
+attention mask covers the whole batch. At larger sizes a separate mask
+isolates missing patches in each series. The last layer attends across
+series at the same patch index. With `V=1` it needs no group mask.
+
+| Input | What to supply |
+| --- | --- |
+| BF16 `target[B,V,32*S]` | Finite samples in chronological order. Left pad the history to a whole patch. Fill padding, missing samples and future slots with zeros. |
+| BOOL `target_mask[B,V,32*S]` | True at observed samples. False at padding, gaps and future slots. |
+| BOOL `cpm_mask[B,V,32*S]` | True across the history, including missing observations. False across future patches. Only samples where both masks are true contribute to the running statistics. |
+| INT64 `series_ids[B,V]` | Give related series the same nonnegative ID within an item. For example, `[0,0,1]` lets the first two series mix and keeps the third separate. IDs are local to each batch item. |
+
+Reserve group `-1` for the model. It assigns this ID when an entire
+history patch lacks observations. A future patch keeps its series ID
+so it can attend to its history.
+
+| BF16 output | Interpretation |
+| --- | --- |
+| `quantiles[9,B,V,S,32]` | Each position predicts the **next** patch in transformed units. Axis zero indexes quantile levels 0.1 through 0.9 in steps of 0.1. |
+| `loc[B,V,32*S]` and `scale[B,V,32*S]` | Cumulative mean and scale at the end of each patch, repeated over all 32 slots of that patch. |
+
+### Forecast 47 samples from 96 observations
+
+Use `S=5`. Put the 96 observations in patches 0 through 2, then append
+64 zeros in patches 3 and 4. Mark both masks false for those last two
+patches. For this example the last history patch is fully observed.
+
+1. Take rows 2 and 3 on the patch axis of `quantiles`. Row 2 predicts
+   patch 3 and row 3 predicts patch 4.
+2. Apply `sinh` to the predictions, multiply by the scales at the 64
+   future slots, and add their locations. Use the same statistics for
+   all nine quantiles.
+3. Sort the nine predictions for each time step along axis zero.
+   Join the two patches chronologically and keep the first 47 values.
+   The result has shape `[9,B,V,47]`. Index 4 gives the median.
+
+This example follows the publisher’s single-block forecast on finite
+outputs. Each call is independent. For the next forecast, provide the
+updated history and masks. There is no persistent cache to pass back.
+
+<EntryInterfaces usage="predict-quantiles" />

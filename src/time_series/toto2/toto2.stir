@@ -1,0 +1,66 @@
+from toto2_series import series_features, group_patches, time_bias, variate_bias;
+from toto2_layers import patch_mlp, layer_output, unit_rms;
+from toto2_attention import projected_heads, half_xpos;
+from torch.attention_bias import biased_sdpa, scaled_sdpa;
+from torch.shared_attention_bias import shared_bias_sdpa;
+from torch.shape_ops import flatten, permute, swap_axis, unflatten;
+
+// The final layer attends across variates. All preceding layers attend across time.
+module toto2_forward<B, V, S, D, H, FFN, L>(
+    in target[B, V, S * 32], in target_mask[B, V, S * 32], in cpm_mask[B, V, S * 32],
+    in series_ids[B, V],
+    out quantiles[9, B, V, S, 32], out loc[B, V, S * 32], out scale[B, V, S * 32]) {
+    prep = series_features<S=S>(target=target, target_mask=target_mask, cpm_mask=cpm_mask,
+        loc=loc, scale=scale);
+    embedded = patch_mlp<HIDDEN=4 * D, OUTPUT=D>(x=prep.x);
+    patches = flatten<AXIS=0>(x=embedded.y);
+    groups = group_patches<S=S>(series_ids=series_ids, target_mask=target_mask, cpm_mask=cpm_mask);
+    causal = time_bias(groups=groups.y);
+    FOR layers[i in 0:L] {
+        const temperature[];
+        previous = i == 0 ? patches.y : layers[i - 1].block.y;
+        IF (i == L - 1) {
+            batch = unflatten<AXIS=0, FACTOR=B>(x=previous);
+            columns = swap_axis<AXIS0=1, AXIS1=2>(x=batch.y);
+            together = flatten<AXIS=0>(x=columns.y);
+            current = together.y;
+        } else {
+            current = previous;
+        }
+        heads = projected_heads<H=H>(x=current);
+        IF (i == L - 1) {
+            IF (V > 1) {
+                same = variate_bias(groups=groups.y);
+                cross = biased_sdpa(query=heads.q, key=heads.k, value=heads.v,
+                    bias=same.y, scale=temperature);
+                attended = cross.y;
+            } else {
+                single = scaled_sdpa(query=heads.q, key=heads.k, value=heads.v, scale=temperature);
+                attended = single.y;
+            }
+        } else {
+            query = half_xpos(x=heads.q);
+            key = half_xpos(x=heads.k);
+            IF (S > 1) {
+                temporal = biased_sdpa(query=query.y, key=key.y, value=heads.v,
+                    bias=causal.y, scale=temperature);
+                attended = temporal.y;
+            } else {
+                first = shared_bias_sdpa(query=query.y, key=key.y, value=heads.v,
+                    bias=causal.y, scale=temperature);
+                attended = first.y;
+            }
+        }
+        rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended);
+        merged = flatten<AXIS=2>(x=rows.y);
+        block = layer_output<FFN=FFN>(x=current, context=merged.y);
+    }
+    steps = unflatten<AXIS=0, FACTOR=B>(x=layers[L - 1].block.y);
+    series = swap_axis<AXIS0=1, AXIS1=2>(x=steps.y);
+    rows = flatten<AXIS=0>(x=series.y);
+    final = unit_rms(x=rows.y);
+    batch = unflatten<AXIS=0, FACTOR=B>(x=final.y);
+    head = patch_mlp<HIDDEN=4 * D, OUTPUT=32 * 9>(x=batch.y);
+    knots = unflatten<AXIS=3, FACTOR=32>(x=head.y);
+    ordered = permute<ORDER=(4, 0, 1, 2, 3)>(x=knots.y, y=quantiles);
+}

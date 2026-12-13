@@ -1,0 +1,123 @@
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, bitwise_and, div, eq, mul, sub;
+from torch.creation_ops import arange;
+from torch.forecast_mask_ops import lower_triangle_mask;
+from torch.hyperbolic_ops import asinh;
+from torch.masked_spectrum_ops import index_put_mask;
+from torch.patch_sequence_ops import zeros_like;
+from torch.reduction_ops import cumsum, prod, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp_min, sqrt;
+
+// Broadcast the last cumulative statistic of each 32-sample patch over its samples.
+module patch_statistic<B, V, S>(in x[B, V, S * 32], out y[B, V, S * 32]) {
+    patches = unflatten<AXIS=2, FACTOR=S>(x=x);
+    final = select<AXIS=3, INDEX=31>(x=patches.y);
+    end = unsqueeze<AXIS=3>(x=final.y);
+    broadcast = expand<AXIS=3, SIZE=32>(x=end.y);
+    repeated = flatten<AXIS=2>(x=broadcast.y, y=y);
+}
+
+module causal_patch_scaler<B, V, S>(
+    in target[B, V, 32 * S], in valid[B, V, 32 * S],
+    out scaled[B, V, 32 * S], out loc[B, V, 32 * S], out scale[B, V, 32 * S]) {
+    const zero[];
+    const one[];
+    const minimum_scale[];
+    // Compute cumulative statistics in double precision. Zero denominators count as one.
+    precise = to_float(x=target);
+    observed = mul(a=precise.y, b=valid);
+    total = cumsum<AXIS=2>(x=observed.y);
+    count = cumsum<AXIS=2>(x=valid);
+    safe = clamp_min(x=count.y, minimum=one);
+    running = div(a=total.y, b=safe.y);
+    first = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=running.y);
+    initial = zeros_like(x=first.y);
+    previous = slice<AXIS=2, START=0, STOP=S * 32 - 1, STEP=1>(x=running.y);
+    shifted = cat<AXIS=2>(a=initial.y, b=previous.y);
+    before = sub(a=precise.y, b=shifted.y);
+    after = sub(a=precise.y, b=running.y);
+    change = mul(a=before.y, b=after.y);
+    increment = mul(a=change.y, b=valid);
+    moment = cumsum<AXIS=2>(x=increment.y);
+    corrected = sub(a=safe.y, b=one);
+    denominator = clamp_min(x=corrected.y, minimum=one);
+    variance = div(a=moment.y, b=denominator.y);
+    deviation = sqrt(x=variance.y);
+    positive = clamp_min(x=deviation.y, minimum=minimum_scale);
+    location = patch_statistic<S=S>(x=running.y, y=loc);
+    dispersion = patch_statistic<S=S>(x=positive.y, y=scale);
+    centered = sub(a=target, b=loc);
+    normalized = div(a=centered.y, b=scale);
+    filled = where(condition=valid, a=normalized.y, b=zero, y=scaled);
+}
+
+module series_features<B, V, S>(
+    in target[B, V, 32 * S], in target_mask[B, V, 32 * S], in cpm_mask[B, V, 32 * S],
+    out x[B, V, S, 64], out loc[B, V, 32 * S], out scale[B, V, 32 * S]) {
+    valid = bitwise_and(a=target_mask, b=cpm_mask);
+    scaler = causal_patch_scaler<S=S>(target=target, valid=valid.y, loc=loc, scale=scale);
+    compressed = asinh(x=scaler.scaled);
+    values = unflatten<AXIS=2, FACTOR=S>(x=compressed.y);
+    missing = bitwise_not(x=valid.y);
+    flags = to_float(x=missing.y);
+    indicators = unflatten<AXIS=2, FACTOR=S>(x=flags.y);
+    features = cat<AXIS=3>(a=values.y, b=indicators.y, y=x);
+}
+
+// A completely missing context patch uses group -1. A deliberately hidden patch keeps its group.
+module group_patches<B, V, S>(
+    in series_ids[B, V], in target_mask[B, V, S * 32], in cpm_mask[B, V, S * 32],
+    out y[B, V, S]) {
+    const zero[];
+    const one[];
+    const missing[];
+    ids = unsqueeze<AXIS=2>(x=series_ids);
+    groups = expand<AXIS=2, SIZE=S>(x=ids.y);
+    valid = unflatten<AXIS=2, FACTOR=S>(x=target_mask);
+    count = sum<AXIS=3, KEEPDIM=0>(x=valid.y);
+    empty = eq(a=count.y, b=zero);
+    context = unflatten<AXIS=2, FACTOR=S>(x=cpm_mask);
+    all_context = prod<AXIS=3, KEEPDIM=0>(x=context.y);
+    visible = eq(a=all_context.y, b=one);
+    absent = bitwise_and(a=empty.y, b=visible.y);
+    assigned = index_put_mask(x=groups.y, mask=absent.y, value=missing, y=y);
+}
+
+module time_bias<B, V, S>(in groups[B, V, S], out y[(S > 1 ? B * V : 1), 1, S, S]) {
+    const allowed[1];
+    const blocked[1];
+    lower = lower_triangle_mask<N=S>();
+    causal = where(condition=lower.y, a=allowed, b=blocked);
+    IF (S > 1) {
+        query = unsqueeze<AXIS=3>(x=groups);
+        key = unsqueeze<AXIS=2>(x=groups);
+        same = eq(a=query.y, b=key.y);
+        membership = where(condition=same.y, a=allowed, b=blocked);
+        both = add(a=causal.y, b=membership.y);
+        rows = flatten<AXIS=0>(x=both.y);
+        heads = unsqueeze<AXIS=1>(x=rows.y, y=y);
+    } else {
+        const missing[];
+        position = arange<N=S>();
+        absent = eq(a=position.y, b=missing);
+        row = unsqueeze<AXIS=0>(x=absent.y);
+        padding = where(condition=row.y, a=blocked, b=allowed);
+        mask = add(a=causal.y, b=padding.y);
+        head = unsqueeze<AXIS=0>(x=mask.y);
+        batch = unsqueeze<AXIS=0>(x=head.y, y=y);
+    }
+}
+
+module variate_bias<B, V, S>(in groups[B, V, S], out y[B * S, 1, V, V]) {
+    const allowed[1];
+    const blocked[1];
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=groups);
+    query = unsqueeze<AXIS=3>(x=columns.y);
+    key = unsqueeze<AXIS=2>(x=columns.y);
+    same = eq(a=query.y, b=key.y);
+    mask = where(condition=same.y, a=allowed, b=blocked);
+    rows = flatten<AXIS=0>(x=mask.y);
+    heads = unsqueeze<AXIS=1>(x=rows.y, y=y);
+}

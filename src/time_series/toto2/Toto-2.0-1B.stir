@@ -1,0 +1,10 @@
+from toto2 import toto2_forward;
+
+module toto2_1b<B, V, S>(
+    in target[B, V, S * 32], in target_mask[B, V, S * 32], in cpm_mask[B, V, S * 32],
+    in series_ids[B, V],
+    out quantiles[9, B, V, S, 32], out loc[B, V, S * 32], out scale[B, V, S * 32]) {
+    model = toto2_forward<S=S, D=1536, H=24, FFN=4096, L=36>(
+        target=target, target_mask=target_mask, cpm_mask=cpm_mask, series_ids=series_ids,
+        quantiles=quantiles, loc=loc, scale=scale);
+}

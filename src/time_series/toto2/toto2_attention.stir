@@ -1,0 +1,53 @@
+from toto2_layers import scaled_affine, unit_rms;
+from torch.attention_tables import split_qkv;
+from torch.binary_ops import add, div, mul;
+from torch.masked_spectrum_ops import stack_leading;
+from torch.quantile_ops import cat_three;
+from torch.shape_ops import slice, chunk, flatten, permute, select, swap_axis, unflatten;
+from torch.unary_ops import neg, softplus;
+
+module projected_heads<N, T, D, H>(
+    in x[N, T, D],
+    out q[N, H, T, exact_div(D, H)], out k[N, H, T, exact_div(D, H)], out v[N, H, T, exact_div(D, H)]) {
+    const per_dimension[exact_div(D, H)];
+    const activation_scale[];
+    const log_two[];
+    const correction[];
+    normalized = unit_rms(x=x);
+    projection = scaled_affine<OUTPUT=3 * D>(x=normalized.y);
+    parts = split_qkv<D=D>(x=projection.y);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=parts.q);
+    keys = unflatten<AXIS=2, FACTOR=H>(x=parts.k);
+    values = unflatten<AXIS=2, FACTOR=H>(x=parts.v);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=queries.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y, y=k);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=values.y, y=v);
+    positive = softplus(x=per_dimension);
+    activation = mul(a=positive.y, b=activation_scale);
+    weight = div(a=activation.y, b=log_two);
+    weighted = mul(a=query.y, b=weight.y);
+    corrected = mul(a=weighted.y, b=correction, y=q);
+}
+
+// XPos rotates adjacent pairs in the first half of each temporal attention head.
+module half_xpos<N, H, S, D>(in x[N, H, S, D], out y[N, H, S, D]) {
+    const cosine[1, S, exact_div(D, 2)];
+    const sine[1, S, exact_div(D, 2)];
+    const scale[1, S, exact_div(D, 2)];
+    source = chunk<AXIS=3>(x=x);
+    pairs = unflatten<AXIS=3, FACTOR=exact_div(D, 4)>(x=source.left);
+    axes = permute<ORDER=(4, 0, 1, 2, 3)>(x=pairs.y);
+    even = select<AXIS=0, INDEX=0>(x=axes.y);
+    odd = select<AXIS=0, INDEX=1>(x=axes.y);
+    negative = neg(x=odd.y);
+    turned = stack_leading(a=negative.y, b=even.y);
+    order = permute<ORDER=(1, 2, 3, 4, 0)>(x=turned.y);
+    rotated = flatten<AXIS=3>(x=order.y);
+    real = mul(a=cosine, b=source.left);
+    imaginary = mul(a=sine, b=rotated.y);
+    combined = add(a=real.y, b=imaginary.y);
+    weighted = mul(a=combined.y, b=scale);
+    // The native partial rotary interval starts at zero, leaving an empty prefix.
+    prefix = slice<AXIS=3, START=0, STOP=0, STEP=1>(x=x);
+    output = cat_three<AXIS=3>(a=prefix.y, b=weighted.y, c=source.right, y=y);
+}

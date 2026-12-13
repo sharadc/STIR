@@ -1,0 +1,5 @@
+// Broadcast one additive query/key bias across the batch and attention heads.
+// The scalar scale multiplies QK before the bias is added.
+primitive module shared_bias_sdpa<B, H, Q, K, D, V>(
+    in query[B, H, Q, D], in key[B, H, K, D], in value[B, H, K, V],
+    in bias[1, 1, Q, K], in scale[], out y[B, H, Q, V]);
