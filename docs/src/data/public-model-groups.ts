@@ -3,7 +3,10 @@ import quantizedModels from './quantized-models.json';
 
 type EntryLink = { entry: string; source?: string; usage?: string };
 export type ModelEntries = EntryLink & { guide: string; secondaryEntries?: EntryLink[] };
-type PublicModel = (typeof modelData)[number] & ModelEntries & { source: string };
+type PublicModel = (typeof modelData)[number] & ModelEntries & {
+  source: string;
+  primaryOnlyAliases?: string[];
+};
 export const models: PublicModel[] = modelData;
 
 function groupSections<T>(entries: T[], labelOf: (entry: T) => string) {
@@ -55,9 +58,10 @@ const publisher = (id: string) => id.split('/')[0];
 const providerLabels = new Map(models.map(({ id, developer }) => [publisher(id), developerLabel(developer)]));
 const providerOf = (id: string) => providerLabels.get(publisher(id)) ?? publisher(id);
 const directAndAliased = models.flatMap(
-  ({ id, aliases, entry, source, family, repoType, guide, usage, secondaryEntries }) =>
+  ({ id, aliases, entry, source, family, repoType, guide, usage, secondaryEntries, primaryOnlyAliases }) =>
   [id, ...(aliases ?? [])].map((modelId): HuggingFaceMapping => ({
-    id: modelId, entry, source, family, guide, usage, secondaryEntries,
+    id: modelId, entry, source, family, guide, usage,
+    secondaryEntries: primaryOnlyAliases?.includes(modelId) ? undefined : secondaryEntries,
     kind: modelId === id ? 'direct' : 'alias',
     provider: providerOf(modelId),
     repoType: modelId === id && repoType === 'dataset' ? repoType : undefined,
