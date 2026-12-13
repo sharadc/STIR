@@ -1,0 +1,77 @@
+from wan_denoiser import wan_adaptive_norm, wan_block, wan_text_embedding, wan_time_embedding;
+from wan_attention import wan_rotary_grid;
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.sequence_padding import new_zero_rows;
+from torch.shape_ops import cat, flatten, permute, select, swap_axis, unflatten, unsqueeze;
+from torch.video_primitives import conv3d;
+from vision.common.transformer_ops import biased_fc;
+
+module vace_patches<B, C, F, H, W, D>(
+    in x[B, C, F, 2 * H, 2 * W], out y[B, F * H * W, D]) {
+    const kernel[D, C, 1, 2, 2];
+    const bias[D];
+    convolved = conv3d(x=x, weight=kernel, bias=bias);
+    spatial = flatten<AXIS=3>(x=convolved.y);
+    tokens = flatten<AXIS=2>(x=spatial.y);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=tokens.y);
+    patches = contiguous(x=ordered.y, y=y);
+}
+
+module wan_vace<B, F, G, H, W, CI, CO, CONTROL, TEXT, M, FREQ, D, HEADS, FFN, LAYERS, STRIDE, LIMIT>(
+    in latent[B, CI, F, 2 * H, 2 * W], in timestep[B], in text[B, M, TEXT],
+    in control[B, CONTROL, G, 2 * H, 2 * W], in scales[exact_div(LAYERS, STRIDE)],
+    out velocity[B, CO, F, 2 * H, 2 * W]) {
+    const cos_table[LIMIT, exact_div(D, HEADS)];
+    const sin_table[LIMIT, exact_div(D, HEADS)];
+    const modulation[1, 2, D];
+    static HINTS = exact_div(LAYERS, STRIDE);
+
+    language = wan_text_embedding<D=D>(text=text);
+    time_column = unsqueeze<AXIS=1>(x=timestep);
+    timing = wan_time_embedding<FREQ=FREQ, D=D>(timestep=time_column.y);
+    cosine = wan_rotary_grid<F=F, H=H, W=W>(table=cos_table);
+    sine = wan_rotary_grid<F=F, H=H, W=W>(table=sin_table);
+    noisy = vace_patches<H=H, W=W, D=D>(x=latent);
+    context = vace_patches<H=H, W=W, D=D>(x=control);
+    padding = new_zero_rows<ROWS=(F - G) * H * W>(x=context.y);
+    aligned = cat<AXIS=1>(a=context.y, b=padding.y);
+
+    // Only the first control block sees the noisy patches. Each projected
+    // hint is consumed after the corresponding main transformer block.
+    projected_control = biased_fc<OUTPUT=D>(x=aligned.y);
+    combined = add(a=projected_control.y, b=noisy.y);
+    FOR hints[j in 0:HINTS] {
+        block = wan_block<HEADS=HEADS, FFN=FFN, IMAGE=0>(
+            x=j == 0 ? combined.y : hints[j - 1].block.y, context=language.y,
+            controls=timing.controls, cosine=cosine.grid, sine=sine.grid);
+        projected = biased_fc<OUTPUT=D>(x=block.y);
+        strength = select<AXIS=0, INDEX=j>(x=scales);
+        weighted = mul(a=projected.y, b=strength.y);
+    }
+    FOR layers[i in 0:LAYERS] {
+        block = wan_block<HEADS=HEADS, FFN=FFN, IMAGE=0>(
+            x=i == 0 ? noisy.y : layers[i - 1].hidden, context=language.y,
+            controls=timing.controls, cosine=cosine.grid, sine=sine.grid);
+        IF (i % STRIDE == 0) {
+            conditioned = add(a=block.y, b=hints[exact_div(i, STRIDE)].weighted.y);
+            hidden = conditioned.y;
+        } else {
+            hidden = block.y;
+        }
+    }
+    base = unsqueeze<AXIS=0>(x=modulation);
+    time = unsqueeze<AXIS=2>(x=timing.time);
+    updated = add(a=base.y, b=time.y);
+    shift = select<AXIS=2, INDEX=0>(x=updated.y);
+    scale = select<AXIS=2, INDEX=1>(x=updated.y);
+    output = wan_adaptive_norm(x=layers[LAYERS - 1].hidden, shift=shift.y, scale=scale.y);
+    projected = biased_fc<OUTPUT=4 * CO>(x=output.y);
+    frame = unflatten<AXIS=1, FACTOR=F>(x=projected.y);
+    grid = unflatten<AXIS=2, FACTOR=H>(x=frame.y);
+    row = unflatten<AXIS=4, FACTOR=2>(x=grid.y);
+    tile = unflatten<AXIS=5, FACTOR=2>(x=row.y);
+    channels = permute<ORDER=(0, 6, 1, 2, 4, 3, 5)>(x=tile.y);
+    width = flatten<AXIS=5>(x=channels.y);
+    height = flatten<AXIS=3>(x=width.y, y=velocity);
+}

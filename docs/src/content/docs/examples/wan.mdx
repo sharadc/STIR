@@ -1,6 +1,6 @@
 ---
 title: Wan video generation
-description: Run one Wan 2.1 or 2.2 transformer step on a video latent with a text prompt and optional frame conditioning.
+description: Run one Wan 2.1 or 2.2 transformer step on a video latent with a text prompt and optional frame or video conditioning.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -10,7 +10,7 @@ step. The caller runs the text encoder, image encoder when needed, video
 autoencoder and scheduler. Use the same checkpoint's scaling, prompt
 format and timestep schedule throughout a generation.
 
-All five modules use the following positive sizes. `F`, `H` and `W`
+All modules use the following positive sizes. `F`, `H` and `W`
 each index a rotary table with 1,024 rows, so keep each at most 1,024.
 
 | Size | Meaning |
@@ -89,3 +89,43 @@ zero timesteps at each step. Image conditioning uses these latent
 patches directly. There is no separate CLIP port on this entry.
 
 <EntryInterfaces usage="set-one-timestep-per-patch" />
+
+
+## Guide a video with VACE
+
+Use VACE for a masked edit, a reference image or a sequence of control
+frames. Pass the same BF16 `latent[B,16,F,2*H,2*W]` and `text[B,512,4096]`
+as in text-to-video generation, plus FP32 `timestep[B]`. Prepare two
+more inputs in BF16.
+
+| Checkpoint | Entry | `scales` | Blocks receiving hints, counted from zero |
+| --- | --- | --- | --- |
+| Wan 2.1 VACE 1.3B | `wan2_1_vace_1_3b` | `[15]` | 0, 2, …, 28 |
+| Wan 2.1 VACE 14B | `wan2_1_vace_14b` | `[8]` | 0, 5, …, 35 |
+
+Set `G` to the number of control frames after temporal compression,
+including any reference frames. Use `G=F` for a fully aligned clip.
+With `1 ≤ G < F`, the module appends zero **patch embeddings** after
+projecting the supplied frames. Padding the control pixels before
+projection would give a different result.
+
+Pack `control[B,96,G,2*H,2*W]` along the channel axis. For a masked
+edit, use 1 for the part to change and 0 for the part to retain.
+
+| Channels | Values |
+| --- | --- |
+| 0–15 | Encode the video multiplied by the inverse mask, then normalize the latents with the checkpoint's VAE statistics. |
+| 16–31 | Encode the video multiplied by the mask and apply the same normalization. |
+| 32–95 | Move each 8 by 8 mask tile into 64 channels in row-major order. Resample time with nearest-exact interpolation to the latent frame count. |
+
+For a reference frame, prepend its normalized latent in the first
+16 channels and zeros in the other 80. Include that slot in the noisy
+sample timeline. Supply one `scales` value per hint in the order shown,
+shared across videos. Start with ones. A zero disables that hint.
+
+Read `velocity[B,16,F,2*H,2*W]`. Advance the scheduler with that velocity
+and the noisy sample, then pass the updated sample and next timestep
+alongside the same text, control and scales. Each call computes fresh
+hints. Remove any reference slots before decoding the generated clip.
+
+<EntryInterfaces usage="guide-a-video-with-vace" />
