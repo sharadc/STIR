@@ -19,7 +19,10 @@ const useCases = [
   },
   {
     id: 'translation', label: 'Translation and summarization',
-    guides: ['bart', 'hy-mt2', 'hy-mt3', 'm2m100', 'marian', 'mt5', 'north-translate', 'pegasus'],
+    guides: [
+      'bart', 'hy-mt2', 'hy-mt3', 'longt5', 'm2m100', 'marian', 'mt5', 'north-translate', 'pegasus',
+      'versormt',
+    ],
   },
   {
     id: 'decisions', label: 'Decisions and routing',
