@@ -1,0 +1,28 @@
+from wavlm_features import wavlm_features;
+
+static FEATURES = [
+    {width:512, kernel:10, stride:5, norm:2},
+    {width:512, kernel:3, stride:2, norm:2},
+    {width:512, kernel:3, stride:2, norm:2},
+    {width:512, kernel:3, stride:2, norm:2},
+    {width:512, kernel:3, stride:2, norm:2},
+    {width:512, kernel:2, stride:2, norm:2},
+    {width:512, kernel:2, stride:2, norm:2}];
+
+module wavlm_large<B, T>(
+    in waveform[B, T],
+    out encoded[B, 1 + floor_div(T - 400, 320), 1024],
+    out extracted[B, 1 + floor_div(T - 400, 320), 512]) {
+    model = wavlm_features<D=1024, H=16, FFN=4096, L=24, STABLE=1,
+        PADDED=0, PLAN=FEATURES>(waveform=waveform, mask=waveform,
+        encoded=encoded, extracted=extracted);
+}
+
+module wavlm_large_padded<B, T>(
+    in waveform[B, T], in mask[B, T],
+    out encoded[B, 1 + floor_div(T - 400, 320), 1024],
+    out extracted[B, 1 + floor_div(T - 400, 320), 512]) {
+    model = wavlm_features<D=1024, H=16, FFN=4096, L=24, STABLE=1,
+        PADDED=1, PLAN=FEATURES>(waveform=waveform, mask=mask,
+        encoded=encoded, extracted=extracted);
+}

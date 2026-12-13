@@ -1,0 +1,75 @@
+from wavlm_base import wavlm_attention, wavlm_block, wavlm_feature_prefix, wavlm_padding_bias, wavlm_position_bias;
+from audio.wav2vec2.wav2vec2_ops import waveform_feature_layer, waveform_positions;
+from torch.binary_ops import add, ne;
+from torch.selection_ops import where;
+from torch.shape_ops import expand, flatten, repeat, swap_axis, unsqueeze;
+from torch.unary_ops import bitwise_not;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+
+// Return the normalized convolutional features as well as their learned projection.
+module wavlm_projection<B, T, F, D, static PLAN>(
+    in waveform[B, T], out y[B, F, D], out extracted[B, F, 512]) {
+    channels = unsqueeze<AXIS=1>(x=waveform);
+    FOR features[i in 0:len(PLAN)] {
+        layer = waveform_feature_layer<OUTPUT=PLAN[i].width, KERNEL=PLAN[i].kernel,
+            STRIDE=PLAN[i].stride, NORM=PLAN[i].norm>(
+            x=i == 0 ? channels.y : features[i - 1].layer.y);
+    }
+    frames = swap_axis<AXIS0=1, AXIS1=2>(x=features[len(PLAN) - 1].layer.y);
+    feature_norm = vision_norm(x=frames.y, y=extracted);
+    projection = biased_fc<OUTPUT=D>(x=feature_norm.y, y=y);
+}
+
+// WavLM Large uses pre-normalization in both residual paths.
+module wavlm_stable_block<B, F, D, H, FFN, P, static PADDED>(
+    in x[B, F, D], in bias[B * H, F, F], in padding[B * H, P, F], out y[B, F, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = wavlm_attention<H=H, PADDED=PADDED>(x=attention_norm.y, bias=bias, padding=padding);
+    residual = add(a=x, b=attention.y);
+    final_norm = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=final_norm.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module wavlm_features<B, T, D, H, FFN, L, static STABLE, static PADDED, static PLAN>(
+    in waveform[B, T], in mask[B, T],
+    out encoded[B, 1 + floor_div(T - 400, 320), D],
+    out extracted[B, 1 + floor_div(T - 400, 320), 512]) {
+    static F = 1 + floor_div(T - 400, 320);
+    features = wavlm_projection<F=F, D=D, PLAN=PLAN>(waveform=waveform, extracted=extracted);
+    IF (PADDED) {
+        const zero[];
+        valid = wavlm_feature_prefix<F=F>(mask=mask);
+        channel = unsqueeze<AXIS=2>(x=valid.y);
+        expanded = repeat<REPEATS=(1, 1, D)>(x=channel.y);
+        absent = bitwise_not(x=expanded.y);
+        cleaned = where(condition=absent.y, a=zero, b=features.y, y=valid_features);
+        missing = ne(a=valid.y, b=1);
+        bias = wavlm_padding_bias(missing=missing.y);
+        head_row = unsqueeze<AXIS=1>(x=bias.y);
+        query_row = unsqueeze<AXIS=2>(x=head_row.y);
+        heads = expand<AXIS=1, SIZE=H>(x=query_row.y);
+        batch_heads = flatten<AXIS=0>(x=heads.y, y=padding);
+    } else {
+        valid_features = features.y;
+    }
+    positions = waveform_positions<KERNEL=128, GROUPS=16>(x=valid_features);
+    positioned = add(a=valid_features, b=positions.y);
+    relative = wavlm_position_bias<B=B, H=H, F=F, BUCKETS=320>();
+    IF (STABLE) {
+        FOR layers[i in 0:L] {
+            block = wavlm_stable_block<H=H, FFN=FFN, PADDED=PADDED>(
+                x=i == 0 ? positioned.y : layers[i - 1].block.y, bias=relative.y,
+                padding=PADDED ? padding : relative.y);
+        }
+        encoder_norm = vision_norm(x=layers[L - 1].block.y, y=encoded);
+    } else {
+        encoder_norm = vision_norm(x=positioned.y);
+        FOR layers[i in 0:L] {
+            block = wavlm_block<H=H, FFN=FFN, PADDED=PADDED>(
+                x=i == 0 ? encoder_norm.y : layers[i - 1].block.y, bias=relative.y,
+                padding=PADDED ? padding : relative.y);
+        }
+        encoded = layers[L - 1].block.y;
+    }
+}

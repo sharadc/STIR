@@ -1,11 +1,12 @@
 ---
 title: WavLM
-description: Call the unmasked and right-padded WavLM Base clip classifiers.
+description: Extract WavLM speech features or classify individual audio clips with optional padding masks.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
-Choose the checkpoint's pair of classifier modules from the table. Both
+For frame-level output, use [the speech encoders](#extract-speech-features).
+For clip-level predictions, choose the pair of classifier modules for your checkpoint. Both
 entries return BF16 `logits[B, labels]` in the checkpoint's `id2label` order.
 Each call classifies an independent audio window.
 
@@ -80,3 +81,32 @@ records whether the checkpoint processor or published inference example supplies
 | WavLM Optimized Speech Emotion Recognition | 8 | false | true |
 | WavLM GTZAN by gouri100 | 10 | true | true |
 | Roblox Voice Safety Classifier | 6 | false | false |
+
+## Extract speech features
+
+Use one of the following pairs of modules for contextual vectors and
+normalized convolution features. Choose the second entry in the pair
+when you pass a waveform mask. Both published processors can return one.
+
+| Release | Without a mask | With a mask | Width `D` | Waveform preparation |
+| --- | --- | --- | ---: | --- |
+| [Base Plus](https://huggingface.co/microsoft/wavlm-base-plus) | `wavlm_base_plus` | `wavlm_base_plus_padded` | 768 | Keep the input amplitude scale |
+| [Large](https://huggingface.co/microsoft/wavlm-large) | `wavlm_large` | `wavlm_large_padded` | 1,024 | Normalize each clip over its valid samples to zero mean and unit variance |
+
+Set `B` to the positive batch size and `T` to the number of samples in
+each row including padding. Pass BF16 mono `waveform[B,T]` at 16 kHz.
+Each row needs at least 400 valid samples. For the padded entry,
+right-pad with zeros after waveform preparation. Pass INT64 `mask[B,T]`
+with ones for real samples followed by zeros. Use the unmasked entry
+only when every row has `T` real samples.
+
+Both entries return BF16 `encoded[B,F,D]` from the last encoder layer
+and `extracted[B,F,512]` from the normalized input to the feature
+projection. Set `F = 1 + floor((T - 400) / 320)`. Only the first
+`1 + floor((n - 400) / 320)` frames in each row correspond to its `n`
+valid samples. Discard the trailing rows of each frame sequence before
+pooling. For example, `B=2, T=16000` with 16,000 and 8,000 valid
+samples produces 49 frames per clip. Keep 49 and 24 respectively.
+Each call is independent and returns no cache.
+
+<EntryInterfaces usage="extract-speech-features" />
