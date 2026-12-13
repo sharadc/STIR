@@ -1,0 +1,12 @@
+from kronos import kronos_coarse, kronos_fine;
+
+module kronos_base_coarse<B, T>(in coarse_ids[B, T], in fine_ids[B, T], in stamp[B, T, 5],
+    out logits[B, T, 1024], out context[B, T, 832]) {
+    model = kronos_coarse<D=832, H=16, FFN=2048, L=12>(
+        coarse_ids=coarse_ids, fine_ids=fine_ids, stamp=stamp, logits=logits, context=context);
+}
+
+module kronos_base_fine<B, T>(in context[B, T, 832], in next_coarse[B, 1], out logits[B, T, 1024]) {
+    model = kronos_fine<D=832>(
+        context=context, next_coarse=next_coarse, logits=logits);
+}

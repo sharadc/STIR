@@ -1,0 +1,179 @@
+from vision.common.transformer_ops import biased_fc;
+from llm.t5.t5 import fc, t5_embedding;
+from torch.binary_ops import add, sub, mul, div, pow, gt, ge, ne, bitwise_and;
+from torch.unary_ops import rsqrt, neg, cos, sin, silu, clamp_min;
+from torch.layout_primitives import contiguous;
+from torch.reduction_ops import norm, mean, sum;
+from torch.shape_ops import unsqueeze, unflatten, flatten, swap_axis, select, cat, chunk, expand;
+from torch.selection_ops import where;
+from torch.creation_ops import arange;
+from torch.tensor_primitives import to_index;
+from torch.audio_sequence_ops import to_float;
+from torch.vae_primitives import sdpa;
+
+module kronos_norm<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const weight[D];
+    const epsilon[];
+    values = to_float(x=x);
+    squared = mul(a=values.y, b=values.y);
+    energy = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    guarded = add(a=energy.y, b=epsilon);
+    inverse = rsqrt(x=guarded.y);
+    unit = mul(a=values.y, b=inverse.y);
+    scaled = mul(a=unit.y, b=weight, y=y);
+}
+
+module kronos_heads<B, T, D, H>(in x[B, T, D], out y[B, H, T, exact_div(D, H)]) {
+    projection = biased_fc<OUTPUT=D>(x=x);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=projection.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y, y=y);
+}
+
+module kronos_rotate<B, H, T, Q, HD>(in x[B, H, T, HD], in c[1, 1, Q, HD], in s[1, 1, Q, HD],
+    out y[B, H, T, HD]) {
+    halves = chunk<AXIS=3>(x=x);
+    negative = neg(x=halves.right);
+    rotated = cat<AXIS=3>(a=negative.y, b=halves.left);
+    real = mul(a=x, b=c);
+    imaginary = mul(a=rotated.y, b=s);
+    combined = add(a=real.y, b=imaginary.y, y=y);
+}
+
+module kronos_attention<B, Q, T, D, H, static CAUSAL>(in x[B, Q, D], in history[B, T, D], out y[B, Q, D]) {
+    const frequencies[exact_div(D, 2 * H)];
+    query = kronos_heads<H=H>(x=x);
+    key = kronos_heads<H=H>(x=history);
+    value = kronos_heads<H=H>(x=history);
+    positions = arange<N=Q>();
+    time = unsqueeze<AXIS=1>(x=positions.y);
+    row = unsqueeze<AXIS=0>(x=frequencies);
+    phase = mul(a=time.y, b=row.y);
+    angles = cat<AXIS=1>(a=phase.y, b=phase.y);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    c_row = unsqueeze<AXIS=0>(x=cosine.y);
+    s_row = unsqueeze<AXIS=0>(x=sine.y);
+    c = unsqueeze<AXIS=0>(x=c_row.y);
+    s = unsqueeze<AXIS=0>(x=s_row.y);
+    q = kronos_rotate(x=query.y, c=c.y, s=s.y);
+    k = kronos_rotate(x=key.y, c=c.y, s=s.y);
+    attention = sdpa<CAUSAL=CAUSAL>(query=q.y, key=k.y, value=value.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    packed = contiguous(x=tokens.y);
+    flattened = flatten<AXIS=2>(x=packed.y);
+    projection = biased_fc<OUTPUT=D>(x=flattened.y, y=y);
+}
+
+module kronos_blocks<B, T, D, H, FFN, L>(in x[B, T, D], out y[B, T, D]) {
+    FOR layers[i in 0:L] {
+        residual = i == 0 ? x : layers[i - 1].output.y;
+        input_norm = kronos_norm(x=residual);
+        attention = kronos_attention<H=H, CAUSAL=1>(x=input_norm.y, history=input_norm.y);
+        joined = add(a=residual, b=attention.y);
+        ffn_norm = kronos_norm(x=joined.y);
+        gate = fc<OUTPUT=FFN>(x=ffn_norm.y);
+        activated = silu(x=gate.y);
+        up = fc<OUTPUT=FFN>(x=ffn_norm.y);
+        product = mul(a=activated.y, b=up.y);
+        down = fc<OUTPUT=D>(x=product.y);
+        output = add(a=joined.y, b=down.y);
+    }
+    y = layers[L - 1].output.y;
+}
+
+module kronos_time<B, T, D>(in stamp[B, T, 5], out y[B, T, D]) {
+    fields = to_index(x=stamp);
+    minutes = select<AXIS=2, INDEX=0>(x=fields.y);
+    hours = select<AXIS=2, INDEX=1>(x=fields.y);
+    weekdays = select<AXIS=2, INDEX=2>(x=fields.y);
+    days = select<AXIS=2, INDEX=3>(x=fields.y);
+    months = select<AXIS=2, INDEX=4>(x=fields.y);
+    minute = t5_embedding<VOCAB=60, D=D>(ids=minutes.y);
+    hour = t5_embedding<VOCAB=24, D=D>(ids=hours.y);
+    weekday = t5_embedding<VOCAB=7, D=D>(ids=weekdays.y);
+    day = t5_embedding<VOCAB=32, D=D>(ids=days.y);
+    month = t5_embedding<VOCAB=13, D=D>(ids=months.y);
+    clock = add(a=hour.y, b=weekday.y);
+    date = add(a=clock.y, b=day.y);
+    calendar = add(a=date.y, b=month.y);
+    result = add(a=calendar.y, b=minute.y, y=y);
+}
+
+module kronos_coarse<B, T, D, H, FFN, L>(in coarse_ids[B, T], in fine_ids[B, T], in stamp[B, T, 5],
+    out logits[B, T, 1024], out context[B, T, D]) {
+    const scale[];
+    coarse = t5_embedding<VOCAB=1024, D=D>(ids=coarse_ids);
+    fine = t5_embedding<VOCAB=1024, D=D>(ids=fine_ids);
+    left = mul(a=coarse.y, b=scale);
+    right = mul(a=fine.y, b=scale);
+    pair = cat<AXIS=2>(a=left.y, b=right.y);
+    fusion = biased_fc<OUTPUT=D>(x=pair.y);
+    calendar = kronos_time<D=D>(stamp=stamp);
+    tokens = add(a=fusion.y, b=calendar.y);
+    blocks = kronos_blocks<H=H, FFN=FFN, L=L>(x=tokens.y);
+    norm = kronos_norm(x=blocks.y, y=context);
+    head = biased_fc<OUTPUT=1024>(x=norm.y, y=logits);
+}
+
+// The publisher uses a single new coarse token as the query. The same
+// one-position RoPE table is broadcast over every key in the history.
+module kronos_fine<B, T, D>(in context[B, T, D], in next_coarse[B, 1], out logits[B, T, 1024]) {
+    sibling = t5_embedding<VOCAB=1024, D=D>(ids=next_coarse);
+    attention = kronos_attention<H=4, CAUSAL=0>(x=sibling.y, history=context);
+    joined = add(a=context, b=attention.y);
+    norm = kronos_norm(x=joined.y);
+    head = biased_fc<OUTPUT=1024>(x=norm.y, y=logits);
+}
+
+module kronos_pack<B, T>(in x[B, T, 10], out ids[B, T]) {
+    selected = ge(a=x, b=0);
+    bits = to_index(x=selected.y);
+    shifts = arange<N=10>();
+    powers = pow(a=2, b=shifts.y);
+    terms = mul(a=bits.y, b=powers.y);
+    packed = sum<AXIS=2, KEEPDIM=0>(x=terms.y, y=ids);
+}
+
+module kronos_encode<B, T, D, H, FFN, L>(in series[B, T, 6], out coarse_ids[B, T], out fine_ids[B, T]) {
+    const epsilon[];
+    const scale[];
+    const positive[];
+    const negative[];
+    projection = biased_fc<OUTPUT=D>(x=series);
+    blocks = kronos_blocks<H=H, FFN=FFN, L=L>(x=projection.y);
+    latents = biased_fc<OUTPUT=20>(x=blocks.y);
+    length = norm<AXIS=2, KEEPDIM=1>(x=latents.y);
+    guarded = clamp_min(x=length.y, minimum=epsilon);
+    denominator = expand<AXIS=2, SIZE=20>(x=guarded.y);
+    unit = div(a=latents.y, b=denominator.y);
+    above = gt(a=unit.y, b=0);
+    signs = where(condition=above.y, a=positive, b=negative);
+    delta = sub(a=signs.y, b=unit.y);
+    rounded = add(a=unit.y, b=delta.y);
+    scaled = mul(a=rounded.y, b=scale);
+    halves = chunk<AXIS=2>(x=scaled.y);
+    coarse = kronos_pack(x=halves.left, ids=coarse_ids);
+    fine = kronos_pack(x=halves.right, ids=fine_ids);
+}
+
+module kronos_unpack<B, T>(in ids[B, T], in mask[10], out bits[B, T, 10]) {
+    rows = unsqueeze<AXIS=2>(x=ids);
+    values = bitwise_and(a=rows.y, b=mask);
+    active = ne(a=values.y, b=0, y=bits);
+}
+
+module kronos_decode<B, T, D, H, FFN, L>(in coarse_ids[B, T], in fine_ids[B, T], out series[B, T, 6]) {
+    const scale[];
+    shifts = arange<N=10>();
+    mask = pow(a=2, b=shifts.y);
+    coarse = kronos_unpack(ids=coarse_ids, mask=mask.y);
+    fine = kronos_unpack(ids=fine_ids, mask=mask.y);
+    bits = cat<AXIS=2>(a=coarse.bits, b=fine.bits);
+    values = to_float(x=bits.y);
+    doubled = mul(a=values.y, b=2);
+    centered = sub(a=doubled.y, b=1);
+    quantized = mul(a=centered.y, b=scale);
+    projection = biased_fc<OUTPUT=D>(x=quantized.y);
+    blocks = kronos_blocks<H=H, FFN=FFN, L=L>(x=projection.y);
+    head = biased_fc<OUTPUT=6>(x=blocks.y, y=series);
+}

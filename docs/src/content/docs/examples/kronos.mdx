@@ -1,0 +1,97 @@
+---
+title: Kronos
+description: Encode six-channel observations, predict a pair of time-series codes and reconstruct the sequence.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Each observation becomes two ten-bit codes. The predictor chooses one
+code first and conditions the other on that choice. Use the matching
+tokenizer at both ends of the forecast.
+
+| Predictor prefix | Tokenizer prefix | Maximum history T | Context width D |
+| --- | --- | ---: | ---: |
+| `kronos_mini` | `kronos_tokenizer_2k` | 2,048 | 256 |
+| `kronos_small` | `kronos_tokenizer_base` | 512 | 512 |
+| `kronos_base` | `kronos_tokenizer_base` | 512 | 832 |
+
+All four calls take positive sizes `B` for the number of series and
+`T` for the number of time steps. Use equal lengths in a batch. Keep
+each history in chronological order without padding.
+
+## Encode a series
+
+Call the tokenizer's `_encode` module with BF16 `series[B, T, 6]`.
+The channels are open, high, low, close, volume and amount. If volume
+is missing, set both volume and amount to zero. If only amount is
+missing, multiply volume by the mean of the four price channels for
+that step.
+
+Compute the mean and population standard deviation of each channel
+over the observed history of each series. Subtract that mean,
+divide by the standard deviation plus `0.00001` and clip to the
+range −5 to 5 before converting to BF16. Save the statistics for
+reconstruction.
+
+Keep the int64 results `coarse_ids[B, T]` and `fine_ids[B, T]` aligned
+with the timestamps. Each ID is in 0–1,023. The first ten bits form
+the coarse ID and the last ten form the fine ID. Each group puts its
+lowest bit first.
+
+<EntryInterfaces usage="encode-a-series" />
+
+## Predict a coarse code
+
+Call the predictor's `_coarse` module with both int64 histories
+`coarse_ids[B, T]` and `fine_ids[B, T]`. Also pass FP32
+`stamp[B, T, 5]` with integer-valued fields for those same steps.
+
+| Column | Field | Values |
+| ---: | --- | --- |
+| 0 | Minute | 0–59 |
+| 1 | Hour | 0–23 |
+| 2 | Weekday | Monday 0 through Sunday 6 |
+| 3 | Day of month | 1–31 |
+| 4 | Month | 1–12 |
+
+The BF16 outputs are `logits[B, T, 1024]` and `context[B, T, D]`.
+Select a coarse ID per series from the final row of logits. For a
+deterministic example take the argmax along the vocabulary axis and
+keep the singleton column. Pass that ID and the **entire** context
+to the fine predictor.
+
+<EntryInterfaces usage="predict-a-coarse-code" />
+
+## Predict a fine code
+
+Call `_fine` with the same `B` and `T`. Supply the BF16 context
+from the preceding coarse call and the chosen int64
+`next_coarse[B, 1]`. The new code is one query over all history
+positions. Select the next fine ID from the last row of the returned
+BF16 `logits[B, T, 1024]`.
+
+For example, with Kronos Small and a full window, a two-step forecast
+uses these calls.
+
+| Step | Calls | State for the next step |
+| --- | --- | --- |
+| 1 | Call `kronos_small_coarse` with `T=512`. Choose a coarse ID and pass it with `context[B, 512, 512]` to `kronos_small_fine` | Append the chosen pair and its timestamp. Remove the oldest row from both histories and the calendar |
+| 2 | Call both modules again with `T=512` and the updated rows | Append the second pair and its timestamp. Save both generated pairs for reconstruction |
+
+With a shorter history, grow `T` by one until you reach the limit.
+Compute a fresh context each step. The rolling IDs and timestamps are
+the state between steps. Sampling happens outside both modules.
+
+<EntryInterfaces usage="predict-a-fine-code" />
+
+## Reconstruct a series
+
+Call the matching tokenizer's `_decode` module with aligned int64
+`coarse_ids[B, T]` and `fine_ids[B, T]` in 0–1,023. Include the
+generated pairs at the end of the retained window. The result
+`series[B, T, 6]` is BF16 in the original channel order and normalized
+units. Keep the rows for the forecast horizon. For each channel,
+multiply by its saved standard deviation plus `0.00001` and add its
+saved mean. The decoder keeps no state between windows.
+
+<EntryInterfaces usage="reconstruct-a-series" />

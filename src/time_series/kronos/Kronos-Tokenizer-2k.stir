@@ -1,0 +1,11 @@
+from kronos import kronos_encode, kronos_decode;
+
+module kronos_tokenizer_2k_encode<B, T>(in series[B, T, 6], out coarse_ids[B, T], out fine_ids[B, T]) {
+    model = kronos_encode<D=256, H=4, FFN=512, L=3>(
+        series=series, coarse_ids=coarse_ids, fine_ids=fine_ids);
+}
+
+module kronos_tokenizer_2k_decode<B, T>(in coarse_ids[B, T], in fine_ids[B, T], out series[B, T, 6]) {
+    model = kronos_decode<D=256, H=4, FFN=512, L=3>(
+        coarse_ids=coarse_ids, fine_ids=fine_ids, series=series);
+}
