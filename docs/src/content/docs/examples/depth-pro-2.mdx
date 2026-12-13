@@ -91,3 +91,37 @@ Zero inverse depth represents infinity. Without a focal length, keep
 the inverse-depth map.
 
 <EntryInterfaces usage="decode-one-frame" />
+
+## Estimate focal length
+
+Call `depthpro2_focal` with the standalone focal checkpoint when you
+need a focal length for the depth conversion above. It accepts the same
+RGB normalization as the depth encoder. Start from the original images
+**before padding**. This estimator has its own resize and crop rules.
+
+1. Resize with antialiased bilinear interpolation. Round the shorter
+   side down to a multiple of 32 and clamp it to 32–512 pixels. Scale
+   both dimensions by the same factor and round each to the nearest
+   multiple of 32, breaking ties toward the even multiple.
+2. If the longer side exceeds 1.7778 times the shorter side, center-crop
+   it to `32 * floor(1.7778 * shorter_side / 32)`.
+3. Set `T` to the number of frames and `H` and `W` to the resulting
+   pixel dimensions **divided by 32**. Pass FP32
+   `pixels[T, 3, 32 * H, 32 * W]`. For instance, a 720 × 1280 image
+   resizes to 512 × 896, so `H=16` and `W=28`.
+
+Read `angles[T, 2]` as horizontal and vertical field of view in degrees
+for each prepared frame. The values range from 1° to 179°. For a
+center crop, restore each full-frame angle with
+`2 * atan(tan(angle / 2) * resized_side / cropped_side)` on that axis.
+Use radians for the trigonometric functions.
+
+For a sequence taken with one lens setting, use the horizontal angle
+if the original image is taller than it is wide and the vertical angle
+otherwise. Take the lower median over frames, then compute
+`focal_px = original_shorter_side / (2 * tan(median_angle / 2))`.
+Pass this focal length to the depth conversion. Frames are independent
+and the model retains no state. For an online stream, keep the
+calibration for the same camera and lens setting.
+
+<EntryInterfaces usage="estimate-focal-length" />

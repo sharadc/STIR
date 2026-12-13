@@ -1,0 +1,87 @@
+from depthpro2_encoder import depthpro2_embeds, depthpro2_block;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from vision.common.fused_attention import vision_fused_attention;
+from torch.binary_ops import add, mul;
+from torch.join_features import cat_four;
+from torch.nn_ops import layer_norm;
+from torch.pooling_primitives import avg_pool2d;
+from torch.quantile_ops import cat_three;
+from torch.shape_ops import cat, expand, flatten, select, slice, swap_axis, unflatten;
+from torch.split_features import split_four_features;
+from torch.unary_ops import sigmoid;
+
+// Process each frame independently. At each cross-frame training layer,
+// retain the input class and register tokens and update only patch tokens.
+module depthpro2_fov_layer<T, N, D, HEADS, FFN, KEEP>(
+    in x[T, 5 + N, D], in rotary[N, 2 * exact_div(D, HEADS)], out y[T, 5 + N, D]) {
+    block = depthpro2_block<N=N, HEADS=HEADS, FFN=FFN, GATED=0, JOINT=0>(x=x, rotary=rotary);
+    IF (KEEP) {
+        prefix = slice<AXIS=1, START=0, STOP=5, STEP=1>(x=x);
+        grid = slice<AXIS=1, START=5, STOP=5 + N, STEP=1>(x=block.y);
+        combined = cat<AXIS=1>(a=prefix.y, b=grid.y, y=y);
+    } else {
+        y = block.y;
+    }
+}
+
+module depthpro2_fov_attention<T, N, D, HEADS>(in x[T, N, D], out y[T, N, D]) {
+    before = vision_norm(x=x);
+    attention = vision_fused_attention<HEADS=HEADS>(x=before.y);
+    residual = add(a=x, b=attention.y);
+    after = vision_norm(x=residual.y);
+    feed = vision_mlp<FFN=4 * D, APPROXIMATE=0>(x=after.y);
+    updated = add(a=residual.y, b=feed.y, y=y);
+}
+
+module depthpro2_fov_head<T, H, W, D, C, HEADS>(
+    in x[T, 5 + 4 * H * W, 4 * D], out angles[T, 2]) {
+    const positions[H * W, C];
+    const prefix_table[1, 5, C];
+    const query[1, 1, C];
+    const weight[C];
+    const bias[C];
+    const epsilon[];
+    const minimum[];
+    const span[];
+
+    parts = split_four_features(x=x);
+    first = vision_norm(x=parts.first);
+    second = vision_norm(x=parts.second);
+    third = vision_norm(x=parts.third);
+    fourth = vision_norm(x=parts.fourth);
+    normalized = cat_four<AXIS=2>(a=first.y, b=second.y, c=third.y, d=fourth.y);
+    projected = biased_fc<OUTPUT=C>(x=normalized.y);
+    prefix = slice<AXIS=1, START=0, STOP=5, STEP=1>(x=projected.y);
+    patches = slice<AXIS=1, START=5, STOP=5 + 4 * H * W, STEP=1>(x=projected.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=patches.y);
+    grid = unflatten<AXIS=2, FACTOR=2 * H>(x=channels.y);
+    pooled = avg_pool2d<KH=2, KW=2, SH=2, SW=2, PH=0, PW=0, CEIL=1, COUNT_PAD=1>(x=grid.y);
+    flat = flatten<AXIS=2>(x=pooled.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=flat.y);
+    positioned = add(a=sequence.y, b=positions);
+    special = add(a=prefix.y, b=prefix_table);
+    tiled = expand<AXIS=0, SIZE=T>(x=query);
+    combined = cat_three<AXIS=1>(a=tiled.y, b=special.y, c=positioned.y);
+    FOR layers[i in 0:2] {
+        block = depthpro2_fov_attention<HEADS=HEADS>(x=i == 0 ? combined.y : layers[i - 1].block.y);
+    }
+    answer = select<AXIS=1, INDEX=0>(x=layers[1].block.y);
+    readout = layer_norm(x=answer.y, weight=weight, bias=bias, epsilon=epsilon);
+    logits = biased_fc<OUTPUT=2>(x=readout.y);
+    unit = sigmoid(x=logits.y);
+    degrees = mul(a=unit.y, b=span);
+    bounded = add(a=degrees.y, b=minimum, y=angles);
+}
+
+module depthpro2_fov<T, H, W, D, HEADS, FFN, WIDTH, HEAD_HEADS, static PLAN, static TAPS>(
+    in pixels[T, 3, 32 * H, 32 * W], out angles[T, 2]) {
+    const rotary[4 * H * W, 2 * exact_div(D, HEADS)];
+    embedded = depthpro2_embeds<H=2 * H, W=2 * W, D=D>(pixels=pixels);
+    FOR blocks[i in 0:len(PLAN)] {
+        stage = depthpro2_fov_layer<N=4 * H * W, HEADS=HEADS, FFN=FFN, KEEP=PLAN[i].keep>(
+            x=i == 0 ? embedded.y : blocks[i - 1].stage.y, rotary=rotary);
+    }
+    taps = cat_four<AXIS=2>(a=blocks[TAPS[0].layer].stage.y, b=blocks[TAPS[1].layer].stage.y,
+        c=blocks[TAPS[2].layer].stage.y, d=blocks[TAPS[3].layer].stage.y);
+    head = depthpro2_fov_head<H=H, W=W, D=D, C=WIDTH, HEADS=HEAD_HEADS>(x=taps.y, angles=angles);
+}

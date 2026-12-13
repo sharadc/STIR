@@ -1,0 +1,10 @@
+from depthpro2_fov import depthpro2_fov;
+
+// Independent frames after the focal estimator's resize and optional center crop.
+// H and W count 32-pixel units. Angles are horizontal, then vertical, in degrees.
+module depthpro2_focal<T, H, W>(in pixels[T, 3, 32 * H, 32 * W], out angles[T, 2]) {
+    model = depthpro2_fov<D=384, HEADS=6, FFN=1536, WIDTH=248, HEAD_HEADS=4,
+        PLAN=[{keep: 0}, {keep: 0}, {keep: 0}, {keep: 0}, {keep: 0}, {keep: 1},
+              {keep: 0}, {keep: 1}, {keep: 0}, {keep: 1}, {keep: 0}, {keep: 1}],
+        TAPS=[{layer: 2}, {layer: 5}, {layer: 8}, {layer: 11}]>(pixels=pixels, angles=angles);
+}
