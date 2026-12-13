@@ -48,6 +48,7 @@ no-answer score at the classification token using your own threshold. There is n
 
 | Checkpoint | Vocabulary | Maximum `Q` |
 | --- | ---: | ---: |
+| `AgentPublic/camembert-base-squadFR-fquad-piaf` | 32,005 | 512 |
 | `AlexKay/xlm-roberta-large-qa-multilingual-finedtuned-ru` | 250,002 | 512 |
 | `AmazonScience/qanlu` | 50,265 | 512 |
 | `AnonymousSub/cline-techqa` | 50,265 | 512 |
@@ -101,6 +102,7 @@ subwords to text.
 | `bardsai/eu-pii-multi-mini-preview` | 250,002 | 512 | 1 | 69 |
 | `CATIE-AQ/NERmembert2-3entities` | 32,768 | 1,024 | 0 | 4 |
 | `FacebookAI/xlm-roberta-large-finetuned-conll03-english` | 250,002 | 512 | 1 | 8 |
+| `Jean-Baptiste/camembert-ner` | 32,005 | 512 | 1 | 5 |
 | `Jean-Baptiste/roberta-large-ner-english` | 50,265 | 512 | 1 | 5 |
 | `kredor/punctuate-all` | 250,002 | 512 | 1 | 6 |
 | `microsoft/llmlingua-2-xlm-roberta-large-meetingbank` | 250,102 | 512 | 1 | 2 |
@@ -131,6 +133,10 @@ can hide an interior key without changing the subsequent position IDs.
 <EntryInterfaces usage="token-classification" />
 
 ### Label order
+
+For `camembert_ner`, the five columns are `O`, `I-LOC`, `I-PER`,
+`I-MISC` and `I-ORG`. Use the token offsets to join adjacent subwords
+that belong to the same named entity.
 
 <details>
 <summary>OpenMed PII label IDs</summary>
@@ -364,10 +370,20 @@ Read BF16 `logits[B,Q,vocabulary]` in tokenizer vocabulary order. Every token sl
 | --- | ---: |
 | Sindhi Extended XLM-RoBERTa | 264,636 |
 | `Akbar369/dummy-model` (CamemBERT Base) | 32,005 |
+| `almanach/camembert-base` | 32,005 |
+| `Musixmatch/umberto-commoncrawl-cased-v1` | 32,005 |
+
+For French CamemBERT and Italian UmBERTo, use `camembert_base_mlm`.
+Prepare each input and decode the selected vocabulary indices with
+the tokenizer for that language. A shared vocabulary size does not
+imply that a particular index stands for the same token.
 
 | Checkpoint | Vocabulary | Maximum `Q` |
 | --- | ---: | ---: |
 | `distilbert/distilroberta-base` | 50,265 | 512 |
+| `ai-forever/ruRoberta-large` | 50,265 | 512 |
+| `UCSD-VA-health/RadBERT-RoBERTa-4m` | 50,265 | 512 |
+| `youscan/ukr-roberta-base` | 52,000 | 512 |
 | `FacebookAI/roberta-base` | 50,265 | 512 |
 | `FacebookAI/roberta-large` | 50,265 | 512 |
 | `FacebookAI/xlm-roberta-base` | 250,002 | 512 |
@@ -401,6 +417,15 @@ The entry returns BF16 token states `[B,Q,D]` and the checkpoint's
 learned first-token pooler output `[B,D]`. Put the token to pool in column
 zero. The entry owns the single segment ID and carries no state between
 calls.
+
+Use `infoxlm_large_encoder<B,Q>` for
+[InfoXLM Large](https://huggingface.co/microsoft/infoxlm-large).
+Set `B` to a positive batch size and `Q` to 1–512 tokens. Vocabulary
+IDs range from 0 through 250,001. Use pad ID 1, start non-pad
+positions at 2 and set `mask` to false on padding. The released
+tensors provide `last_hidden_state[B,Q,1024]` and
+`pooler_output[B,1024]`. The checkpoint carries no vocabulary head
+for masked token prediction.
 
 <EntryInterfaces usage="encode-tokens-and-pool-the-first-token" />
 

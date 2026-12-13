@@ -1,0 +1,9 @@
+from xlm_roberta_qa import xlm_roberta_span_qa;
+
+module camembert_french_qa<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    model = xlm_roberta_span_qa<
+        VOCAB=32005, POSITIONS=514, D=768, FFN=3072, HEADS=12, LAYERS=12>(
+        ids=ids, positions=positions, mask=mask, start_logits=start_logits, end_logits=end_logits);
+}

@@ -1,0 +1,8 @@
+from llm.xlm_roberta.xlm_roberta_masked_lm import xlm_roberta_masked_lm;
+
+module roberta_masked_12l_768d_v52000<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q], out logits[B, Q, 52000]) {
+    model = xlm_roberta_masked_lm<
+        VOCAB=52000, POSITIONS=514, D=768, FFN=3072, HEADS=12, LAYERS=12>(
+        ids=ids, positions=positions, mask=mask, logits=logits);
+}

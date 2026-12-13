@@ -1,0 +1,9 @@
+from xlm_roberta_token_classifier import xlm_roberta_token_classifier;
+
+module camembert_ner<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q],
+    out logits[B, Q, 5]) {
+    model = xlm_roberta_token_classifier<
+        VOCAB=32005, POSITIONS=514, D=768, FFN=3072, HEADS=12, LAYERS=12, LABELS=5>(
+        ids=ids, positions=positions, mask=mask, logits=logits);
+}
