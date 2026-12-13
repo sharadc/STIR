@@ -35,6 +35,7 @@ EOS of 49407. Text attention uses the valid-token mask and causal order.
 | CLIP ViT-B/16 | 224 | 16 | 197 | 512 | Highest token ID |
 | CLIP ViT-L/14 | 224 | 14 | 257 | 768 | First EOS, ID 49407 |
 | CLIP ViT-L/14 336 | 336 | 14 | 577 | 768 | First EOS, ID 49407 |
+| `geolocal/StreetCLIP` (`clip_vit_l14_336`) | 336 | 14 | 577 | 768 | First EOS, ID 49407 |
 | MetaCLIP ViT-B/32 400M | 224 | 32 | 50 | 512 | First EOS, ID 49407 |
 | MetaCLIP ViT-B/16 400M | 224 | 16 | 197 | 512 | First EOS, ID 49407 |
 
@@ -59,9 +60,10 @@ caption including the start and end tokens.
 Pass BF16 `pixels[I,3,224,224]` in RGB order after the checkpoint’s resize
 and crop. For standard CLIP processing, rescale to 0–1 and use channel
 means `[0.48145466,0.4578275,0.40821073]` and standard deviations
-`[0.26862954,0.26130258,0.27577711]`. The LAION L/14 release uses 0.5
-for every mean and standard deviation. UIClip and the bird retrieval
-entry take prepared pixels, so keep the preprocessing used in training.
+`[0.26862954,0.26130258,0.27577711]`. For `CLIP-ViT-L-14-laion2B-s32B-b82K`,
+use 0.5 for every mean and standard deviation. DataComp L/14 uses
+the standard CLIP values above. For releases without a processor
+configuration, use the pixel preprocessing from training.
 
 Pass int64 `ids[T,Q]` in the 49,408-token vocabulary and zero-based int64
 `positions[T,Q]`. Set the boolean `mask[T,Q]` to true on valid tokens,
@@ -75,7 +77,11 @@ Include the end token before right padding.
 | `CLIP-ViT-B-32-laion2B-s34B-b79K` | 32 | 50 | 77 | 512 | First EOS |
 | `CLIP-ViT-L-14-laion2B-s32B-b82K` | 14 | 257 | 77 | 768 | First EOS |
 | `CLIP-ViT-H-14-laion2B-s32B-b79K` | 14 | 257 | 77 | 1024 | First EOS |
-| `fashion-clip` | 32 | 50 | 77 | 512 | Highest ID |
+| `CLIP-ViT-L-14-DataComp.XL-s13B-b90K` | 14 | 257 | 77 | 768 | Highest ID |
+| `fashion-clip`, `vinid/plip` | 32 | 50 | 77 | 512 | Highest ID |
+| `clip-rsicd-v5`, `clip-rsicd` and its v2–v4 releases | 32 | 50 | 77 | 512 | Highest ID |
+| `clip-vit-base-patch32` and its demos, `clip-finetune`, `clip-test` | 32 | 50 | 77 | 512 | Highest ID |
+| `clip-tumblr-vae`, `clip-imageclef`, `emoji-predictor` | 32 | 50 | 77 | 512 | Highest ID |
 | `PickScore_v1` | 14 | 257 | 77 | 1024 | Highest ID |
 | `TinyCLIP-ViT-8M-16-Text-3M-YFCC15M` | 16 | 197 | 77 | 512 | First EOS |
 | `CLIP-GmP-ViT-L-14` | 14 | 257 | 77 | 768 | First EOS |
@@ -83,6 +89,11 @@ Include the end token before right padding.
 | `metaclip-h14-fullcc2.5b` | 14 | 257 | 77 | 1024 | First EOS |
 | `uiclip_jitteredwebsites-2-224-paraphrased` | 32 | 50 | 77 | 512 | Highest ID |
 | `clip-nabirds` | 32 | 50 | 77 | 512 | Highest ID |
+
+Use `clip_b32_retrieval` for the B/32 rows above. For example, bind
+the PLIP checkpoint for pathology or the RSICD checkpoint for satellite
+images. The entry returns retrieval scores for the supplied text and
+images. Use the checkpoint’s own weights and tokenizer for each task.
 
 Both result bundles include the raw pooled projection (`projected`), its
 unit vector (`embeddings`) and the final sequence (`hidden`). Read the
@@ -93,3 +104,36 @@ to rank the batch. For the one-caption example, the highest score in
 row zero of `text_logits` selects the matching image. No state carries over.
 
 <EntryInterfaces usage="retrieval-checkpoints" />
+
+## Chinese CLIP
+
+These entries use a bidirectional text encoder. They project the
+first token of the text sequence and the image class token.
+
+| OFA-Sys checkpoint | Entry | Image tokens | Image width | Projection width |
+| --- | --- | ---: | ---: | ---: |
+| `chinese-clip-vit-base-patch16` | `chinese_clip_vit_b16` | 197 | 768 | 512 |
+| `chinese-clip-vit-large-patch14` | `chinese_clip_vit_l14` | 257 | 1,024 | 768 |
+
+Set `I` to the positive image count and `T` to the positive number of
+text prompts. Choose `1 ≤ Q ≤ 512` to fit the padded prompts. For
+example, to score two images against three labels, set `I=2`, `T=3`
+and use the same `Q` for all three prompts.
+
+| Input | Preparation |
+| --- | --- |
+| BF16 `pixels[I,3,224,224]` | Resize the whole RGB image to 224 × 224 with bicubic interpolation. Skip the center crop. Divide by 255 and apply the standard CLIP channel means and standard deviations above. |
+| INT64 `ids[T,Q]` | Use the checkpoint’s 21,128-token vocabulary. Start with the classification token, include the separator and pad on the right with ID 0. |
+| INT64 `positions[T,Q]` | Count from 0 through `Q - 1` in each row. |
+| INT64 `types[T,Q]` | Pass all zeros for a single segment. Use 1 for a second segment. |
+| BOOL `mask[T,Q]` | Set true on valid positions, including special tokens. False masks a padded key for every query. |
+
+The BF16 `image_result` and `text_result` bundles expose the final
+`hidden` sequences, the `projected` vectors and their unit-length
+`embeddings`. Image sequences include the class token. Text sequences
+have shape `[T,Q,768]`. Each image and each text produces one vector
+of the projection width above. For the example, `image_logits[2,3]`
+ranks the three labels for each image. `text_logits[3,2]` gives the
+transpose. Calls carry no state.
+
+<EntryInterfaces usage="chinese-clip" />
