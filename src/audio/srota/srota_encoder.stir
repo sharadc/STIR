@@ -1,0 +1,101 @@
+from audio.aurora_tts.aurora_tts_ops import log10;
+from audio.qwen3_asr.qwen3_asr_audio import audio_downsample;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+from torch.binary_ops import add, bitwise_and, div, le, maximum, pow, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.masked_attention import masked_sdpa;
+from torch.nn_ops import linear;
+from torch.reduction_ops import amax, cummax;
+from torch.shape_ops import flatten, pad, permute, slice, swap_axis, unflatten, unsqueeze;
+from torch.spectral_frames import frame_spectrum;
+from torch.unary_ops import abs, clamp_min, gelu;
+
+// A running maximum keeps the log-mel floor independent of future samples.
+module srota_mel<B, S, MEL>(in waveform[B, S], out y[B, MEL, floor_div(S, 160)]) {
+    const window[400];
+    const filters[MEL, 201];
+    const zero[];
+    const minimum[];
+    const power[];
+    const dynamic_range[];
+    const offset[];
+    left = pad<AXIS=1, LEFT=240, RIGHT=0>(x=waveform, value=zero);
+    spectrum = frame_spectrum<FFT=400, HOP=160>(x=left.y, window=window);
+    magnitude = abs(x=spectrum.y);
+    energy = pow(a=magnitude.y, b=power);
+    weighted = matmul(a=filters, b=energy.y);
+    clipped = clamp_min(x=weighted.y, minimum=minimum);
+    logarithm = log10(x=clipped.y);
+    maximum_bin = amax<AXIS=1, KEEPDIM=1>(x=logarithm.y);
+    running = cummax<AXIS=2>(x=maximum_bin.y);
+    lower = sub(a=running.values, b=dynamic_range);
+    limited = maximum(a=logarithm.y, b=lower.y);
+    shifted = add(a=limited.y, b=offset);
+    scaled = div(a=shifted.y, b=offset, y=y);
+}
+
+module srota_chunks<B, MEL, F, C, A>(in mel[B, MEL, F], out y[B, floor_div(F, 8), A]) {
+    static CHUNKS = floor_div(F + 103, 104);
+    const zero[];
+    const weight[A, C * exact_div(MEL, 8)];
+    const positions[13, A];
+    padded = pad<AXIS=2, LEFT=0, RIGHT=104 * CHUNKS - F>(x=mel, value=zero);
+    divided = unflatten<AXIS=2, FACTOR=CHUNKS>(x=padded.y);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=divided.y);
+    batched = flatten<AXIS=0>(x=ordered.y);
+    images = unsqueeze<AXIS=1>(x=batched.y);
+    first = audio_downsample<CO=C>(x=images.y);
+    second = audio_downsample<CO=C>(x=first.y);
+    third = audio_downsample<CO=C>(x=second.y);
+    time_first = permute<ORDER=(0, 3, 1, 2)>(x=third.y);
+    channels = flatten<AXIS=2>(x=time_first.y);
+    projected = linear(x=channels.y, weight=weight);
+    local = add(a=projected.y, b=positions);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=local.y);
+    sequence = flatten<AXIS=1>(x=rows.y);
+    complete = slice<AXIS=1, START=0, STOP=floor_div(F, 8), STEP=1>(x=sequence.y, y=y);
+}
+
+module srota_projection<B, T, D, H>(in x[B, T, D], out y[B, H, T, exact_div(D, H)]) {
+    projected = biased_fc<OUTPUT=D>(x=x);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=projected.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y, y=y);
+}
+
+module srota_audio_block<B, T, D, H, FFN>(in x[B, T, D], in allowed[T, T], out y[B, T, D]) {
+    normalized = vision_norm(x=x);
+    query = srota_projection<H=H>(x=normalized.y);
+    key = srota_projection<H=H>(x=normalized.y);
+    value = srota_projection<H=H>(x=normalized.y);
+    attention = masked_sdpa(query=query.y, key=key.y, value=value.y, mask=allowed);
+    time_first = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    hidden = flatten<AXIS=2>(x=time_first.y);
+    projected = biased_fc<OUTPUT=D>(x=hidden.y);
+    residual = add(a=x, b=projected.y);
+    second = vision_norm(x=residual.y);
+    ffn = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=second.y);
+    result = add(a=residual.y, b=ffn.y, y=y);
+}
+
+module srota_encoder<B, S, MEL, C, A, H, FFN, L, OUT, LEFT>(
+    in waveform[B, S], out y[B, floor_div(S, 1280), OUT]) {
+    static T = floor_div(S, 1280);
+    mel = srota_mel<MEL=MEL>(waveform=waveform);
+    features = srota_chunks<C=C, A=A>(mel=mel.y);
+    time = arange<N=T>();
+    query = unsqueeze<AXIS=1>(x=time.y);
+    key = unsqueeze<AXIS=0>(x=time.y);
+    past = le(a=key.y, b=query.y);
+    distance = sub(a=query.y, b=key.y);
+    nearby = le(a=distance.y, b=LEFT);
+    allowed = bitwise_and(a=past.y, b=nearby.y);
+    FOR layers[i in 0:L] {
+        block = srota_audio_block<H=H, FFN=FFN>(
+            x=(i == 0 ? features.y : layers[i - 1].block.y), allowed=allowed.y);
+    }
+    norm = vision_norm(x=layers[L - 1].block.y);
+    up = biased_fc<OUTPUT=A>(x=norm.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    output = biased_fc<OUTPUT=OUT>(x=activated.y, y=y);
+}

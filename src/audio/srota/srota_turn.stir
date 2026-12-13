@@ -1,0 +1,113 @@
+from srota_encoder import srota_encoder;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+from torch.binary_ops import add, bitwise_and, div, floor_divide, ge, lt, mul, pow, sub;
+from torch.creation_ops import arange;
+from torch.masked_attention import masked_sdpa;
+from torch.nn_ops import linear;
+from torch.shape_ops import cat, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, sin;
+
+module srota_rotate<B, H, T, D>(in x[B, H, T, D],
+    in c[T, exact_div(D, 2)], in s[T, exact_div(D, 2)], out y[B, H, T, D]) {
+    even = slice<AXIS=3, START=0, STOP=D, STEP=2>(x=x);
+    odd = slice<AXIS=3, START=1, STOP=D, STEP=2>(x=x);
+    ec = mul(a=even.y, b=c);
+    es = mul(a=even.y, b=s);
+    oc = mul(a=odd.y, b=c);
+    os = mul(a=odd.y, b=s);
+    real = sub(a=ec.y, b=os.y);
+    imaginary = add(a=es.y, b=oc.y);
+    left = unsqueeze<AXIS=4>(x=real.y);
+    right = unsqueeze<AXIS=4>(x=imaginary.y);
+    pairs = cat<AXIS=4>(a=left.y, b=right.y);
+    result = flatten<AXIS=3>(x=pairs.y, y=y);
+}
+
+module srota_fusion_block<B, T, D, H, FFN>(in x[B, T, D], in allowed[T, T],
+    in c[T, exact_div(D, 2 * H)], in s[T, exact_div(D, 2 * H)], out y[B, T, D]) {
+    norm = vision_norm(x=x);
+    qkv = biased_fc<OUTPUT=3 * D>(x=norm.y);
+    split = unflatten<AXIS=2, FACTOR=3>(x=qkv.y);
+    heads = unflatten<AXIS=3, FACTOR=H>(x=split.y);
+    q = select<AXIS=2, INDEX=0>(x=heads.y);
+    k = select<AXIS=2, INDEX=1>(x=heads.y);
+    v = select<AXIS=2, INDEX=2>(x=heads.y);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=q.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=k.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=v.y);
+    rotated_q = srota_rotate(x=queries.y, c=c, s=s);
+    rotated_k = srota_rotate(x=keys.y, c=c, s=s);
+    attended = masked_sdpa(query=rotated_q.y, key=rotated_k.y, value=values.y, mask=allowed);
+    time_first = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    mixed = flatten<AXIS=2>(x=time_first.y);
+    projected = biased_fc<OUTPUT=D>(x=mixed.y);
+    residual = add(a=x, b=projected.y);
+    second = vision_norm(x=residual.y);
+    ffn = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=second.y);
+    result = add(a=residual.y, b=ffn.y, y=y);
+}
+
+// Both speakers share each frame's clock and can attend to each other at that frame.
+module srota_fuse<B, T, D, H, FFN, L, WINDOW>(in x[B, 2, T, D], out y[B, 2, T, D]) {
+    static HD = exact_div(D, H);
+    const base[];
+    const one[];
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    tokens = flatten<AXIS=1>(x=ordered.y);
+    indices = arange<N=2 * T>();
+    frames = floor_divide(a=indices.y, b=2);
+    query = unsqueeze<AXIS=1>(x=frames.y);
+    key = unsqueeze<AXIS=0>(x=frames.y);
+    difference = sub(a=query.y, b=key.y);
+    past = ge(a=difference.y, b=0);
+    nearby = lt(a=difference.y, b=WINDOW);
+    allowed = bitwise_and(a=past.y, b=nearby.y);
+    axes = arange<N=exact_div(HD, 2)>();
+    even = mul(a=axes.y, b=2);
+    fraction = div(a=even.y, b=HD);
+    powers = pow(a=base, b=fraction.y);
+    inverse = div(a=one, b=powers.y);
+    frequency = unsqueeze<AXIS=0>(x=inverse.y);
+    phase = mul(a=query.y, b=frequency.y);
+    cosine = cos(x=phase.y);
+    sine = sin(x=phase.y);
+    FOR blocks[i in 0:L] {
+        block = srota_fusion_block<H=H, FFN=FFN>(
+            x=(i == 0 ? tokens.y : blocks[i - 1].block.y), allowed=allowed.y, c=cosine.y, s=sine.y);
+    }
+    normalized = vision_norm(x=blocks[L - 1].block.y);
+    rows = unflatten<AXIS=1, FACTOR=T>(x=normalized.y);
+    separate = swap_axis<AXIS0=1, AXIS1=2>(x=rows.y, y=y);
+}
+
+module srota_turn_model<B, S, MEL, C, A, AH, AFFN, AL, AD, LEFT, D, H, FFN, L, WINDOW>(
+    in audio[B, 2, S], out eot[B, 2, floor_div(S, 1280)],
+    out interruption[B, 2, floor_div(S, 1280)], out vap[B, floor_div(S, 1280), 256]) {
+    const channel[2, D];
+    waveforms = flatten<AXIS=0>(x=audio);
+    encoder = srota_encoder<MEL=MEL, C=C, A=A, H=AH, FFN=AFFN, L=AL, OUT=AD, LEFT=LEFT>(
+        waveform=waveforms.y);
+    projection = biased_fc<OUTPUT=D>(x=encoder.y);
+    normalized = vision_norm(x=projection.y);
+    separate = unflatten<AXIS=0, FACTOR=B>(x=normalized.y);
+    offsets = unsqueeze<AXIS=1>(x=channel);
+    labeled = add(a=separate.y, b=offsets.y);
+    fusion = srota_fuse<H=H, FFN=FFN, L=L, WINDOW=WINDOW>(x=labeled.y);
+    const score_weight[2, D];
+    const score_bias[2];
+    scores = linear(x=fusion.y, weight=score_weight, bias=score_bias);
+    ends = select<AXIS=3, INDEX=0>(x=scores.y, y=eot);
+    overlaps = select<AXIS=3, INDEX=1>(x=scores.y, y=interruption);
+    first = select<AXIS=1, INDEX=0>(x=fusion.y);
+    second = select<AXIS=1, INDEX=1>(x=fusion.y);
+    joint = cat<AXIS=2>(a=first.y, b=second.y);
+    activity = biased_fc<OUTPUT=256>(x=joint.y, y=vap);
+}
+
+// The publisher's two-channel inference path runs without training hints.
+module srota_turn<B, S>(in audio[B, 2, S], out eot[B, 2, floor_div(S, 1280)],
+    out interruption[B, 2, floor_div(S, 1280)], out vap[B, floor_div(S, 1280), 256]) {
+    model = srota_turn_model<MEL=128, C=480, A=896, AH=14, AFFN=3584, AL=18, AD=1024,
+        LEFT=104, D=512, H=8, FFN=2048, L=4, WINDOW=250>(
+        audio=audio, eot=eot, interruption=interruption, vap=vap);
+}

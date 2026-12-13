@@ -1,0 +1,51 @@
+---
+title: Srota-Turn
+description: Score the end of a turn and distinguish an interruption from a backchannel for each speaker.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score a conversation
+
+Call `srota_turn<B,S>` for `B` conversations with `S` samples per
+channel. Use at least 1,280 samples. Pass FP32 `audio[B,2,S]` at
+16 kHz with a separate, time-aligned mono waveform for each speaker.
+Use channel 0 for the caller and channel 1 for the agent. Preserve
+the original waveform amplitudes, using floating-point PCM in the
+range −1 to 1. Fill a missing channel with silence.
+
+The model computes causal log-mel features internally and uses both
+speakers at each frame. It emits one frame per complete 80 ms,
+`T = floor(S / 1280)`. A 16,000-sample input yields 12 frames.
+If you right-pad shorter conversations, retain only the complete
+frames for each conversation.
+
+| BF16 output | Shape | How to use it |
+| --- | --- | --- |
+| `eot` | `[B,2,T]` | Apply sigmoid in FP32 to get each speaker's end-of-turn score. |
+| `interruption` | `[B,2,T]` | Apply sigmoid in FP32 to score whether an overlap is an interruption. |
+| `vap` | `[B,T,256]` | Joint voice-activity logits for four future bins per speaker. Apply softmax over the last axis for a distribution. |
+
+The entry follows the inference path with both channels present as
+audio. It does not take the optional training-time voice activity hint.
+
+<EntryInterfaces usage="score-a-conversation" />
+
+## Continue a long recording
+
+The caller manages overlap with waveform samples. There is no cache
+port. Align window starts to a multiple of 13 frames (16,640 samples)
+because the encoder restarts its local positions at each such boundary.
+The publisher rounds its default 20-second window to 247 frames and
+rounds its 10-second context up to 130 frames.
+
+| Call | Input samples for both channels | Frames to keep |
+| --- | --- | --- |
+| First | `[0,316160)` | Keep all 247 frames. |
+| Next | `[149760,465920)` | Reuse the last 166,400 samples and keep local frames `[130,247)`. |
+
+Advance 117 frames (149,760 samples) on subsequent calls. Concatenate
+only the retained frames. With a shorter last window, trim the
+returned results to the valid frame count before dropping the overlap.
+This matches windowed prediction. A single long call can differ because
+it uses the entire earlier signal for the running log-mel floor.
