@@ -65,6 +65,7 @@ and vocabulary size `V`.
 
 | Checkpoint | Entry | L | H | K | D | V |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [Titler v1.5](https://huggingface.co/Cyronius/titler) | `titler_v1_5` | 3 | 4 | 64 | 256 | 8,192 |
 | Google T5 Small, Falconsai and BookSum | `t5_small` | 6 | 8 | 64 | 512 | 32,128 |
 | Google T5 Base, CodeTrans Base, Indonesian and Lithuanian T5 | `t5_base` | 12 | 12 | 64 | 768 | 32,128 |
 | Google T5 Large and CodeTrans Large | `t5_large` | 24 | 16 | 64 | 1,024 | 32,128 |
@@ -73,6 +74,7 @@ and vocabulary size `V`.
 | German GNAD | `t5_base_32100` | 12 | 12 | 64 | 768 | 32,100 |
 | French CNN/Daily Mail | `t5_base_french` | 12 | 12 | 64 | 768 | 32,102 |
 | ViT5 Base | `vit5_base` | 12 | 12 | 64 | 768 | 36,096 |
+| [d0rj ruT5 Base summaries](https://huggingface.co/d0rj/rut5-base-summ) | `t5_base` | 12 | 12 | 64 | 768 | 32,128 |
 | RuT5 Base headline and Gazeta summarizers | `rut5_base` | 12 | 12 | 64 | 768 | 30,000 |
 | Flan-T5 XL summarizer | `flan_t5_xl_summary` | 24 | 32 | 64 | 2,048 | 32,128 |
 | ProtT5 Base | `prott5_base` | 12 | 12 | 64 | 768 | 256 |
@@ -83,9 +85,17 @@ and vocabulary size `V`.
 Use the checkpoint tokenizer. For Google T5, start the input with the task
 instruction, such as `translate English to German: `. Use `summarize: ` for
 Falconsai. For MADLAD-400, prefix the text with the target language, such
-as `<2de>` for German. Its padding and EOS IDs are 1 and 2. The other
-entries in the table use 0 and 1 respectively. Start the decoder at ID 0
-except for RuT5 Base, where the first decoder ID is 2.
+as `<2de>` for German. Titler v1.5 takes a plain prompt of up to 512
+tokens. This entry targets the T5 `model.safetensors` release. Titler v2
+uses a different Llama architecture. For d0rj's ruT5 model, pass the
+Russian text or dialogue directly and continue with `t5_base_decode`.
+
+| Checkpoint | Padding | Decoder start | EOS |
+| --- | ---: | ---: | ---: |
+| MADLAD-400 | 1 | 0 | 2 |
+| d0rj ruT5 Base summaries | 0 | 0 | 2 |
+| RuT5 headline and Gazeta summarizers | 0 | 2 | 1 |
+| Other T5 entries above | 0 | 0 | 1 |
 
 For [CodeTrans](https://huggingface.co/SEBIS/code_trans_t5_base_api_generation),
 choose the tokenizer and task checkpoint together. The release stores a
