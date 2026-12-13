@@ -1,0 +1,80 @@
+from llm.gemma3.gemma3_ops import gemma_rope, gemma_mlp, rope_tensors;
+from llm.llama.prepared_rotary_attention import prepared_rotary_attention;
+from robotics.smolvla.smolvla_context import smolvla_layout;
+from robotics.smolvla.smolvla_velocity import smolvla_time;
+from vision.common.transformer_ops import biased_fc;
+from pi05_context import pi05_bias;
+from torch.attention_tables import split_qkv;
+from torch.binary_ops import add, mul, sub;
+from torch.forecast_ops import ones_matrix;
+from torch.nn_ops import rms_norm;
+from torch.reduction_ops import sum, cumsum;
+from torch.shape_ops import cat, expand, select, unsqueeze;
+from torch.unary_ops import silu;
+
+// One timestep produces three contiguous vectors per row. The scale and
+// shift modulate normalized actions. The gate weights the residual branch.
+module pi05_adaptive_norm<B, K, E>(in x[B, K, E], in condition[B, E],
+    out y[B, K, E], out gate[B, 1, E]) {
+    const epsilon[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    dense = biased_fc<OUTPUT=3 * E>(x=condition);
+    row = unsqueeze<AXIS=1>(x=dense.y);
+    parts = split_qkv<D=E>(x=row.y, q=scale, k=shift, v=gate);
+    gain = add(a=scale, b=1);
+    scaled = mul(a=normalized.y, b=gain.y);
+    biased = add(a=scaled.y, b=shift, y=y);
+}
+
+module pi05_expert_layer<B, P, K, E, H, HD, EF>(
+    in x[B, K, E], in condition[B, E], in keys[B, 1, P, HD], in values[B, 1, P, HD],
+    in bias[B, 1, K, P + K], in angles: rope_tensors<B, K, HD>, out y[B, K, E]) {
+    before = pi05_adaptive_norm(x=x, condition=condition);
+    attention = prepared_rotary_attention<H=H, KV=1, HD=HD, QK_NORM=0, SOFTCAP=0>(
+        hidden=before.y, cosine=angles.cosine, sine=angles.sine, bias=bias,
+        prior_keys=keys, prior_values=values, cap=1);
+    weighted = mul(a=attention.y, b=before.gate);
+    residual = add(a=x, b=weighted.y);
+    after = pi05_adaptive_norm(x=residual.y, condition=condition);
+    mlp = gemma_mlp<FFN=EF>(x=after.y);
+    gated = mul(a=mlp.y, b=after.gate);
+    result = add(a=residual.y, b=gated.y, y=y);
+}
+
+// Each update can see all actions in the current chunk. Only the original
+// observation keys and values survive between velocity evaluations.
+module pi05_velocity<B, P, K, A, E, H, HD, EF, L>(
+    in prefix_valid[B, P], in prefix_keys[L, B, 1, P, HD], in prefix_values[L, B, 1, P, HD],
+    in actions[B, K, A], in time[B], out velocity[B, K, A]) {
+    const markers[K];
+    step = smolvla_time<E=E>(time=time);
+    projected = biased_fc<OUTPUT=E>(x=actions);
+    up = biased_fc<OUTPUT=E>(x=step.y);
+    active = silu(x=up.y);
+    down = biased_fc<OUTPUT=E>(x=active.y);
+    condition = silu(x=down.y);
+
+    valid = ones_matrix<R=B, C=K>();
+    boundaries = unsqueeze<AXIS=0>(x=markers);
+    groups = expand<AXIS=0, SIZE=B>(x=boundaries.y);
+    layout = smolvla_layout(valid=valid.y, groups=groups.y);
+    row = unsqueeze<AXIS=1>(x=prefix_valid);
+    prefix = expand<AXIS=1, SIZE=K>(x=row.y);
+    visible = cat<AXIS=2>(a=prefix.y, b=layout.visible);
+    count = sum<AXIS=1, KEEPDIM=0>(x=prefix_valid);
+    offset = unsqueeze<AXIS=1>(x=count.y);
+    order = cumsum<AXIS=1>(x=valid.y);
+    counts = add(a=offset.y, b=order.y);
+    positions = sub(a=counts.y, b=1);
+    bias = pi05_bias(allowed=visible.y);
+    angles = gemma_rope<HD=HD>(positions=positions.y);
+    FOR layers[i in 0:L] {
+        keys = select<AXIS=0, INDEX=i>(x=prefix_keys);
+        values = select<AXIS=0, INDEX=i>(x=prefix_values);
+        block = pi05_expert_layer<H=H, EF=EF>(
+            x=i == 0 ? projected.y : layers[i - 1].block.y, keys=keys.y, values=values.y,
+            condition=condition.y, bias=bias.bias, angles=angles.rope);
+    }
+    norm = pi05_adaptive_norm(x=layers[L - 1].block.y, condition=condition.y);
+    output = biased_fc<OUTPUT=A>(x=norm.y, y=velocity);
+}

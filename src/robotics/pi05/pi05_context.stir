@@ -1,0 +1,97 @@
+from llm.gemma3.gemma3_ops import gemma_norm, gemma_rope, gemma_mlp, fc, rope_tensors;
+from llm.llama.prepared_rotary_attention import prepared_rotary_heads;
+from robotics.smolvla.smolvla_context import smolvla_layout;
+from torch.zero_vector import zero_vector;
+from torch.binary_ops import add, mul, sub;
+from torch.join_features import cat_four;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import cumsum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, select, swap_axis, unflatten, unsqueeze;
+
+module pi05_bias<B, Q, N>(in allowed[B, Q, N], out bias[B, 1, Q, N]) {
+    const excluded[];
+    axis = unsqueeze<AXIS=1>(x=allowed);
+    masked = where(condition=axis.y, a=0, b=excluded, y=bias);
+}
+
+// All valid camera and instruction tokens attend to one another. Preserve
+// the single unrepeated KV head from each layer for the action expert.
+module pi05_prefix_layer<B, P, D, H, HD, FFN>(
+    in x[B, P, D], in bias[B, 1, P, P], in angles: rope_tensors<B, P, HD>,
+    out y[B, P, D], out keys[B, 1, P, HD], out values[B, 1, P, HD]) {
+    const scale[];
+    before = gemma_norm(x=x);
+    query = fc<OUTPUT=H * HD>(x=before.y);
+    key = fc<OUTPUT=HD>(x=before.y);
+    value = fc<OUTPUT=HD>(x=before.y);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_head = unflatten<AXIS=2, FACTOR=1>(x=key.y);
+    value_head = unflatten<AXIS=2, FACTOR=1>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_head.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_head.y, y=values);
+    rotated = prepared_rotary_heads(x=q.y, cosine=angles.cosine, sine=angles.sine);
+    memory = prepared_rotary_heads(x=k.y, cosine=angles.cosine, sine=angles.sine, y=keys);
+    repeated_keys = repeat_interleave<AXIS=1, REPEATS=H>(x=keys);
+    repeated_values = repeat_interleave<AXIS=1, REPEATS=H>(x=values);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=repeated_keys.y);
+    dot = matmul(a=rotated.y, b=transposed.y);
+    scaled = mul(a=dot.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    attended = matmul(a=probabilities.y, b=repeated_values.y);
+    swap = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    rows = contiguous(x=swap.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT=D>(x=merged.y);
+    residual = add(a=x, b=output.y);
+    after = gemma_norm(x=residual.y);
+    mlp = gemma_mlp<FFN=FFN>(x=after.y);
+    result = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module pi05_context<B, Q, T, D, V, H, HD, FFN, L>(
+    in features[3, B, T, D], in present[3, B], in ids[B, Q], in valid[B, Q],
+    out encoded[B, 3 * T + Q, D], out prefix_valid[B, 3 * T + Q],
+    out prefix_keys[L, B, 1, 3 * T + Q, HD], out prefix_values[L, B, 1, 3 * T + Q, HD]) {
+    const tokens[V, D];
+    const gain[];
+    starts = zero_vector<N=3 * T + Q>();
+    FOR views[i in 0:3] {
+        image = select<AXIS=0, INDEX=i>(x=features);
+        used = select<AXIS=0, INDEX=i>(x=present);
+        column = unsqueeze<AXIS=1>(x=used.y);
+        keep = expand<AXIS=1, SIZE=T>(x=column.y);
+    }
+    words = embedding(indices=ids, weight=tokens);
+    language = mul(a=words.y, b=gain);
+    inputs = cat_four<AXIS=1>(a=views[0].image.y, b=views[1].image.y, c=views[2].image.y, d=language.y);
+    mask = cat_four<AXIS=1>(a=views[0].keep.y, b=views[1].keep.y, c=views[2].keep.y, d=valid, y=prefix_valid);
+    boundaries = unsqueeze<AXIS=0>(x=starts.y);
+    groups = expand<AXIS=0, SIZE=B>(x=boundaries.y);
+    layout = smolvla_layout(valid=prefix_valid, groups=groups.y);
+    count = cumsum<AXIS=1>(x=prefix_valid);
+    positions = sub(a=count.y, b=1);
+    bias = pi05_bias(allowed=layout.visible);
+    angles = gemma_rope<HD=HD>(positions=positions.y);
+    FOR layers[i in 0:L] {
+        block = pi05_prefix_layer<H=H, FFN=FFN>(x=i == 0 ? inputs.y : layers[i - 1].block.y,
+            bias=bias.bias, angles=angles.rope);
+        key = unsqueeze<AXIS=0>(x=block.keys);
+        value = unsqueeze<AXIS=0>(x=block.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        }
+        else {
+            extend_k = cat<AXIS=0>(a=layers[i - 1].keys, b=key.y, y=keys);
+            extend_v = cat<AXIS=0>(a=layers[i - 1].values, b=value.y, y=values);
+        }
+    }
+    norm = gemma_norm(x=layers[L - 1].block.y, y=encoded);
+    prefix_keys = layers[L - 1].keys;
+    prefix_values = layers[L - 1].values;
+}

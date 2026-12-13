@@ -1,0 +1,78 @@
+---
+title: π0.5
+description: Encode three camera slots and a task with state tokens, then sample 50 actions with a shared prefix cache.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+The [LeRobot implementation](https://github.com/huggingface/lerobot/tree/v0.7.1/src/lerobot/policies/pi05)
+uses one observation per batch row. Use a positive batch size `B` and bind
+the same checkpoint throughout. Each observation produces a single
+50-step action chunk.
+
+| Checkpoint | Camera order | State channels | Action channels | Normalization |
+| --- | --- | ---: | ---: | --- |
+| [Base](https://huggingface.co/lerobot/pi05_base) | `base_0_rgb`, `left_wrist_0_rgb`, `right_wrist_0_rgb` | 32 | 32 | Per-channel quantiles |
+| [LIBERO v0.4.4](https://huggingface.co/lerobot/pi05_libero_finetuned_v044) | `image`, `image2`, empty | 8 | 7 | Per-channel mean and standard deviation |
+
+## Encode a view
+
+Call `pi05_observe` on each camera. Use RGB values in `[0, 1]`. Scale
+the longer side to 224 and round the other side down. Use bilinear
+interpolation with corners unaligned, clamp to `[0, 1]`, center on a
+black square and put any extra padding on the bottom or right. Apply
+`2 * image - 1` and pass FP32 `pixels[B, 3, 224, 224]`. Use all `-1` for
+the missing LIBERO view.
+
+Keep the 256 projected patch features in order. Stack the three FP32
+`features[B, 256, 2048]` outputs along a new leading axis. The CPU
+BF16 policy keeps the vision tower and projection in FP32. This entry
+has no cache.
+
+<EntryInterfaces usage="encode-a-view" />
+
+## Build the prefix
+
+Call `pi05_prefix` once per observation. The state is part of the prompt.
+Use the checkpoint's normalization statistics and its
+[LeRobot prompt processor](https://github.com/huggingface/lerobot/blob/v0.7.1/src/lerobot/policies/pi05/processor_pi05.py).
+It discretizes the normalized state into 256 bins, includes the space-separated
+indices after the task and ends the prompt with a newline and `Action: `.
+Use the PaliGemma tokenizer. Set `Q` to the instruction tensor width,
+including padding. LeRobot uses 200.
+
+| Input | Contents |
+| --- | --- |
+| `features[3, B, 256, 2048]` | FP32 projected camera tokens in the order above. |
+| `present[3, B]` | Boolean. True for real cameras. Set the third slot to false for LIBERO. |
+| `ids[B, Q]` | Int64 prompt IDs between 0 and 257,151. Right-pad each row. |
+| `valid[B, Q]` | Boolean. True for real tokens and false for padding. |
+
+The BF16 result `encoded[B, P, 2048]` represents all views and prompt tokens.
+Keep the Boolean `prefix_valid[B, P]` and BF16 `prefix_keys` and `prefix_values`,
+each `[18, B, 1, P, 256]` in layer, batch, key/value head, position and
+channel order. Use `P = 768 + Q`. Masked slots still count toward the
+physical length. With `Q=200`, both checkpoints use `P=968`.
+
+<EntryInterfaces usage="build-the-prefix" />
+
+## Update the action chunk
+
+Set `P` to the physical prefix length and call `pi05_denoise` ten times.
+Pass the **same** `prefix_valid`, `prefix_keys` and `prefix_values` every
+time. The action expert uses one time per row and returns FP32
+`velocity[B, 50, 32]`. Each call sees the entire current chunk.
+
+| Call | FP32 `time[B]` | FP32 `actions[B, 50, 32]` | Next actions |
+| --- | --- | --- | --- |
+| First | 1.0 | Independent standard normal noise `x0` | `x1 = x0 - 0.1 * velocity` |
+| Second | 0.9 | `x1` | `x2 = x1 - 0.1 * velocity` |
+| Third through tenth | 0.8 down to 0.1 | Previous update | Subtract `0.1 * velocity` again |
+
+After the last update, keep the action channels listed above and undo
+their normalization. For LIBERO, keep the first seven channels **after**
+sampling all 32. Start a fresh prefix and noise sample on a new
+observation. The entries cover single-observation inference without
+real-time guidance or additional observation history.
+
+<EntryInterfaces usage="update-the-action-chunk" />

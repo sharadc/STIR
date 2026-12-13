@@ -1,0 +1,24 @@
+from pi05_camera import pi05_camera;
+from pi05_context import pi05_context;
+from pi05_velocity import pi05_velocity;
+
+module pi05_observe<B>(in pixels[B, 3, 224, 224], out features[B, 256, 2048]) {
+    model = pi05_camera<G=16, WIDTH=1152, VL=27, VH=16, VF=4304, D=2048>(
+        pixels=pixels, features=features);
+}
+
+module pi05_prefix<B, Q>(in features[3, B, 256, 2048], in present[3, B], in ids[B, Q], in valid[B, Q],
+    out encoded[B, 768 + Q, 2048], out prefix_valid[B, 768 + Q],
+    out prefix_keys[18, B, 1, 768 + Q, 256], out prefix_values[18, B, 1, 768 + Q, 256]) {
+    model = pi05_context<T=256, D=2048, V=257152, H=8, HD=256, FFN=16384, L=18>(
+        features=features, present=present, ids=ids, valid=valid, encoded=encoded,
+        prefix_valid=prefix_valid, prefix_keys=prefix_keys, prefix_values=prefix_values);
+}
+
+module pi05_denoise<B, P>(
+    in prefix_valid[B, P], in prefix_keys[18, B, 1, P, 256], in prefix_values[18, B, 1, P, 256],
+    in actions[B, 50, 32], in time[B], out velocity[B, 50, 32]) {
+    model = pi05_velocity<K=50, A=32, E=1024, H=8, HD=256, EF=4096, L=18>(
+        prefix_valid=prefix_valid, prefix_keys=prefix_keys, prefix_values=prefix_values,
+        actions=actions, time=time, velocity=velocity);
+}

@@ -1,0 +1,9 @@
+from multimodal.siglip.siglip_vision import siglip_vision;
+from vision.common.transformer_ops import biased_fc;
+
+module pi05_camera<B, G, WIDTH, VL, VH, VF, D>(
+    in pixels[B, 3, 14 * G, 14 * G], out features[B, G * G, D]) {
+    vision = siglip_vision<D=WIDTH, LAYERS=VL, HEADS=VH, FFN=VF, PATCH=14, APPROXIMATE=1>(
+        pixel_values=pixels);
+    projection = biased_fc<OUTPUT=D>(x=vision.features, y=features);
+}
