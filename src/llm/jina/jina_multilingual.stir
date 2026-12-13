@@ -1,0 +1,71 @@
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from torch.attention_contractions import unbind_qkv, contract_channels, contract_keys;
+from torch.binary_ops import add, mul, ne;
+from torch.masked_selection import masked_fill;
+from torch.nn_ops import embedding, softmax;
+from torch.prompt_primitives import full;
+from torch.quantile_ops import full_vector;
+from torch.reduction_ops import cumsum;
+from torch.shape_ops import flatten, select, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import tanh;
+
+module jina_xlm_embedding<B, Q, D, VOCAB, LIMIT>(in ids[B, Q], out y[B, Q, D]) {
+    const words[VOCAB, D];
+    const positions[LIMIT + 2, D];
+    const types[1, D];
+    const zero[];
+    tokens = embedding(indices=ids, weight=words);
+    visible = ne(a=ids, b=1);
+    active = to_index(x=visible.y);
+    cumulative = cumsum<AXIS=1>(x=active.y);
+    counts = to_index(x=cumulative.y);
+    offset = add(a=counts.y, b=0);
+    valid_counts = mul(a=offset.y, b=active.y);
+    indices = to_index(x=valid_counts.y);
+    shifted = add(a=indices.y, b=1);
+    position = embedding(indices=shifted.y, weight=positions);
+    placed = add(a=tokens.y, b=position.y);
+    type_ids = full_vector<B=Q>(value=zero);
+    segments = embedding(indices=type_ids.y, weight=types);
+    combined = add(a=placed.y, b=segments.y);
+    norm = vision_norm(x=combined.y, y=y);
+}
+
+module jina_xlm_block<B, Q, D, H, F>(in x[B, Q, D], in valid[B, Q], out y[B, Q, D]) {
+    const scale[];
+    const negative[];
+    const zero[];
+    joint = biased_fc<OUTPUT=3 * D>(x=x);
+    triple = unflatten<AXIS=2, FACTOR=3>(x=joint.y);
+    heads = unflatten<AXIS=3, FACTOR=H>(x=triple.y);
+    split = unbind_qkv(x=heads.y);
+    scaled = mul(a=split.k, b=scale);
+    scores = contract_channels(q=split.q, k=scaled.y);
+    blocked = full<A0=B, A1=Q>(value=negative);
+    visible = masked_fill(x=blocked.y, mask=valid, value=zero);
+    key_mask = unsqueeze<AXIS=1>(x=visible.y);
+    bias = unsqueeze<AXIS=1>(x=key_mask.y);
+    masked = add(a=scores.y, b=bias.y);
+    weights = softmax<AXIS=3>(x=masked.y);
+    context = contract_keys(p=weights.y, v=split.v);
+    rows = flatten<AXIS=2>(x=context.y);
+    project = biased_fc<OUTPUT=D>(x=rows.y);
+    residual = add(a=project.y, b=x);
+    attention_norm = vision_norm(x=residual.y);
+    ffn = vision_mlp<FFN=F, APPROXIMATE=0>(x=attention_norm.y);
+    combined = add(a=ffn.y, b=attention_norm.y);
+    output_norm = vision_norm(x=combined.y, y=y);
+}
+
+module jina_multilingual<B, Q, D, H, F, VOCAB, LIMIT, LAYERS>(
+    in ids[B, Q], in valid[B, Q], out logits[B, 1]) {
+    source = jina_xlm_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT>(ids=ids);
+    FOR layers[i in 0:LAYERS] {
+        block = jina_xlm_block<H=H, F=F>(x=i == 0 ? source.y : layers[i - 1].block.y, valid=valid);
+    }
+    first = select<AXIS=1, INDEX=0>(x=layers[LAYERS - 1].block.y);
+    hidden = biased_fc<OUTPUT=D>(x=first.y);
+    active = tanh(x=hidden.y);
+    score = biased_fc<OUTPUT=1>(x=active.y, y=logits);
+}

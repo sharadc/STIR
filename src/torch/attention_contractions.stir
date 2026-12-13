@@ -1,0 +1,9 @@
+// Unpack a joint projection in query, key, value order.
+primitive module unbind_qkv<B, Q, H, D>(
+    in x[B, Q, 3, H, D], out q[B, Q, H, D], out k[B, Q, H, D], out v[B, Q, H, D]);
+
+// Sum over head channels, then over key positions. The token axis precedes heads.
+primitive module contract_channels<B, Q, K, H, D>(
+    in q[B, Q, H, D], in k[B, K, H, D], out y[B, H, Q, K]);
+primitive module contract_keys<B, Q, K, H, D>(
+    in p[B, H, Q, K], in v[B, K, H, D], out y[B, Q, H, D]);

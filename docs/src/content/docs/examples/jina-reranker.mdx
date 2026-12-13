@@ -1,6 +1,6 @@
 ---
 title: Jina Reranker
-description: Score a list of passages in one Qwen3 prompt and reuse the query and document vectors.
+description: Score individual multilingual pairs or rank a list of passages in a single Qwen3 prompt.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -47,3 +47,26 @@ vectors and one query vector per block. Weight each block's query vector
 by its largest `(1 + score) / 2`, then use the weighted mean to recompute
 cosines against all document vectors in float32. Sort the resulting scores
 in descending order.
+
+## Score multilingual pairs
+
+<EntryInterfaces usage="score-multilingual-pairs" />
+
+For `jina_reranker_v2_base_multilingual`, make one row per query and
+passage pair. Repeat the query to compare several passages. Set `B`
+to the number of pairs and `Q` to the padded width, with at most 1,024
+tokens per pair including special tokens. Both sizes are positive.
+
+Use the checkpoint's XLM-R tokenizer in pair mode. Pack
+`<s> query </s></s> passage </s>` and pad on the right with ID 1.
+Supply `ids[B, Q]` as integers in `0..250001` and `valid[B, Q]` as
+a Boolean mask. Set it to true for all real tokens, including separators.
+The module derives positions from non-padding IDs and uses one token
+type throughout.
+
+The classifier reads the first token and returns one BF16 relevance
+logit per row in `logits[B, 1]`. Rank the rows for each query in descending
+order. For the score used by `compute_score`, apply a sigmoid to each
+logit in float32. Split long passages into windows before this call and
+combine their scores in the caller. Each pair is independent and there
+is no state to carry forward.
