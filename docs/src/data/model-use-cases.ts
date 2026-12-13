@@ -7,7 +7,7 @@ const useCases = [
   {
     id: 'text-analysis', label: 'Text analysis and retrieval',
     guides: [
-      'bert', 'clipstral-text', 'clm', 'deberta', 'distilbert-classification', 'electra',
+      'bert', 'clipstral-text', 'clm', 'deberta', 'distilbert-classification', 'dozero', 'electra',
       'embedding-gemma-2', 'fnet', 'granite-embedding-r2', 'gte', 'harrier-oss-v1-0-6b',
       'harrier-oss-v1-270m', 'harrier-oss-v1-27b', 'iris-content-guard', 'jina-reranker', 'lateon',
       'lateon-hpool-regularized', 'laya', 'lfm25-encoder', 'lfm25-pii', 'lfm25-policy',
@@ -30,7 +30,7 @@ const useCases = [
     guides: [
       'artemis-decision', 'd3-decisions', 'gev-26b-decide', 'karpo', 'lemondecider-4b-preview',
       'lfm25-router', 'liquid-d1-3b', 'livekit-turn', 'pplx-decider-early', 'pplx-decider-v1-2',
-      'pplx-decider-v1-3', 'strands-decider', 'vlx-decide',
+      'pplx-decider-v1-3', 'qwen2-math-rewards', 'strands-decider', 'vlx-decide',
     ],
   },
   { id: 'multimodal', label: 'Multimodal models', root: 'multimodal' },
