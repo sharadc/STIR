@@ -1,0 +1,8 @@
+from ltx_video import ltx_video_model;
+
+module ltx_video<B, N, S>(
+    in latent[B, N, 128], in timestep[B, N], in coordinates[B, 3, N],
+    in text[B, S, 4096], in valid[B, S], out velocity[B, N, 128]) {
+    model = ltx_video_model<C=128, TEXT=4096, FREQ=256, D=2048, HEADS=32, FFN=8192, LAYERS=28, BANDS=341>(
+        latent=latent, timestep=timestep, coordinates=coordinates, text=text, valid=valid, velocity=velocity);
+}

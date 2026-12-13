@@ -1,0 +1,101 @@
+from ltx_attention import ltx_angles, ltx_text_attention, ltx_video_attention;
+from torch.binary_ops import add, div, mul, sub;
+from torch.creation_ops import arange;
+from torch.nn_ops import rms_norm;
+from torch.shape_ops import cat, flatten, select, slice, unflatten, unsqueeze;
+from torch.unary_ops import cos, exp, gelu, silu, sin;
+from vision.common.transformer_ops import biased_fc, vision_mlp;
+from world.wan.wan_denoiser import wan_adaptive_norm;
+
+module ltx_time<B, S, FREQ, D>(in timestep[B, S], out time[B, S, D], out controls[B, S, 6, D]) {
+    const negative_log_period[];
+    static HALF = exact_div(FREQ, 2);
+    flattened = flatten<AXIS=0>(x=timestep);
+    indices = arange<N=HALF>();
+    scaled = mul(a=indices.y, b=negative_log_period);
+    exponents = div(a=scaled.y, b=HALF);
+    frequencies = exp(x=exponents.y);
+    row = unsqueeze<AXIS=0>(x=frequencies.y);
+    column = unsqueeze<AXIS=1>(x=flattened.y);
+    phases = mul(a=column.y, b=row.y);
+    angles = mul(a=phases.y, b=1);
+    sines = sin(x=angles.y);
+    cosines = cos(x=angles.y);
+    sinusoid = cat<AXIS=1>(a=sines.y, b=cosines.y);
+    cos_part = slice<AXIS=1, START=HALF, STOP=FREQ, STEP=1>(x=sinusoid.y);
+    sin_part = slice<AXIS=1, START=0, STOP=HALF, STEP=1>(x=sinusoid.y);
+    embedding = cat<AXIS=1>(a=cos_part.y, b=sin_part.y);
+    first = biased_fc<OUTPUT=D>(x=embedding.y);
+    activated = silu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=activated.y);
+    arranged = unflatten<AXIS=0, FACTOR=B>(x=second.y, y=time);
+    modulated = silu(x=second.y);
+    projected = biased_fc<OUTPUT=6 * D>(x=modulated.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=projected.y);
+    split = unflatten<AXIS=2, FACTOR=6>(x=rows.y, y=controls);
+}
+
+module ltx_modulate<B, N, D>(in x[B, N, D], in scale[B, N, D], in shift[B, N, D],
+    out y[B, N, D]) {
+    const epsilon[];
+    normalized = rms_norm(x=x, epsilon=epsilon);
+    offset = add(a=scale, b=1);
+    scaled = mul(a=normalized.y, b=offset.y);
+    adjusted = add(a=scaled.y, b=shift, y=y);
+}
+
+module ltx_block<B, N, D, S, HEADS, FFN>(in x[B, N, D], in text[B, S, D], in bias[B, 1, S],
+    in controls[B, N, 6, D], in cosine[B, N, D], in sine[B, N, D], out y[B, N, D]) {
+    const table[6, D];
+    row = unsqueeze<AXIS=0>(x=table);
+    base = unsqueeze<AXIS=0>(x=row.y);
+    updated = add(a=base.y, b=controls);
+    attention_shift = select<AXIS=2, INDEX=0>(x=updated.y);
+    attention_scale = select<AXIS=2, INDEX=1>(x=updated.y);
+    attention_gate = select<AXIS=2, INDEX=2>(x=updated.y);
+    mlp_shift = select<AXIS=2, INDEX=3>(x=updated.y);
+    mlp_scale = select<AXIS=2, INDEX=4>(x=updated.y);
+    mlp_gate = select<AXIS=2, INDEX=5>(x=updated.y);
+    prepared = ltx_modulate(x=x, shift=attention_shift.y, scale=attention_scale.y);
+    video = ltx_video_attention<HEADS=HEADS>(x=prepared.y, cosine=cosine, sine=sine);
+    gated = mul(a=video.y, b=attention_gate.y);
+    residual = add(a=x, b=gated.y);
+    prompt = ltx_text_attention<HEADS=HEADS>(x=residual.y, text=text, bias=bias);
+    conditioned = add(a=residual.y, b=prompt.y);
+    features = ltx_modulate(x=conditioned.y, shift=mlp_shift.y, scale=mlp_scale.y);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=1>(x=features.y);
+    change = mul(a=mlp.y, b=mlp_gate.y);
+    output = add(a=conditioned.y, b=change.y, y=y);
+}
+
+module ltx_caption<B, S, TEXT, D>(in text[B, S, TEXT], out y[B, S, D]) {
+    first = biased_fc<OUTPUT=D>(x=text);
+    activated = gelu<APPROXIMATE=1>(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=activated.y, y=y);
+}
+
+module ltx_video_model<B, N, S, C, TEXT, FREQ, D, HEADS, FFN, LAYERS, BANDS>(
+    in latent[B, N, C], in timestep[B, N], in coordinates[B, 3, N],
+    in text[B, S, TEXT], in valid[B, S], out velocity[B, N, C]) {
+    const table[2, D];
+    rotary = ltx_angles<BANDS=BANDS>(coordinates=coordinates);
+    padding = sub(a=1, b=valid);
+    penalty = mul(a=padding.y, b=-10000);
+    bias = unsqueeze<AXIS=1>(x=penalty.y);
+    input = biased_fc<OUTPUT=D>(x=latent);
+    timing = ltx_time<FREQ=FREQ, D=D>(timestep=timestep);
+    caption = ltx_caption<D=D>(text=text);
+    FOR layers[i in 0:LAYERS] {
+        block = ltx_block<HEADS=HEADS, FFN=FFN>(
+            x=i == 0 ? input.y : layers[i - 1].block.y, text=caption.y, bias=bias.y,
+            controls=timing.controls, cosine=rotary.cosine, sine=rotary.sine);
+    }
+    row = unsqueeze<AXIS=0>(x=table);
+    base = unsqueeze<AXIS=0>(x=row.y);
+    time = unsqueeze<AXIS=2>(x=timing.time);
+    adjusted = add(a=base.y, b=time.y);
+    shift = select<AXIS=2, INDEX=0>(x=adjusted.y);
+    scale = select<AXIS=2, INDEX=1>(x=adjusted.y);
+    final = wan_adaptive_norm(x=layers[LAYERS - 1].block.y, shift=shift.y, scale=scale.y);
+    prediction = biased_fc<OUTPUT=C>(x=final.y, y=velocity);
+}

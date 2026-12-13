@@ -1,0 +1,93 @@
+from llm.granite.ops import norm;
+from torch.binary_ops import add, div, mul, pow, sub;
+from torch.packed_video_ops import key_bias_sdpa, stack_components, stack_coordinates;
+from torch.patch_sequence_ops import zeros_like;
+from torch.shape_ops import cat, flatten, repeat_interleave, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, neg, ones_like, sin;
+from torch.window_ops import linspace;
+from vision.common.transformer_ops import biased_fc;
+from world.wan.wan_attention import wan_attention_sum;
+
+// Frequency-major order, with time, vertical and horizontal components
+// interleaved. The first two channels pass through unchanged.
+module ltx_angles<B, N, BANDS>(in coordinates[B, 3, N],
+    out cosine[B, N, 6 * BANDS + 2], out sine[B, N, 6 * BANDS + 2]) {
+    const pi[];
+    t = select<AXIS=1, INDEX=0>(x=coordinates);
+    h = select<AXIS=1, INDEX=1>(x=coordinates);
+    w = select<AXIS=1, INDEX=2>(x=coordinates);
+    temporal = div(a=t.y, b=20);
+    vertical = div(a=h.y, b=2048);
+    horizontal = div(a=w.y, b=2048);
+    grid = stack_coordinates(t=temporal.y, h=vertical.y, w=horizontal.y);
+    steps = linspace<N=BANDS>(start=0, stop=1);
+    powers = pow(a=10000, b=steps.y);
+    radians = mul(a=powers.y, b=pi);
+    frequencies = div(a=radians.y, b=2);
+    axis = unsqueeze<AXIS=3>(x=grid.y);
+    doubled = mul(a=axis.y, b=2);
+    centered = sub(a=doubled.y, b=1);
+    phases = mul(a=frequencies.y, b=centered.y);
+    layout = swap_axis<AXIS0=2, AXIS1=3>(x=phases.y);
+    channels = flatten<AXIS=2>(x=layout.y);
+    c = cos(x=channels.y);
+    s = sin(x=channels.y);
+    cp = repeat_interleave<AXIS=2, REPEATS=2>(x=c.y);
+    sp = repeat_interleave<AXIS=2, REPEATS=2>(x=s.y);
+    left_c = slice<AXIS=2, START=0, STOP=2, STEP=1>(x=cp.y);
+    left_s = slice<AXIS=2, START=0, STOP=2, STEP=1>(x=sp.y);
+    ones = ones_like(x=left_c.y);
+    zeros = zeros_like(x=left_s.y);
+    full_c = cat<AXIS=2>(a=ones.y, b=cp.y, y=cosine);
+    full_s = cat<AXIS=2>(a=zeros.y, b=sp.y, y=sine);
+}
+
+module ltx_rotary<B, N, D>(in x[B, N, D], in cosine[B, N, D],
+    in sine[B, N, D], out y[B, N, D]) {
+    pairs = unflatten<AXIS=2, FACTOR=exact_div(D, 2)>(x=x);
+    real = select<AXIS=3, INDEX=0>(x=pairs.y);
+    imaginary = select<AXIS=3, INDEX=1>(x=pairs.y);
+    negative = neg(x=imaginary.y);
+    swapped = stack_components(a=negative.y, b=real.y);
+    rotated = flatten<AXIS=2>(x=swapped.y);
+    direct = mul(a=x, b=cosine);
+    mixed = mul(a=rotated.y, b=sine);
+    result = add(a=direct.y, b=mixed.y, y=y);
+}
+
+module ltx_video_attention<B, N, D, HEADS>(in x[B, N, D],
+    in cosine[B, N, D], in sine[B, N, D], out y[B, N, D]) {
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=x);
+    value = biased_fc<OUTPUT=D>(x=x);
+    q = norm(x=query.y);
+    k = norm(x=key.y);
+    rotated_q = ltx_rotary(x=q.y, cosine=cosine, sine=sine);
+    rotated_k = ltx_rotary(x=k.y, cosine=cosine, sine=sine);
+    queries = unflatten<AXIS=2, FACTOR=HEADS>(x=rotated_q.y);
+    keys = unflatten<AXIS=2, FACTOR=HEADS>(x=rotated_k.y);
+    values = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    attended = wan_attention_sum(query=queries.y, key=keys.y, value=values.y);
+    projected = biased_fc<OUTPUT=D>(x=attended.y, y=y);
+}
+
+module ltx_text_attention<B, N, D, S, HEADS>(in x[B, N, D], in text[B, S, D],
+    in bias[B, 1, S], out y[B, N, D]) {
+    repeated = repeat_interleave<AXIS=0, REPEATS=HEADS>(x=bias);
+    mask = unflatten<AXIS=0, FACTOR=B>(x=repeated.y);
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=text);
+    value = biased_fc<OUTPUT=D>(x=text);
+    q = norm(x=query.y);
+    k = norm(x=key.y);
+    queries = unflatten<AXIS=2, FACTOR=HEADS>(x=q.y);
+    keys = unflatten<AXIS=2, FACTOR=HEADS>(x=k.y);
+    values = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q_head = swap_axis<AXIS0=1, AXIS1=2>(x=queries.y);
+    k_head = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    v_head = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+    attended = key_bias_sdpa(query=q_head.y, key=k_head.y, value=v_head.y, bias=mask.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=sequence.y);
+    projected = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}

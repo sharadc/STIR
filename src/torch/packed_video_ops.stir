@@ -1,0 +1,10 @@
+// Stack coordinate planes or channel pairs along a new final axis.
+primitive module stack_coordinates<B, N>(
+    in t[B, N], in h[B, N], in w[B, N], out y[B, N, 3]);
+primitive module stack_components<B, N, D>(
+    in a[B, N, D], in b[B, N, D], out y[B, N, D, 2]);
+
+// Apply a per-head additive bias shared across all query positions.
+primitive module key_bias_sdpa<B, H, Q, K, D>(
+    in query[B, H, Q, D], in key[B, H, K, D], in value[B, H, K, D],
+    in bias[B, H, 1, K], out y[B, H, Q, D]);

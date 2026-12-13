@@ -1,0 +1,45 @@
+---
+title: LTX-Video
+description: Denoise packed video latents for a text prompt or a fixed opening frame.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Denoise packed video
+
+Call `ltx_video` once per scheduler step for the
+[LTX-Video transformer](https://huggingface.co/Lightricks/LTX-Video/tree/8984fa25007f376c1a299016d0957a37a2f797bb/transformer).
+The caller encodes the prompt and any reference frame, then runs the
+scheduler and decodes the final video.
+
+Set `B` to the number of videos in this call and `S` to the padded T5
+prompt length, typically 128. Set `N` to the number of latent positions.
+For a clip with `8*(F-1)+1` frames and `32*H` by `32*W` pixels, use
+`N = F*H*W`. All sizes are positive. Flatten positions in frame, row,
+column order, with column changing fastest.
+
+| Port | What to pass |
+| --- | --- |
+| `latent[B,N,128]` | BF16 noisy latent tokens. For a reference image, standardize VAE channels using the checkpoint mean and standard deviation before packing. |
+| `timestep[B,N]` | FP32 scheduler timestep per latent token. Use zero for fixed tokens. |
+| `coordinates[B,3,N]` | FP32 time, vertical and horizontal coordinates. For zero-based latent position `(f,r,c)` use `(8*f/fps, 32*r, 32*c)`, with a positive frame rate in frames per second. |
+| `text[B,S,4096]` | BF16 T5 encoder states in prompt order. |
+| `valid[B,S]` | Boolean key mask. True admits a text position and false hides padding. Keep at least one visible token per row. |
+
+Read `velocity[B,N,128]` in BF16 with the input packing. For a
+17-frame video at 24 fps and 320 by 512 pixels, use `N=3*10*16=480`.
+The first 160 positions belong to the opening latent frame.
+
+| Mode | At timestep `t` | Scheduler update |
+| --- | --- | --- |
+| Text to video | Set every timestep to `t`. | Advance the whole latent. |
+| Image to video | Place the normalized reference in the first `H*W` positions with timestep zero. Set the rest to `t`. | Advance only positions after the opening frame. Copy the opening frame unchanged. |
+
+For example, compute velocity at `t₀` and let the scheduler update the
+moving positions. At `t₁` pass the updated latent with the new timestep
+values. Keep the same coordinates, prompt, mask and any fixed reference.
+For classifier-free guidance, combine the two predictions before
+updating the latent. Keep the scheduler history between calls. The
+transformer has no cache.
+
+<EntryInterfaces usage="denoise-packed-video" />
