@@ -1,0 +1,79 @@
+from audio.whisper.whisper_ops import cache_tensors, fc, mel_convolution, whisper_encoder_block;
+from llm.qwen2.qwen2_omni import omni_audio_prompt;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.advanced_index_2d import index_axis;
+from torch.binary_ops import add, div;
+from torch.log_softmax_ops import log_softmax;
+from torch.nn_ops import softmax;
+from torch.shape_ops import select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu;
+
+// Scale the score matrix once. The query projection has no extra multiplier.
+module dcn_qkv<B, Q, K, D, H>(
+    in x[B, Q, D],
+    in source[B, K, D],
+    out q[B, H, Q, exact_div(D, H)],
+    out cache: cache_tensors<B, H, K, exact_div(D, H)>
+) {
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = fc<OUTPUT=D>(x=source);
+    value = biased_fc<OUTPUT=D>(x=source);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    query_rows = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y, y=q);
+    key_rows = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y, y=cache.keys);
+    value_rows = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y, y=cache.values);
+}
+
+// The audio tower attends independently within each 200-frame window.
+module dcn_window<T, static AUDIO>(in features[128, T], out audio[floor_div(T + 1, 4), AUDIO.O]) {
+    const positions[AUDIO.MAX, AUDIO.D];
+    const two[];
+    batch = unsqueeze<AXIS=0>(x=features);
+    conv1 = mel_convolution<OUTPUT=AUDIO.D, STRIDE=1>(x=batch.y);
+    gelu1 = gelu<APPROXIMATE=0>(x=conv1.y);
+    conv2 = mel_convolution<OUTPUT=AUDIO.D, STRIDE=2>(x=gelu1.y);
+    gelu2 = gelu<APPROXIMATE=0>(x=conv2.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=gelu2.y);
+    prefix = slice<AXIS=0, START=0, STOP=floor_div(T + 1, 2), STEP=1>(x=positions);
+    table = unsqueeze<AXIS=0>(x=prefix.y);
+    initial = add(a=rows.y, b=table.y);
+    FOR layers[i in 0:AUDIO.L] {
+        x = i == 0 ? initial.y : layers[i - 1].block.y;
+        block = whisper_encoder_block<H=AUDIO.H, FFN=AUDIO.F>(x=x);
+        replace block.attention.qkv with dcn_qkv<H=AUDIO.H>;
+    }
+    // Drop a final unpaired frame only after self attention.
+    even = slice<AXIS=1, START=0, STOP=2 * floor_div(T + 1, 4), STEP=2>(x=layers[AUDIO.L - 1].block.y);
+    odd = slice<AXIS=1, START=1, STOP=2 * floor_div(T + 1, 4), STEP=2>(x=layers[AUDIO.L - 1].block.y);
+    paired = add(a=even.y, b=odd.y);
+    pooled = div(a=paired.y, b=two);
+    normalized = vision_norm(x=pooled.y);
+    projected = biased_fc<OUTPUT=AUDIO.O>(x=normalized.y);
+    result = select<AXIS=0, INDEX=0>(x=projected.y, y=audio);
+}
+
+module dcn_question<Q, A, K, static TEXT>(
+    in ids[Q], in audio[A, TEXT.D], in labels[K], out log_probs[K], out probabilities[K]) {
+    prompt = omni_audio_prompt<TEXT=TEXT>(ids=ids, audio=audio);
+    answer = select<AXIS=0, INDEX=Q - 1>(x=prompt.logits);
+    full = log_softmax<AXIS=0>(x=answer.y);
+    row = unsqueeze<AXIS=0>(x=full.y);
+    options = index_axis<AXIS=1>(x=row.y, indices=labels);
+    selected = select<AXIS=0, INDEX=0>(x=options.y, y=log_probs);
+    normalized = softmax(x=selected.y, y=probabilities);
+}
+
+static AUDIO = {MAX: 1500, D: 1280, H: 20, F: 5120, L: 32, O: 3584};
+static TEXT = {D: 3584, H: 28, KV: 4, HD: 128, F: 18944, L: 28, V: 152064};
+
+module dialog_dcn_1_7b_window<T>(in features[128, T], out audio[floor_div(T + 1, 4), 3584]) {
+    window = dcn_window<AUDIO=AUDIO>(features=features, audio=audio);
+}
+
+module dialog_dcn_1_7b_question<Q, A, K>(
+    in ids[Q], in audio[A, 3584], in labels[K], out log_probs[K], out probabilities[K]) {
+    model = dcn_question<TEXT=TEXT>(
+        ids=ids, audio=audio, labels=labels, log_probs=log_probs, probabilities=probabilities);
+}

@@ -1,0 +1,40 @@
+from "Qwen2.5-CascadeRL-RM-72B.stir" import qwen2_reward_block;
+from llm.gemma4.strands_decider_text import strands_rotary_table;
+from llm.llama.ops import default_rope_frequencies, embedding, fc, rms_norm;
+from torch.binary_ops import eq, le;
+from torch.creation_ops import arange;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.selection_ops import where;
+from torch.shape_ops import expand, unsqueeze;
+
+// In a text and audio prompt all three mRoPE coordinates agree. Audio
+// placeholders occupy consecutive positions just like text tokens.
+module omni_audio_prompt<Q, A, static TEXT>(
+    in ids[Q], in audio[A, TEXT.D], out logits[Q, TEXT.V]) {
+    const marker[];
+    const zero[];
+    const minimum[];
+    words = embedding<ROWS=TEXT.V, D=TEXT.D>(indices=ids);
+    matches = eq(a=ids, b=marker);
+    rows = unsqueeze<AXIS=1>(x=matches.y);
+    mask = expand<AXIS=1, SIZE=TEXT.D>(x=rows.y);
+    merged = masked_scatter(x=words.y, mask=mask.y, source=audio);
+
+    steps = arange<N=Q>();
+    positions = unsqueeze<AXIS=0>(x=steps.y);
+    queries = unsqueeze<AXIS=1>(x=steps.y);
+    causal = le(a=positions.y, b=queries.y);
+    visible = where(condition=causal.y, a=zero, b=minimum);
+    heads = unsqueeze<AXIS=0>(x=visible.y);
+    batch = unsqueeze<AXIS=0>(x=heads.y);
+
+    frequencies = default_rope_frequencies<D=TEXT.HD>();
+    table = strands_rotary_table<HD=TEXT.HD>(positions=positions.y, frequencies=frequencies.inv_freq);
+    FOR layers[i in 0:TEXT.L] {
+        x = i == 0 ? merged.y : layers[i - 1].block.y;
+        block = qwen2_reward_block<B=1, Q=Q, FFN=TEXT.F, H=TEXT.H, KV=TEXT.KV, HD=TEXT.HD>(
+            x=x, rope=table.rope, bias=batch.y);
+    }
+    final = rms_norm(x=layers[TEXT.L - 1].block.y);
+    scores = fc<OUTPUT_DIM=TEXT.V>(x=final.y, y=logits);
+}

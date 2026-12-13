@@ -1,0 +1,68 @@
+---
+title: Dialog-DCN-1
+description: Encode a recorded conversation once and score multiple-choice questions over its audio.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/audio/dialog_dcn/Dialog-DCN-1-7B.stir?raw';
+
+Use these two calls for `PolyAI/Dialog-DCN-1-7B`. First encode the audio
+of each user turn. Then score one multiple-choice question over the
+conversation. You can reuse the encoded rows for a different question.
+The calls implement the [recorded-audio path](https://github.com/PolyAI-LDN/dialog-dcn-1/blob/bd928e5c854ed1e3e43dd135ee957d1a263b4833/dialog_dcn/hf.py).
+They do not manage a live stream or retain a KV cache.
+
+## Encode an audio window
+
+Use `dialog_dcn_1_7b_window` once per consecutive window of a single
+recording. Start from 16 kHz mono FP32 samples. Compute the 128-channel
+Whisper features on the whole recording with the publisher's
+`log_mel` function and `margin=0`. Its centered 400-sample Hann
+window advances by 160 samples. It drops the last STFT frame, takes
+the mel power, then applies `(max(log10(max(power, 1e-10)), -7) + 4) / 4`.
+The fixed floor matters when the loudest part is in another window.
+
+Split the result along time into 200-frame windows. Set `T` to the
+actual number of frames in this window, `3 ≤ T ≤ 200`. Pass FP32
+`features[128,T]` without padding. The window attends only within
+itself, with its position counter starting at zero. The result is BF16
+`audio[floor((T+1)/4),3584]`. Discard a trailing one or two frames
+that would produce no row.
+
+For a 213-frame recording, call with `T=200` and then `T=13`. Keep
+the first 50 rows and append the next 3. No hidden state crosses the
+boundary. If a partial window grows, encode it again and replace its
+old rows.
+
+<EntryInterfaces usage="encode-an-audio-window" />
+
+## Ask a question
+
+Call `dialog_dcn_1_7b_question` once per question. Follow
+[the release's message format](https://github.com/PolyAI-LDN/dialog-dcn-1/blob/bd928e5c854ed1e3e43dd135ee957d1a263b4833/dialog_dcn/prompt.py).
+Place the question and lettered options in a final system message,
+then open the assistant turn. Apply the release template without
+adding a second set of special tokens. For each clip, put one audio
+placeholder per encoded row between the audio start and end tokens.
+
+| Set | Pass |
+| --- | --- |
+| `1 ≤ Q ≤ 32768` | One complete unpadded int64 `ids[Q]` sequence including all placeholders. The last token is the readout position. |
+| `A ≥ 1` | BF16 `audio[A,3584]` concatenated in turn and window order. Exactly `A` occurrences of token 151646 must appear in `ids`. Tokens 151647 and 151648 delimit each clip. |
+| `2 ≤ K ≤ 86` | Int64 `labels[K]` containing the token IDs of the first `K` letters in the publisher's order, one ID per option. |
+
+The order is `ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzαβγδεζηθικλμνξοπρστυφχψω0123456789`. Encode each character separately without
+special tokens. For example, a two-option question uses `[32,33]` for
+`A` and `B`. The 213-frame example above uses `A=53`, with 53 audio
+placeholders and both delimiters counted in `Q`.
+
+`log_probs[K]` contains FP32 log probabilities from the full
+vocabulary at the final token. `probabilities[K]` renormalizes just
+those options in FP32 and sums to one. Pick the largest probability
+or retain the whole vector. For another question, supply the new
+prompt and labels with the same audio rows.
+
+<EntryInterfaces usage="ask-a-question" />
+
+<Code code={model} lang="stir" title="Dialog-DCN-1-7B.stir" />
