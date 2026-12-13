@@ -78,7 +78,12 @@ Read the normalized embeddings `image_embeddings[I,D]` and
 and `logits_per_text[T,I]` are transposes. The two-image example returns
 a 2 × 3 score matrix and its 3 × 2 transpose. Apply sigmoid to each score
 independently for pair probabilities. `image_hidden[I,N,D]` contains patch
-rows, and `text_hidden[T,Q,D]` retains all token rows. Calls carry no state.
+rows. The width of `text_hidden[T,Q,TD]` is usually `TD=D`. For
+[SigLIP 2 Giant Opt](https://huggingface.co/google/siglip2-giant-opt-patch16-384),
+call `siglip2_giant_opt_patch16_384` with `Q=64` for standard pooling.
+Its text tower returns 1,152 channels per token. The projection expands
+the pooled text embedding to 1,536 channels to match the image embedding.
+Calls carry no state.
 
 Only whole patches contribute. At 384 pixels with 14-pixel patches, the
 encoder uses 27 patches per side and discards the bottom six rows and the
@@ -98,6 +103,7 @@ rightmost six columns. Still pass the complete 384 × 384 image.
 | `siglip2-base-patch16-256` | 256 | 16 | 256 | 256,000 | 64 | 768 |
 | `siglip2-base-patch16-384` | 384 | 16 | 576 | 256,000 | 64 | 768 |
 | `siglip2-base-patch16-512` | 512 | 16 | 1,024 | 256,000 | 64 | 768 |
+| `siglip2-giant-opt-patch16-384` | 384 | 16 | 576 | 256,000 | 64 | 1,536 |
 | `siglip2-large-patch16-256` | 256 | 16 | 256 | 256,000 | 64 | 1,024 |
 | `siglip2-so400m-patch14-384` | 384 | 14 | 729 | 256,000 | 64 | 1,152 |
 | `siglip2-so400m-patch16-256` | 256 | 16 | 256 | 256,000 | 64 | 1,152 |
