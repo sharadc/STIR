@@ -1,0 +1,15 @@
+from wan import wan_text_video;
+from torch.shape_ops import cat;
+
+// A14B mixes the noisy sample and image conditioning at the input convolution.
+// Both noise regimes use these ports with separate transformer weights.
+module wan_a14b_image<B, F, H, W, CI, CO, TEXT, M, FREQ, D, HEADS, FFN, LAYERS, LIMIT>(
+    in latent[B, CO, F, 2 * H, 2 * W], in keep[B, 4, F, 2 * H, 2 * W],
+    in image[B, CO, F, 2 * H, 2 * W], in timestep[B], in text[B, M, TEXT],
+    out velocity[B, CO, F, 2 * H, 2 * W]) {
+    conditioning = cat<AXIS=1>(a=keep, b=image);
+    joined = cat<AXIS=1>(a=latent, b=conditioning.y);
+    denoiser = wan_text_video<B=B, F=F, H=H, W=W, CI=CI, CO=CO, TEXT=TEXT, M=M, FREQ=FREQ,
+        D=D, HEADS=HEADS, FFN=FFN, LAYERS=LAYERS, LIMIT=LIMIT>(
+        latent=joined.y, timestep=timestep, text=text, velocity=velocity);
+}
