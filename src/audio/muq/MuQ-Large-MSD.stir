@@ -1,0 +1,9 @@
+from muq import muq_encoder;
+
+// Mono waveform at 24 kHz. True marks original samples in the padded batch.
+module muq_large_msd<B, S>(in waveform[B, S], in valid[B, S],
+    out last_hidden_state[B, floor_div(floor_div(S, 240) + 3, 4), 1024],
+    out hidden_states[B, floor_div(floor_div(S, 240) + 3, 4), 1024, 13]) {
+    model = muq_encoder<WIDTH=512, D=1024, H=16, FFN=4096, K=31>(
+        waveform=waveform, valid=valid, last_hidden_state=last_hidden_state, hidden_states=hidden_states);
+}

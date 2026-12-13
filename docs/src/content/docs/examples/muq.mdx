@@ -1,0 +1,37 @@
+---
+title: MuQ
+description: Extract music representations from a 24 kHz waveform and select a Conformer layer.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode a music window
+
+Call `muq_large_msd` on a batch of mono audio. Set `B` to the positive
+number of recordings and `S` to their common padded sample count.
+Use at least 1,025 samples so the centered 2,048-point Fourier
+transform can reflect the waveform at each end.
+
+- Supply FP32 `waveform[B,S]` at 24 kHz. Keep amplitudes on the
+  original floating-point scale. The entry computes and normalizes
+  the 128 mel bands. Pad shorter recordings with zeros on the right.
+- Supply Boolean `valid[B,S]` with true for every original sample
+  and false for padding. Keep at least one valid sample in each row.
+
+The entry keeps `M = floor(S / 240)` mel frames and produces
+`F = ceil(M / 4)` feature frames. At one second, `S=24000` gives
+100 mel frames and 25 feature frames.
+
+| BF16 output | How to use it |
+| --- | --- |
+| `last_hidden_state[B,F,1024]` | The final normalized music features. |
+| `hidden_states[B,F,1024,13]` | Select layer 0 for the masked input projection, 1–11 for intermediate layers, or 12 for the same features as `last_hidden_state`. |
+
+For frame `f`, use `valid[b, f × floor(S / F)]` to decide whether to
+keep it. Compute that stride from the padded batch width. For
+example, `S=4817` yields five frames and samples the mask at
+indices 0, 963, 1926, 2889 and 3852. The encoder masks padded keys,
+but output frames at padded positions can still contain values.
+Discard those frames before pooling. Each call is independent.
+
+<EntryInterfaces usage="encode-a-music-window" />
