@@ -10,8 +10,9 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 Set `B` to the positive batch size and `H`, `W` to the height and width
 of the processed images in pixels. Each side must contain at least one
 complete patch. Supply BF16 `pixels[B, 3, H, W]` in RGB order. Follow the
-checkpoint's processor. For the Google and Meta entries, rescale bytes to
-[0, 1], then subtract 0.5 and divide by 0.5 in each channel.
+checkpoint's processor. For Google ViT, Meta DeiT and the nateraw age
+classifier, rescale bytes to [0, 1], then subtract 0.5 and divide by
+0.5 in each channel. DINO uses the channel values in [DINO features](#dino-features).
 
 For patch side `P`, the token count is
 `N = 1 + floor(H / P) * floor(W / P)`. The encoder drops incomplete
@@ -48,8 +49,13 @@ in checkpoint label order. For example, for two 224 × 224 images and a
 | `facebook/deit-tiny-patch16-224` | 224 | 16 | 1,000 |
 | `WinKawaks/vit-small-patch16-224` | 224 | 16 | 1,000 |
 | `nateraw/food` | 224 | 16 | 101 |
+| `nateraw/vit-age-classifier` | 224 | 16 | 9 |
 | `patcdaniel/UCSCPhytoViT83` | 224 | 16 | 83 |
 | `amunchet/rorshark-vit-base` | 224 | 16 | 2 |
+
+For `vit_age_classifier`, use the nine labels in the checkpoint's
+`id2label` order. The output is a score per age range, with no
+continuous age estimate.
 
 <EntryInterfaces usage="classification" />
 
@@ -70,3 +76,20 @@ the encoder returns one class row followed by 49 patch rows.
 | `google/vit-large-patch32-224-in21k` | 224 | 32 | 1,024 |
 
 <EntryInterfaces usage="feature-extraction" />
+
+## DINO features
+
+<EntryInterfaces usage="dino-features" />
+
+Call `vit_dino_b16` with the [same patch visibility convention](#prepare-images)
+and 16-pixel patches. Set `B` to the batch size and `H` and `W` to the
+processed image size. For the default grid, resize RGB images to
+224 × 224, divide each channel by 255, subtract
+`[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]` in RGB
+order. Pass BF16 `pixels[B, 3, H, W]` and Boolean `mask[B, N]` with
+true for the class token and visible patches.
+
+The only output is `encoded[B, N, 768]` in BF16. Take row 0 for
+the image descriptor. Rows 1 through 196 at the default size
+correspond to a 14 × 14 grid in row-major order. The checkpoint has
+no learned pooler. Start each image batch independently.
