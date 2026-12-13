@@ -1,0 +1,9 @@
+from gliner2 import gliner2_entities;
+
+module gliner2_privacy_filter_pii_multi<B, Q, W, E>(
+    in ids[B, Q], in valid[B, Q], in word_positions[B, W], in lengths[B],
+    in schema_positions[B, E + 1], out count_logits[B, 20], out span_logits[B, E, W, 8]) {
+    model = gliner2_entities<E=E, VOCAB=250112, D=768, FFN=3072, H=12, LAYERS=12, BUCKETS=256, WIDTH=8>(
+        ids=ids, valid=valid, word_positions=word_positions, lengths=lengths,
+        schema_positions=schema_positions, count_logits=count_logits, span_logits=span_logits);
+}

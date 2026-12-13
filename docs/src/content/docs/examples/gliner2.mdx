@@ -1,0 +1,94 @@
+---
+title: GLiNER2
+description: Prepare label markers, score named entities and classify documents with one bidirectional encoder.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Pack the input
+
+Use the processor for the chosen checkpoint. Let it tokenize the schema and
+document together, including any descriptions and special markers. Keep its
+mapping from document words to character offsets for decoding. All entries
+read two INT64 tensors of shape `[B,Q]`. Pass the packed token IDs as `ids`
+and a key mask as `valid`, with 1 for visible tokens and 0 for padding.
+The padding ID is 0. Use at least one visible token per row.
+
+Choose a positive batch size `B` and a packed width `Q` from 1 to 512 that
+fits the entire schema and text. Every position port takes **zero-based
+token offsets in its own packed row**, including any left padding. Gather
+only visible markers or words. Keep label order consistent with the output
+columns you want. Nothing carries forward between calls.
+
+| Release | Vocabulary size | Available calls |
+| --- | ---: | --- |
+| Fastino GLiNER2 Privacy Filter PII Multi | 250,112 | [Entity spans](#score-entity-spans) |
+| Fastino GLiNER2.5 Decide | 128,011 | [Classification](#classify-documents), [joint](#score-both-tasks) |
+| HiveTrace GLiNER Guard Omni | 250,112 | [Classification](#classify-documents), [joint](#score-both-tasks) |
+
+## Score entity spans
+
+Call `gliner2_privacy_filter_pii_multi` with the [packed input](#pack-the-input)
+and one entity schema per row. Set `E` to the positive number of requested
+entity types and `W` to the maximum document word count in the batch.
+The checkpoint offers 42 PII types. You can request a subset.
+
+| INT64 input | Shape | Contents |
+| --- | --- | --- |
+| `word_positions` | `[B,W]` | First subword of each document word in order. Fill unused slots with an in-range index such as 0. |
+| `lengths` | `[B]` | Actual word count per row, from 1 through `W`. Exclude schema tokens and padding. |
+| `schema_positions` | `[B,E+1]` | Position of the entity schema's `[P]` marker followed by the `E` positions of its `[E]` markers. |
+
+Read the BF16 outputs in this order.
+
+1. Take the argmax of `count_logits[B,20]` separately per row. A zero
+   prediction means **return no entities for that row**. Ignore its span
+   scores. Every positive count uses the first recurrent query step for
+   entity extraction, even when the predicted count is greater than one.
+2. For each positive row, `span_logits[b,e,i,j]` scores label `e` for
+   words `i` through `i+j` inclusive. The shape is `[B,E,W,8]`, so `j=0`
+   scores a single word and `j=7` scores eight words. Endpoints at or
+   beyond `lengths[b]` have a score of negative infinity.
+3. Apply sigmoid, choose a confidence threshold for each label and resolve
+   overlapping spans. Use the saved word offsets to locate the text. For
+   example, `span_logits[0,1,3,2]` scores the second label over the fourth
+   through sixth words of row zero. It is invalid if that row has five words.
+
+<EntryInterfaces usage="score-entity-spans" />
+
+## Classify documents
+
+Call `gliner2_5_decide` or `gliner_guard_omni` with the [packed input](#pack-the-input).
+Set `C` to the positive total number of label choices. Pass INT64
+`class_positions[B,C]` with the token offsets of the `[L]` label markers
+in order. Omit the task's `[P]` marker. The module returns BF16
+`class_logits[B,C]`, one score per supplied position.
+
+Divide scores by a positive temperature (default 1) and choose an
+activation for each task. Use softmax across that task's choices for
+exclusive labels or sigmoid per label for independent decisions.
+For example, with three sentiment labels followed by two independent
+flags, set `C=5` and apply softmax to the first three columns and sigmoid
+to the last two. Keep the task boundaries on the caller side.
+
+<EntryInterfaces usage="classify-documents" />
+
+## Score both tasks
+
+Call `gliner2_5_decide_joint` or `gliner_guard_omni_joint` when one
+document needs entity spans and classification scores. Pack both schemas
+and the text in the same sequence. Set `B` and `Q` for that sequence,
+`W` and `E` for [entity spans](#score-entity-spans), and `C` for the
+[classification choices](#classify-documents).
+
+Pass `ids`, `valid`, `class_positions`, `word_positions`, `lengths` and
+`schema_positions` using their layouts above. Take every position from
+the combined sequence. The encoder runs once and returns `class_logits`,
+`count_logits` and `span_logits`. A zero count suppresses only the entity
+results. The classification scores remain valid.
+
+For entities alone, set `C=0` and pass an empty INT64 `[B,0]` tensor for
+`class_positions`. The class output has the same empty shape. For
+classification alone, use the [classification entry](#classify-documents).
+
+<EntryInterfaces usage="score-both-tasks" />

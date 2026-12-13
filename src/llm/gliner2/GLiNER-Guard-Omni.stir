@@ -1,0 +1,17 @@
+from gliner2 import gliner2_classification, gliner2_joint;
+
+module gliner_guard_omni<B, Q, C>(
+    in ids[B, Q], in valid[B, Q], in class_positions[B, C], out class_logits[B, C]) {
+    model = gliner2_classification<VOCAB=250112, D=768, FFN=3072, H=12, LAYERS=12, BUCKETS=256>(
+        ids=ids, valid=valid, class_positions=class_positions, class_logits=class_logits);
+}
+
+module gliner_guard_omni_joint<B, Q, C, W, E>(
+    in ids[B, Q], in valid[B, Q], in class_positions[B, C], in word_positions[B, W],
+    in lengths[B], in schema_positions[B, E + 1], out class_logits[B, C],
+    out count_logits[B, 20], out span_logits[B, E, W, 8]) {
+    model = gliner2_joint<E=E, VOCAB=250112, D=768, FFN=3072, H=12, LAYERS=12, BUCKETS=256, WIDTH=8>(
+        ids=ids, valid=valid, class_positions=class_positions, word_positions=word_positions,
+        lengths=lengths, schema_positions=schema_positions, class_logits=class_logits,
+        count_logits=count_logits, span_logits=span_logits);
+}
