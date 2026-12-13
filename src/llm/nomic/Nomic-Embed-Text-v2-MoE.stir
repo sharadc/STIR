@@ -1,0 +1,8 @@
+from nomic_moe import nomic_moe;
+
+module nomic_embed_text_v2_moe<B, Q>(
+    in ids[B, Q], in valid[B, Q], out mean[B, 768], out embedding[B, 768]) {
+    model = nomic_moe<
+        D=768, H=12, F=3072, E=8, LAYERS=12, LIMIT=2048, VOCAB=250048>(
+        ids=ids, valid=valid, mean=mean, embedding=embedding);
+}

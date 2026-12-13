@@ -1,0 +1,132 @@
+from llm.bert.bert_ops import bert_linear, bert_norm, sequence_embedding;
+from llm.bert.bert_sentence import bert_masked_mean, bert_unit_vector;
+from torch.attention_tables import key_bias_sdpa;
+from torch.binary_ops import add, mul, sub;
+from torch.linalg_ops import bmm;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.pack_heads import pack_heads;
+from torch.zero_vector import zero_vector;
+from torch.reduction_ops import sum;
+from torch.selection_ops import index_select, topk;
+from torch.shape_ops import cat, chunk, expand, flatten, repeat_interleave, select, slice;
+from torch.shape_ops import squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu, neg;
+
+module nomic_angles<LIMIT, D, Q>(in x[LIMIT, D], out y[Q, 1, 2 * D]) {
+    rows = slice<AXIS=0, START=0, STOP=Q, STEP=1>(x=x);
+    axis = unsqueeze<AXIS=1>(x=rows.y);
+    halves = unsqueeze<AXIS=2>(x=axis.y);
+    copies = expand<AXIS=2, SIZE=2>(x=halves.y);
+    both = flatten<AXIS=2>(x=copies.y, y=y);
+}
+
+module nomic_rotate<B, Q, H, D, LIMIT>(
+    in x[B, Q, H, D], in cosine[LIMIT, exact_div(D, 2)], in sine[LIMIT, exact_div(D, 2)],
+    out y[B, Q, H, D]) {
+    cos = nomic_angles<Q=Q>(x=cosine);
+    sin = nomic_angles<Q=Q>(x=sine);
+    full = slice<AXIS=3, START=0, STOP=D, STEP=1>(x=x);
+    direct = mul(a=full.y, b=cos.y);
+    parts = chunk<AXIS=3>(x=full.y);
+    flipped = neg(x=parts.right);
+    other = cat<AXIS=3>(a=flipped.y, b=parts.left);
+    rotated = mul(a=other.y, b=sin.y);
+    combined = add(a=direct.y, b=rotated.y);
+    tail = slice<AXIS=3, START=D, STOP=D, STEP=1>(x=x);
+    joined = cat<AXIS=3>(a=combined.y, b=tail.y, y=y);
+}
+
+module nomic_attention<B, Q, D, H, LIMIT>(in x[B, Q, D], in mask[B, 1, 1, Q], out y[B, Q, D]) {
+    const cosine[LIMIT, exact_div(D, 2 * H)];
+    const sine[LIMIT, exact_div(D, 2 * H)];
+    qkv = bert_linear<OUTPUT=3 * D>(x=x);
+    thirds = unflatten<AXIS=2, FACTOR=3>(x=qkv.y);
+    heads = unflatten<AXIS=3, FACTOR=H>(x=thirds.y);
+    q0 = select<AXIS=2, INDEX=0>(x=heads.y);
+    k0 = select<AXIS=2, INDEX=1>(x=heads.y);
+    v0 = select<AXIS=2, INDEX=2>(x=heads.y);
+    query = nomic_rotate(x=q0.y, cosine=cosine, sine=sine);
+    key = nomic_rotate(x=k0.y, cosine=cosine, sine=sine);
+    packed = pack_heads(query=query.y, key=key.y, value=v0.y);
+    q1 = select<AXIS=2, INDEX=0>(x=packed.y);
+    k1 = select<AXIS=2, INDEX=1>(x=packed.y);
+    v1 = select<AXIS=2, INDEX=2>(x=packed.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q1.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k1.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v1.y);
+    attention = key_bias_sdpa(query=q.y, key=k.y, value=v.y, bias=mask);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = bert_linear<OUTPUT=D>(x=merged.y);
+    residual = add(a=output.y, b=x);
+    norm = bert_norm(x=residual.y, y=y);
+}
+
+// Pick two experts per token. Keep the router probabilities on the original eight-way scale.
+module nomic_experts<B, Q, D, F, E>(in x[B, Q, D], out y[B, Q, D]) {
+    const gate[E, D];
+    const w1[E * F, D];
+    const w2[E * F, D];
+    const bias[D];
+    rows = flatten<AXIS=0>(x=x);
+    scores = linear(x=rows.y, weight=gate);
+    probabilities = softmax<AXIS=1>(x=scores.y);
+    choices = topk<K=2, SORTED=1, AXIS=1>(x=probabilities.y);
+    ids = flatten<AXIS=0>(x=choices.indices);
+    weights = flatten<AXIS=0>(x=choices.values);
+    coeff = unsqueeze<AXIS=1>(x=weights.y);
+    inputs = repeat_interleave<AXIS=0, REPEATS=2>(x=rows.y);
+    column = unsqueeze<AXIS=2>(x=inputs.y);
+    first = unflatten<AXIS=0, FACTOR=E>(x=w1);
+    up = index_select<AXIS=0>(x=first.y, indices=ids.y);
+    intermediate = bmm(a=up.y, b=column.y);
+    squeezed = squeeze<AXIS=2>(x=intermediate.y);
+    active = gelu<APPROXIMATE=0>(x=squeezed.y);
+    row = unsqueeze<AXIS=1>(x=active.y);
+    second = unflatten<AXIS=0, FACTOR=E>(x=w2);
+    down = index_select<AXIS=0>(x=second.y, indices=ids.y);
+    projected = bmm(a=row.y, b=down.y);
+    vectors = squeeze<AXIS=1>(x=projected.y);
+    weighted = mul(a=vectors.y, b=coeff.y);
+    pairs = unflatten<AXIS=0, FACTOR=B * Q>(x=weighted.y);
+    reduced = sum<AXIS=1, KEEPDIM=0>(x=pairs.y);
+    batch = unflatten<AXIS=0, FACTOR=B>(x=reduced.y);
+    biased = add(a=batch.y, b=bias, y=y);
+}
+
+module nomic_mlp<B, Q, D, F, E, SPARSE>(in x[B, Q, D], out y[B, Q, D]) {
+    IF (SPARSE) {
+        routed = nomic_experts<F=F, E=E>(x=x);
+        residual = add(a=routed.y, b=x);
+    }
+    else {
+        up = bert_linear<OUTPUT=F>(x=x);
+        active = gelu<APPROXIMATE=0>(x=up.y);
+        down = bert_linear<OUTPUT=D>(x=active.y);
+        residual = add(a=down.y, b=x);
+    }
+    norm = bert_norm(x=residual.y, y=y);
+}
+
+module nomic_moe<B, Q, D, H, F, LAYERS, E, LIMIT, VOCAB>(
+    in ids[B, Q], in valid[B, Q], out mean[B, D], out embedding[B, D]) {
+    const type_weight[1, D];
+    const minimum[];
+    const one[];
+    words = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    types = zero_vector<N=Q>();
+    segments = embedding(indices=types.y, weight=type_weight);
+    joined = add(a=words.y, b=segments.y);
+    normalized = bert_norm(x=joined.y);
+    queries = unsqueeze<AXIS=1>(x=valid);
+    keys = unsqueeze<AXIS=1>(x=queries.y);
+    blocked = sub(a=one, b=keys.y);
+    mask = mul(a=blocked.y, b=minimum);
+    FOR layers[i in 0:LAYERS] {
+        attention = nomic_attention<H=H, LIMIT=LIMIT>(
+            x=i == 0 ? normalized.y : layers[i - 1].ffn.y, mask=mask.y);
+        ffn = nomic_mlp<F=F, E=E, SPARSE=(i % 2)>(x=attention.y);
+    }
+    pooled = bert_masked_mean(hidden=layers[LAYERS - 1].ffn.y, mask=valid, y=mean);
+    normalized_mean = bert_unit_vector(x=pooled.y, y=embedding);
+}
