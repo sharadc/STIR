@@ -56,6 +56,30 @@ and read that checkpoint’s entailment score for each pair.
 
 <EntryInterfaces usage="classify-a-sequence-or-pair" />
 
+## Rank documents
+
+<EntryInterfaces usage="rank-documents" />
+
+Create one query and document pair per row, with the query first. Use the
+checkpoint tokenizer to insert the classification and separator tokens.
+Choose a positive batch size `B` and set `Q` to the padded width from 1
+through 512, including special tokens. Pass int64 `ids[B,Q]` in the
+128,100-token vocabulary and int64 `valid[B,Q]`. Mark visible tokens
+with 1 and right padding with 0. Pad the IDs with 0. Keep the first token
+of every row visible.
+
+| Release | Entry |
+| --- | --- |
+| Mixedbread v1 XSmall | `deberta_sequence_12l_384d_v128100_c1` |
+| Mixedbread v1 Base | `deberta_sequence_12l_768d_v128100_c1` |
+| Mixedbread v1 Large and NAVER TREC DL 2022 DeBERTa v3 | `deberta_sequence_24l_1024d_v128100_c1` |
+
+Read the single BF16 relevance logit in `logits[B,1]` for each pair.
+For example, repeat one query across three rows with different documents,
+then sort those three scores in descending order. These calls carry no
+state. Use the matching checkpoint weights even when two releases share
+an entry.
+
 ## Label the input tokens
 
 Prepare a batch of single texts and keep the tokenizer offsets. Read
