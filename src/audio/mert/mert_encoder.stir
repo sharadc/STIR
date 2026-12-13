@@ -1,0 +1,37 @@
+from audio.hubert.hubert_classifier import hubert_waveform_projection, hubert_padding;
+from audio.wav2vec2.wav2vec2_ops import waveform_positions;
+from audio.wav2vec2.wav2vec2_padding import waveform_padded_attention, waveform_padded_block;
+from audio.wav2vec2.wav2vec2_stable_heads import wav2vec2_stable_ffn;
+from vision.common.transformer_ops import vision_norm;
+from torch.binary_ops import add;
+
+// Both releases normalize the first convolution over time. Only the
+// transformer normalization order changes between the two encoders.
+module mert_encoder<B, T, D, FFN, H, L, POSITION_KERNEL, GROUPS, static STABLE, static PLAN>(
+    in waveform[B, T], in mask[B, T], out last_hidden_state[B, 1 + floor_div(T - 400, 320), D]) {
+    features = hubert_waveform_projection<F=1 + floor_div(T - 400, 320), D=D,
+        FEATURE_NORM=1, PLAN=PLAN>(waveform=waveform);
+    padding = hubert_padding<PLAN=PLAN>(mask=mask, x=features.y);
+    positions = waveform_positions<KERNEL=POSITION_KERNEL, GROUPS=GROUPS>(x=padding.y);
+    positioned = add(a=padding.y, b=positions.y);
+    IF (STABLE) {
+        FOR layers[i in 0:L] {
+            x = i == 0 ? positioned.y : layers[i - 1].block.y;
+            attention_norm = vision_norm(x=x);
+            attention = waveform_padded_attention<H=H>(
+                x=attention_norm.y, bias=padding.bias, all_valid=padding.all_valid);
+            residual = add(a=x, b=attention.y);
+            block = wav2vec2_stable_ffn<FFN=FFN, ADAPTER=0>(x=residual.y);
+        }
+        encoder_norm = vision_norm(x=layers[L - 1].block.y, y=last_hidden_state);
+    }
+    else {
+        encoder_norm = vision_norm(x=positioned.y);
+        FOR layers[i in 0:L] {
+            block = waveform_padded_block<FFN=FFN, H=H>(
+                x=i == 0 ? encoder_norm.y : layers[i - 1].block.y,
+                bias=padding.bias, all_valid=padding.all_valid);
+        }
+        last_hidden_state = layers[L - 1].block.y;
+    }
+}

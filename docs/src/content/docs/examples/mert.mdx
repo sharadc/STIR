@@ -1,0 +1,37 @@
+---
+title: MERT music features
+description: Extract frame-level music representations from mono recordings at 24 kHz.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode a music clip
+
+Choose the encoder before preprocessing the waveform. Both checkpoints
+use a 24 kHz mono signal but their processors treat amplitude differently.
+
+| Module | Prepare each valid clip | Width `D` | Blocks |
+| --- | --- | ---: | ---: |
+| [`mert_v1_95m`](https://huggingface.co/m-a-p/MERT-v1-95M) | Subtract its mean and divide by `sqrt(variance + 1e-7)`. Use the population variance. | 768 | 12 |
+| [`mert_v1_330m`](https://huggingface.co/m-a-p/MERT-v1-330M) | Preserve the floating-point sample amplitudes. | 1,024 | 24 |
+
+Set `B` to a positive number of clips and `T` to their common padded
+length in samples. Each row needs at least 400 valid samples.
+
+- Supply BF16 `waveform[B,T]`. Apply any normalization before right
+  padding with zeros.
+- Supply int64 `mask[B,T]` with one for each real sample followed by
+  zero for each padding sample. Use all ones for a full clip.
+- Read BF16 `last_hidden_state[B,F,D]` with
+  `F = 1 + floor((T - 400) / 320)`. A row of `n` real samples has
+  `1 + floor((n - 400) / 320)` usable frames. Ignore later rows along
+  the frame axis when pooling or classifying.
+
+For example, `B=2, T=24000` gives 74 frames per recording. If the second
+recording has 12,000 samples, keep its first 37 frames. The first
+convolution uses group normalization across the padded signal, so changing
+`T` can change even the valid features. Batch clips of equal length to
+reproduce unpadded extraction. Each call is independent and returns no
+streaming state.
+
+<EntryInterfaces usage="encode-a-music-clip" />
