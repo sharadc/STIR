@@ -9,19 +9,19 @@ const useCases = [
     guides: [
       'bert', 'clipstral-text', 'clm', 'deberta', 'distilbert-classification', 'electra',
       'embedding-gemma-2', 'fnet', 'granite-embedding-r2', 'harrier-oss-v1-0-6b',
-      'harrier-oss-v1-270m', 'harrier-oss-v1-27b', 'iris-content-guard', 'lateon',
+      'harrier-oss-v1-270m', 'harrier-oss-v1-27b', 'iris-content-guard', 'jina-reranker', 'lateon',
       'lateon-hpool-regularized', 'laya', 'lfm25-encoder', 'lfm25-pii', 'lfm25-policy',
-      'lfm25-retrieval', 'lighton-denseon', 'medextractor', 'mlateon', 'mlateon-unsupervised',
-      'mmbert', 'mpnet', 'nemotron-3-embed', 'neomme-text', 'privacy-filter', 'qwen3-embedding-0-6b',
-      'qwen3-embedding-4b', 'qwen3-embedding-8b', 'skill-venus', 'tencent-r3-embedding-0-6b',
-      'trident-text', 'xlm-roberta-qa', 'yuanbao-reranker',
+      'lfm25-retrieval', 'lighton-denseon', 'medextractor', 'mixedbread-rerank', 'mlateon',
+      'mlateon-unsupervised', 'mmbert', 'mpnet', 'nemotron-3-embed', 'neomme-text', 'privacy-filter',
+      'qwen3-embedding-0-6b', 'qwen3-embedding-4b', 'qwen3-embedding-8b', 'skill-venus',
+      'tencent-r3-embedding-0-6b', 'trident-text', 'xlm-roberta-qa', 'yuanbao-reranker',
     ],
   },
   {
     id: 'translation', label: 'Translation and summarization',
     guides: [
-      'bart', 'hy-mt2', 'hy-mt3', 'longt5', 'm2m100', 'marian', 'mt5', 'north-translate', 'pegasus',
-      'versormt',
+      'bart', 'hy-mt2', 'hy-mt3', 'longt5', 'm2m100', 'marian', 'mbart', 'mt5', 'north-translate',
+      'pegasus', 'versormt',
     ],
   },
   {
