@@ -1,0 +1,64 @@
+from vision.common.fused_attention import vision_fused_attention;
+from vision.common.transformer_ops import vision_norm, vision_mlp;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.depth_anything.depth_anything import depth_level;
+from vision.dinov2.dino_ops import dino_scale;
+from vision.video_depth_anything.video_depth_dino import video_depth_positions;
+from vision.video_depth_anything.video_depth_dpt import video_depth_fusion;
+from torch.binary_ops import add;
+from torch.depth_primitives import bilinear2d;
+from torch.shape_ops import cat, expand, flatten, squeeze, swap_axis;
+from torch.unary_ops import exp, relu;
+
+module da3_embed<B, H, W, D, BASE>(in pixels[B, 3, 14 * H, 14 * W], out y[B, 1 + H * W, D]) {
+    const class_token[1, 1, D];
+    const positions[1, 1 + BASE * BASE, D];
+    conv = spatial_conv<OUTPUT=D, KERNEL=14, STRIDE=14, PADDING=0, GROUPS=1>(x=pixels);
+    flat = flatten<AXIS=2>(x=conv.y);
+    patches = swap_axis<AXIS0=1, AXIS1=2>(x=flat.y);
+    cls = expand<AXIS=0, SIZE=B>(x=class_token);
+    tokens = cat<AXIS=1>(a=cls.y, b=patches.y);
+    embedded = video_depth_positions<GH=H, GW=W, BASE=BASE>(x=tokens.y, table=positions, y=y);
+}
+
+module da3_block<B, T, D, HEADS>(in x[B, T, D], out y[B, T, D]) {
+    before = vision_norm(x=x);
+    attention = vision_fused_attention<HEADS=HEADS>(x=before.y);
+    update = dino_scale(x=attention.y);
+    residual = add(a=x, b=update.y);
+    after = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=4 * D, APPROXIMATE=0>(x=after.y);
+    scaled = dino_scale(x=mlp.y);
+    combined = add(a=residual.y, b=scaled.y, y=y);
+}
+
+module da3_readout<B, C, H, W>(in x[B, C, H, W], out y[B, H, W]) {
+    features = spatial_conv<OUTPUT=32, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=x);
+    active = relu(x=features.y);
+    estimate = spatial_conv<OUTPUT=1, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=active.y);
+    map = squeeze<AXIS=1>(x=estimate.y, y=y);
+}
+
+// The two checkpoints have the same tensor graph. The caller applies the
+// sky policy and, for the metric checkpoint, focal-length calibration.
+module da3_single<B, H, W, D, BASE, HEADS, LAYERS, FIRST, SECOND, THIRD, C1, C2, C3, C4, C>(
+    in pixels[B, 3, 14 * H, 14 * W], out depth[B, 14 * H, 14 * W], out sky[B, 14 * H, 14 * W]) {
+    embedded = da3_embed<D=D, BASE=BASE>(pixels=pixels);
+    FOR layers[i in 0:LAYERS] {
+        block = da3_block<HEADS=HEADS>(x=i == 0 ? embedded.y : layers[i - 1].block.y);
+    }
+    level1 = depth_level<GH=H, GW=W, WIDTH=C1, ADJUST=4, C=C>(x=layers[FIRST].block.y);
+    level2 = depth_level<GH=H, GW=W, WIDTH=C2, ADJUST=2, C=C>(x=layers[SECOND].block.y);
+    level3 = depth_level<GH=H, GW=W, WIDTH=C3, ADJUST=1, C=C>(x=layers[THIRD].block.y);
+    level4 = depth_level<GH=H, GW=W, WIDTH=C4, ADJUST=0, C=C>(x=layers[LAYERS - 1].block.y);
+    path4 = video_depth_fusion<OH=H, OW=W, USE_SKIP=0>(x=level4.y, skip=level4.y);
+    path3 = video_depth_fusion<OH=2 * H, OW=2 * W, USE_SKIP=1>(x=path4.y, skip=level3.y);
+    path2 = video_depth_fusion<OH=4 * H, OW=4 * W, USE_SKIP=1>(x=path3.y, skip=level2.y);
+    path1 = video_depth_fusion<OH=8 * H, OW=8 * W, USE_SKIP=1>(x=path2.y, skip=level1.y);
+    reduce = spatial_conv<OUTPUT=exact_div(C, 2), KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=path1.y);
+    resized = bilinear2d<OH=14 * H, OW=14 * W, ALIGN_CORNERS=1>(x=reduce.y);
+    distance = da3_readout(x=resized.y);
+    region = da3_readout(x=resized.y);
+    positive = exp(x=distance.y, y=depth);
+    mask_score = relu(x=region.y, y=sky);
+}

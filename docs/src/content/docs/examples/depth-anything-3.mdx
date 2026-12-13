@@ -1,0 +1,41 @@
+---
+title: Depth Anything 3
+description: Estimate single-view depth and sky scores, and convert canonical depth to meters.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Single-view depth
+
+Call `da3_single_large` once for each batch of independent images. Both
+releases use the same entry. Choose the matching checkpoint before
+binding the model. Neither release carries state between images.
+
+| Checkpoint | How to use the depth map |
+| --- | --- |
+| DA3MONO-LARGE | Relative depth. Larger values mean farther away. |
+| DA3METRIC-LARGE | Canonical depth. Multiply by `(fx + fy) / 600` to obtain meters. |
+
+Set `B` to the image count. Set `H` and `W` to the height and width in
+14-pixel patches. All three are positive integers. A 518 × 518 image
+uses `H=W=37` and the learned positions directly. Every other grid
+interpolates those positions, including rectangular grids.
+
+Pass normalized FP32 RGB `pixels[B, 3, 14 * H, 14 * W]`. Start with
+values in [0, 1], subtract `[0.485, 0.456, 0.406]` and divide by
+`[0.229, 0.224, 0.225]` in channel order. The encoder uses BF16
+projections. The two output maps are FP32 with one value per input pixel.
+
+1. Read `depth` as positive depth. Use `sky < 0.3` to select non-sky
+   pixels. The rectified `sky` score can exceed one.
+2. To reproduce the publisher's sky handling, count the two sets across
+   the entire call. If both have more than ten pixels, replace sky depth
+   with the 99th percentile of non-sky depth, using linear interpolation.
+   For more than 100,000 non-sky pixels, draw 100,000 uniformly with
+   replacement first. Leave the map unchanged if either set is too small.
+3. For the metric checkpoint, use each image's horizontal and vertical
+   focal lengths `fx` and `fy` in pixels at the **processed** resolution.
+   For example, `fx=400` and `fy=500` convert a canonical depth of 2
+   to 3 meters. A resize scales the focal lengths along their respective axes.
+
+<EntryInterfaces usage="single-view-depth" />

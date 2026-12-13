@@ -1,0 +1,8 @@
+from da3_single import da3_single;
+
+// H and W count patches. The metric and relative releases share this interface.
+module da3_single_large<B, H, W>(
+    in pixels[B, 3, 14 * H, 14 * W], out depth[B, 14 * H, 14 * W], out sky[B, 14 * H, 14 * W]) {
+    model = da3_single<D=1024, BASE=37, HEADS=16, LAYERS=24, FIRST=4, SECOND=11, THIRD=17,
+        C1=256, C2=512, C3=1024, C4=1024, C=256>(pixels=pixels, depth=depth, sky=sky);
+}
