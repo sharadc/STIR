@@ -1,0 +1,19 @@
+// Sequence-first multi-head attention. True excludes a key for one head and query.
+// Return only the projected features. Use packed Q, K and V projection parameters.
+primitive module masked_cross_attention<static HEADS, B, Q, K, D>(
+    in query[Q, B, D], in key[K, B, D], in value[K, B, D], in mask[B * HEADS, Q, K],
+    in input_weight[3 * D, D], in input_bias[3 * D], in output_weight[D, D], in output_bias[D],
+    out y[Q, B, D]);
+
+// Contract the query and pixel channel axes as einsum("bqc,bchw->bqhw").
+primitive module query_masks<B, Q, C, H, W>(
+    in queries[B, Q, C], in pixels[B, C, H, W], out y[B, Q, H, W]);
+
+// torch.split with three explicit lengths along the sequence axis.
+primitive module split_rows<static A, static M, static Z, B, C>(
+    in x[B, A + M + Z, C], out first[B, A, C], out second[B, M, C], out third[B, Z, C]);
+primitive module split_rows<static A, static M, static Z, B, H, C>(
+    in x[B, A + M + Z, H, C], out first[B, A, H, C], out second[B, M, H, C], out third[B, Z, H, C]);
+
+// Per-level width and height, ordered from coarse to fine.
+primitive module spatial_extents<H, W>(out y[3, 2]);

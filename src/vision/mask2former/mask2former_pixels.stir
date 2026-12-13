@@ -1,0 +1,155 @@
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.audio_sequence_ops import masked_zero;
+from torch.binary_ops import add, div, mul, sub;
+from torch.cnn_primitives import conv2d;
+from torch.deformable_sampling import grid_sample_bilinear_zero, stack_levels;
+from torch.depth_primitives import bilinear2d;
+from torch.forecast_mask_ops import false_cube;
+from torch.layout_primitives import contiguous;
+from torch.mask_projection_ops import spatial_extents, split_rows;
+from torch.nn_ops import softmax;
+from torch.quantile_ops import cat_three;
+from torch.reduction_ops import sum;
+from torch.shape_ops import flatten, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import relu;
+from torch.vae_primitives import group_norm2d;
+
+module mask2former_group_norm<B, D, H, W>(in x[B, D, H, W], out y[B, D, H, W]) {
+    const weight[D];
+    const bias[D];
+    const epsilon[];
+    norm = group_norm2d<GROUPS=32, CPG=exact_div(D, 32)>(
+        x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module mask2former_source<B, C, H, W, D, LEVEL>(
+    in x[B, C, H, W], in position[B, D, H, W], in levels[3, D],
+    out rows[B, H * W, D], out pos[B, H * W, D], out mask[B, H * W]) {
+    conv = spatial_conv<OUTPUT=D, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=x);
+    normalized = mask2former_group_norm(x=conv.y);
+    tokens = flatten<AXIS=2>(x=normalized.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=tokens.y, y=rows);
+    empty = false_cube<B=B, N=H, M=W>();
+    flat = flatten<AXIS=1>(x=empty.y, y=mask);
+    table = flatten<AXIS=2>(x=position);
+    spatial = swap_axis<AXIS0=1, AXIS1=2>(x=table.y);
+    level = select<AXIS=0, INDEX=LEVEL>(x=levels);
+    column = unsqueeze<AXIS=0>(x=level.y);
+    offset = unsqueeze<AXIS=0>(x=column.y);
+    combined = add(a=spatial.y, b=offset.y, y=pos);
+}
+
+module mask2former_samples<B, N, D, HEADS, H, W>(
+    in values[B, H * W, HEADS, D], in grid[B, N, HEADS, 4, 2],
+    out y[B * HEADS, D, N, 4]) {
+    rows = flatten<AXIS=2>(x=values);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=rows.y);
+    channels = unflatten<AXIS=1, FACTOR=HEADS>(x=columns.y);
+    batched = flatten<AXIS=0>(x=channels.y);
+    image = unflatten<AXIS=2, FACTOR=H>(x=batched.y);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=grid);
+    points = flatten<AXIS=0>(x=ordered.y);
+    sample = grid_sample_bilinear_zero(x=image.y, grid=points.y, y=y);
+}
+
+// Each point is an offset from a cell center in units of its own level.
+module mask2former_sampling<B, N, D, HEADS, H, W>(
+    in x[B, N, D], in position[B, N, D], in mask[B, N],
+    in centers[B, N, 3, 2], out y[B, N, D]) {
+    input = add(a=x, b=position);
+    values = biased_fc<OUTPUT=D>(x=x);
+    column = unsqueeze<AXIS=2>(x=mask);
+    cleared = masked_zero(x=values.y, mask=column.y);
+    per_head = unflatten<AXIS=2, FACTOR=HEADS>(x=cleared.y);
+    offsets = biased_fc<OUTPUT=HEADS * 3 * 4 * 2>(x=input.y);
+    heads = unflatten<AXIS=2, FACTOR=HEADS>(x=offsets.y);
+    pairs = unflatten<AXIS=3, FACTOR=12>(x=heads.y);
+    levels = unflatten<AXIS=3, FACTOR=3>(x=pairs.y);
+    scores = biased_fc<OUTPUT=HEADS * 12>(x=input.y);
+    head_scores = unflatten<AXIS=2, FACTOR=HEADS>(x=scores.y);
+    weights = softmax<AXIS=3>(x=head_scores.y);
+
+    dims = spatial_extents<H=H, W=W>();
+    unit = unsqueeze<AXIS=1>(x=dims.y);
+    delta = div(a=levels.y, b=unit.y);
+    shared = unsqueeze<AXIS=2>(x=centers);
+    center = unsqueeze<AXIS=4>(x=shared.y);
+    points = add(a=center.y, b=delta.y);
+    twice = mul(a=points.y, b=2);
+    grid = sub(a=twice.y, b=1);
+
+    static S = H * W;
+    maps = split_rows<A=S, M=4 * S, Z=16 * S>(x=per_head.y);
+    grid0 = select<AXIS=3, INDEX=0>(x=grid.y);
+    grid1 = select<AXIS=3, INDEX=1>(x=grid.y);
+    grid2 = select<AXIS=3, INDEX=2>(x=grid.y);
+    first = mask2former_samples<H=H, W=W>(values=maps.first, grid=grid0.y);
+    second = mask2former_samples<H=2 * H, W=2 * W>(values=maps.second, grid=grid1.y);
+    third = mask2former_samples<H=4 * H, W=4 * W>(values=maps.third, grid=grid2.y);
+    sampled = stack_levels(a=first.y, b=second.y, c=third.y);
+    all_points = flatten<AXIS=3>(x=sampled.y);
+    head_weights = swap_axis<AXIS0=1, AXIS1=2>(x=weights.y);
+    batch_weights = flatten<AXIS=0>(x=head_weights.y);
+    weighted_row = unsqueeze<AXIS=1>(x=batch_weights.y);
+    weighted = mul(a=all_points.y, b=weighted_row.y);
+    summed = sum<AXIS=3, KEEPDIM=0>(x=weighted.y);
+    grouped = unflatten<AXIS=0, FACTOR=B>(x=summed.y);
+    merged = flatten<AXIS=1>(x=grouped.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=merged.y);
+    aligned = contiguous(x=tokens.y);
+    output = biased_fc<OUTPUT=D>(x=aligned.y, y=y);
+}
+
+module mask2former_feed_forward<B, Q, D, F>(in x[B, Q, D], out y[B, Q, D]) {
+    up = biased_fc<OUTPUT=F>(x=x);
+    active = relu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=active.y);
+    residual = add(a=x, b=down.y);
+    norm = vision_norm(x=residual.y, y=y);
+}
+
+module mask2former_map<B, H, W, D>(in x[B, H * W, D], out y[B, D, H, W]) {
+    features = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    grid = unflatten<AXIS=2, FACTOR=H>(x=features.y, y=y);
+}
+
+module mask2former_pixels<B, H, W, C, D, HEADS, F, LAYERS>(
+    in fine[B, C, 8 * H, 8 * W], in low[B, 2 * C, 4 * H, 4 * W],
+    in middle[B, 4 * C, 2 * H, 2 * W], in coarse[B, 8 * C, H, W],
+    in pos0[B, D, H, W], in pos1[B, D, 2 * H, 2 * W], in pos2[B, D, 4 * H, 4 * W],
+    out first[B, D, H, W], out second[B, D, 2 * H, 2 * W], out third[B, D, 4 * H, 4 * W],
+    out pixels[B, D, 8 * H, 8 * W]) {
+    static S = H * W;
+    const levels[3, D];
+    const centers[B, 21 * S, 3, 2];
+    source0 = mask2former_source<LEVEL=0>(x=coarse, position=pos0, levels=levels);
+    source1 = mask2former_source<LEVEL=1>(x=middle, position=pos1, levels=levels);
+    source2 = mask2former_source<LEVEL=2>(x=low, position=pos2, levels=levels);
+    sequence = cat_three<AXIS=1>(a=source0.rows, b=source1.rows, c=source2.rows);
+    position = cat_three<AXIS=1>(a=source0.pos, b=source1.pos, c=source2.pos);
+    mask = cat_three<AXIS=1>(a=source0.mask, b=source1.mask, c=source2.mask);
+    FOR layers[i in 0:LAYERS] {
+        input = i == 0 ? sequence.y : layers[i - 1].ffn.y;
+        attention = mask2former_sampling<H=H, W=W, HEADS=HEADS>(
+            x=input, position=position.y, mask=mask.y, centers=centers);
+        residual = add(a=input, b=attention.y);
+        normalized = vision_norm(x=residual.y);
+        ffn = mask2former_feed_forward<F=F>(x=normalized.y);
+    }
+    maps = split_rows<A=S, M=4 * S, Z=16 * S>(x=layers[LAYERS - 1].ffn.y);
+    coarse_map = mask2former_map<H=H, W=W>(x=maps.first, y=first);
+    medium_map = mask2former_map<H=2 * H, W=2 * W>(x=maps.second, y=second);
+    low_map = mask2former_map<H=4 * H, W=4 * W>(x=maps.third, y=third);
+
+    const lateral_weight[D, C, 1, 1];
+    const output_weight[D, D, 3, 3];
+    lateral = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(x=fine, weight=lateral_weight);
+    skip = mask2former_group_norm(x=lateral.y);
+    expanded = bilinear2d<ALIGN_CORNERS=0, OH=8 * H, OW=8 * W>(x=third);
+    fused = add(a=skip.y, b=expanded.y);
+    output = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=1>(x=fused.y, weight=output_weight);
+    norm = mask2former_group_norm(x=output.y);
+    active = relu(x=norm.y);
+    projection = spatial_conv<OUTPUT=D, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=active.y, y=pixels);
+}

@@ -1,0 +1,141 @@
+from mask2former_swin import mask2former_swin;
+from mask2former_pixels import mask2former_pixels, mask2former_feed_forward;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.binary_ops import add, lt, mul, ne;
+from torch.depth_primitives import bilinear2d;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import bmm;
+from torch.mask_projection_ops import masked_cross_attention, query_masks;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import sum;
+from torch.shape_ops import flatten, permute, repeat, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import relu, sigmoid;
+
+module mask2former_memory<B, D, H, W, LEVEL>(
+    in x[B, D, H, W], in position[B, D, H, W], in levels[3, D],
+    out y[H * W, B, D], out pos[H * W, B, D]) {
+    features = flatten<AXIS=2>(x=x);
+    level = select<AXIS=0, INDEX=LEVEL>(x=levels);
+    row = unsqueeze<AXIS=0>(x=level.y);
+    offset = unsqueeze<AXIS=2>(x=row.y);
+    shifted = add(a=features.y, b=offset.y);
+    sequence = permute<ORDER=(2, 0, 1)>(x=shifted.y, y=y);
+    table = flatten<AXIS=2>(x=position);
+    spatial = permute<ORDER=(2, 0, 1)>(x=table.y, y=pos);
+}
+
+module mask2former_prediction<Q, B, D, H, W>(
+    in x[Q, B, D], in pixels[B, D, H, W],
+    out hidden[Q, B, D], out masks[B, Q, H, W]) {
+    norm = vision_norm(x=x, y=hidden);
+    rows = swap_axis<AXIS0=0, AXIS1=1>(x=hidden);
+    first = biased_fc<OUTPUT=D>(x=rows.y);
+    relu1 = relu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=relu1.y);
+    relu2 = relu(x=second.y);
+    last = biased_fc<OUTPUT=D>(x=relu2.y);
+    scores = query_masks(queries=last.y, pixels=pixels, y=masks);
+}
+
+module mask2former_heads<B, Q, D, HEADS>(in x[B, Q, D], out y[B * HEADS, Q, exact_div(D, HEADS)]) {
+    grouped = unflatten<AXIS=2, FACTOR=HEADS>(x=x);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=grouped.y);
+    aligned = contiguous(x=heads.y);
+    batch = flatten<AXIS=0>(x=aligned.y, y=y);
+}
+
+module mask2former_self_attention<Q, B, D, HEADS>(
+    in x[Q, B, D], in position[Q, B, D], out y[Q, B, D]) {
+    const scale[];
+    features = swap_axis<AXIS0=0, AXIS1=1>(x=x);
+    pos = swap_axis<AXIS0=0, AXIS1=1>(x=position);
+    input = add(a=features.y, b=pos.y);
+    query = biased_fc<OUTPUT=D>(x=input.y);
+    scaled = mul(a=query.y, b=scale);
+    key = biased_fc<OUTPUT=D>(x=input.y);
+    value = biased_fc<OUTPUT=D>(x=features.y);
+    q = mask2former_heads<HEADS=HEADS>(x=scaled.y);
+    k = mask2former_heads<HEADS=HEADS>(x=key.y);
+    v = mask2former_heads<HEADS=HEADS>(x=value.y);
+    kt = swap_axis<AXIS0=1, AXIS1=2>(x=k.y);
+    scores = bmm(a=q.y, b=kt.y);
+    weights = softmax<AXIS=2>(x=scores.y);
+    attended = bmm(a=weights.y, b=v.y);
+    per_head = unflatten<AXIS=0, FACTOR=B>(x=attended.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=per_head.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    projection = biased_fc<OUTPUT=D>(x=merged.y);
+    tokens = swap_axis<AXIS0=0, AXIS1=1>(x=projection.y, y=y);
+}
+
+// Exclude low-confidence pixels, except when that would exclude every key in a row.
+module mask2former_decoder_layer<Q, B, D, H, W, HEADS, F, PH, PW>(
+    in x[Q, B, D], in position[Q, B, D], in memory[H * W, B, D], in spatial[H * W, B, D],
+    in masks[B, Q, PH, PW], out y[Q, B, D]) {
+    const threshold[];
+    const input_weight[3 * D, D];
+    const input_bias[3 * D];
+    const output_weight[D, D];
+    const output_bias[D];
+    resized = bilinear2d<ALIGN_CORNERS=0, OH=H, OW=W>(x=masks);
+    probabilities = sigmoid(x=resized.y);
+    sequence = flatten<AXIS=2>(x=probabilities.y);
+    singleton = unsqueeze<AXIS=1>(x=sequence.y);
+    copies = repeat<REPEATS=(1, HEADS, 1, 1)>(x=singleton.y);
+    heads = flatten<AXIS=0>(x=copies.y);
+    blocked = lt(a=heads.y, b=threshold);
+    count = sum<AXIS=2, KEEPDIM=0>(x=blocked.y);
+    partial = ne(a=count.y, b=H * W);
+    column = unsqueeze<AXIS=2>(x=partial.y);
+    mask = mul(a=blocked.y, b=column.y);
+    query = add(a=x, b=position);
+    key = add(a=memory, b=spatial);
+    cross = masked_cross_attention<HEADS=HEADS>(query=query.y, key=key.y, value=memory, mask=mask.y,
+        input_weight=input_weight, input_bias=input_bias, output_weight=output_weight, output_bias=output_bias);
+    residual = add(a=x, b=cross.y);
+    norm = vision_norm(x=residual.y);
+    attention = mask2former_self_attention<HEADS=HEADS>(x=norm.y, position=position);
+    attended = add(a=norm.y, b=attention.y);
+    normalized = vision_norm(x=attended.y);
+    ffn = mask2former_feed_forward<F=F>(x=normalized.y, y=y);
+}
+
+module mask2former<B, H, W, C, WINDOW, static PLAN, D, HEADS, EF, DF, ENCODER, DECODER, Q, CLASSES>(
+    in pixels[B, 3, 32 * H, 32 * W], out class_logits[B, Q, CLASSES + 1],
+    out mask_logits[B, Q, 8 * H, 8 * W]) {
+    const pos0[B, D, H, W];
+    const pos1[B, D, 2 * H, 2 * W];
+    const pos2[B, D, 4 * H, 4 * W];
+    const levels[3, D];
+    const queries[Q, D];
+    const features[Q, D];
+
+    backbone = mask2former_swin<H=H, W=W, D=C, WINDOW=WINDOW, PLAN=PLAN>(pixels=pixels);
+    pyramid = mask2former_pixels<H=H, W=W, HEADS=HEADS, F=EF, LAYERS=ENCODER>(
+        fine=backbone.fine, low=backbone.low, middle=backbone.middle, coarse=backbone.coarse,
+        pos0=pos0, pos1=pos1, pos2=pos2);
+    coarse = mask2former_memory<LEVEL=0>(x=pyramid.first, position=pos0, levels=levels);
+    middle = mask2former_memory<LEVEL=1>(x=pyramid.second, position=pos1, levels=levels);
+    fine = mask2former_memory<LEVEL=2>(x=pyramid.third, position=pos2, levels=levels);
+
+    query_rows = unsqueeze<AXIS=1>(x=queries);
+    query_batch = repeat<REPEATS=(1, B, 1)>(x=query_rows.y);
+    feature_rows = unsqueeze<AXIS=1>(x=features);
+    initial = repeat<REPEATS=(1, B, 1)>(x=feature_rows.y);
+    // The same readout predicts a first mask and a replacement after each refinement.
+    first = mask2former_prediction(x=initial.y, pixels=pyramid.pixels);
+    FOR rounds[i in 0:DECODER - 1] {
+        static LEVEL = i % 3;
+        static SCALE = LEVEL == 0 ? 1 : LEVEL == 1 ? 2 : 4;
+        layer = mask2former_decoder_layer<H=H * SCALE, W=W * SCALE, HEADS=HEADS, F=DF>(
+            x=i == 0 ? initial.y : rounds[i - 1].layer.y,
+            position=query_batch.y,
+            memory=LEVEL == 0 ? coarse.y : LEVEL == 1 ? middle.y : fine.y,
+            spatial=LEVEL == 0 ? coarse.pos : LEVEL == 1 ? middle.pos : fine.pos,
+            masks=i == 0 ? first.masks : rounds[i - 1].prediction.masks);
+        prediction = mask2former_prediction(x=layer.y, pixels=pyramid.pixels);
+    }
+    final = swap_axis<AXIS0=0, AXIS1=1>(x=rounds[DECODER - 2].prediction.hidden);
+    classes = biased_fc<OUTPUT=CLASSES + 1>(x=final.y, y=class_logits);
+    mask_logits = rounds[DECODER - 2].prediction.masks;
+}

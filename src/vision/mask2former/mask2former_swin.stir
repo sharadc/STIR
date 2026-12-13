@@ -1,0 +1,43 @@
+from vision.swin.swin_ops import swin_patches, swin_block, swin_merging;
+from vision.common.transformer_ops import vision_norm;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import flatten, permute, unflatten;
+
+// Keep each stage before its patch merge. The backbone always partitions
+// the image into windows, even at the coarsest resolution.
+module mask2former_stage<B, H, W, D, FFN, WINDOW, HEADS, DEPTH>(
+    in x[B, H, W, D], out hidden[B, H, W, D], out features[B, D, H, W]) {
+    FOR blocks[j in 0:DEPTH] {
+        block = swin_block<FFN=FFN, WINDOW=WINDOW, HEADS=HEADS, SHIFT=j % 2 * floor_div(WINDOW, 2)>(
+            x=j == 0 ? x : blocks[j - 1].block.y);
+    }
+    hidden = blocks[DEPTH - 1].block.y;
+    channels = permute<ORDER=(0, 3, 1, 2)>(x=hidden);
+    image = contiguous(x=channels.y);
+    ordered = permute<ORDER=(0, 2, 3, 1)>(x=image.y);
+    aligned = contiguous(x=ordered.y);
+    tokens = flatten<AXIS=1>(x=aligned.y);
+    normalized = vision_norm(x=tokens.y);
+    rows = unflatten<AXIS=1, FACTOR=H>(x=normalized.y);
+    first = permute<ORDER=(0, 3, 1, 2)>(x=rows.y);
+    result = contiguous(x=first.y, y=features);
+}
+
+module mask2former_swin<B, H, W, D, WINDOW, static PLAN>(
+    in pixels[B, 3, 32 * H, 32 * W],
+    out fine[B, D, 8 * H, 8 * W], out low[B, 2 * D, 4 * H, 4 * W],
+    out middle[B, 4 * D, 2 * H, 2 * W], out coarse[B, 8 * D, H, W]) {
+    patches = swin_patches<D=D, PATCH=4>(x=pixels);
+    FOR stages[i in 0:4] {
+        stage = mask2former_stage<
+            FFN=PLAN[i].ffn, WINDOW=WINDOW, HEADS=PLAN[i].heads, DEPTH=PLAN[i].depth>(
+            x=i == 0 ? patches.y : stages[i - 1].downsample.y);
+        IF (i < 3) {
+            downsample = swin_merging(x=stage.hidden);
+        }
+    }
+    fine = stages[0].stage.features;
+    low = stages[1].stage.features;
+    middle = stages[2].stage.features;
+    coarse = stages[3].stage.features;
+}

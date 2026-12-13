@@ -1,0 +1,12 @@
+from mask2former import mask2former;
+
+module mask2former_satellite<B>(in pixels[B, 3, 384, 384],
+    out class_logits[B, 100, 9], out mask_logits[B, 100, 96, 96]) {
+    model = mask2former<H=12, W=12, C=128, WINDOW=12, D=256, HEADS=8,
+        EF=1024, DF=2048, ENCODER=6, DECODER=10, Q=100, CLASSES=8,
+        PLAN=[{ffn: 512, depth: 2, heads: 4},
+              {ffn: 1024, depth: 2, heads: 8},
+              {ffn: 2048, depth: 18, heads: 16},
+              {ffn: 4096, depth: 2, heads: 32}]>(
+        pixels=pixels, class_logits=class_logits, mask_logits=mask_logits);
+}

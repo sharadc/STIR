@@ -1,0 +1,59 @@
+---
+title: Mask2Former
+description: Prepare an RGB image batch and turn query classes and masks into semantic, instance or panoptic predictions.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Segment images
+
+<EntryInterfaces usage="segment-images" />
+
+Each entry takes a batch and returns two sets of scores. Use the same
+query index to pair a class distribution with its spatial mask.
+
+1. Set `B` to the positive number of images. Save their original
+   dimensions for postprocessing.
+2. Convert each image to RGB. Resize to 384 × 384 with bilinear
+   interpolation. Divide the 8-bit channel values by 255, subtract
+   `[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]`
+   in RGB order.
+3. Pass the normalized batch as BF16 `pixels[B, 3, 384, 384]`.
+   All pixels participate. There is no padding mask or state to carry.
+
+The checkpoint fixes the number of queries `Q` and foreground class
+count `C`. The last class score at index `C` means no object.
+
+| Checkpoint | Queries `Q` | Classes `C` |
+| --- | ---: | ---: |
+| Swin Base and Large ADE20K semantic | 100 | 150 |
+| Swin Large Cityscapes semantic | 100 | 19 |
+| Swin Tiny and Small COCO instance | 100 | 80 |
+| Swin Large COCO instance | 200 | 80 |
+| Swin Large COCO panoptic | 200 | 133 |
+| Swin Large Mapillary Vistas semantic | 100 | 65 |
+| Swin Large Mapillary Vistas panoptic | 200 | 65 |
+| Satellite | 100 | 8 |
+
+Both results are BF16. Apply softmax across the last axis of
+`class_logits[B, Q, C + 1]` before removing the no-object column.
+Resize the `mask_logits[B, Q, 96, 96]` planes to 384 × 384 with
+bilinear interpolation and `align_corners=False`. Apply sigmoid
+to the resized values for mask probabilities.
+
+For **semantic segmentation**, sum the product of each query's
+class probability and its mask probability at each pixel. For class
+probabilities `p` and masks `m`, this is
+`einsum("bqc,bqhw->bchw", p, m)`. Resize each image's class scores
+to its original dimensions and take the highest-scoring class per
+pixel. The satellite checkpoint supplies eight numeric labels. Use
+its dataset mapping to interpret them.
+
+For **instance or panoptic segmentation**, keep the queries separate.
+To use the Transformers image processor, supply the original
+`class_logits` as `class_queries_logits` and `mask_logits` as
+`masks_queries_logits`. Call `post_process_instance_segmentation`
+or `post_process_panoptic_segmentation` with one original
+`(height, width)` pair per image. The processor handles resizing and
+activation. For panoptic results, set `label_ids_to_fuse` using the
+checkpoint's label map for classes whose regions should be joined.
