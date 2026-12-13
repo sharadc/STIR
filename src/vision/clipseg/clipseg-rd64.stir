@@ -1,0 +1,19 @@
+from clipseg import clipseg_image, clipseg_mask, clipseg_text;
+
+module clipseg_rd64_mask<B, G>(in early[B, 1 + G * G, 768], in middle[B, 1 + G * G, 768],
+    in late[B, 1 + G * G, 768], in condition[B, 512], out logits[B, G * 16, G * 16]) {
+    model = clipseg_mask<G=G, PATCH=16, HEADS=4, FFN=2048, WIDTH=64, REFINED=0>(
+        early=early, middle=middle, late=late, condition=condition, logits=logits);
+}
+
+module clipseg_rd64_image<B, G>(in pixels[B, 3, G * 16, G * 16], out condition[B, 512],
+    out early[B, 1 + G * G, 768], out middle[B, 1 + G * G, 768], out late[B, 1 + G * G, 768]) {
+    model = clipseg_image<G=G, BASE=14, PATCH=16, D=768, FFN=3072, HEADS=12, LAYERS=12,
+        EARLY=3, MIDDLE=6, LATE=9, PROJECTION=512>(
+        pixels=pixels, condition=condition, early=early, middle=middle, late=late);
+}
+
+module clipseg_rd64_text<B, Q>(in ids[B, Q], in mask[B, Q], out condition[B, 512]) {
+    model = clipseg_text<VOCAB=49408, POSITIONS=77, D=512, FFN=2048, HEADS=8, LAYERS=12, PROJECTION=512>(
+        ids=ids, mask=mask, condition=condition);
+}

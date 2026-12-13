@@ -1,0 +1,123 @@
+from multimodal.clip.clip_vision import clip_mlp, vision_block;
+from multimodal.clip.clip_text_ops import clip_projection, clip_text;
+from vision.common.attention_ops import vision_attention;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.convnext.convnext_ops import channel_vector_norm, spatial_conv;
+from torch.binary_ops import add, mul;
+from torch.cnn_primitives import conv2d;
+from torch.creation_ops import arange;
+from torch.image_primitives import bicubic_resize2d;
+from torch.mask_prediction import conv_transpose2d;
+from torch.nn_ops import embedding;
+from torch.shape_ops import cat, expand, flatten, permute, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import relu;
+
+module clipseg_text<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, PROJECTION>(
+    in ids[B, Q], in mask[B, Q], out condition[B, PROJECTION]) {
+    offsets = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=offsets.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    text = clip_text<VOCAB=VOCAB, POSITIONS=POSITIONS, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS, EOS=2>(
+        ids=ids, positions=positions.y, mask=mask);
+    text_projection = clip_projection<OUTPUT=PROJECTION>(x=text.y, y=condition);
+}
+
+module clipseg_positions<BASE, G, D>(out y[1, 1 + G * G, D]) {
+    const weight[1 + BASE * BASE, D];
+    IF (G == BASE) {
+        const position_ids[1, 1 + BASE * BASE];
+        lookup = embedding(indices=position_ids, weight=weight, y=y);
+    } else {
+        table = unsqueeze<AXIS=0>(x=weight);
+        cls = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=table.y);
+        patches = slice<AXIS=1, START=1, STOP=1 + BASE * BASE, STEP=1>(x=table.y);
+        grid = unflatten<AXIS=1, FACTOR=BASE>(x=patches.y);
+        channels = permute<ORDER=(0, 3, 1, 2)>(x=grid.y);
+        resized = bicubic_resize2d<OH=G, OW=G, ANTIALIAS=0>(x=channels.y);
+        spatial = permute<ORDER=(0, 2, 3, 1)>(x=resized.y);
+        rows = flatten<AXIS=1>(x=spatial.y);
+        combined = cat<AXIS=1>(a=cls.y, b=rows.y, y=y);
+    }
+}
+
+module clipseg_embeddings<B, C, BASE, G, PATCH, D>(
+    in pixels[B, C, G * PATCH, G * PATCH], out y[B, 1 + G * G, D]) {
+    const weight[D, C, PATCH, PATCH];
+    const class_embedding[D];
+    patches = conv2d<SH=PATCH, SW=PATCH, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(x=pixels, weight=weight);
+    sequence = flatten<AXIS=2>(x=patches.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=sequence.y);
+    row = unsqueeze<AXIS=0>(x=class_embedding);
+    batch = unsqueeze<AXIS=0>(x=row.y);
+    classes = expand<AXIS=0, SIZE=B>(x=batch.y);
+    combined = cat<AXIS=1>(a=classes.y, b=tokens.y);
+    positions = clipseg_positions<BASE=BASE, G=G, D=D>();
+    embedded = add(a=combined.y, b=positions.y, y=y);
+}
+
+module clipseg_image<B, G, BASE, PATCH, D, FFN, HEADS, LAYERS, EARLY, MIDDLE, LATE, PROJECTION>(
+    in pixels[B, 3, G * PATCH, G * PATCH], out condition[B, PROJECTION],
+    out early[B, 1 + G * G, D], out middle[B, 1 + G * G, D], out late[B, 1 + G * G, D]) {
+    embeddings = clipseg_embeddings<BASE=BASE, G=G, PATCH=PATCH, D=D>(pixels=pixels);
+    pre_layrnorm = vision_norm(x=embeddings.y);
+    FOR layers[i in 0:LAYERS] {
+        block = vision_block<FFN=FFN, HEADS=HEADS, APPROXIMATE=0>(
+            x=i == 0 ? pre_layrnorm.y : layers[i - 1].block.y);
+        replace block.mlp with clip_mlp<FFN=FFN>;
+    }
+    early = layers[EARLY].block.y;
+    middle = layers[MIDDLE].block.y;
+    late = layers[LATE].block.y;
+    cls = select<AXIS=1, INDEX=0>(x=layers[LAYERS - 1].block.y);
+    image_norm = channel_vector_norm(x=cls.y);
+    image_projection = clip_projection<OUTPUT=PROJECTION>(x=image_norm.y, y=condition);
+}
+
+module clipseg_layer<B, T, D, HEADS, FFN>(in x[B, T, D], out y[B, T, D]) {
+    attention = vision_attention<HEADS=HEADS>(x=x);
+    residual = add(a=x, b=attention.y);
+    first = vision_norm(x=residual.y);
+    up = biased_fc<OUTPUT=FFN>(x=first.y);
+    active = relu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=active.y);
+    result = add(a=first.y, b=down.y);
+    second = vision_norm(x=result.y, y=y);
+}
+
+module clipseg_expand<B, C, H, W, OUT, K>(in x[B, C, H, W], out y[B, OUT, H * K, W * K]) {
+    const weight[C, OUT, K, K];
+    const bias[OUT];
+    expanded = conv_transpose2d<STRIDE=K>(x=x, weight=weight, bias=bias, y=y);
+}
+
+module clipseg_mask<B, G, PATCH, D, HEADS, FFN, WIDTH, PROJECTION, REFINED>(
+    in early[B, 1 + G * G, D], in middle[B, 1 + G * G, D], in late[B, 1 + G * G, D],
+    in condition[B, PROJECTION], out logits[B, G * PATCH, G * PATCH]) {
+    FOR stages[i in 0:3] {
+        reduced = biased_fc<OUTPUT=WIDTH>(x=i == 0 ? late : (i == 1 ? middle : early));
+        IF (i == 0) {
+            scale = biased_fc<OUTPUT=WIDTH>(x=condition);
+            shift = biased_fc<OUTPUT=WIDTH>(x=condition);
+            tokens = swap_axis<AXIS0=0, AXIS1=1>(x=reduced.y);
+            scaled = mul(a=scale.y, b=tokens.y);
+            affine = add(a=scaled.y, b=shift.y);
+            ordered = swap_axis<AXIS0=0, AXIS1=1>(x=affine.y, y=features);
+        } else {
+            combined = add(a=reduced.y, b=stages[i - 1].block.y, y=features);
+        }
+        block = clipseg_layer<HEADS=HEADS, FFN=FFN>(x=features);
+    }
+    patches = slice<AXIS=1, START=1, STOP=1 + G * G, STEP=1>(x=stages[2].block.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=patches.y);
+    spatial = unflatten<AXIS=2, FACTOR=G>(x=channels.y);
+    IF (REFINED) {
+        filtered = spatial_conv<OUTPUT=WIDTH, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=spatial.y);
+        first = relu(x=filtered.y);
+        coarse = clipseg_expand<OUT=exact_div(WIDTH, 2), K=4>(x=first.y);
+        second = relu(x=coarse.y);
+        fine = clipseg_expand<OUT=1, K=4>(x=second.y, y=mask);
+    } else {
+        simple = clipseg_expand<OUT=1, K=PATCH>(x=spatial.y, y=mask);
+    }
+    result = select<AXIS=1, INDEX=0>(x=mask, y=logits);
+}
