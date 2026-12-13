@@ -1,0 +1,262 @@
+from llm.gemma4.ops import fc;
+from llm.gemma4.strands_decider_text import strands_rotary_table;
+from llm.llama.ops import apply_rope, default_rope_frequencies, rope_tensors;
+from torch.binary_ops import add, bitwise_and, le, mul, pow;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, softmax;
+from torch.reduction_ops import mean, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, chunk, expand, flatten, repeat_interleave, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import rsqrt, silu;
+
+module dia_norm<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const weight[D];
+    const epsilon[];
+    squared = pow(a=x, b=2);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=x, b=inverse.y);
+    scaled = mul(a=normalized.y, b=weight, y=y);
+}
+
+// Text and audio have separate position counters. Only self-attention
+// rotates query and key vectors. The first new audio row has position P.
+module dia_positions<B, Q, P, HD>(out rope: rope_tensors<B, Q, HD>) {
+    steps = arange<N=Q>();
+    absolute = add(a=steps.y, b=P);
+    row = unsqueeze<AXIS=0>(x=absolute.y);
+    batch = expand<AXIS=0, SIZE=B>(x=row.y);
+    frequencies = default_rope_frequencies<D=HD>();
+    table = strands_rotary_table<HD=HD>(positions=batch.y, frequencies=frequencies.inv_freq, rope=rope);
+}
+
+module dia_text_mask<B, S>(in valid[B, S], out bias[B, 1, 1, S]) {
+    const zero[];
+    const minimum[];
+    heads = unsqueeze<AXIS=1>(x=valid);
+    columns = unsqueeze<AXIS=2>(x=heads.y);
+    bias_values = where(condition=columns.y, a=zero, b=minimum, y=bias);
+}
+
+module dia_audio_mask<B, Q, P>(in valid[B, P + Q], out bias[B, 1, Q, P + Q]) {
+    const zero[];
+    const minimum[];
+    row_ids = arange<N=Q>();
+    absolute = add(a=row_ids.y, b=P);
+    queries = unsqueeze<AXIS=1>(x=absolute.y);
+    keys = arange<N=P + Q>();
+    causal = le(a=keys.y, b=queries.y);
+    columns = unsqueeze<AXIS=1>(x=valid);
+    available = bitwise_and(a=columns.y, b=causal.y);
+    heads = unsqueeze<AXIS=1>(x=available.y);
+    bias_values = where(condition=heads.y, a=zero, b=minimum, y=bias);
+}
+
+module dia_project<B, T, D, H, HD>(in x[B, T, D], out y[B, H, T, HD]) {
+    projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    split = unflatten<AXIS=2, FACTOR=H>(x=projection.y);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=split.y, y=y);
+}
+
+module dia_self<B, Q, D, H, KV, HD>(
+    in x[B, Q, D], in rope: rope_tensors<B, Q, HD>,
+    out query[B, H, Q, HD], out key[B, KV, Q, HD], out value[B, KV, Q, HD]) {
+    before = dia_norm(x=x);
+    q = dia_project<H=H, HD=HD>(x=before.y);
+    k = dia_project<H=KV, HD=HD>(x=before.y);
+    v = dia_project<H=KV, HD=HD>(x=before.y, y=value);
+    rotated_q = apply_rope(x=q.y, rope=rope, y=query);
+    rotated_k = apply_rope(x=k.y, rope=rope, y=key);
+}
+
+// Both attention paths use unit scale. Cross-attention keeps one KV
+// head per query head. Audio self-attention shares KV heads in groups.
+module dia_attend<B, Q, T, R, H, KV, HD, D>(
+    in query[B, H, Q, HD], in key[B, KV, T, HD], in value[B, KV, T, HD],
+    in bias[B, 1, R, T], out y[B, Q, D]) {
+    static GROUP = exact_div(H, KV);
+    IF (GROUP > 1) {
+        expanded_k = repeat_interleave<AXIS=1, REPEATS=GROUP>(x=key);
+        expanded_v = repeat_interleave<AXIS=1, REPEATS=GROUP>(x=value);
+        keys = expanded_k.y;
+        values = expanded_v.y;
+    }
+    else {
+        keys = key;
+        values = value;
+    }
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
+    scores = matmul(a=query, b=columns.y);
+    shifted = add(a=scores.y, b=bias);
+    weights = softmax<AXIS=3>(x=shifted.y);
+    context = matmul(a=weights.y, b=values);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module dia_mlp<B, Q, D, F>(in x[B, Q, D], out y[B, Q, D]) {
+    before = dia_norm(x=x);
+    both = fc<OUTPUT_DIM=2 * F>(x=before.y);
+    split = chunk<AXIS=2>(x=both.y);
+    activated = silu(x=split.left);
+    gated = mul(a=split.right, b=activated.y);
+    down = fc<OUTPUT_DIM=D>(x=gated.y);
+    residual = add(a=x, b=down.y, y=y);
+}
+
+module dia_encode<B, S, static TEXT>(
+    in ids[B, S], in bias[B, 1, 1, S], out encoded[B, S, TEXT.D]) {
+    const weight[TEXT.V, TEXT.D];
+    initial = embedding(indices=ids, weight=weight);
+    positions = dia_positions<B=B, Q=S, P=0, HD=TEXT.HD>();
+    FOR layers[i in 0:TEXT.L] {
+        x = i == 0 ? initial.y : layers[i - 1].mlp.y;
+        vectors = dia_self<H=TEXT.H, KV=TEXT.H, HD=TEXT.HD>(x=x, rope=positions.rope);
+        attention = dia_attend<D=TEXT.D>(query=vectors.query, key=vectors.key, value=vectors.value, bias=bias);
+        residual = add(a=x, b=attention.y);
+        mlp = dia_mlp<F=TEXT.F>(x=residual.y);
+    }
+    final = dia_norm(x=layers[TEXT.L - 1].mlp.y, y=encoded);
+}
+
+module dia_code_rows<B, Q, static AUDIO>(in codes[B, Q, AUDIO.C], out x[B, Q, AUDIO.D]) {
+    const weight[AUDIO.V * AUDIO.C, AUDIO.D];
+    const offsets[AUDIO.C];
+    indices = add(a=codes, b=offsets);
+    tokens = flatten<AXIS=1>(x=indices.y);
+    selected = embedding(indices=tokens.y, weight=weight);
+    channels = unflatten<AXIS=1, FACTOR=Q>(x=selected.y);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=channels.y, y=x);
+}
+
+module dia_block<B, S, Q, T, static AUDIO>(
+    in x[B, Q, AUDIO.D], in query[B, AUDIO.H, Q, AUDIO.HD],
+    in key[B, AUDIO.KV, T, AUDIO.HD], in value[B, AUDIO.KV, T, AUDIO.HD],
+    in text_k[B, AUDIO.H, S, AUDIO.HD], in text_v[B, AUDIO.H, S, AUDIO.HD],
+    in causal[B, 1, Q, T], in text_bias[B, 1, 1, S], out y[B, Q, AUDIO.D]) {
+    self = dia_attend<D=AUDIO.D>(query=query, key=key, value=value, bias=causal);
+    residual = add(a=x, b=self.y);
+    before_cross = dia_norm(x=residual.y);
+    lookup = dia_project<H=AUDIO.H, HD=AUDIO.HD>(x=before_cross.y);
+    cross = dia_attend<D=AUDIO.D>(query=lookup.y, key=text_k, value=text_v, bias=text_bias);
+    conditioned = add(a=residual.y, b=cross.y);
+    mlp = dia_mlp<F=AUDIO.F>(x=conditioned.y, y=y);
+}
+
+module dia_logits<B, Q, static AUDIO>(in x[B, Q, AUDIO.D], out logits[B * AUDIO.C, Q, AUDIO.V]) {
+    final = dia_norm(x=x);
+    scores = fc<OUTPUT_DIM=AUDIO.C * AUDIO.V>(x=final.y);
+    split = unflatten<AXIS=2, FACTOR=AUDIO.C>(x=scores.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=split.y);
+    rows = flatten<AXIS=0>(x=channels.y, y=logits);
+}
+
+module dia_prefill<B, S, Q, static AUDIO, static TEXT>(
+    in ids[B, S], in text_valid[B, S], in codes[B, Q, AUDIO.C], in code_valid[B, Q],
+    out logits[B * AUDIO.C, Q, AUDIO.V],
+    out keys[AUDIO.L, B, AUDIO.KV, Q, AUDIO.HD], out values[AUDIO.L, B, AUDIO.KV, Q, AUDIO.HD],
+    out cross_keys[AUDIO.L, B, AUDIO.H, S, AUDIO.HD], out cross_values[AUDIO.L, B, AUDIO.H, S, AUDIO.HD]) {
+    text_mask = dia_text_mask(valid=text_valid);
+    audio_mask = dia_audio_mask<Q=Q, P=0>(valid=code_valid);
+    positions = dia_positions<B=B, Q=Q, P=0, HD=AUDIO.HD>();
+    audio = dia_code_rows<AUDIO=AUDIO>(codes=codes);
+    text = dia_encode<TEXT=TEXT>(ids=ids, bias=text_mask.bias);
+    FOR layers[i in 0:AUDIO.L] {
+        x = i == 0 ? audio.x : layers[i - 1].block.y;
+        vectors = dia_self<H=AUDIO.H, KV=AUDIO.KV, HD=AUDIO.HD>(x=x, rope=positions.rope);
+        text_k = dia_project<H=AUDIO.H, HD=AUDIO.HD>(x=text.encoded);
+        text_v = dia_project<H=AUDIO.H, HD=AUDIO.HD>(x=text.encoded);
+        key = vectors.key;
+        value = vectors.value;
+        block = dia_block<AUDIO=AUDIO>(x=x, query=vectors.query, key=key, value=value,
+            text_k=text_k.y, text_v=text_v.y, causal=audio_mask.bias, text_bias=text_mask.bias);
+        row_keys = unsqueeze<AXIS=0>(x=key);
+        row_values = unsqueeze<AXIS=0>(x=value);
+        row_cross_keys = unsqueeze<AXIS=0>(x=text_k.y);
+        row_cross_values = unsqueeze<AXIS=0>(x=text_v.y);
+        IF (i == 0) {
+            all_keys = row_keys.y;
+            all_values = row_values.y;
+            all_cross_keys = row_cross_keys.y;
+            all_cross_values = row_cross_values.y;
+        }
+        else {
+            cat_keys = cat<AXIS=0>(a=layers[i - 1].all_keys, b=row_keys.y, y=all_keys);
+            cat_values = cat<AXIS=0>(a=layers[i - 1].all_values, b=row_values.y, y=all_values);
+            cat_cross_keys = cat<AXIS=0>(a=layers[i - 1].all_cross_keys, b=row_cross_keys.y, y=all_cross_keys);
+            cat_cross_values = cat<AXIS=0>(a=layers[i - 1].all_cross_values, b=row_cross_values.y, y=all_cross_values);
+        }
+    }
+    output = dia_logits<AUDIO=AUDIO>(x=layers[AUDIO.L - 1].block.y, logits=logits);
+    keys = layers[AUDIO.L - 1].all_keys;
+    values = layers[AUDIO.L - 1].all_values;
+    cross_keys = layers[AUDIO.L - 1].all_cross_keys;
+    cross_values = layers[AUDIO.L - 1].all_cross_values;
+}
+
+module dia_continue<B, S, Q, P, static AUDIO>(
+    in codes[B, Q, AUDIO.C], in text_valid[B, S], in code_valid[B, P + Q],
+    in past_keys[AUDIO.L, B, AUDIO.KV, P, AUDIO.HD], in past_values[AUDIO.L, B, AUDIO.KV, P, AUDIO.HD],
+    in cross_keys[AUDIO.L, B, AUDIO.H, S, AUDIO.HD], in cross_values[AUDIO.L, B, AUDIO.H, S, AUDIO.HD],
+    out logits[B * AUDIO.C, Q, AUDIO.V],
+    out keys[AUDIO.L, B, AUDIO.KV, P + Q, AUDIO.HD], out values[AUDIO.L, B, AUDIO.KV, P + Q, AUDIO.HD]) {
+    text_mask = dia_text_mask(valid=text_valid);
+    audio_mask = dia_audio_mask<Q=Q, P=P>(valid=code_valid);
+    positions = dia_positions<B=B, Q=Q, P=P, HD=AUDIO.HD>();
+    audio = dia_code_rows<AUDIO=AUDIO>(codes=codes);
+    FOR layers[i in 0:AUDIO.L] {
+        x = i == 0 ? audio.x : layers[i - 1].block.y;
+        vectors = dia_self<H=AUDIO.H, KV=AUDIO.KV, HD=AUDIO.HD>(x=x, rope=positions.rope);
+        old_k = select<AXIS=0, INDEX=i>(x=past_keys);
+        old_v = select<AXIS=0, INDEX=i>(x=past_values);
+        text_k = select<AXIS=0, INDEX=i>(x=cross_keys);
+        text_v = select<AXIS=0, INDEX=i>(x=cross_values);
+        longer_k = cat<AXIS=2>(a=old_k.y, b=vectors.key);
+        longer_v = cat<AXIS=2>(a=old_v.y, b=vectors.value);
+        key = longer_k.y;
+        value = longer_v.y;
+        block = dia_block<AUDIO=AUDIO>(x=x, query=vectors.query, key=key, value=value,
+            text_k=text_k.y, text_v=text_v.y, causal=audio_mask.bias, text_bias=text_mask.bias);
+        row_keys = unsqueeze<AXIS=0>(x=key);
+        row_values = unsqueeze<AXIS=0>(x=value);
+        IF (i == 0) {
+            all_keys = row_keys.y;
+            all_values = row_values.y;
+        }
+        else {
+            cat_keys = cat<AXIS=0>(a=layers[i - 1].all_keys, b=row_keys.y, y=all_keys);
+            cat_values = cat<AXIS=0>(a=layers[i - 1].all_values, b=row_values.y, y=all_values);
+        }
+    }
+    output = dia_logits<AUDIO=AUDIO>(x=layers[AUDIO.L - 1].block.y, logits=logits);
+    keys = layers[AUDIO.L - 1].all_keys;
+    values = layers[AUDIO.L - 1].all_values;
+}
+
+static TEXT = {D: 1024, V: 256, L: 12, F: 4096, H: 16, HD: 128};
+static AUDIO = {D: 2048, V: 1028, L: 18, F: 8192, H: 16, KV: 4, HD: 128, C: 9};
+
+module dia_1_6b_0626_prefill<B, S, Q>(
+    in ids[B, S], in text_valid[B, S], in codes[B, Q, 9], in code_valid[B, Q],
+    out logits[B * 9, Q, 1028],
+    out keys[18, B, 4, Q, 128], out values[18, B, 4, Q, 128],
+    out cross_keys[18, B, 16, S, 128], out cross_values[18, B, 16, S, 128]) {
+    model = dia_prefill<AUDIO=AUDIO, TEXT=TEXT>(
+        ids=ids, text_valid=text_valid, codes=codes, code_valid=code_valid,
+        logits=logits, keys=keys, values=values, cross_keys=cross_keys, cross_values=cross_values);
+}
+
+module dia_1_6b_0626_continue<B, S, Q, P>(
+    in codes[B, Q, 9], in text_valid[B, S], in code_valid[B, P + Q],
+    in past_keys[18, B, 4, P, 128], in past_values[18, B, 4, P, 128],
+    in cross_keys[18, B, 16, S, 128], in cross_values[18, B, 16, S, 128],
+    out logits[B * 9, Q, 1028],
+    out keys[18, B, 4, P + Q, 128], out values[18, B, 4, P + Q, 128]) {
+    model = dia_continue<AUDIO=AUDIO>(
+        text_valid=text_valid, codes=codes, code_valid=code_valid,
+        past_keys=past_keys, past_values=past_values, cross_keys=cross_keys, cross_values=cross_values,
+        logits=logits, keys=keys, values=values);
+}

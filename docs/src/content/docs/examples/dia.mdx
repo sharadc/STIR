@@ -1,0 +1,77 @@
+---
+title: Dia
+description: Predict nine delayed audio codebooks from a dialogue and continue generation with two attention caches.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/audio/dia/Dia-1.6B-0626.stir?raw';
+
+`nari-labs/Dia-1.6B-0626` takes a dialogue script and predicts the
+next row of audio codes. Use the release's tokenizer and delay pattern
+before calling STIR. Sampling, classifier-free guidance, undoing the
+delays and decoding codes to a waveform with DAC are caller operations.
+
+| Call | Set at elaboration | Supply | Keep |
+| --- | --- | --- | --- |
+| Start | `B, S, Q` | Script, audio prefix and both masks | Self and cross keys and values |
+| Append | `B, S, Q, P` | New audio rows, both masks and four cache tensors | Updated self keys and values and the original cross pair |
+
+## Start an audio prefix
+
+Call `dia_1_6b_0626_prefill`. Set `B ≥ 1` to the number of
+sequences, `1 ≤ S ≤ 1024` to the padded text width and
+`1 ≤ Q ≤ 3072` to the number of audio rows in this call.
+These sizes count positions, including any padding.
+
+- Pass int64 `ids[B,S]` with UTF-8 byte IDs. The tokenizer maps `[S1]`
+  and `[S2]` to 1 and 2 and uses 0 for padding. Set boolean
+  `text_valid[B,S]` to true for each visible text key. Use the same
+  mask for encoding and all subsequent cross-attention.
+- Pass int64 `codes[B,Q,9]` with the channel axis last. Use the native
+  order and delays `[0,8,9,10,11,12,13,14,15]`. Codebook IDs are
+  0–1023, end is 1024, pad is 1025 and start is 1026. Do not add
+  channel offsets. With no audio prompt, use `Q=1` with 1026 in all
+  nine channels.
+- Set boolean `code_valid[B,Q]` to true for visible audio rows,
+  including the start row. Keep at least one visible key per query.
+  The decoder applies the causal mask internally. A delayed channel
+  waiting to start does not invalidate the whole row.
+
+Read BF16 `logits[B*9,Q,1028]`. Row `9*b+c` holds the unnormalized
+scores for sequence `b` and channel `c`. Use the last valid row's
+scores for the next step and apply the release's delay mask so fixed
+channel values stay in place. Save all four BF16 state tensors.
+
+| State | Layout | Use |
+| --- | --- | --- |
+| `keys`, `values` | `[18,B,4,Q,128]` | Decoder layers, batch, grouped KV heads, audio positions and head coordinates |
+| `cross_keys`, `cross_values` | `[18,B,16,S,128]` | Decoder layers, batch, cross-attention heads, text positions and head coordinates |
+
+<EntryInterfaces usage="start-an-audio-prefix" />
+
+## Continue with cached attention
+
+Call `dia_1_6b_0626_continue` with the same `B` and `S`. Set
+`P ≥ 1` to the common physical width of the self cache. Set `Q ≥ 1`
+to the number of **new** rows with `P+Q ≤ 3072`. Use `Q=1` to
+generate one row or a larger `Q` for a known continuation.
+
+Pass the previous `keys` and `values` as `past_keys` and
+`past_values`, each `[18,B,4,P,128]`. Reuse `cross_keys`,
+`cross_values` and `text_valid` unchanged. Pass only the new
+`codes[B,Q,9]` and extend `code_valid` to `[B,P+Q]`, preserving
+any earlier padding. The logits have the same layout as above for the
+new rows only. Replace the self cache with the returned `keys` and
+`values` of shape `[18,B,4,P+Q,128]`. Restart from the script if it
+changes.
+
+For example, encode `B=2, S=32, Q=4` once. Feed those four saved
+tensors into the next call with `B=2, S=32, P=4, Q=1` and a
+`[2,5]` audio mask. The result is `[18,1,1028]` logits and two
+`[18,2,4,5,128]` self tensors. Keep the original
+`[18,2,16,32,128]` cross tensors and use `P=5` next.
+
+<EntryInterfaces usage="continue-with-cached-attention" />
+
+<Code code={model} lang="stir" title="Dia-1.6B-0626.stir" />
