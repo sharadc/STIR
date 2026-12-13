@@ -1,0 +1,29 @@
+from llm.gemma3.gemma3_ops import gemma_rope;
+from multimodal.nemotron_rerank.encoder import rerank_block, rerank_norm;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import retrieval_mask;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.shape_ops import expand, select, slice, unsqueeze;
+
+// Score the missing end-of-turn marker after the final real token.
+module livekit_turn<B, Q, VOCAB, D, H, KV, HD, FFN, LAYERS, END_ID>(
+    in ids[B, Q], in valid[B, Q], out logits[B, VOCAB], out end_probability[B]) {
+    const tokens[VOCAB, D];
+    words = embedding(indices=ids, weight=tokens);
+    mask = retrieval_mask(attention_mask=valid);
+    positions = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    repeated = expand<AXIS=0, SIZE=B>(x=row.y);
+    rope = gemma_rope<HD=HD>(positions=repeated.y);
+    FOR layers[i in 0:LAYERS] {
+        block = rerank_block<H=H, KV=KV, F=FFN, QUERY_SCALE=0>(
+            x=i == 0 ? words.y : layers[i - 1].block.y, bias=mask.bias,
+            rotary=rope.rope, query_scale=repeated.y);
+    }
+    hidden = rerank_norm(x=layers[LAYERS - 1].block.y);
+    last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=hidden.y);
+    scores = linear(x=last.y, weight=tokens);
+    final = select<AXIS=1, INDEX=0>(x=scores.y, y=logits);
+    distribution = softmax<AXIS=1>(x=logits);
+    end_token = select<AXIS=1, INDEX=END_ID>(x=distribution.y, y=end_probability);
+}

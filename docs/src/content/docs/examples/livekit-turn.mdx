@@ -1,0 +1,42 @@
+---
+title: LiveKit Turn Detector
+description: Score the probability that a speaker has finished a turn from a partial transcript.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score a transcript
+
+Call `livekit_turn_detector` with text tokens. This entry uses the
+[Llama checkpoint on the default branch](https://huggingface.co/livekit/turn-detector/blob/fba34c38ad5d30a63ebb83a9e6bf271cf4c91d67/config.json)
+and its [chat template](https://huggingface.co/livekit/turn-detector/blob/fba34c38ad5d30a63ebb83a9e6bf271cf4c91d67/tokenizer_config.json).
+The Qwen-based releases described in the model card use different weights
+and token IDs.
+
+Take the recent transcript, up to six turns. For each completed turn,
+use `<|im_start|>`, the role marker, the text and `<|im_end|>` in that
+order. For the current user turn, leave the final `<|im_end|>` off.
+For example, one completed assistant turn followed by a partial user
+turn has this form.
+
+```text
+<|im_start|><|assistant|>Which day works?<|im_end|><|im_start|><|user|>Thursday
+```
+
+Set `B` to the positive number of transcripts. Keep the most recent
+128 tokens and set `Q` to their padded width, from 1 to 128. Left-pad
+shorter rows so each last position holds a real token.
+
+| Port | Contents |
+| --- | --- |
+| `ids[B, Q]` | Int64 token IDs from 0 to 49,153. User and assistant markers are 49,152 and 49,153 respectively. |
+| `valid[B, Q]` | Int64, 1 for real tokens and 0 for left padding. |
+| `logits[B, 49154]` | BF16 next-token logits from the final position. |
+| `end_probability[B]` | FP32 probability of `<|im_end|>`, token ID 2. The general EOS ID 0 denotes a different token. |
+
+Choose an application threshold on held-out conversations. A larger
+probability supports closing the turn. If more speech arrives, append
+the new transcript text and rescore the recent window. Carry only the
+transcript between calls. This entry keeps no model state.
+
+<EntryInterfaces usage="score-a-transcript" />
