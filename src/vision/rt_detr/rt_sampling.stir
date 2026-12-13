@@ -1,0 +1,93 @@
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, div, mul, sub;
+from torch.deformable_sampling import grid_sample_bilinear_zero, stack_levels;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import softmax;
+from torch.quantile_ops import cat_three;
+from torch.reduction_ops import sum;
+from torch.shape_ops import flatten, permute, select, slice, split, swap_axis, unflatten, unsqueeze;
+
+module rt_sampling<B, Q, N, D, H, W, HEADS, P, V2>(
+    in x[B, Q, D], in position[B, Q, D], in boxes[B, Q, 4], in memory[B, N, D], out y[B, Q, D]) {
+    static HD = exact_div(D, HEADS);
+    const half[];
+    input = add(a=x, b=position);
+    values = biased_fc<OUTPUT=D>(x=memory);
+    per_head = unflatten<AXIS=2, FACTOR=HEADS>(x=values.y);
+    offsets = biased_fc<OUTPUT=HEADS * 3 * P * 2>(x=input.y);
+    heads = unflatten<AXIS=2, FACTOR=HEADS>(x=offsets.y);
+    pairs = unflatten<AXIS=3, FACTOR=3 * P>(x=heads.y);
+    scores = biased_fc<OUTPUT=HEADS * 3 * P>(x=input.y);
+    scores_by_head = unflatten<AXIS=2, FACTOR=HEADS>(x=scores.y);
+    weights = softmax<AXIS=3>(x=scores_by_head.y);
+    head_weights = swap_axis<AXIS0=1, AXIS1=2>(x=weights.y);
+    batch_weights = flatten<AXIS=0>(x=head_weights.y);
+    weighted_row = unsqueeze<AXIS=1>(x=batch_weights.y);
+    center_size = split<AXIS=2, FIRST=2>(x=boxes);
+    centers = unsqueeze<AXIS=2>(x=center_size.first);
+    sizes = unsqueeze<AXIS=2>(x=center_size.second);
+    center_row = unsqueeze<AXIS=3>(x=centers.y);
+    size_row = unsqueeze<AXIS=3>(x=sizes.y);
+
+    IF (V2) {
+        // V2 uses a learned-projection offset times a per-point buffer.
+        const point_scale[3 * P];
+        scales = unsqueeze<AXIS=1>(x=point_scale);
+        relative = mul(a=pairs.y, b=scales.y);
+        scaled = mul(a=relative.y, b=size_row.y);
+        delta = mul(a=scaled.y, b=half);
+        points = add(a=center_row.y, b=delta.y);
+        twice = mul(a=points.y, b=2);
+        grids = sub(a=twice.y, b=1);
+        ordered_grids = permute<ORDER=(0, 2, 1, 3, 4)>(x=grids.y);
+        batched_grids = flatten<AXIS=0>(x=ordered_grids.y);
+        ordered_values = permute<ORDER=(0, 2, 3, 1)>(x=per_head.y);
+        batched_values = flatten<AXIS=0>(x=ordered_values.y);
+    } else {
+        levels = unflatten<AXIS=3, FACTOR=3>(x=pairs.y);
+        center_level = unsqueeze<AXIS=4>(x=center_row.y);
+        size_level = unsqueeze<AXIS=4>(x=size_row.y);
+        relative = div(a=levels.y, b=P);
+        scaled = mul(a=relative.y, b=size_level.y);
+        delta = mul(a=scaled.y, b=half);
+        points = add(a=center_level.y, b=delta.y);
+        twice = mul(a=points.y, b=2);
+        grids = sub(a=twice.y, b=1);
+    }
+
+    // Each finer map has four times as many rows as the next map.
+    static LEVELS = [{size: 4, start: 0}, {size: 2, start: 16}, {size: 1, start: 20}];
+    FOR maps[i in 0:3] {
+        static HEIGHT = LEVELS[i].size * H;
+        static START = LEVELS[i].start * H * W;
+        static STOP = START + HEIGHT * LEVELS[i].size * W;
+        IF (V2) {
+            level = slice<AXIS=2, START=START, STOP=STOP, STEP=1>(x=batched_values.y, y=rows);
+            sampling = slice<AXIS=2, START=i * P, STOP=(i + 1) * P, STEP=1>(x=batched_grids.y, y=grid);
+        } else {
+            level = slice<AXIS=1, START=START, STOP=STOP, STEP=1>(x=per_head.y);
+            features = flatten<AXIS=2>(x=level.y);
+            columns = swap_axis<AXIS0=1, AXIS1=2>(x=features.y);
+            head_rows = unflatten<AXIS=1, FACTOR=HEADS>(x=columns.y);
+            stacked = flatten<AXIS=0>(x=head_rows.y, y=rows);
+            sampling = select<AXIS=3, INDEX=i>(x=grids.y);
+            ordered = swap_axis<AXIS0=1, AXIS1=2>(x=sampling.y);
+            batch_grid = flatten<AXIS=0>(x=ordered.y, y=grid);
+        }
+        image = unflatten<AXIS=2, FACTOR=HEIGHT>(x=rows);
+        sampled = grid_sample_bilinear_zero(x=image.y, grid=grid);
+    }
+    IF (V2) {
+        combined = cat_three<AXIS=3>(a=maps[0].sampled.y, b=maps[1].sampled.y, c=maps[2].sampled.y, y=all_points);
+    } else {
+        stacked_maps = stack_levels(a=maps[0].sampled.y, b=maps[1].sampled.y, c=maps[2].sampled.y);
+        combined = flatten<AXIS=3>(x=stacked_maps.y, y=all_points);
+    }
+    weighted = mul(a=all_points, b=weighted_row.y);
+    summed = sum<AXIS=3, KEEPDIM=0>(x=weighted.y);
+    grouped = unflatten<AXIS=0, FACTOR=B>(x=summed.y);
+    merged = flatten<AXIS=1>(x=grouped.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=merged.y);
+    aligned = contiguous(x=tokens.y);
+    output = biased_fc<OUTPUT=D>(x=aligned.y, y=y);
+}

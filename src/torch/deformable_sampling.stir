@@ -1,0 +1,13 @@
+// Normalized XY coordinates, bilinear interpolation, zeros beyond the
+// feature map and align_corners=False.
+primitive module grid_sample_bilinear_zero<B, C, H, W, Q, P>(
+    in x[B, C, H, W], in grid[B, Q, P, 2], out y[B, C, Q, P]);
+
+// Stack three groups of samples on a new level axis before the points.
+primitive module stack_levels<B, C, Q, P>(
+    in a[B, C, Q, P], in b[B, C, Q, P], in c[B, C, Q, P], out y[B, C, Q, 3, P]);
+
+// Stack the six refinement stages at axis 1.
+primitive module stack_six<B, T, D>(
+    in a[B, T, D], in b[B, T, D], in c[B, T, D], in d[B, T, D], in e[B, T, D], in f[B, T, D],
+    out y[B, 6, T, D]);

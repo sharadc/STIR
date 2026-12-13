@@ -1,0 +1,7 @@
+from rt_detr import rt_detection;
+
+module rtdetr_r18vd<B>(in pixels[B, 3, 640, 640], out logits[B, 300, 80], out boxes[B, 300, 4]) {
+    model = rt_detection<H=20, W=20, STEM=64, BASIC=1, E=256, INNER=128, EHEADS=8, EFFN=1024,
+        D=256, HEADS=8, P=4, FFN=1024, LAYERS=3, Q=300, LABELS=80, V2=0,
+        STAGES=[{width: 64, depth: 2}, {width: 128, depth: 2}, {width: 256, depth: 2}, {width: 512, depth: 2}]>(pixels=pixels, logits=logits, boxes=boxes);
+}

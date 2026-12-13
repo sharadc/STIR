@@ -1,0 +1,45 @@
+---
+title: RT-DETR object detection
+description: Prepare RGB images, select an RT-DETR or RT-DETRv2 detector and recover COCO labels and boxes in original image coordinates.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Detect objects
+
+Use the entry that matches the checkpoint. The two generations share
+one image interface. Their decoders weight sampling locations differently.
+
+| Checkpoint under `PekingU/` | Entry | Refinement stages |
+| --- | --- | ---: |
+| `rtdetr_r18vd` and `rtdetr_r18vd_coco_o365` | `rtdetr_r18vd` | 3 |
+| `rtdetr_r50vd` and `rtdetr_r50vd_coco_o365` | `rtdetr_r50vd` | 6 |
+| `rtdetr_r101vd_coco_o365` | `rtdetr_r101vd_coco_o365` | 6 |
+| `rtdetr_v2_r18vd` | `rtdetr_v2_r18vd` | 3 |
+| `rtdetr_v2_r50vd` | `rtdetr_v2_r50vd` | 6 |
+| `rtdetr_v2_r101vd` | `rtdetr_v2_r101vd` | 6 |
+
+Set `B` to a positive image count at elaboration. Keep each original
+height and width for rescaling the predictions. Convert each image to
+RGB, resize the whole image to 640 × 640 with bilinear interpolation
+and divide the 8-bit channels by 255. Skip mean subtraction and padding.
+Pass the batch in channel-first order as BF16 `pixels[B,3,640,640]`.
+The fixed grid determines the position and anchor tables.
+
+| BF16 output | How to use it |
+| --- | --- |
+| `logits[B,300,80]` | Apply sigmoid to each class score independently. All 80 columns represent classes. |
+| `boxes[B,300,4]` | Each query produces a normalized center x, center y, width and height in that order. |
+
+To follow the checkpoint's default postprocessor, select the top 300
+scores per image across **all query and class pairs**. For flat index
+`i` use query `i // 80` and class `i % 80`. Apply your score threshold
+and look up the class in `id2label`. A query can supply multiple labels.
+
+For example, a box `[0.5, 0.5, 0.25, 0.4]` in an 800 × 600 image has
+corners `(300, 180)` and `(500, 420)`. Multiply the center and size by
+the original width and height, then subtract or add half the size.
+Every image batch is independent. No proposals or decoder state carry
+over to the next call.
+
+<EntryInterfaces usage="detect-objects" />
