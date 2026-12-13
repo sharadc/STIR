@@ -50,3 +50,29 @@ smoothing and combines the two forecasts. For each input channel it returns
 For example, read `quantiles[:,0,:,:]` and `quantiles[:,8,:,:]` for the
 model's central 80% interval. There is no state to carry forward. Update
 the history and observation flags when new samples arrive.
+
+## Forecast with a sampling interval
+
+<EntryInterfaces usage="forecast-with-a-sampling-interval" />
+
+Use `ttm_research_r2` with IBM Research's TTM Research R2 weights.
+Supply `values[B,512,C]` and `observed[B,512,C]` as in
+[Forecast 96 steps](#forecast-96-steps). The extra `frequency[B]`
+input contains one int64 sampling-interval code per example. All
+channels in one example share that interval.
+
+| Code | Interval |
+| --- | --- |
+| 0 | Unknown or outside this vocabulary |
+| 1, 2, 3 | 1, 2 or 5 minutes |
+| 4, 5, 6 | 10, 15 or 30 minutes |
+| 7 | 1 hour |
+
+This checkpoint has eight frequency embeddings. Daily and weekly
+codes 8 and 9 from the general Granite preprocessor are out of range.
+
+For example, with `B=2` and `C=3`, supply `frequency=[5,7]` for one
+15-minute history and one hourly history. Each row of the BF16
+`forecast[2,96,3]` output advances by its own interval. The model
+retains no state. For the next call, advance the history and observation
+flags together and keep the frequency code for each example.

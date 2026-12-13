@@ -1,0 +1,7 @@
+from research_ttm import research_ttm;
+
+module ttm_research_r2<B, C>(in values[B, 512, C], in observed[B, 512, C],
+    in frequency[B], out forecast[B, 96, C]) {
+    model = research_ttm<T=512, PATCH=64, D=192, DEPTH=2, EXPANSION=2, DEC=128, LAYERS=2,
+        HORIZON=96, VOCAB=8>(values=values, observed=observed, frequency=frequency, forecast=forecast);
+}

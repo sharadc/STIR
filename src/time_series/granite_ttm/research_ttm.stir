@@ -1,0 +1,36 @@
+from time_mixer import ttm_scale, ttm_projection, ttm_adaptive, ttm_stack;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding;
+from torch.shape_ops import cat, expand, flatten, swap_axis, unfold, unsqueeze;
+from torch.unary_ops import gelu;
+
+module research_ttm<B, C, T, PATCH, D, DEPTH, EXPANSION, DEC, LAYERS, HORIZON, VOCAB>(
+    in values[B, T, C], in observed[B, T, C], in frequency[B], out forecast[B, HORIZON, C]) {
+    const table[VOCAB, PATCH];
+    scaled = ttm_scale(values=values, observed=observed);
+    windows = unfold<AXIS=1, SIZE=PATCH, STEP=PATCH>(x=scaled.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=windows.y);
+    packed = contiguous(x=channels.y);
+    tokens = ttm_projection<OUT=D>(x=packed.y);
+    // One shared resolution token per example, before the history in every channel.
+    code = embedding(indices=frequency, weight=table);
+    projected = biased_fc<OUTPUT=exact_div(PATCH + D, 2)>(x=code.y);
+    activation = gelu<APPROXIMATE=0>(x=projected.y);
+    resolution = biased_fc<OUTPUT=D>(x=activation.y);
+    row = unsqueeze<AXIS=1>(x=resolution.y);
+    token = unsqueeze<AXIS=1>(x=row.y);
+    prefix = expand<AXIS=1, SIZE=C>(x=token.y);
+    joined = cat<AXIS=2>(a=prefix.y, b=tokens.y);
+    fine = ttm_adaptive<FACTOR=4, DEPTH=DEPTH, EXPANSION=EXPANSION>(x=joined.y);
+    medium = ttm_adaptive<FACTOR=2, DEPTH=DEPTH, EXPANSION=EXPANSION>(x=fine.y);
+    coarse = ttm_adaptive<FACTOR=1, DEPTH=DEPTH, EXPANSION=EXPANSION>(x=medium.y);
+    adapter = ttm_projection<OUT=DEC>(x=coarse.y);
+    decoder = ttm_stack<DEPTH=LAYERS, EXPANSION=EXPANSION>(x=adapter.y);
+    rows = flatten<AXIS=2>(x=decoder.y);
+    head = biased_fc<OUTPUT=HORIZON>(x=rows.y);
+    steps = swap_axis<AXIS0=1, AXIS1=2>(x=head.y);
+    restored = mul(a=steps.y, b=scaled.scale);
+    prediction = add(a=restored.y, b=scaled.center, y=forecast);
+}
