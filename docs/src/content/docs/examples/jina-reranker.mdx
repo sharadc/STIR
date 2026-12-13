@@ -1,6 +1,6 @@
 ---
 title: Jina Reranker
-description: Score individual multilingual pairs or rank a list of passages in a single Qwen3 prompt.
+description: Score English or multilingual pairs, or rank a list of passages in one Qwen3 prompt.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -70,3 +70,28 @@ order. For the score used by `compute_score`, apply a sigmoid to each
 logit in float32. Split long passages into windows before this call and
 combine their scores in the caller. Each pair is independent and there
 is no state to carry forward.
+
+## Score English pairs
+
+<EntryInterfaces usage="score-english-pairs" />
+
+| Checkpoint | Entry point | Encoder layers |
+| --- | --- | ---: |
+| v1 Tiny EN | `jina_reranker_v1_tiny_en` | 4 |
+| v1 Turbo EN | `jina_reranker_v1_turbo_en` | 6 |
+
+Choose a positive number of query and passage pairs `B`. Set `Q` to the
+padded token width, up to 8,192 including special tokens. Use the matching
+BERT tokenizer with the query first and right padding. The three inputs
+have shape `[B, Q]`.
+
+- `ids` holds token IDs in `0..61055` for `[CLS] query [SEP] passage [SEP]`.
+  Use ID 0 for padding.
+- `types` holds integer segment IDs. Use 0 for the query and its special
+  tokens, 1 for the passage including its last separator, and 0 for padding.
+- `valid` is true for real tokens including both separators, false for padding.
+
+The module applies bidirectional ALiBi and uses the pooled first token
+for a single BF16 relevance logit in `logits[B, 1]`. Sort by decreasing
+logit for each query. Apply a float32 sigmoid for the publisher's
+`compute_score` scale. No state passes between calls.

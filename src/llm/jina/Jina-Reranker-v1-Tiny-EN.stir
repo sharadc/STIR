@@ -1,0 +1,8 @@
+from jina_english import jina_english;
+
+module jina_reranker_v1_tiny_en<B, Q>(
+    in ids[B, Q], in types[B, Q], in valid[B, Q], out logits[B, 1]) {
+    model = jina_english<
+        D=384, H=12, F=1536, LAYERS=4, LIMIT=8192, VOCAB=61056>(
+        ids=ids, types=types, valid=valid, logits=logits);
+}

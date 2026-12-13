@@ -1,0 +1,64 @@
+from llm.bert.bert_ops import bert_linear, bert_norm, sequence_embedding;
+from torch.binary_ops import add, mul, sub;
+from torch.headwise_sdpa import headwise_sdpa;
+from torch.nn_ops import linear;
+from torch.shape_ops import flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu, tanh;
+
+module jina_english_attention<B, Q, D, H>(
+    in x[B, Q, D], in padding[B, 1, 1, Q], in relative[1, H, Q, Q], out y[B, Q, D]) {
+    query = bert_linear<OUTPUT=D>(x=x);
+    key = bert_linear<OUTPUT=D>(x=x);
+    value = bert_linear<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    bias = add(a=padding, b=relative);
+    scores = headwise_sdpa(query=q.y, key=k.y, value=v.y, bias=bias.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=scores.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    projection = bert_linear<OUTPUT=D>(x=merged.y);
+    residual = add(a=projection.y, b=x);
+    norm = bert_norm(x=residual.y, y=y);
+}
+
+module jina_english_geglu<B, Q, D, F>(in x[B, Q, D], out y[B, Q, D]) {
+    const joint[2 * F, D];
+    branches = linear(x=x, weight=joint);
+    gate = slice<AXIS=2, START=0, STOP=F, STEP=1>(x=branches.y);
+    features = slice<AXIS=2, START=F, STOP=2 * F, STEP=1>(x=branches.y);
+    active = gelu<APPROXIMATE=0>(x=gate.y);
+    gated = mul(a=active.y, b=features.y);
+    down = bert_linear<OUTPUT=D>(x=gated.y);
+    residual = add(a=down.y, b=x);
+    norm = bert_norm(x=residual.y, y=y);
+}
+
+module jina_english<B, Q, D, H, F, LAYERS, LIMIT, VOCAB>(
+    in ids[B, Q], in types[B, Q], in valid[B, Q], out logits[B, 1]) {
+    const alibi[1, H, LIMIT, LIMIT];
+    const minimum[];
+    const one[];
+    words = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    segments = sequence_embedding<ROWS=2, D=D>(ids=types);
+    joined = add(a=words.y, b=segments.y);
+    normalized = bert_norm(x=joined.y);
+    queries = unsqueeze<AXIS=1>(x=valid);
+    keys = unsqueeze<AXIS=1>(x=queries.y);
+    blocked = sub(a=one, b=keys.y);
+    mask = mul(a=blocked.y, b=minimum);
+    rows = slice<AXIS=2, START=0, STOP=Q, STEP=1>(x=alibi);
+    relative = slice<AXIS=3, START=0, STOP=Q, STEP=1>(x=rows.y);
+    FOR layers[i in 0:LAYERS] {
+        attention = jina_english_attention(
+            x=i == 0 ? normalized.y : layers[i - 1].ffn.y, padding=mask.y, relative=relative.y);
+        ffn = jina_english_geglu<F=F>(x=attention.y);
+    }
+    first = select<AXIS=1, INDEX=0>(x=layers[LAYERS - 1].ffn.y);
+    pooled = bert_linear<OUTPUT=D>(x=first.y);
+    active = tanh(x=pooled.y);
+    classifier = bert_linear<OUTPUT=1>(x=active.y, y=logits);
+}
