@@ -1,13 +1,22 @@
 ---
-title: OpenAI Privacy Filter
-description: Produce 33 span-label scores per token with a bidirectional, locally attentive encoder.
+title: Privacy Filter
+description: Score private spans with the OpenAI, OpenMed Nemotron and OpenMed Multilingual label sets.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Classify private spans
 
-Call `openai_privacy_filter` once per batch of tokenized passages.
+Choose an entry by its label set. Call it once per batch of tokenized
+passages. Each OpenMed release and its v2 revision use the same entry.
+Bind the parameters and tokenizer of the selected release.
+
+| Checkpoint | Entry | Categories | Output width `N` |
+| --- | --- | ---: | ---: |
+| OpenAI Privacy Filter | `openai_privacy_filter` | 8 | 33 |
+| OpenMed Privacy Filter Multilingual and v2 | `openmed_privacy_filter_multilingual` | 54 | 217 |
+| OpenMed Privacy Filter Nemotron and v2 | `openmed_privacy_filter_nemotron` | 55 | 221 |
+
 Set `B` to the positive number of passages. Set `Q` to their positive
 padded length, including special tokens. The checkpoint uses a default
 context of 128,000 tokens and a position limit of 131,072. Budget memory
@@ -18,7 +27,7 @@ for a square attention bias if your implementation materializes it.
 | `ids` | `[B, Q]` int64 | Token IDs from 0 through 200,063. The padding ID is 199,999. |
 | `valid` | `[B, Q]` int64 | Set 1 for a key that carries text and 0 for padding. An end token may share the padding ID, so supply its mask explicitly. |
 | `positions` | `[B, Q]` int64 | Rotary position IDs starting at 0 for each passage. Keep them below 131,072. |
-| `logits` | `[B, Q, 33]` BF16 | Raw scores in the checkpoint's `id2label` order. Ignore outputs at padded slots. |
+| `logits` | `[B, Q, N]` BF16 | Raw scores in the checkpoint's `id2label` order. Ignore outputs at padded slots. |
 
 The window includes up to 128 slots on either side of each query in
 each layer. The window uses slot distance. Changing a position ID
@@ -27,8 +36,15 @@ Keep separate passages in separate rows.
 
 Class 0 means outside a span. Each group of four subsequent classes
 marks the beginning, interior, end or single token of a span, in that
-order. The groups cover account numbers, addresses, dates, email
+order. The eight OpenAI groups cover account numbers, addresses, dates, email
 addresses, people, phone numbers, URLs and secrets.
+
+For OpenMed, read the exact category names from the release's
+`opf_metadata.span_class_names`, starting at index 1. For category
+`i`, columns `4*i-3` through `4*i` give the `B`, `I`, `E` and `S`
+scores. For example, columns 1 through 4 refer to `ACCOUNTNAME`
+in Multilingual and `account_number` in Nemotron. Decode with the
+matching label list even when two checkpoints use the same tokenizer.
 
 The caller decodes these scores, maps spans back to text and applies
 any redaction policy. The module returns no text or cache. When
