@@ -1,0 +1,67 @@
+---
+title: LongT5
+description: Simplify scientific texts or summarize books with a transient-global encoder and a cached text decoder.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the tokenizer and generation settings from the release you select.
+The two Base checkpoints share an entry. Choose the corresponding weights
+for science simplification or book summarization.
+
+| Checkpoint | Start | Continue | Width `D` | Layers `L` | Heads `H` |
+| --- | --- | --- | ---: | ---: | ---: |
+| Base Science Simplification | `longt5_tglobal_base` | `longt5_tglobal_base_decode` | 768 | 12 | 12 |
+| Base Book Summarization | `longt5_tglobal_base` | `longt5_tglobal_base_decode` | 768 | 12 | 12 |
+| XL Book Summarization | `longt5_tglobal_xl` | `longt5_tglobal_xl_decode` | 2048 | 24 | 32 |
+
+## Start a summary
+
+<EntryInterfaces usage="start-a-summary" />
+
+Set `B` to the batch size, `E` to the padded source width and `Q` to the
+decoder prefix width. All three are positive. Round `E` up to a multiple of
+128. Pass int64 `ids[B,E]` and boolean `encoder_mask[B,E]`. Keep one
+contiguous run of valid tokens at the start of each row, including EOS
+(ID 1). Mark those tokens true and fill the remaining positions with ID 0
+and false.
+
+The encoder works in windows of 128 and summarizes each complete group
+of 16 valid tokens. A trailing partial group joins the preceding complete
+group. A sequence with fewer than 16 valid tokens has no active global
+group. The encoder computes both attention masks from `encoder_mask`.
+
+Start `decoder_ids[B,Q]` with ID 0. Use `Q=1` for an empty summary.
+IDs must be int64 in `[0,32128)`. Supply BF16 `decoder_bias[B,1,Q,Q]`.
+Each query can see its own position and earlier positions. Set the visible
+entries to zero and all others to the most negative finite BF16 value.
+
+| BF16 result | Layout and use |
+| --- | --- |
+| `logits` | `[B,Q,32128]`. Use the last row to choose the next token. |
+| `encoded` | `[B,E,D]`. Keep this if you need source features. |
+| `self_cache.keys` and `self_cache.values` | `[L,B,H,Q,64]`. Save both tensors for continuation. |
+| `cross_cache.keys` and `cross_cache.values` | `[L,B,H,E,64]`. Keep these with the source mask. |
+
+## Continue a summary
+
+<EntryInterfaces usage="continue-a-summary" />
+
+Keep `B` and `E` unchanged. Set `Q` to the positive number of new decoder
+tokens. Pass the previous decoder length as one scalar extent `past` for
+the batch. Use the previous `self_cache` as `past_cache` and `cross_cache`
+as `context_cache`. Pass the original boolean `encoder_mask` and only the
+new int64 `decoder_ids[B,Q]`. Supply BF16 `decoder_bias[B,1,Q,past+Q]`.
+For row `i` use zero through column `past+i` inclusive and the most
+negative finite BF16 value after that.
+
+The call returns BF16 `logits[B,Q,32128]`, the appended self keys and values
+`[L,B,H,past+Q,64]`, and the unchanged cross keys and values `[L,B,H,E,64]`.
+
+| Call for a 190-token article | Inputs | What to save |
+| --- | --- | --- |
+| `longt5_tglobal_base<B=1,E=256,Q=1>` | Pad the article with 66 zeros. Start the decoder with ID 0 and bias `[1,1,1,1]`. | Keep both caches and the source mask. Choose token `a`. |
+| `longt5_tglobal_base_decode<B=1,E=256,Q=1>` | Set `past=1`, pass `a`, both caches, the mask and an all-zero bias `[1,1,1,2]`. | Replace the self cache with the two-token result, retain the cross cache and use `past=2` next. |
+
+Stop when the generated ID is EOS or the caller's generation limit is reached.
+Start a fresh prefill for a new source.

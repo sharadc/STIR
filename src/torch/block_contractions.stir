@@ -1,0 +1,18 @@
+from torch.dimensions import bcast;
+
+// Logical conjunction of broadcastable inputs treats any nonzero value as true.
+generic primitive module logical_and(in a&, in b&, out y&bcast(a.dim, b.dim));
+
+// Append a class axis and place one at each input index.
+primitive module one_hot<B, T, CLASSES>(in ids[B, T], out y[B, T, CLASSES]);
+
+// Batched contractions over the token, channel and key axes.
+primitive module contract_tokens<B, T, D, G>(
+    in x[B, T, D], in membership[B, T, G], out y[B, G, D]);
+primitive module contract_channels<B, N, Q, K, H, D>(
+    in q[B, N, Q, H, D], in k[B, N, K, H, D], out y[B, N, H, Q, K]);
+primitive module contract_keys<B, N, Q, K, H, D>(
+    in p[B, N, H, Q, K], in v[B, N, K, H, D], out y[B, N, Q, H, D]);
+
+primitive module block_softmax<B, N, H, Q, K>(
+    in x[B, N, H, Q, K], out y[B, N, H, Q, K]);

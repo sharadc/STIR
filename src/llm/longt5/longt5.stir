@@ -1,0 +1,215 @@
+from llm.t5.t5 import layer_cache, t5_embedding, t5_norm, t5_mlp, fc, relative_buckets, t5_decoder;
+from torch.shape_ops import cat, flatten, pad, permute, repeat, slice, swap_axis, unflatten, unsqueeze;
+from torch.binary_ops import add, sub, eq, ne, lt, le, mul, div, gt, ge, remainder;
+from torch.forecast_ops import ones_matrix;
+from torch.unary_ops import abs, floor;
+from torch.reduction_ops import cumsum, sum, amax;
+from torch.selection_ops import where;
+from torch.creation_ops import full_like, arange;
+from torch.tensor_primitives import to_index, to_mask;
+from torch.quantile_ops import cat_three;
+from torch.nn_ops import linear, embedding;
+from torch.block_contractions import logical_and, one_hot, contract_tokens, contract_channels, contract_keys, block_softmax;
+
+// Assign an incomplete trailing group to the last complete group.
+// An empty row has no active groups. The extra one-hot column absorbs padding.
+module longt5_groups<B, E, G>(in mask[B, E], out ids[B, E], out raw_groups[B, E]) {
+    ones = full_like(x=mask, value=1);
+    step = div(a=ones.y, b=G);
+    after = cumsum<AXIS=1>(x=step.y);
+    before = sub(a=after.y, b=step.y);
+    present = ne(a=mask, b=0);
+    indicator = where(condition=present.y, a=1, b=-1000);
+    assigned = add(a=indicator.y, b=before.y);
+    start = sub(a=assigned.y, b=1);
+    integer = floor(x=start.y);
+    index = to_index(x=integer.y);
+    valid = gt(a=index.y, b=-1);
+    bounded = where(condition=valid.y, a=index.y, b=-1);
+    selected = mul(a=bounded.y, b=mask);
+    invalid = sub(a=mask, b=1);
+    raw = add(a=selected.y, b=invalid.y);
+    positions = arange<N=E>();
+    offset = remainder(a=positions.y, b=G);
+    ends = eq(a=offset.y, b=G - 1);
+    exists = ge(a=raw.y, b=0);
+    full = logical_and(a=ends.y, b=exists.y);
+    complete_groups = sum<AXIS=1, KEEPDIM=0>(x=full.y);
+    count = unsqueeze<AXIS=1>(x=complete_groups.y);
+    last = sub(a=count.y, b=1);
+    complete = lt(a=raw.y, b=last.y);
+    groups = where(condition=complete.y, a=raw.y, b=last.y);
+    group_ids = to_index(x=groups.y, y=ids);
+    raw_groups = groups.y;
+}
+
+module longt5_segments<B, E, COUNT>(in groups[B, E], out enabled[B, COUNT]) {
+    maximum = amax<AXIS=1, KEEPDIM=0>(x=groups);
+    batch = unsqueeze<AXIS=0>(x=maximum.y);
+    copies = repeat<REPEATS=(COUNT, 1)>(x=batch.y);
+    limit = swap_axis<AXIS0=0, AXIS1=1>(x=copies.y);
+    initial = ones_matrix<R=B, C=COUNT>();
+    serial = cumsum<AXIS=1>(x=initial.y);
+    ranks = sub(a=serial.y, b=1);
+    active = le(a=ranks.y, b=limit.y);
+    segments = where(condition=active.y, a=1, b=0);
+    available = to_index(x=segments.y, y=enabled);
+}
+
+module longt5_membership<B, E, COUNT>(in ids[B, E], out membership[B, E, COUNT]) {
+    kept = ge(a=ids, b=0);
+    safe = where(condition=kept.y, a=ids, b=COUNT);
+    slots = to_index(x=safe.y);
+    hot = one_hot<CLASSES=COUNT + 1>(ids=slots.y);
+    columns = slice<AXIS=2, START=0, STOP=COUNT, STEP=1>(x=hot.y, y=membership);
+}
+
+module longt5_bias<R, H, BUCKETS>(out y[1, H, R, 3 * R]) {
+    const weight[BUCKETS, H];
+    positions = arange<N=3 * R>();
+    middle = slice<AXIS=0, START=R, STOP=2 * R, STEP=1>(x=positions.y);
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    column = unsqueeze<AXIS=1>(x=middle.y);
+    delta = sub(a=row.y, b=column.y);
+    buckets = relative_buckets<BIDIRECTIONAL=1, BUCKETS=BUCKETS>(length=3 * R, relative=delta.y);
+    values = embedding(indices=buckets.y, weight=weight);
+    ordered = permute<ORDER=(2, 0, 1)>(x=values.y);
+    single = unsqueeze<AXIS=0>(x=ordered.y, y=y);
+}
+
+module longt5_local<B, N, R, H, BUCKETS>(in valid[B, N, R], out y[B, N, H, R, 3 * R]) {
+    padded = pad<AXIS=1, LEFT=1, RIGHT=1>(x=valid, value=0);
+    left = slice<AXIS=1, START=0, STOP=N, STEP=1>(x=padded.y);
+    center = slice<AXIS=1, START=1, STOP=N + 1, STEP=1>(x=padded.y);
+    right = slice<AXIS=1, START=2, STOP=N + 2, STEP=1>(x=padded.y);
+    neighbors = cat_three<AXIS=2>(a=left.y, b=center.y, c=right.y);
+    rows = unsqueeze<AXIS=3>(x=valid);
+    columns = unsqueeze<AXIS=2>(x=neighbors.y);
+    live = logical_and(a=rows.y, b=columns.y);
+    positions = arange<N=3 * R>();
+    middle = slice<AXIS=0, START=R, STOP=2 * R, STEP=1>(x=positions.y);
+    k = unsqueeze<AXIS=0>(x=positions.y);
+    q = unsqueeze<AXIS=1>(x=middle.y);
+    delta = sub(a=k.y, b=q.y);
+    distance = abs(x=delta.y);
+    close = lt(a=distance.y, b=R);
+    allowed = logical_and(a=live.y, b=close.y);
+    head = unsqueeze<AXIS=2>(x=allowed.y);
+    visible = gt(a=head.y, b=0);
+    offset = where(condition=visible.y, a=0, b=-10000000000);
+    positions_bias = longt5_bias<R=R, H=H, BUCKETS=BUCKETS>();
+    expanded = unsqueeze<AXIS=0>(x=positions_bias.y);
+    shifted = add(a=expanded.y, b=offset.y, y=y);
+}
+
+module longt5_side<B, E, COUNT, R, H, BUCKETS>(
+    in mask[B, E], in ids[B, E], in enabled[B, COUNT], out y[B, exact_div(E, R), H, R, COUNT]) {
+    const weight[BUCKETS, H];
+    tokens = unsqueeze<AXIS=2>(x=mask);
+    groups = unsqueeze<AXIS=1>(x=enabled);
+    same = eq(a=tokens.y, b=groups.y);
+    heads = unsqueeze<AXIS=1>(x=same.y);
+    visible = gt(a=heads.y, b=0);
+    offset = where(condition=visible.y, a=0, b=-10000000000);
+    ranks = arange<N=COUNT>();
+    rows = unsqueeze<AXIS=2>(x=ids);
+    delta = sub(a=ranks.y, b=rows.y);
+    combined = flatten<AXIS=0>(x=delta.y);
+    buckets = relative_buckets<BIDIRECTIONAL=1, BUCKETS=BUCKETS>(length=COUNT, relative=combined.y);
+    indices = unflatten<AXIS=0, FACTOR=B>(x=buckets.y);
+    lookup = embedding(indices=indices.y, weight=weight);
+    ordered = permute<ORDER=(0, 3, 1, 2)>(x=lookup.y);
+    shifted = add(a=offset.y, b=ordered.y);
+    windows = unflatten<AXIS=2, FACTOR=exact_div(E, R)>(x=shifted.y);
+    tiled = swap_axis<AXIS0=1, AXIS1=2>(x=windows.y, y=y);
+}
+
+module longt5_neighbors<B, E, D, H, HD, COUNT, R>(
+    in x[B, E, D], in groups[B, COUNT, D],
+    out y[B, exact_div(E, R), 3 * R + COUNT, H, HD]) {
+    static N = exact_div(E, R);
+    const weight[H * HD, D];
+    projection = linear(x=x, weight=weight);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=projection.y);
+    windows = unflatten<AXIS=1, FACTOR=N>(x=heads.y);
+    padded = pad<AXIS=1, LEFT=1, RIGHT=1>(x=windows.y, value=0);
+    left = slice<AXIS=1, START=0, STOP=N, STEP=1>(x=padded.y);
+    center = slice<AXIS=1, START=1, STOP=N + 1, STEP=1>(x=padded.y);
+    right = slice<AXIS=1, START=2, STOP=N + 2, STEP=1>(x=padded.y);
+    near = cat_three<AXIS=2>(a=left.y, b=center.y, c=right.y);
+    global_projection = linear(x=groups, weight=weight);
+    global_heads = unflatten<AXIS=2, FACTOR=H>(x=global_projection.y);
+    singleton = unsqueeze<AXIS=1>(x=global_heads.y);
+    across = repeat<REPEATS=(1, N, 1, 1, 1)>(x=singleton.y);
+    combined = cat<AXIS=2>(a=near.y, b=across.y, y=y);
+}
+
+module longt5_attention<B, E, D, H, HD, COUNT, R>(in x[B, E, D], in membership[B, E, COUNT],
+    in bias[B, exact_div(E, R), H, R, 3 * R + COUNT], out y[B, E, D]) {
+    summed = contract_tokens(x=x, membership=membership);
+    global_norm = t5_norm(x=summed.y);
+    query = fc<OUTPUT=H * HD>(x=x);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    windows = unflatten<AXIS=1, FACTOR=exact_div(E, R)>(x=heads.y);
+    key = longt5_neighbors<R=R, H=H, HD=HD>(x=x, groups=global_norm.y);
+    value = longt5_neighbors<R=R, H=H, HD=HD>(x=x, groups=global_norm.y);
+    scores = contract_channels(q=windows.y, k=key.y);
+    logits = add(a=scores.y, b=bias);
+    probabilities = block_softmax(x=logits.y);
+    context = contract_keys(p=probabilities.y, v=value.y);
+    sequence = flatten<AXIS=1>(x=context.y);
+    merged = flatten<AXIS=2>(x=sequence.y);
+    result = fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module longt5_encoder_block<B, E, D, H, HD, FFN, COUNT, R, static APPROXIMATE>(
+    in x[B, E, D], in membership[B, E, COUNT], in bias[B, exact_div(E, R), H, R, 3 * R + COUNT],
+    out y[B, E, D]) {
+    attention_norm = t5_norm(x=x);
+    attention = longt5_attention<H=H, HD=HD, R=R>(x=attention_norm.y, membership=membership, bias=bias);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = t5_norm(x=residual.y);
+    mlp = t5_mlp<FFN=FFN, APPROXIMATE=APPROXIMATE>(x=mlp_norm.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module longt5_encoder<B, E, D, H, HD, FFN, EL, BUCKETS, R, G, static APPROXIMATE>(
+    in x[B, E, D], in mask[B, E], out y[B, E, D]) {
+    static COUNT = exact_div(E, G);
+    initial = longt5_groups<G=G>(mask=mask);
+    segments = longt5_segments<COUNT=COUNT>(groups=initial.raw_groups);
+    positions = longt5_groups<G=G>(mask=mask);
+    windows = unflatten<AXIS=1, FACTOR=exact_div(E, R)>(x=mask);
+    nearby = longt5_local<H=H, BUCKETS=BUCKETS>(valid=windows.y);
+    side = longt5_side<R=R, H=H, BUCKETS=BUCKETS>(mask=mask, ids=positions.ids, enabled=segments.enabled);
+    bias = cat<AXIS=4>(a=nearby.y, b=side.y);
+    FOR layers[i in 0:EL] {
+        IF (i == 0) {
+            ids = initial.ids;
+        }
+        else {
+            groups = longt5_groups<G=G>(mask=mask, ids=ids);
+        }
+        grouping = longt5_membership<COUNT=COUNT>(ids=ids);
+        block = longt5_encoder_block<H=H, HD=HD, FFN=FFN, R=R, APPROXIMATE=APPROXIMATE>(
+            x=i == 0 ? x : layers[i - 1].block.y, membership=grouping.membership, bias=bias.y);
+    }
+    final_norm = t5_norm(x=layers[EL - 1].block.y, y=y);
+}
+
+module longt5_prefill<B, E, Q, VOCAB, D, FFN, H, HD, EL, DL, BUCKETS, R, G, static APPROXIMATE>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB], out encoded[B, E, D],
+    out self_cache: layer_cache<DL, B, H, Q, HD>,
+    out cross_cache: layer_cache<DL, B, H, E, HD>) {
+    integer = to_index(x=encoder_mask);
+    valid = to_mask(x=integer.y);
+    encoder_tokens = t5_embedding<VOCAB=VOCAB, D=D>(ids=ids);
+    encoder = longt5_encoder<FFN=FFN, H=H, HD=HD, EL=EL, BUCKETS=BUCKETS, R=R, G=G,
+        APPROXIMATE=APPROXIMATE>(x=encoder_tokens.y, mask=integer.y, y=encoded);
+    decoder_tokens = t5_embedding<VOCAB=VOCAB, D=D>(ids=decoder_ids);
+    decoder = t5_decoder<FFN=FFN, H=H, HD=HD, L=DL, BUCKETS=BUCKETS, APPROXIMATE=APPROXIMATE>(
+        x=decoder_tokens.y, encoded=encoded, bias=decoder_bias, mask=valid.y, cache=self_cache,
+        cross_cache=cross_cache);
+    head = fc<OUTPUT=VOCAB>(x=decoder.y, y=logits);
+}
