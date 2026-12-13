@@ -1,0 +1,118 @@
+from llm.qwen3_5.ops import l2_norm, delta_chunk;
+from torch.binary_ops import add, sub, mul;
+from torch.forecast_ops import ones_matrix, triu;
+from torch.patch_sequence_ops import zero_matrix, zeros_like;
+from torch.triangular_matrix import eye, tril;
+from torch.masked_selection import masked_fill;
+from torch.linalg_ops import matmul;
+from torch.reduction_ops import cumsum, sum;
+from torch.shape_ops import flatten, pad, select, select_scatter, slice, slice_scatter;
+from torch.shape_ops import swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import exp, neg;
+
+module dexter_delta_chunks<B, Q, H, KD, VD, CHUNK>(
+    in query[B, Q, H, KD], in key[B, Q, H, KD], in value[B, Q, H, VD],
+    in g[B, Q, H], in beta[B, Q, H],
+    out y[B, Q, H, VD]) {
+    static PAD = (CHUNK - Q % CHUNK) % CHUNK;
+    static BLOCKS = floor_div(Q + CHUNK - 1, CHUNK);
+    const zero[];
+    const scale[];
+
+    q_norm = l2_norm(x=query);
+    k_norm = l2_norm(x=key);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value);
+    betas = swap_axis<AXIS0=1, AXIS1=2>(x=beta);
+    decays = swap_axis<AXIS0=1, AXIS1=2>(x=g);
+    q_padded = pad<AXIS=2, LEFT=0, RIGHT=PAD>(x=queries.y, value=zero);
+    k_padded = pad<AXIS=2, LEFT=0, RIGHT=PAD>(x=keys.y, value=zero);
+    v_padded = pad<AXIS=2, LEFT=0, RIGHT=PAD>(x=values.y, value=zero);
+    b_padded = pad<AXIS=2, LEFT=0, RIGHT=PAD>(x=betas.y, value=zero);
+    g_padded = pad<AXIS=2, LEFT=0, RIGHT=PAD>(x=decays.y, value=zero);
+    scaled_q = mul(a=q_padded.y, b=scale);
+    beta_column = unsqueeze<AXIS=3>(x=b_padded.y);
+    v_beta = mul(a=v_padded.y, b=beta_column.y);
+    k_beta = mul(a=k_padded.y, b=beta_column.y);
+    q_chunks = unflatten<AXIS=2, FACTOR=BLOCKS>(x=scaled_q.y);
+    k_chunks = unflatten<AXIS=2, FACTOR=BLOCKS>(x=k_padded.y);
+    kb_chunks = unflatten<AXIS=2, FACTOR=BLOCKS>(x=k_beta.y);
+    vb_chunks = unflatten<AXIS=2, FACTOR=BLOCKS>(x=v_beta.y);
+    g_chunks = unflatten<AXIS=2, FACTOR=BLOCKS>(x=g_padded.y);
+
+    cumulative = cumsum<AXIS=3>(x=g_chunks.y);
+    decay_rows = unsqueeze<AXIS=4>(x=cumulative.y);
+    decay_columns = unsqueeze<AXIS=3>(x=cumulative.y);
+    differences = sub(a=decay_rows.y, b=decay_columns.y);
+    triangle = tril<DIAGONAL=0>(x=differences.y);
+    exponentiated = exp(x=triangle.y);
+    pairwise = tril<DIAGONAL=0>(x=exponentiated.y);
+    filled = ones_matrix<R=CHUNK, C=CHUNK>();
+    diagonal_and_upper = triu<DIAGONAL=0>(x=filled.y);
+    k_transposed = swap_axis<AXIS0=3, AXIS1=4>(x=k_chunks.y);
+    system_product = matmul(a=kb_chunks.y, b=k_transposed.y);
+    system = mul(a=system_product.y, b=pairwise.y);
+    system_lower = masked_fill(x=system.y, mask=diagonal_and_upper.y, value=zero);
+    negative = neg(x=system_lower.y);
+
+    // Use the publisher’s row recurrence before the scan of 64-token chunks.
+    for rows[i in 1:CHUNK; carry lower=negative.y] {
+        current_row = select<AXIS=3, INDEX=i>(x=lower);
+        row_prefix = slice<AXIS=3, START=0, STOP=i, STEP=1>(x=current_row.y);
+        prior_rows = slice<AXIS=3, START=0, STOP=i, STEP=1>(x=lower);
+        prior_square = slice<AXIS=4, START=0, STOP=i, STEP=1>(x=prior_rows.y);
+        expanded = unsqueeze<AXIS=4>(x=row_prefix.y);
+        products = mul(a=expanded.y, b=prior_square.y);
+        summed = sum<AXIS=3, KEEPDIM=0>(x=products.y);
+        updated_prefix = add(a=row_prefix.y, b=summed.y);
+        updated_row = slice_scatter<AXIS=3, START=0, STOP=i, STEP=1>(
+            x=current_row.y, src=updated_prefix.y);
+        write = select_scatter<AXIS=3, INDEX=i>(x=lower, src=updated_row.y);
+        next(lower) = write.y;
+    }
+    identity = eye<N=CHUNK>();
+    transform = add(a=lower, b=identity.y);
+    new_values = matmul(a=transform.y, b=vb_chunks.y);
+    cumulative_exp = exp(x=cumulative.y);
+    cumulative_expanded = unsqueeze<AXIS=4>(x=cumulative_exp.y);
+    decayed_k = mul(a=kb_chunks.y, b=cumulative_expanded.y);
+    k_cumulative = matmul(a=transform.y, b=decayed_k.y);
+    flat = zero_matrix<R=B * H * KD, C=VD>();
+    batches = unflatten<AXIS=0, FACTOR=B>(x=flat.y);
+    initial = unflatten<AXIS=1, FACTOR=H>(x=batches.y);
+    blank = zeros_like(x=new_values.y);
+    upper = triu<DIAGONAL=1>(x=filled.y);
+    for chunks[i in 0:BLOCKS; carry memory=initial.y, output=blank.y] {
+        chunk_query = select<AXIS=2, INDEX=i>(x=q_chunks.y);
+        chunk_key = select<AXIS=2, INDEX=i>(x=k_chunks.y);
+        chunk_pairwise = select<AXIS=2, INDEX=i>(x=pairwise.y);
+        key_transpose = swap_axis<AXIS0=2, AXIS1=3>(x=chunk_key.y);
+        attention_product = matmul(a=chunk_query.y, b=key_transpose.y);
+        decayed = mul(a=attention_product.y, b=chunk_pairwise.y);
+        attention = masked_fill(x=decayed.y, mask=upper.y, value=zero);
+        chunk_cumulative = select<AXIS=2, INDEX=i>(x=cumulative.y);
+        chunk_cumulative_column = unsqueeze<AXIS=3>(x=chunk_cumulative.y);
+        chunk_cumulative_exp = exp(x=chunk_cumulative_column.y);
+        decayed_query = mul(a=chunk_query.y, b=chunk_cumulative_exp.y);
+        last_decay = select<AXIS=2, INDEX=CHUNK - 1>(x=chunk_cumulative.y);
+        last_column = unsqueeze<AXIS=2>(x=last_decay.y);
+        remaining = sub(a=last_column.y, b=chunk_cumulative.y);
+        remaining_exp = exp(x=remaining.y);
+        remaining_column = unsqueeze<AXIS=3>(x=remaining_exp.y);
+        decayed_key = mul(a=chunk_key.y, b=remaining_column.y);
+        last_plane = unsqueeze<AXIS=3>(x=last_column.y);
+        chunk_decay = exp(x=last_plane.y);
+        chunk_values = select<AXIS=2, INDEX=i>(x=new_values.y);
+        chunk_k_cumulative = select<AXIS=2, INDEX=i>(x=k_cumulative.y);
+        step = delta_chunk<C=CHUNK>(state=memory, query=decayed_query.y, key=decayed_key.y,
+            attention=attention.y, values=chunk_values.y, k_cumulative=chunk_k_cumulative.y,
+            decay=chunk_decay.y);
+        write = select_scatter<AXIS=2, INDEX=i>(x=output, src=step.y);
+        next(memory) = step.new_state;
+        next(output) = write.y;
+    }
+    joined = flatten<AXIS=2>(x=output);
+    trimmed = slice<AXIS=2, START=0, STOP=Q, STEP=1>(x=joined.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=trimmed.y, y=y);
+}

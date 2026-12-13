@@ -1,0 +1,117 @@
+---
+title: Dexter
+description: Encode the screen and cursor crop, assemble an observation and read the pointer, gesture and task status.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+[Dexter-1-0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B)
+predicts the next pointer location and gesture from screen images, a
+prompt and cursor history. Run the vision encoder twice per observation,
+then the prefix encoder and the prediction heads. The policy operates on
+one or more independent observations (`B`). It does not generate text or
+retain a decoder cache.
+
+## Encode a frame or crop
+
+Call `dexter_1_0_8b_vision` with a batch of equal-sized RGB views. Resize
+the full screen using the release's smart resize, with a multiple of 32
+pixels per side and a pixel budget of 65,536 to 518,400. The full-screen
+input uses two consecutive observations sampled 200 ms apart. For the
+second call, take a 224-pixel square around the cursor on the newest
+screen, render it at 672 × 672 and repeat the crop for both time slots.
+Keep the original crop box in whole-screen coordinates.
+
+Use bilinear resizing with antialiasing. Normalize each channel from
+`[0, 1]` by subtracting 0.5 and dividing by 0.5. Let `h` and `w` be the
+resized height and width divided by 16. Both must be positive and even.
+Set `N = h × w`.
+
+| Port | Layout and meaning |
+| --- | --- |
+| `patches` | BF16 `[B, N, 1536]`. Visit 2 × 2 patch groups in row-major order, then patches within each group in row-major order. Flatten each patch as channel, time, row, column with sizes 3, 2, 16, 16. |
+| `indices` | INT64 `[4, N]`. Map the patch grid onto the learned 48 × 48 table using aligned endpoints. For each patch give the flattened top-left, top-right, bottom-left and bottom-right indices. Clamp upper indices at 47 on each axis. |
+| `weights` | BF16 `[4, N]` with bilinear weights for those four neighbors in the same order. |
+| `cosine`, `sine` | FP32 `[N, 64]`. Use the Qwen3.5 visual rotary tables for grid `[1, h, w]`, in patch-group order. Concatenate each row's vertical and horizontal phases and repeat the resulting vector twice before taking cosine and sine. |
+| `features` | BF16 `[B, N / 4, 1024]`. Save one vector per group. The 42 × 42 crop grid yields 441 vectors. |
+
+<EntryInterfaces usage="encode-a-frame-or-crop" />
+
+## Encode the observation
+
+Call `dexter_1_0_8b_prefix` once per observation. Here `N` counts
+**merged full-screen features**. A 640 × 384 screen, for example, uses
+`N=960` in the vision call and `N=240` here. Set `T` to the padded text
+length and `S` to the padded length after inserting all non-text slots.
+Use the [publisher's layout builder](https://github.com/Steelman-Labs/dexter/blob/959f53a545d23359ad28ee374ba9b7fcd1718692/server/src/dexter_model/prefix.py)
+to preserve the positions, masks and geometry needed below.
+
+Pass INT64 `token_ids[B, T]` from the checkpoint tokenizer. Include the
+prompt, the two pairs of vision delimiters and tokenized history
+timestamps, using IDs from 0 through 248319. Pass the two vision results
+as BF16 `frame[B, N, 1024]` and `fovea[B, 441, 1024]`.
+
+For `history[B, 60, 5]`, order the rows oldest to newest. Start with the
+release's normalized x, y, left button, right button and vertical scroll.
+Convert x and y back to source pixels using `(value + 1) × 0.5 × extent`,
+where the extent is the original screen width or height. Subtract
+`(650.0169387569567, 382.25309131441554)` and divide both by
+`296.3851072094528`. Keep the other fields unchanged. Pass BF16.
+
+Build INT64 `slots[B, S]` using a zero-based index within each source
+plus the corresponding offset in this table.
+
+| Source | Bank offset |
+| --- | ---: |
+| Text | `0` |
+| History | `T` |
+| Cursor crop | `T + 60` |
+| Four learned head tokens | `T + 501` |
+| Full screen | `T + 505` |
+
+The sequence starts with prompt text, followed by the full-screen
+tokens and the crop tokens, each between vision delimiters. Insert
+timestamp text among the history rows using the publisher's
+`row_has_timestamp` rule. End with the four head slots in order.
+Right-pad shorter rows with slot zero. Pass Boolean `valid[B, S]` with
+true for real slots. A sequence with no padding has `S = T + N + 505`.
+
+Pass the three interleaved rotary position rows as INT64
+`positions[3, B, S]` in time, height, width order. Crop patches and cursor
+history use positions of the underlying full-screen patches. Preserve
+`valid` and the original layout. The output `hidden[B, S, 1024]` is BF16
+with padded positions zeroed.
+
+<EntryInterfaces usage="encode-the-observation" />
+
+## Predict the next step
+
+Use `dexter_1_0_8b_heads` at the same `B` and `S`. Pass `hidden` and
+`valid` unchanged. Set the scalar extent `width` to the largest **prompt**
+token count in the batch. Every sequence needs at least one prompt token
+and one full-screen patch.
+
+- `prompt[B, S]` marks only the initial instruction tokens.
+- `image[B, S]` marks both full-screen and crop patches. `crop[B, S]`
+  marks only crop patches. All three masks are Boolean, with true for a match.
+- `positions[B, S, 2]` and `sizes[B, S, 2]` are FP32 patch centers
+  `(x, y)` and spans `(width, height)` as fractions of the original
+  screen. Use zeros for non-image slots. These positions describe physical
+  locations and differ from the rotary indices passed to the prefix.
+
+| Output | Meaning |
+| --- | --- |
+| `xy[B, 2]` | FP32 normalized pointer location. The coarse screen maximum selects a neighborhood. Crop patches refine it when that maximum lies inside the crop and nearby crop patches exist. |
+| `heatmap[B, S]` | BF16 patch logits with negative infinity outside the valid image slots. |
+| `status[B, 3]` | BF16 logits for in progress, complete and impossible. The release tests the last two softmax probabilities against 0.9. |
+| `gesture[B, 7]` | BF16 logits for release, hold, click, double-click, right-click, scroll up and scroll down. |
+
+The caller decodes gestures. When the left button is held, exclude
+right-click and both scroll actions before taking the largest logit.
+Clamp the pointer to `[0, 1]` and use the release's
+[step decoder](https://github.com/Steelman-Labs/dexter/blob/959f53a545d23359ad28ee374ba9b7fcd1718692/server/src/dexter_model/policy.py)
+to form the four control rows. For the next observation update the
+60-row history with the observed cursor and button state, prepare the
+new screen pair and crop, and rebuild the layout. Recompute `hidden`.
+
+<EntryInterfaces usage="predict-the-next-step" />

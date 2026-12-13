@@ -1,0 +1,28 @@
+from dexter_prefix import dexter_prefix;
+from dexter_vision import dexter_visual_encoder;
+from dexter_heads import dexter_decision;
+
+module dexter_1_0_8b_heads<B, S>(
+    in extent width[], in hidden[B, S, 1024], in valid[B, S], in prompt[B, S],
+    in image[B, S], in crop[B, S], in positions[B, S, 2], in sizes[B, S, 2],
+    out xy[B, 2], out heatmap[B, S], out status[B, 3], out gesture[B, 7]) {
+    model = dexter_decision<D=1024, R=256>(
+        width=width, hidden=hidden, valid=valid, prompt=prompt, image=image, crop=crop, positions=positions, sizes=sizes,
+        xy=xy, heatmap=heatmap, status=status, gesture=gesture);
+}
+
+module dexter_1_0_8b_vision<B, N>(
+    in patches[B, N, 1536], in indices[4, N], in weights[4, N], in cosine[N, 64], in sine[N, 64],
+    out features[B, exact_div(N, 4), 1024]) {
+    model = dexter_visual_encoder<D=768, H=12, L=12, FFN=3072, TABLE=2304, OUTPUT=1024>(
+        patches=patches, indices=indices, weights=weights, cosine=cosine, sine=sine, features=features);
+}
+
+module dexter_1_0_8b_prefix<B, T, N, S>(
+    in token_ids[B, T], in history[B, 60, 5], in fovea[B, 441, 1024], in frame[B, N, 1024],
+    in slots[B, S], in valid[B, S], in positions[3, B, S], out hidden[B, S, 1024]) {
+    model = dexter_prefix<D=1024, F=441, R=60, VOCAB=248320, L=24, FFN=3584, H=8, KV=2, HD=256,
+        LH=16, LD=128, KERNEL=4, CHUNK=64, ROPE_DIM=64, MROPE_H=11, MROPE_W=10>(
+        token_ids=token_ids, history=history, fovea=fovea, frame=frame,
+        slots=slots, valid=valid, positions=positions, hidden=hidden);
+}

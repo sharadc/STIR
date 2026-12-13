@@ -1,0 +1,9 @@
+// One additive attention mask per sequence, shared across heads.
+primitive module biased_sdpa<B, H, Q, K, D, V>(
+    in query[B, H, Q, D], in key[B, H, K, D], in value[B, H, K, V],
+    in bias[B, 1, Q, K], in scale[], out y[B, H, Q, V]);
+
+// Caller supplies the attention scale explicitly for unmasked image patches.
+primitive module scaled_sdpa<B, H, Q, K, D, V>(
+    in query[B, H, Q, D], in key[B, H, K, D], in value[B, H, K, V],
+    in scale[], out y[B, H, Q, V]);

@@ -1,0 +1,67 @@
+from dexter_language import dexter_prefix_layer, dexter_position_encoding;
+from llm.qwen3_5.ops import unit_norm;
+from vision.common.transformer_ops import biased_fc;
+from torch.nn_ops import embedding;
+from torch.masked_selection import masked_fill;
+from torch.patch_sequence_ops import zeros_like;
+from torch.shape_ops import cat, unsqueeze, expand;
+from torch.selection_ops import gather;
+from torch.binary_ops import le, mul, bitwise_and;
+from torch.unary_ops import bitwise_not;
+from torch.reduction_ops import cumsum, any;
+
+module dexter_slots<B, T, N, S, D, F, R, VOCAB>(
+    in token_ids[B, T], in history[B, R, 5], in fovea[B, F, D], in frame[B, N, D],
+    in slots[B, S], in valid[B, S], out y[B, S, D]) {
+    const embeddings[VOCAB, D];
+    const head_tokens[4, D];
+    const zero[];
+    text = embedding(indices=token_ids, weight=embeddings);
+    states = biased_fc<OUTPUT=D>(x=history);
+    single = unsqueeze<AXIS=0>(x=head_tokens);
+    heads = expand<AXIS=0, SIZE=B>(x=single.y);
+    left = cat<AXIS=1>(a=text.y, b=states.y);
+    with_crop = cat<AXIS=1>(a=left.y, b=fovea);
+    with_heads = cat<AXIS=1>(a=with_crop.y, b=heads.y);
+    bank = cat<AXIS=1>(a=with_heads.y, b=frame);
+    column = unsqueeze<AXIS=2>(x=slots);
+    indices = expand<AXIS=2, SIZE=D>(x=column.y);
+    packed = gather<AXIS=1>(x=bank.y, indices=indices.y);
+    validity = unsqueeze<AXIS=2>(x=valid);
+    padding = bitwise_not(x=validity.y);
+    filled = masked_fill(x=packed.y, mask=padding.y, value=zero, y=y);
+}
+
+module dexter_visibility<B, S>(in valid[B, S], out active[B, S, 1], out bias[B, 1, S, S]) {
+    const minimum[];
+    count = cumsum<AXIS=1>(x=valid);
+    columns = unsqueeze<AXIS=1>(x=count.y);
+    rows = unsqueeze<AXIS=2>(x=count.y);
+    attend = le(a=columns.y, b=rows.y);
+    keys = unsqueeze<AXIS=1>(x=valid);
+    queries = unsqueeze<AXIS=2>(x=valid);
+    real = mul(a=keys.y, b=queries.y);
+    visible = bitwise_and(a=attend.y, b=real.y);
+    nonempty = any<AXIS=2, KEEPDIM=1>(x=visible.y, y=active);
+    heads = unsqueeze<AXIS=1>(x=visible.y);
+    excluded = bitwise_not(x=heads.y);
+    initial = zeros_like(x=heads.y);
+    mask = masked_fill(x=initial.y, mask=excluded.y, value=minimum, y=bias);
+}
+
+module dexter_prefix<B, T, N, S, D, F, R, VOCAB, L, FFN, H, KV, HD, LH, LD, KERNEL, CHUNK,
+    ROPE_DIM, MROPE_H, MROPE_W>(
+    in token_ids[B, T], in history[B, R, 5], in fovea[B, F, D], in frame[B, N, D],
+    in slots[B, S], in valid[B, S], in positions[3, B, S], out hidden[B, S, D]) {
+    inputs = dexter_slots<VOCAB=VOCAB>(
+        token_ids=token_ids, history=history, fovea=fovea, frame=frame, slots=slots, valid=valid);
+    table = dexter_position_encoding<D=ROPE_DIM, MROPE_H=MROPE_H, MROPE_W=MROPE_W>(positions=positions);
+    visibility = dexter_visibility(valid=valid);
+    FOR layers[i in 0:L] {
+        layer = dexter_prefix_layer<FFN=FFN, H=H, KV=KV, HD=HD, LH=LH, LD=LD, KERNEL=KERNEL,
+            CHUNK=CHUNK, FULL=(i % 4 == 3)>(
+            x=i == 0 ? inputs.y : layers[i - 1].layer.y, bias=visibility.bias,
+            active=visibility.active, rope=table.rope);
+    }
+    final = unit_norm(x=layers[L - 1].layer.y, y=hidden);
+}

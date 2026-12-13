@@ -1,0 +1,112 @@
+from llm.qwen3_5.ops import unit_norm, partial_rope, gated_norm, fc, ffn, rope_tensors_3, mrope_recomposition;
+from llm.lfm2.ops import conv_prefill;
+from dexter_delta import dexter_delta_chunks;
+from torch.attention_bias import biased_sdpa;
+from torch.shape_ops import flatten, unflatten, unsqueeze, expand, swap_axis, slice, chunk, repeat_interleave;
+from torch.linalg_ops import matmul;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import silu, sigmoid, exp, neg, softplus, sin, cos;
+from torch.selection_ops import where;
+
+module dexter_position_encoding<B, S, D, MROPE_H, MROPE_W>(
+    in positions[3, B, S], out rope: rope_tensors_3<B, S, D>) {
+    const inv_freq[exact_div(D, 2)];
+    const scale[];
+    column = unsqueeze<AXIS=1>(x=inv_freq);
+    batch = unsqueeze<AXIS=0>(x=column.y);
+    plane = unsqueeze<AXIS=0>(x=batch.y);
+    expanded = expand<AXIS=0, SIZE=3>(x=plane.y);
+    frequencies = expand<AXIS=1, SIZE=B>(x=expanded.y);
+    indices = unsqueeze<AXIS=2>(x=positions);
+    outer = matmul(a=frequencies.y, b=indices.y);
+    rows = swap_axis<AXIS0=2, AXIS1=3>(x=outer.y);
+    angles = mrope_recomposition<H_SECTION=MROPE_H, W_SECTION=MROPE_W>(x=rows.y);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    scaled_cosine = mul(a=cosine.y, b=scale, y=rope.cosine);
+    scaled_sine = mul(a=sine.y, b=scale, y=rope.sine);
+}
+
+module dexter_delta<B, S, D, LH, LD, KERNEL, CHUNK>(
+    in x[B, S, D], out y[B, S, D]) {
+    const filter[3 * LH * LD, 1, KERNEL];
+    const A_log[LH];
+    const dt_bias[LH];
+    qkv_projection = fc<OUTPUT_DIM=3 * LH * LD>(x=x);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=qkv_projection.y);
+    convolved = conv_prefill<Q=S>(x=channels.y, weight=filter);
+    activated = silu(x=convolved.y);
+    mixed = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y);
+    q = slice<AXIS=2, START=0, STOP=LH * LD, STEP=1>(x=mixed.y);
+    k = slice<AXIS=2, START=LH * LD, STOP=2 * LH * LD, STEP=1>(x=mixed.y);
+    v = slice<AXIS=2, START=2 * LH * LD, STOP=3 * LH * LD, STEP=1>(x=mixed.y);
+    query = unflatten<AXIS=2, FACTOR=LH>(x=q.y);
+    key = unflatten<AXIS=2, FACTOR=LH>(x=k.y);
+    value = unflatten<AXIS=2, FACTOR=LH>(x=v.y);
+    z_projection = fc<OUTPUT_DIM=LH * LD>(x=x);
+    b_projection = fc<OUTPUT_DIM=LH>(x=x);
+    a_projection = fc<OUTPUT_DIM=LH>(x=x);
+    beta = sigmoid(x=b_projection.y);
+    A_exp = exp(x=A_log);
+    negative_A = neg(x=A_exp.y);
+    shifted_a = add(a=a_projection.y, b=dt_bias);
+    smooth_a = softplus(x=shifted_a.y);
+    decay = mul(a=negative_A.y, b=smooth_a.y);
+    core = dexter_delta_chunks<CHUNK=CHUNK>(query=query.y, key=key.y, value=value.y, g=decay.y, beta=beta.y);
+    rows = flatten<AXIS=0>(x=core.y);
+    flat = flatten<AXIS=0>(x=rows.y);
+    z_heads = unflatten<AXIS=2, FACTOR=LH>(x=z_projection.y);
+    z_rows = flatten<AXIS=0>(x=z_heads.y);
+    z_flat = flatten<AXIS=0>(x=z_rows.y);
+    norm = gated_norm(x=flat.y, gate=z_flat.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=norm.y);
+    tokens = unflatten<AXIS=1, FACTOR=S>(x=batches.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module dexter_full_attention<B, S, D, H, KV, HD, ROPE_DIM>(
+    in x[B, S, D], in bias[B, 1, S, S], in rope: rope_tensors_3<B, S, ROPE_DIM>, out y[B, S, D]) {
+    const scale[];
+    q_projection = fc<OUTPUT_DIM=H * HD * 2>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    query_gate_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    query_gate = chunk<AXIS=3>(x=query_gate_heads.y);
+    gate = flatten<AXIS=2>(x=query_gate.right);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = unit_norm(x=query_gate.left);
+    k_norm = unit_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    rotated_q = partial_rope(x=q.y, rope=rope);
+    rotated_k = partial_rope(x=k.y, rope=rope);
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=rotated_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=v.y);
+    context = biased_sdpa(query=rotated_q.y, key=keys.y, value=values.y, bias=bias, scale=scale);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    gate_sigmoid = sigmoid(x=gate.y);
+    gated = mul(a=merged.y, b=gate_sigmoid.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=gated.y, y=y);
+}
+
+module dexter_prefix_layer<B, S, D, FFN, H, KV, HD, LH, LD, KERNEL, CHUNK, ROPE_DIM, FULL>(
+    in x[B, S, D], in bias[B, 1, S, S], in active[B, S, 1], in rope: rope_tensors_3<B, S, ROPE_DIM>,
+    out y[B, S, D]) {
+    const zero[];
+    input_norm = unit_norm(x=x);
+    IF (FULL) {
+        attention = dexter_full_attention<H=H, KV=KV, HD=HD>(x=input_norm.y, bias=bias, rope=rope, y=mixed);
+    }
+    else {
+        delta = dexter_delta<LH=LH, LD=LD, KERNEL=KERNEL, CHUNK=CHUNK>(x=input_norm.y, y=mixed);
+    }
+    residual = add(a=x, b=mixed);
+    post_norm = unit_norm(x=residual.y);
+    feed_forward = ffn<FFN_DIM=FFN>(x=post_norm.y);
+    hidden = add(a=residual.y, b=feed_forward.y);
+    masked = where(condition=active, a=hidden.y, b=zero, y=y);
+}

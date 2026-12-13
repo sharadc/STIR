@@ -1,0 +1,154 @@
+from vision.common.transformer_ops import biased_fc;
+from torch.masked_selection import masked_fill, stable_argsort;
+from torch.creation_ops import arange;
+from torch.scalar_creation import arange_interval;
+from torch.binary_ops import add, div, eq, ge, le, lt, mul, sub, bitwise_and;
+from torch.unary_ops import abs, bitwise_not, ones_like;
+from torch.nn_ops import layer_norm, softmax, linear;
+from torch.reduction_ops import all, any, amin, amax, argmax, sum, logsumexp;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, expand, flatten, slice, swap_axis, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.audio_sequence_ops import to_float;
+from torch.linalg_ops import matmul;
+from torch.vision_primitives import index2d;
+from torch.index_primitives import index2d as batched_index;
+
+module dexter_head_rows<B, S, D, static OFFSET>(
+    in hidden[B, S, D], in valid[B, S], out y[B, 2 * D]) {
+    rows = arange<N=B>();
+    row = unsqueeze<AXIS=1>(x=rows.y);
+    offsets = arange_interval<START=OFFSET, N=2, STEP=-1>();
+    totals = sum<AXIS=1, KEEPDIM=0>(x=valid);
+    column = unsqueeze<AXIS=1>(x=totals.y);
+    slots = sub(a=column.y, b=offsets.y);
+    selected = batched_index(x=hidden, rows=row.y, columns=slots.y);
+    vector = flatten<AXIS=1>(x=selected.y, y=y);
+}
+
+module dexter_prompt_read<B, S, D, R>(
+    in extent width[], in hidden[B, S, D], in mask[B, S], in query[B, R], in keys[B, S, R],
+    out scores[B, S]) {
+    const epsilon[];
+    const scale[];
+    const minimum[];
+    bits = to_index(x=mask);
+    sorted = stable_argsort<AXIS=1, DESCENDING=1>(x=bits.y);
+    order = slice<AXIS=1, START=0, STOP=width, STEP=1>(x=sorted.y);
+    column = unsqueeze<AXIS=2>(x=order.y);
+    indices = expand<AXIS=2, SIZE=D>(x=column.y);
+    prompt = gather<AXIS=1>(x=hidden, indices=indices.y);
+    normalized = layer_norm(x=prompt.y, epsilon=epsilon);
+    const prompt_weight[R, D];
+    const prompt_bias[R];
+    projection = linear(x=normalized.y, weight=prompt_weight, bias=prompt_bias);
+    row = unsqueeze<AXIS=1>(x=query);
+    queries = cat<AXIS=1>(a=row.y, b=projection.y);
+    first = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=mask);
+    included = ones_like(x=first.y);
+    allowed = gather<AXIS=1>(x=mask, indices=order.y);
+    valid = cat<AXIS=1>(a=included.y, b=allowed.y);
+    kt = swap_axis<AXIS0=1, AXIS1=2>(x=keys);
+    dot = matmul(a=queries.y, b=kt.y);
+    scaled = div(a=dot.y, b=scale);
+    visible = unsqueeze<AXIS=2>(x=valid.y);
+    invalid = bitwise_not(x=visible.y);
+    logits = masked_fill(x=scaled.y, mask=invalid.y, value=minimum);
+    all_queries = logsumexp<AXIS=1, KEEPDIM=0>(x=logits.y, y=scores);
+}
+
+module dexter_best<B, S>(in scores[B, S], in positions[B, S, 2], in sizes[B, S, 2],
+    out centre[B, 2], out scale[B, 1, 2], out nearby[B, S]) {
+    const radius[];
+    best = argmax<AXIS=1, KEEPDIM=0>(x=scores);
+    rows = arange<N=B>();
+    point = index2d(x=positions, rows=rows.y, columns=best.y, y=centre);
+    size = index2d(x=sizes, rows=rows.y, columns=best.y);
+    spans = unsqueeze<AXIS=1>(x=size.y, y=scale);
+    reference = unsqueeze<AXIS=1>(x=centre);
+    offset = sub(a=positions, b=reference.y);
+    distance = abs(x=offset.y);
+    limit = mul(a=radius, b=scale);
+    in_range = le(a=distance.y, b=limit.y);
+    both = all<AXIS=2, KEEPDIM=0>(x=in_range.y, y=nearby);
+}
+
+module dexter_crop_contains<B, S>(
+    in positions[B, S, 2], in sizes[B, S, 2], in crop[B, S], in centre[B, 2], out y[B]) {
+    const minimum[];
+    const maximum[];
+    const two[];
+    half = div(a=sizes, b=two);
+    low = sub(a=positions, b=half.y);
+    high = add(a=positions, b=half.y);
+    column = unsqueeze<AXIS=2>(x=crop);
+    skip = bitwise_not(x=column.y);
+    low_bound = masked_fill(x=low.y, mask=skip.y, value=maximum);
+    high_bound = masked_fill(x=high.y, mask=skip.y, value=minimum);
+    lower = amin<AXIS=1, KEEPDIM=0>(x=low_bound.y);
+    upper = amax<AXIS=1, KEEPDIM=0>(x=high_bound.y);
+    above = ge(a=centre, b=lower.y);
+    below = lt(a=centre, b=upper.y);
+    inside = bitwise_and(a=above.y, b=below.y);
+    both = all<AXIS=1, KEEPDIM=0>(x=inside.y, y=y);
+}
+
+module dexter_pointer<B, S>(
+    in heatmap[B, S], in positions[B, S, 2], in sizes[B, S, 2],
+    in image[B, S], in crop[B, S], out xy[B, 2]) {
+    const minimum[];
+    not_crop = bitwise_not(x=crop);
+    full = bitwise_and(a=image, b=not_crop.y);
+    excluded = bitwise_not(x=full.y);
+    global_scores = masked_fill(x=heatmap, mask=excluded.y, value=minimum);
+    coarse = dexter_best(scores=global_scores.y, positions=positions, sizes=sizes);
+    patches = bitwise_and(a=image, b=crop);
+    covered = dexter_crop_contains(positions=positions, sizes=sizes, crop=patches.y, centre=coarse.centre);
+    local = bitwise_and(a=patches.y, b=coarse.nearby);
+    available = any<AXIS=1, KEEPDIM=0>(x=local.y);
+    use_crop = bitwise_and(a=covered.y, b=available.y);
+    in_crop = unsqueeze<AXIS=1>(x=use_crop.y);
+    selected = where(condition=in_crop.y, a=local.y, b=full.y);
+    invalid = bitwise_not(x=selected.y);
+    scores = masked_fill(x=heatmap, mask=invalid.y, value=minimum);
+    fine = dexter_best(scores=scores.y, positions=positions, sizes=sizes);
+    equal = eq(a=sizes, b=fine.scale);
+    same_scale = all<AXIS=2, KEEPDIM=0>(x=equal.y);
+    similar = bitwise_and(a=fine.nearby, b=same_scale.y);
+    keep = bitwise_and(a=similar.y, b=selected.y);
+    remove = bitwise_not(x=keep.y);
+    real_scores = to_float(x=scores.y);
+    retained = masked_fill(x=real_scores.y, mask=remove.y, value=minimum);
+    weights = softmax<AXIS=1>(x=retained.y);
+    expanded = unsqueeze<AXIS=2>(x=weights.y);
+    weighted = mul(a=expanded.y, b=positions);
+    result = sum<AXIS=1, KEEPDIM=0>(x=weighted.y, y=xy);
+}
+
+module dexter_decision<B, S, D, R>(
+    in extent width[], in hidden[B, S, D], in valid[B, S], in prompt[B, S],
+    in image[B, S], in crop[B, S], in positions[B, S, 2], in sizes[B, S, 2],
+    out xy[B, 2], out heatmap[B, S], out status[B, 3], out gesture[B, 7]) {
+    const query_epsilon[];
+    const image_epsilon[];
+    const zero[];
+    const minimum[];
+    status_rows = dexter_head_rows<OFFSET=4>(hidden=hidden, valid=valid);
+    actions = dexter_head_rows<OFFSET=2>(hidden=hidden, valid=valid);
+    status_head = biased_fc<OUTPUT=3>(x=status_rows.y, y=status);
+    gesture_head = biased_fc<OUTPUT=7>(x=actions.y, y=gesture);
+    visual = bitwise_and(a=image, b=valid);
+    invalid = bitwise_not(x=visual.y);
+    skip = unsqueeze<AXIS=2>(x=invalid.y);
+    query_norm = layer_norm(x=actions.y, epsilon=query_epsilon);
+    query = biased_fc<OUTPUT=R>(x=query_norm.y);
+    pixels = masked_fill(x=hidden, mask=skip.y, value=zero);
+    normalized = layer_norm(x=pixels.y, epsilon=image_epsilon);
+    locations = masked_fill(x=positions, mask=skip.y, value=zero);
+    features = cat<AXIS=2>(a=normalized.y, b=locations.y);
+    keys = biased_fc<OUTPUT=R>(x=features.y);
+    allowed = bitwise_and(a=prompt, b=valid);
+    read = dexter_prompt_read(width=width, hidden=hidden, mask=allowed.y, query=query.y, keys=keys.y);
+    mask = masked_fill(x=read.scores, mask=invalid.y, value=minimum, y=heatmap);
+    pointer = dexter_pointer(heatmap=heatmap, positions=locations.y, sizes=sizes, image=visual.y, crop=crop, xy=xy);
+}
