@@ -1,0 +1,121 @@
+from timesfm25_context import timesfm25_context;
+from timesfm25_heads import timesfm25_tokenizer, timesfm25_projection;
+from timesfm3_mixer import timesfm3_norm;
+from llm.t5.t5 import fc, t5_norm;
+from llm.llama.ops import apply_rope, rope_tensors;
+from torch.binary_ops import add, sub, mul, le, bitwise_and;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import sum;
+from torch.shape_ops import cat, flatten, select, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index, to_mask;
+from torch.unary_ops import bitwise_not, cos, silu, sin, softplus;
+from torch.selection_ops import where;
+
+module timesfm25_positions<B, N, HD>(in empty[B, N],
+    out rope: rope_tensors<B, N, HD>, out bias[B, 1, N, N]) {
+    const inv_freq[exact_div(HD, 2)];
+    const factor[];
+    const zero[];
+    const negative[];
+    flags = to_index(x=empty);
+    count = sum<AXIS=1, KEEPDIM=1>(x=flags.y);
+    steps = arange<N=N>();
+    row = unsqueeze<AXIS=0>(x=steps.y);
+    indices = sub(a=row.y, b=count.y);
+    positions = unsqueeze<AXIS=2>(x=indices.y);
+    angles = mul(a=positions.y, b=inv_freq);
+    both = cat<AXIS=2>(a=angles.y, b=angles.y);
+    c = cos(x=both.y);
+    s = sin(x=both.y);
+    cosine = mul(a=c.y, b=factor, y=rope.cosine);
+    sine = mul(a=s.y, b=factor, y=rope.sine);
+
+    column = unsqueeze<AXIS=1>(x=steps.y);
+    causal = le(a=row.y, b=column.y);
+    past = unsqueeze<AXIS=0>(x=causal.y);
+    grid = unsqueeze<AXIS=0>(x=past.y);
+    valid = bitwise_not(x=empty);
+    padding = to_index(x=valid.y);
+    keep = to_mask(x=padding.y);
+    keys = unsqueeze<AXIS=1>(x=keep.y);
+    visible = unsqueeze<AXIS=1>(x=keys.y);
+    allowed = bitwise_and(a=grid.y, b=visible.y);
+    mask = where(condition=allowed.y, a=zero, b=negative, y=bias);
+}
+
+module timesfm25_eager<B, N, D, H, HD>(
+    in x[B, N, D], in rope: rope_tensors<B, N, HD>, in bias[B, 1, N, N], out y[B, N, D]) {
+    const gain[HD];
+    const factor[];
+    const unit[];
+    q = fc<OUTPUT=D>(x=x);
+    k = fc<OUTPUT=D>(x=x);
+    v = fc<OUTPUT=D>(x=x);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    keys = unflatten<AXIS=2, FACTOR=H>(x=k.y);
+    values = unflatten<AXIS=2, FACTOR=H>(x=v.y);
+    q_heads = swap_axis<AXIS0=1, AXIS1=2>(x=queries.y);
+    k_heads = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    v_heads = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+    q_rotary = apply_rope(x=q_heads.y, rope=rope);
+    k_rotary = apply_rope(x=k_heads.y, rope=rope);
+    q_norm = timesfm3_norm(x=q_rotary.y);
+    k_norm = timesfm3_norm(x=k_rotary.y);
+    positive = softplus(x=gain);
+    scaling = mul(a=positive.y, b=factor);
+    adjusted = mul(a=q_norm.y, b=scaling.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=k_norm.y);
+    products = matmul(a=adjusted.y, b=transposed.y);
+    logits = mul(a=products.y, b=unit);
+    masked = add(a=logits.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=v_heads.y);
+    patches = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    ordered = contiguous(x=patches.y);
+    hidden = flatten<AXIS=2>(x=ordered.y);
+    output = fc<OUTPUT=D>(x=hidden.y, y=y);
+}
+
+module timesfm25_separate_layer<B, N, D, H, HD, FFN>(
+    in x[B, N, D], in rope: rope_tensors<B, N, HD>, in bias[B, 1, N, N], out y[B, N, D]) {
+    pre_attn = t5_norm(x=x);
+    attention = timesfm25_eager<H=H, HD=HD>(x=pre_attn.y, rope=rope, bias=bias);
+    post_attn = t5_norm(x=attention.y);
+    combined = add(a=post_attn.y, b=x);
+    pre_ff = t5_norm(x=combined.y);
+    up = fc<OUTPUT=FFN>(x=pre_ff.y);
+    activated = silu(x=up.y);
+    down = fc<OUTPUT=D>(x=activated.y);
+    post_ff = t5_norm(x=down.y);
+    result = add(a=post_ff.y, b=combined.y, y=y);
+}
+
+module timesfm25_last<B, N, D, LENGTH, K>(
+    in x[B, N, D], in means[B, N, 1], in scales[B, N, 1], out y[B, LENGTH, K]) {
+    projection = timesfm25_projection<WIDTH=LENGTH * K>(x=x);
+    scaled = mul(a=projection.y, b=scales);
+    restored = add(a=scaled.y, b=means);
+    rows = unflatten<AXIS=2, FACTOR=LENGTH>(x=restored.y);
+    last = select<AXIS=1, INDEX=N - 1>(x=rows.y, y=y);
+}
+
+// Transformers decoder and projections. Input and output use the caller's outer scaling.
+module timesfm25_predict<B, N, P, D, H, HD, FFN, LAYERS, SHORT, LONG, K>(
+    in values[B, N, P], in padding[B, N, P],
+    out points[B, SHORT, K], out spreads[B, LONG, K]) {
+    context = timesfm25_context(values=values, padding=padding);
+    tokenizer = timesfm25_tokenizer<D=D>(x=context.features);
+    sequence = timesfm25_positions<HD=HD>(empty=context.empty);
+    FOR layers[i in 0:LAYERS] {
+        block = timesfm25_separate_layer<H=H, HD=HD, FFN=FFN>(
+            x=i == 0 ? tokenizer.y : layers[i - 1].block.y,
+            rope=sequence.rope, bias=sequence.bias);
+    }
+    point = timesfm25_last<LENGTH=SHORT, K=K>(x=layers[LAYERS - 1].block.y,
+        means=context.means, scales=context.scales, y=points);
+    spread = timesfm25_last<LENGTH=LONG, K=K>(x=layers[LAYERS - 1].block.y,
+        means=context.means, scales=context.scales, y=spreads);
+}

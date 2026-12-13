@@ -1,0 +1,8 @@
+from timesfm25 import timesfm25_forward;
+
+// Supply an entire normalized univariate history, cut into 32-sample patches.
+module timesfm_2_5<B, N>(in values[B, N, 32], in masks[B, N, 32],
+    out points[B, N, 128, 10], out spreads[B, N, 1024, 10]) {
+    model = timesfm25_forward<P=32, D=1280, H=16, HD=80, FFN=1280, LAYERS=20, SHORT=128, LONG=1024, K=10>(
+        values=values, masks=masks, points=points, spreads=spreads);
+}

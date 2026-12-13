@@ -1,0 +1,100 @@
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, div, eq, ge, lt, mul, pow, sub;
+from torch.patch_sequence_ops import zero_matrix, zeros_like;
+from torch.reduction_ops import sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, select, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp_min, ones_like, sqrt;
+
+// Pool population statistics after every patch. Fully padded prefixes contribute zero samples.
+module timesfm25_update<B, P>(
+    in values[B, P], in masks[B, P], in count[B], in mean[B], in deviation[B],
+    out next_count[B], out next_mean[B], out next_deviation[B]) {
+    const minimum[];
+    valid = bitwise_not(x=masks);
+    weights = to_float(x=valid.y);
+    samples = sum<AXIS=1, KEEPDIM=0>(x=weights.y);
+    empty = eq(a=samples.y, b=0);
+    ones = ones_like(x=samples.y);
+    size = where(condition=empty.y, a=ones.y, b=samples.y);
+    accepted = mul(a=values, b=weights.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=accepted.y);
+    average = div(a=total.y, b=size.y);
+    zeros = zeros_like(x=average.y);
+    center = where(condition=empty.y, a=zeros.y, b=average.y);
+    column = unsqueeze<AXIS=1>(x=center.y);
+    centered = sub(a=values, b=column.y);
+    masked = mul(a=centered.y, b=weights.y);
+    squared = pow(a=masked.y, b=2);
+    total_var = sum<AXIS=1, KEEPDIM=0>(x=squared.y);
+    var = div(a=total_var.y, b=size.y);
+    local = where(condition=empty.y, a=zeros.y, b=var.y);
+    positive = clamp_min(x=local.y, minimum=minimum);
+    spread = sqrt(x=positive.y);
+
+    rows = add(a=count, b=samples.y, y=next_count);
+    missing = eq(a=rows.y, b=0);
+    divisor = where(condition=missing.y, a=ones.y, b=rows.y);
+    prior = mul(a=count, b=mean);
+    increment = mul(a=center.y, b=samples.y);
+    combined = add(a=prior.y, b=increment.y);
+    weighted = div(a=combined.y, b=divisor.y);
+    mu = where(condition=missing.y, a=zeros.y, b=weighted.y, y=next_mean);
+    prior_variance = pow(a=deviation, b=2);
+    first = mul(a=count, b=prior_variance.y);
+    batch_variance = pow(a=spread.y, b=2);
+    second = mul(a=samples.y, b=batch_variance.y);
+    old_shift = sub(a=mean, b=mu.y);
+    old_energy = pow(a=old_shift.y, b=2);
+    third = mul(a=count, b=old_energy.y);
+    new_shift = sub(a=center.y, b=mu.y);
+    new_energy = pow(a=new_shift.y, b=2);
+    fourth = mul(a=samples.y, b=new_energy.y);
+    within = add(a=first.y, b=second.y);
+    shifted = add(a=within.y, b=third.y);
+    both = add(a=shifted.y, b=fourth.y);
+    pooled = div(a=both.y, b=divisor.y);
+    variance = where(condition=missing.y, a=zeros.y, b=pooled.y);
+    nonnegative = clamp_min(x=variance.y, minimum=minimum);
+    sigma = sqrt(x=nonnegative.y, y=next_deviation);
+}
+
+module timesfm25_context<B, N, P>(
+    in values[B, N, P], in padding[B, N, P],
+    out features[B, N, P * 2], out empty[B, N], out means[B, N, 1], out scales[B, N, 1]) {
+    const threshold[];
+    const tolerance[];
+    flags = ge(a=padding, b=threshold);
+    ends = select<AXIS=2, INDEX=P - 1>(x=flags.y, y=empty);
+    init = zero_matrix<R=B, C=1>();
+    initial = select<AXIS=1, INDEX=0>(x=init.y);
+    FOR patches[i in 0:N] {
+        data = select<AXIS=1, INDEX=i>(x=values);
+        missing = select<AXIS=1, INDEX=i>(x=flags.y);
+        step = timesfm25_update(values=data.y, masks=missing.y,
+            count=i == 0 ? initial.y : patches[i - 1].step.next_count,
+            mean=i == 0 ? initial.y : patches[i - 1].step.next_mean,
+            deviation=i == 0 ? initial.y : patches[i - 1].step.next_deviation);
+        mu = unsqueeze<AXIS=1>(x=step.next_mean);
+        sigma = unsqueeze<AXIS=1>(x=step.next_deviation);
+        IF (i == 0) {
+            centers = mu.y;
+            spreads = sigma.y;
+        }
+        else {
+            append_mean = cat<AXIS=1>(a=patches[i - 1].centers, b=mu.y, y=centers);
+            append_std = cat<AXIS=1>(a=patches[i - 1].spreads, b=sigma.y, y=spreads);
+        }
+    }
+    location = unsqueeze<AXIS=2>(x=patches[N - 1].centers, y=means);
+    scale = unsqueeze<AXIS=2>(x=patches[N - 1].spreads, y=scales);
+    small = lt(a=scale.y, b=tolerance);
+    units = ones_like(x=scale.y);
+    safe = where(condition=small.y, a=units.y, b=scale.y);
+    residual = sub(a=values, b=location.y);
+    normalized = div(a=residual.y, b=safe.y);
+    zeros = zeros_like(x=normalized.y);
+    cleared = where(condition=flags.y, a=zeros.y, b=normalized.y);
+    visible_mask = to_float(x=flags.y);
+    result = cat<AXIS=2>(a=cleared.y, b=visible_mask.y, y=features);
+}

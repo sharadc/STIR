@@ -1,0 +1,8 @@
+from timesfm25_transformers import timesfm25_predict;
+
+// One decoder and projection call. Running normalization belongs to the decoder.
+module timesfm_2_5_transformers<B, N>(in values[B, N, 32], in padding[B, N, 32],
+    out points[B, 128, 10], out spreads[B, 1024, 10]) {
+    model = timesfm25_predict<P=32, D=1280, H=16, HD=80, FFN=1280, LAYERS=20, SHORT=128, LONG=1024, K=10>(
+        values=values, padding=padding, points=points, spreads=spreads);
+}

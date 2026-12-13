@@ -1,0 +1,122 @@
+from timesfm25_heads import timesfm25_tokenizer, timesfm25_heads;
+from timesfm3_mixer import timesfm3_norm;
+from llm.t5.t5 import fc, t5_norm;
+from torch.binary_ops import add, sub, mul, div, ge, bitwise_and, pow;
+from torch.creation_ops import arange;
+from torch.patch_sequence_ops import zeros_like;
+from torch.prefix_attention import prefix_sdpa;
+from torch.shape_ops import cat, chunk, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.reduction_ops import sum;
+from torch.tensor_primitives import to_index;
+from torch.audio_sequence_ops import to_float;
+from torch.unary_ops import cos, silu, sin, softplus;
+
+// A patch ending in padding is an empty prefix patch. Each row has its own time origin.
+module timesfm25_layout<B, N, P, HD>(in masks[B, N, P],
+    out positions[B, N], out visible[B, 1, N, N], out timescale[exact_div(HD, 2)]) {
+    const base[];
+    const lower[];
+    endpoints = select<AXIS=2, INDEX=P - 1>(x=masks);
+    flags = to_index(x=endpoints.y);
+    count = sum<AXIS=1, KEEPDIM=0>(x=flags.y);
+    start = unsqueeze<AXIS=1>(x=count.y);
+    offset = zeros_like(x=count.y);
+    column = unsqueeze<AXIS=1>(x=offset.y);
+    index = arange<N=N>();
+    row = unsqueeze<AXIS=0>(x=index.y);
+    shifted = add(a=row.y, b=column.y);
+    coordinates = sub(a=shifted.y, b=start.y, y=positions);
+    queries = unsqueeze<AXIS=1>(x=index.y);
+    past = ge(a=queries.y, b=index.y);
+    valid = ge(a=index.y, b=start.y);
+    heads = unsqueeze<AXIS=1>(x=valid.y);
+    shared = unsqueeze<AXIS=1>(x=heads.y);
+    causal = unsqueeze<AXIS=0>(x=past.y);
+    per_head = unsqueeze<AXIS=0>(x=causal.y);
+    allowed = bitwise_and(a=per_head.y, b=shared.y, y=visible);
+    steps = arange<N=exact_div(HD, 2)>();
+    even = mul(a=2, b=steps.y);
+    fraction = div(a=even.y, b=HD);
+    frequencies = pow(a=base, b=fraction.y);
+    scale = mul(a=lower, b=frequencies.y, y=timescale);
+}
+
+// Divide integer positions by the floating-point timescales before rotating either half.
+module timesfm25_rotate<B, N, H, HD>(
+    in x[B, N, H, HD], in positions[B, N], in timescale[exact_div(HD, 2)],
+    out y[B, N, H, HD]) {
+    column = unsqueeze<AXIS=2>(x=positions);
+    rows = unsqueeze<AXIS=3>(x=column.y);
+    angles = div(a=rows.y, b=timescale);
+    cosine = cos(x=angles.y);
+    sine = sin(x=angles.y);
+    halves = chunk<AXIS=3>(x=x);
+    ac = mul(a=halves.left, b=cosine.y);
+    bs = mul(a=halves.right, b=sine.y);
+    bc = mul(a=halves.right, b=cosine.y);
+    asine = mul(a=halves.left, b=sine.y);
+    real = sub(a=ac.y, b=bs.y);
+    imag = add(a=bc.y, b=asine.y);
+    result = cat<AXIS=3>(a=real.y, b=imag.y, y=y);
+}
+
+module timesfm25_attention<B, N, D, H, HD>(
+    in x[B, N, D], in positions[B, N], in visible[B, 1, N, N],
+    in timescale[exact_div(HD, 2)], out y[B, N, D]) {
+    const gain[HD];
+    const factor[];
+    fused = fc<OUTPUT=3 * D>(x=x);
+    q = slice<AXIS=2, START=0, STOP=D, STEP=1>(x=fused.y);
+    k = slice<AXIS=2, START=D, STOP=2 * D, STEP=1>(x=fused.y);
+    v = slice<AXIS=2, START=2 * D, STOP=3 * D, STEP=1>(x=fused.y);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q.y);
+    keys = unflatten<AXIS=2, FACTOR=H>(x=k.y);
+    values = unflatten<AXIS=2, FACTOR=H>(x=v.y);
+    rotated_q = timesfm25_rotate(x=queries.y, positions=positions, timescale=timescale);
+    rotated_k = timesfm25_rotate(x=keys.y, positions=positions, timescale=timescale);
+    q_norm = timesfm3_norm(x=rotated_q.y);
+    k_norm = timesfm3_norm(x=rotated_k.y);
+    positive = softplus(x=gain);
+    scaling = mul(a=factor, b=positive.y);
+    adjusted = mul(a=q_norm.y, b=scaling.y);
+    q_heads = swap_axis<AXIS0=1, AXIS1=2>(x=adjusted.y);
+    k_heads = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v_heads = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+    weighted = prefix_sdpa(query=q_heads.y, key=k_heads.y, value=v_heads.y, visible=visible);
+    by_patch = swap_axis<AXIS0=1, AXIS1=2>(x=weighted.y);
+    joined = flatten<AXIS=2>(x=by_patch.y);
+    output = fc<OUTPUT=D>(x=joined.y, y=y);
+}
+
+module timesfm25_layer<B, N, D, H, HD, FFN>(
+    in x[B, N, D], in positions[B, N], in visible[B, 1, N, N],
+    in timescale[exact_div(HD, 2)], out y[B, N, D]) {
+    pre_attn = t5_norm(x=x);
+    attention = timesfm25_attention<H=H, HD=HD>(
+        x=pre_attn.y, positions=positions, timescale=timescale, visible=visible);
+    post_attn = t5_norm(x=attention.y);
+    combined = add(a=post_attn.y, b=x);
+    pre_ff = t5_norm(x=combined.y);
+    up = fc<OUTPUT=FFN>(x=pre_ff.y);
+    activated = silu(x=up.y);
+    down = fc<OUTPUT=D>(x=activated.y);
+    post_ff = t5_norm(x=down.y);
+    result = add(a=post_ff.y, b=combined.y, y=y);
+}
+
+// Native PyTorch forward over the entire normalized history, with no decode cache.
+module timesfm25_forward<B, N, P, D, H, HD, FFN, LAYERS, SHORT, LONG, K>(
+    in values[B, N, P], in masks[B, N, P],
+    out points[B, N, SHORT, K], out spreads[B, N, LONG, K]) {
+    indicators = to_float(x=masks);
+    joined = cat<AXIS=2>(a=values, b=indicators.y);
+    tokenizer = timesfm25_tokenizer<D=D>(x=joined.y);
+    sequence = timesfm25_layout<HD=HD>(masks=masks);
+    FOR layers[i in 0:LAYERS] {
+        block = timesfm25_layer<H=H, HD=HD, FFN=FFN>(
+            x=i == 0 ? tokenizer.y : layers[i - 1].block.y, positions=sequence.positions,
+            visible=sequence.visible, timescale=sequence.timescale);
+    }
+    heads = timesfm25_heads<SHORT=SHORT, LONG=LONG, K=K>(
+        x=layers[LAYERS - 1].block.y, points=points, spreads=spreads);
+}

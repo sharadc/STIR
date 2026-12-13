@@ -1,0 +1,29 @@
+from llm.t5.t5 import fc;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add;
+from torch.unary_ops import silu;
+from torch.shape_ops import unflatten;
+
+module timesfm25_tokenizer<B, N, P, D>(in x[B, N, P], out y[B, N, D]) {
+    hidden = biased_fc<OUTPUT=D>(x=x);
+    activated = silu(x=hidden.y);
+    transformed = biased_fc<OUTPUT=D>(x=activated.y);
+    residual = biased_fc<OUTPUT=D>(x=x);
+    result = add(a=transformed.y, b=residual.y, y=y);
+}
+
+module timesfm25_projection<B, N, D, WIDTH>(in x[B, N, D], out y[B, N, WIDTH]) {
+    hidden = fc<OUTPUT=D>(x=x);
+    activated = silu(x=hidden.y);
+    transformed = fc<OUTPUT=WIDTH>(x=activated.y);
+    residual = fc<OUTPUT=WIDTH>(x=x);
+    result = add(a=transformed.y, b=residual.y, y=y);
+}
+
+module timesfm25_heads<B, N, D, SHORT, LONG, K>(in x[B, N, D],
+    out points[B, N, SHORT, K], out spreads[B, N, LONG, K]) {
+    point = timesfm25_projection<WIDTH=SHORT * K>(x=x);
+    spread = timesfm25_projection<WIDTH=LONG * K>(x=x);
+    point_view = unflatten<AXIS=2, FACTOR=SHORT>(x=point.y, y=points);
+    spread_view = unflatten<AXIS=2, FACTOR=LONG>(x=spread.y, y=spreads);
+}

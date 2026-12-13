@@ -1,6 +1,6 @@
 ---
 title: TimesFM
-description: Choose the univariate TimesFM 2.0 entry or forecast related series with known covariates in TimesFM 3.0.
+description: Forecast one series per row with TimesFM 2.0 and 2.5 or combine related series and known covariates with TimesFM 3.0.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -37,6 +37,79 @@ frequency code for each series. This call covers one forecast window
 without optional trend decomposition or output clipping.
 
 <EntryInterfaces usage="forecast-128-steps" />
+
+## Project normalized patches
+
+Use `timesfm_2_5` for the [Google PyTorch release](https://huggingface.co/google/timesfm-2.5-200m-pytorch).
+It takes a complete, **already normalized** history and returns both
+forecast heads after each patch.
+
+Set `B` to the positive number of independent series and `N` to 1–512
+consecutive patches of 32 samples. Keep the most recent `32*N` samples,
+left-pad shorter rows, and include at least one observation per row.
+For 70 samples, set `B=1, N=3` and mark the first 26 positions as padding.
+
+| Port | Layout and type | Meaning |
+| --- | --- | --- |
+| `values` | FP32 `[B,N,32]` | Oldest patch first, with normalized observations and zeros at padded positions. |
+| `masks` | Boolean `[B,N,32]` | True for padding. A patch ending in padding counts as an empty prefix patch. |
+| `points` | BF16 `[B,N,128,10]` | Short-horizon forecasts after every patch. |
+| `spreads` | BF16 `[B,N,1024,10]` | Long-horizon quantile projections after every patch. |
+
+For each patch, compute the mean and population standard deviation
+over all observations through its end. Subtract that mean from the
+current patch and divide by the deviation, using one as the divisor
+when the deviation is below `1e-6`. Zero out padding after normalization.
+
+To forecast from the whole history, read `points[:, -1]` and
+`spreads[:, -1]`. Restore both heads with the final prefix statistics
+using `output * deviation + mean`. A constant history has zero
+deviation and restores to its constant value. Discard forecasts
+for empty patches. A new call takes the updated history and mask.
+There is no model state to retain.
+
+<EntryInterfaces usage="project-normalized-patches" />
+
+## Project the last patch
+
+Use `timesfm_2_5_transformers` for the [Transformers release](https://huggingface.co/google/timesfm-2.5-200m-transformers).
+This entry runs the decoder and its two projections once. It computes
+and reverses the running normalization internally.
+
+Set `B` to the positive number of independent series. Set `N` to
+1–512 patches, each containing 32 time steps. Supply finite
+`values[B,N,32]` in FP32, oldest first, and int64 `padding[B,N,32]`
+with 1 for left padding and 0 for observations. For two histories
+of 117 and 66 observations, set `B=2, N=4` and mark the first 11
+and 62 slots of the respective rows. Include at least one observed
+sample per row and leave future slots out of both inputs.
+
+The two FP32 results are `points[B,128,10]` and `spreads[B,1024,10]`.
+They use the scale of `values` and describe the future after the
+last patch. Pass a new complete history for the next call.
+
+To reproduce the Transformers forecast wrapper, zero-pad each row
+before computing its global mean and sample standard deviation.
+Pass globally standardized values, using a divisor of one below
+`1e-6`. For the default sign-flip correction, call again with
+negated values and the same padding. For each head, keep channel 0
+of the second result in place, reverse channels 1 through 9, then
+subtract the reordered result from the first and halve the difference.
+After combining the heads, restore the original global scale and
+apply the wrapper's nonnegative clamp for nonnegative series.
+
+<EntryInterfaces usage="project-the-last-patch" />
+
+### Reading both TimesFM 2.5 heads
+
+Channel 0 carries the point projection. Channels 1 through 9 correspond
+to the 10th through 90th percentiles. Both releases use channel 5
+as the median for forecasting. For the first 128 steps, the continuous
+quantile forecast at channel `j` is `spreads[..., j] - spreads[..., 5]
++ points[..., 5]` at that same time step. Use `points[..., 5]` directly
+for the median. The long head supplies offsets around that median.
+A longer forecast needs another context update to produce the next
+block of medians.
 
 ## Forecast multiple series
 
