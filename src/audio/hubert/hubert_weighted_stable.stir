@@ -1,0 +1,35 @@
+from audio.wav2vec2.wav2vec2_ops import waveform_positions;
+from audio.wav2vec2.wav2vec2_padding import waveform_padded_attention;
+from audio.wav2vec2.wav2vec2_stable_heads import wav2vec2_stable_features, wav2vec2_stable_ffn;
+from hubert_classifier import hubert_masked_pool, hubert_padding, hubert_weighted_layers;
+from torch.binary_ops import add;
+from torch.shape_ops import cat, unsqueeze;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+// The released layer mixture includes the input and the final normalized encoder state.
+module hubert_weighted_stable<B, T, D, FFN, H, L, PROJECTOR, LABELS, POSITION_KERNEL, GROUPS, static PLAN>(
+    in waveform[B, T], in mask[B, T], out logits[B, LABELS]) {
+    features = wav2vec2_stable_features<F=1 + floor_div(T - 400, 320), D=D, PLAN=PLAN>(waveform=waveform);
+    padding = hubert_padding<PLAN=PLAN>(mask=mask, x=features.y);
+    positions = waveform_positions<KERNEL=POSITION_KERNEL, GROUPS=GROUPS>(x=padding.y);
+    positioned = add(a=padding.y, b=positions.y);
+    first = unsqueeze<AXIS=1>(x=positioned.y);
+    FOR layers[i in 0:L] {
+        x = i == 0 ? positioned.y : layers[i - 1].block.y;
+        attention_norm = vision_norm(x=x);
+        attention = waveform_padded_attention<H=H>(x=attention_norm.y, bias=padding.bias, all_valid=padding.all_valid);
+        residual = add(a=x, b=attention.y);
+        block = wav2vec2_stable_ffn<FFN=FFN, ADAPTER=0>(x=residual.y);
+        IF (i == L - 1) {
+            encoder_norm = vision_norm(x=block.y, y=hidden);
+        } else {
+            hidden = block.y;
+        }
+        layer = unsqueeze<AXIS=1>(x=hidden);
+        sequence = cat<AXIS=1>(a=i == 0 ? first.y : layers[i - 1].sequence.y, b=layer.y);
+    }
+    mixed = hubert_weighted_layers(x=layers[L - 1].sequence.y);
+    head_projection = biased_fc<OUTPUT=PROJECTOR>(x=mixed.y);
+    pooled = hubert_masked_pool<PLAN=PLAN>(mask=mask, x=head_projection.y);
+    classifier = biased_fc<OUTPUT=LABELS>(x=pooled.y, y=logits);
+}

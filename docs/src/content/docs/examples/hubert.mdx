@@ -61,6 +61,18 @@ row, fill its mask with ones.
 | DistilHuBERT GTZAN | `distilhubert_gtzan<B, T>` | `logits[B, 10]`, music genre scores |
 | HuBERT Large Dusha | `hubert_large_dusha<B, T>` | `logits[B, 5]`, neutral, angry, positive, sad, other |
 | HuBERT Base Arabic Dialects | `hubert_base_arabic_dialects<B, T>` | `logits[B, 18]`, Arabic dialect scores |
+| SUPERB HuBERT Base ER | `hubert_base_superb_er<B, T>` | `logits[B, 4]`, neutral, happy, angry, sad |
+| SUPERB HuBERT Large ER | `hubert_large_superb_er<B, T>` | `logits[B, 4]`, neutral, happy, angry, sad |
+
+For [SUPERB Base](https://huggingface.co/superb/hubert-base-superb-er),
+preserve the waveform scale. Choose a consistent padded length for
+comparable scores because the first convolution uses group normalization
+across time. For [SUPERB Large](https://huggingface.co/superb/hubert-large-superb-er),
+normalize the valid samples before padding. Both heads learn a mixture
+of the encoder input and every layer. Large uses the normalized final
+state in that mixture, following the
+[released HuBERT implementation](https://github.com/huggingface/transformers/blob/v4.11.0/src/transformers/models/hubert/modeling_hubert.py#L598-L601).
+Each call returns one row of scores per clip and carries no state.
 
 Normalize the valid samples of each Dusha and Arabic Dialects clip
 before padding. Arabic Dialects uses group normalization over the
