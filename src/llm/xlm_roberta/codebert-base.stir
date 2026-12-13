@@ -1,0 +1,11 @@
+from xlm_roberta_encoder import xlm_roberta_encoder;
+
+module codebert_base<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q],
+    out last_hidden_state[B, Q, 768], out pooler_output[B, 768]) {
+    model = xlm_roberta_encoder<
+        VOCAB=50265, POSITIONS=514, D=768, FFN=3072,
+        HEADS=12, LAYERS=12>(
+        ids=ids, positions=positions, mask=mask,
+        last_hidden_state=last_hidden_state, pooler_output=pooler_output);
+}

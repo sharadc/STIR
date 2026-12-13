@@ -130,6 +130,13 @@ two tokens have positions `[0, 1, 2, 0]`. This checkpoint has 1,025
 position rows and supports up to 1,024 real tokens. The attention mask
 can hide an interior key without changing the subsequent position IDs.
 
+`51la5/roberta-large-NER` uses XLM-RoBERTa. Call
+`xlm_roberta_large_51la5_ner` with up to 512 tokens, IDs in `0…250001`
+and pad ID 1. Number real positions from 2. The eight columns of
+`logits[B,Q,8]` are `B-LOC`, `B-MISC`, `B-ORG`, `I-LOC`, `I-MISC`,
+`I-ORG`, `I-PER` and `O` in that order. The checkpoint has one person
+tag, `I-PER`.
+
 <EntryInterfaces usage="token-classification" />
 
 ### Label order
@@ -390,6 +397,16 @@ imply that a particular index stands for the same token.
 | `FacebookAI/xlm-roberta-large` | 250,002 | 512 |
 | `HUBioDataLab/SELFormer` | 800 | 512 |
 | `jcblaise/roberta-tagalog-large` | 30,000 | 512 |
+| `microsoft/graphcodebert-base` | 50,265 | 512 |
+| `seyonec/ChemBERTa-zinc-base-v1` | 767 | 512 |
+| `huggingface/CodeBERTa-small-v1` | 52,000 | 512 |
+
+Use the matching tokenizer for each row. Pass tokenized SMILES to
+`chemberta_zinc_base_v1` and source code to `codeberta_small_v1`.
+`graphcodebert_base` covers the checkpoint's standard token-sequence
+call. Its Boolean mask is one key mask per sequence. A custom
+query-by-key graph adjacency matrix requires a different interface.
+All three entries use pad ID 1 and position 2 for the first real token.
 
 <EntryInterfaces usage="masked-language-modeling" />
 
@@ -426,6 +443,11 @@ positions at 2 and set `mask` to false on padding. The released
 tensors provide `last_hidden_state[B,Q,1024]` and
 `pooler_output[B,1024]`. The checkpoint carries no vocabulary head
 for masked token prediction.
+
+For `microsoft/codebert-base`, call `codebert_base` with `1 ≤ Q ≤ 512`
+and IDs in `0…50264`. Use pad ID 1 and start nonpadding positions at 2.
+Put the start token in slot zero. Read `last_hidden_state[B,Q,768]` for
+token features and `pooler_output[B,768]` for the projected first token.
 
 <EntryInterfaces usage="encode-tokens-and-pool-the-first-token" />
 

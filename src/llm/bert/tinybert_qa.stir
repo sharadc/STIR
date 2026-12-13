@@ -1,0 +1,29 @@
+from bert_ops import bert_attention, bert_norm, bert_linear;
+from bert_native_heads import bert_span_scores;
+from torch.binary_ops import add;
+from torch.unary_ops import relu;
+
+// This distilled encoder uses ReLU in every feed-forward block.
+module tinybert_block<B, Q, D, FFN, HEADS>(in x[B, Q, D], in bias[B, 1, Q, Q], in all_valid[],
+    out y[B, Q, D]) {
+    attention = bert_attention<HEADS=HEADS>(x=x, bias=bias, all_valid=all_valid);
+    residual = add(a=attention.y, b=x);
+    attention_norm = bert_norm(x=residual.y);
+    up = bert_linear<OUTPUT=FFN>(x=attention_norm.y);
+    activation = relu(x=up.y);
+    down = bert_linear<OUTPUT=D>(x=activation.y);
+    mlp_residual = add(a=down.y, b=attention_norm.y);
+    output_norm = bert_norm(x=mlp_residual.y, y=y);
+}
+
+module tinybert_span_scores<B, Q, VOCAB, POSITIONS, TYPES, D, FFN, HEADS, LAYERS>(
+    in ids[B, Q], in positions[B, Q], in types[B, Q], in mask[B, Q],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    reader = bert_span_scores<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=TYPES, D=D,
+        FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, positions=positions, types=types, mask=mask,
+        start_logits=start_logits, end_logits=end_logits);
+    FOR (i in 0:LAYERS) {
+        replace reader.encoder.layers[i].block with tinybert_block<FFN=FFN, HEADS=HEADS>;
+    }
+}

@@ -1,0 +1,11 @@
+from xlm_roberta_masked_lm import xlm_roberta_masked_lm;
+
+module chemberta_zinc_base_v1<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q],
+    out logits[B, Q, 767]) {
+    model = xlm_roberta_masked_lm<
+        VOCAB=767, POSITIONS=514, D=768, FFN=3072,
+        HEADS=12, LAYERS=6>(
+        ids=ids, positions=positions, mask=mask,
+        logits=logits);
+}
