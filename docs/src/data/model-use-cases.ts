@@ -28,7 +28,7 @@ const useCases = [
   {
     id: 'decisions', label: 'Decisions and routing',
     guides: [
-      'artemis-decision', 'd3-decisions', 'gev-26b-decide', 'hdatf', 'karpo',
+      'artemis-decision', 'd3-decisions', 'dialog-dcn', 'gev-26b-decide', 'hdatf', 'karpo',
       'lemondecider-4b-preview', 'lfm25-router', 'liquid-d1-3b', 'livekit-turn', 'martelo',
       'pplx-decider-early', 'pplx-decider-v1-2', 'pplx-decider-v1-3', 'qwen2-math-rewards',
       'smaug-decisions', 'strands-decider', 'thx-02', 'vlx-decide',
