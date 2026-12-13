@@ -1,0 +1,39 @@
+from llm.gemma3.gemma3_ops import gemma_rope;
+from llm.granite.ops import norm as qwen_norm;
+from llm.marian.marian import marian_padding_bias;
+from multimodal.qwen3_vl.qwen3_vl import token_embeddings;
+from multimodal.qwen3_vl.qwen3_vl_text import qwen_block;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import retrieval_attention;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import div, mul;
+from torch.creation_ops import arange;
+from torch.reduction_ops import sum;
+from torch.shape_ops import expand, squeeze, unsqueeze;
+from torch.unary_ops import clamp_min;
+
+// Both heads see the same bidirectional word features. Padded queries have
+// logits but do not contribute to the document score.
+module pii_tracer_model<B, Q, VOCAB, D, FFN, H, KV, HD, LAYERS, LABELS>(
+    in ids[B, Q], in valid[B, Q], out logits[B, Q, LABELS], out sensitivity_logits[B], out hidden[B, Q, D]) {
+    words = token_embeddings<VOCAB=VOCAB, D=D>(ids=ids);
+    mask = marian_padding_bias<Q=Q>(valid=valid);
+    positions = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=positions.y);
+    repeated = expand<AXIS=0, SIZE=B>(x=row.y);
+    rope = gemma_rope<HD=HD>(positions=repeated.y);
+    FOR layers[i in 0:LAYERS] {
+        block = qwen_block<FFN=FFN, H=H, KV=KV, HD=HD, MAX_T=Q>(
+            past=0, x=i == 0 ? words.y : layers[i - 1].block.y, rope=rope.rope, bias=mask.bias);
+        replace block.attention with retrieval_attention<H=H, KV=KV, HD=HD, MAX_T=Q>;
+    }
+    final_norm = qwen_norm(x=layers[LAYERS - 1].block.y, y=hidden);
+    selected = unsqueeze<AXIS=2>(x=valid);
+    kept = mul(a=hidden, b=selected.y);
+    total = sum<AXIS=1, KEEPDIM=0>(x=kept.y);
+    count = sum<AXIS=1, KEEPDIM=0>(x=selected.y);
+    denominator = clamp_min(x=count.y, minimum=1);
+    pooled = div(a=total.y, b=denominator.y);
+    tags = biased_fc<OUTPUT=LABELS>(x=hidden, y=logits);
+    document = biased_fc<OUTPUT=1>(x=pooled.y);
+    score = squeeze<AXIS=1>(x=document.y, y=sensitivity_logits);
+}

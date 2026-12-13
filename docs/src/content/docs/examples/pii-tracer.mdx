@@ -1,0 +1,42 @@
+---
+title: PII-Tracer
+description: Find private spans and score a document with one bidirectional pass.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score tokens and documents
+
+Call `pii_tracer` once per batch of independent documents. Use the
+[PII-Tracer tokenizer](https://huggingface.co/perplexity-ai/PII-Tracer) and
+retain the character offsets if you need to recover spans. Set `B` to the
+number of documents and `Q` to the padded token count, from 1 to 4,096.
+Split longer documents before tokenization or window them with offsets.
+
+| Port | Contents |
+| --- | --- |
+| `ids[B, Q]` | Int64 token IDs from 0 through 151,935. |
+| `valid[B, Q]` | Boolean, true for real tokens. Keep at least one per document. |
+| `logits[B, Q, 37]` | FP32 token scores. Ignore positions where `valid` is false. |
+| `sensitivity_logits[B]` | One FP32 logit per document. Apply sigmoid once to obtain the sensitivity score. |
+| `hidden[B, Q, 1024]` | BF16 contextual features shared by the two heads. |
+
+The token labels start with `O` at index 0. Each category then has
+four consecutive scores in begin, inside, end and single-token order.
+
+| Indices | Category | Indices | Category | Indices | Category |
+| --- | --- | --- | --- | --- | --- |
+| 1–4 | Person | 13–16 | Address | 25–28 | Account number |
+| 5–8 | Email | 17–20 | URL | 29–32 | Secret |
+| 9–12 | Phone | 21–24 | Date | 33–36 | Other PII |
+
+For each document, pass its unpadded scores and offsets to the
+[publisher's constrained Viterbi decoder](https://huggingface.co/perplexity-ai/PII-Tracer/blob/d25c16f2e57e321f6d2527715c01df9112f956f5/modeling_pii_masking.py).
+Use its transition mask and boundary biases. Decode before replacing
+spans in the original text. The document score comes from a separate
+head over the mean of valid token features.
+
+Attention runs in both directions. Each new document or extended
+conversation needs a fresh call. There is no state to carry forward.
+
+<EntryInterfaces usage="score-tokens-and-documents" />
