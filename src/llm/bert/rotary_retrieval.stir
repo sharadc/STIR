@@ -1,0 +1,129 @@
+from bert_ops import bert_linear, bert_norm, bert_padding, sequence_embedding;
+from bert_sentence import bert_masked_mean, bert_unit_vector;
+from llm.granite.embedding.modernbert_encoder import modernbert_rope;
+from llm.llama.ops import rope_tensors;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import layer_norm, softmax;
+from torch.prompt_primitives import full;
+from torch.shape_ops import cat, flatten, select, slice, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu, neg, relu, silu;
+
+// Each model fixes the bias policy for all attention projections and the MLP output.
+module retrieval_projection<B, Q, INPUT, OUTPUT, BIAS>(
+    in x[B, Q, INPUT], out y[B, Q, OUTPUT]) {
+    IF (BIAS) {
+        affine = bert_linear<OUTPUT=OUTPUT>(x=x, y=y);
+    }
+    else {
+        project = fc<OUTPUT_DIM=OUTPUT>(x=x, y=y);
+    }
+}
+
+// Positions are shared by the batch. Rotary tables broadcast over both batch and head axes.
+module retrieval_rotate<B, H, Q, HD>(
+    in x[B, H, Q, HD], in cos[1, 1, Q, HD], in sin[1, 1, Q, HD], out y[B, H, Q, HD]) {
+    original = mul(a=x, b=cos);
+    left = slice<AXIS=3, START=0, STOP=exact_div(HD, 2), STEP=1>(x=x);
+    right = slice<AXIS=3, START=exact_div(HD, 2), STOP=HD, STEP=1>(x=x);
+    negative = neg(x=right.y);
+    half = cat<AXIS=3>(a=negative.y, b=left.y);
+    crossed = mul(a=half.y, b=sin);
+    rotated = add(a=original.y, b=crossed.y, y=y);
+}
+
+module retrieval_block<B, Q, D, H, HD, F, BIAS, GELU>(
+    in x[B, Q, D], in rope: rope_tensors<1, Q, HD>, in bias[B, 1, Q, Q],
+    in all_valid[], out y[B, Q, D]) {
+    const scale[];
+    query = retrieval_projection<OUTPUT=D, BIAS=BIAS>(x=x);
+    key = retrieval_projection<OUTPUT=D, BIAS=BIAS>(x=x);
+    value = retrieval_projection<OUTPUT=D, BIAS=BIAS>(x=x);
+    qrow = unflatten<AXIS=2, FACTOR=H>(x=query.y);
+    krow = unflatten<AXIS=2, FACTOR=H>(x=key.y);
+    vrow = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=qrow.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=krow.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=vrow.y);
+    cosine = unsqueeze<AXIS=1>(x=rope.cosine);
+    sine = unsqueeze<AXIS=1>(x=rope.sine);
+    qr = retrieval_rotate(x=q.y, cos=cosine.y, sin=sine.y);
+    kr = retrieval_rotate(x=k.y, cos=cosine.y, sin=sine.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=kr.y);
+    scores = matmul(a=qr.y, b=kt.y);
+    scaled = mul(a=scores.y, b=scale);
+    if (all_valid) {
+        logits = scaled.y;
+    }
+    else {
+        masked = add(a=scaled.y, b=bias, y=logits);
+    }
+    weights = softmax<AXIS=3>(x=logits);
+    context = matmul(a=weights.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    joined = flatten<AXIS=2>(x=rows.y);
+    projected = retrieval_projection<OUTPUT=D, BIAS=BIAS>(x=joined.y);
+    attended = add(a=x, b=projected.y);
+    hidden = bert_norm(x=attended.y);
+    gate = fc<OUTPUT_DIM=F>(x=hidden.y);
+    IF (GELU) {
+        gaussian = gelu<APPROXIMATE=0>(x=gate.y, y=activation);
+    }
+    else {
+        swish = silu(x=gate.y, y=activation);
+    }
+    up = fc<OUTPUT_DIM=F>(x=hidden.y);
+    mixed = mul(a=activation, b=up.y);
+    down = retrieval_projection<OUTPUT=D, BIAS=BIAS>(x=mixed.y);
+    residual = add(a=hidden.y, b=down.y);
+    final = bert_norm(x=residual.y, y=y);
+}
+
+module retrieval_encoder<B, Q, VOCAB, D, H, F, TYPES, LAYERS, BIAS, GELU>(
+    in ids[B, Q], in valid[B, Q], out hidden[B, Q, D]) {
+    const zero[];
+    const inv_freq[exact_div(D, 2 * H)];
+    slots = arange<N=Q>();
+    positions = unsqueeze<AXIS=0>(x=slots.y);
+    tokens = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    type_ids = full<A0=B, A1=Q>(value=zero);
+    types = sequence_embedding<ROWS=TYPES, D=D>(ids=type_ids.y);
+    paired = add(a=tokens.y, b=types.y);
+    normalized = bert_norm(x=paired.y);
+    mask = bert_padding(mask=valid);
+    rotation = modernbert_rope<HD=exact_div(D, H)>(positions=positions.y, inv_freq=inv_freq);
+    FOR layers[i in 0:LAYERS] {
+        block = retrieval_block<H=H, HD=exact_div(D, H), F=F, BIAS=BIAS, GELU=GELU>(
+            x=i == 0 ? normalized.y : layers[i - 1].block.y,
+            rope=rotation.rope, bias=mask.bias, all_valid=mask.all_valid);
+    }
+    hidden = layers[LAYERS - 1].block.y;
+}
+
+module gte_retrieval<B, Q, VOCAB, D, H, F, TYPES, LAYERS>(
+    in ids[B, Q], in valid[B, Q], out cls[B, D], out embedding[B, D], out token_weights[B, Q]) {
+    encoder = retrieval_encoder<VOCAB=VOCAB, D=D, H=H, F=F, TYPES=TYPES, LAYERS=LAYERS, BIAS=1, GELU=1>(
+        ids=ids, valid=valid);
+    logits = bert_linear<OUTPUT=1>(x=encoder.hidden);
+    first = select<AXIS=1, INDEX=0>(x=encoder.hidden, y=cls);
+    normalized = bert_unit_vector(x=first.y, y=embedding);
+    positive = relu(x=logits.y);
+    weights = squeeze<AXIS=2>(x=positive.y, y=token_weights);
+}
+
+module nomic_retrieval<B, Q, VOCAB, D, H, F, TYPES, LAYERS, CENTER>(
+    in ids[B, Q], in valid[B, Q], out mean[B, D], out embedding[B, D]) {
+    encoder = retrieval_encoder<VOCAB=VOCAB, D=D, H=H, F=F, TYPES=TYPES, LAYERS=LAYERS, BIAS=0, GELU=0>(
+        ids=ids, valid=valid);
+    pooled = bert_masked_mean(hidden=encoder.hidden, mask=valid, y=mean);
+    IF (CENTER) {
+        const epsilon[];
+        center = layer_norm(x=pooled.y, epsilon=epsilon, y=features);
+    }
+    else {
+        features = pooled.y;
+    }
+    normalized = bert_unit_vector(x=features, y=embedding);
+}

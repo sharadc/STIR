@@ -43,3 +43,29 @@ Use ID 1 for padding and mark only padding false. Token types and
 positions are internal. The reranker pools the first token and returns
 one BF16 relevance logit per pair in `logits[B, 1]`. Rank passages for
 each query by decreasing score. No state passes between batches.
+
+## Embed multilingual text
+
+<EntryInterfaces usage="embed-multilingual-text" />
+
+Call `gte_multilingual_base` to get dense vectors and a weight for
+each token from the same encoding. Set `B` to the positive number of
+texts. Set `Q` to the positive padded width, at most 8,192 tokens
+including special tokens.
+
+Use the multilingual checkpoint's tokenizer. Supply integer `ids[B, Q]`
+in `0..250047` with the classification token first and ID 1 for right
+padding. Pass a Boolean `valid[B, Q]` mask that is true for every
+non-padding position. Positions start at zero. All tokens share a
+single token type.
+
+| BF16 output | Meaning and use |
+| --- | --- |
+| `cls[B, 768]` | First-token features before normalization. For a shorter dense vector, take the first 128 to 768 channels and then L2-normalize. |
+| `embedding[B, 768]` | Unit-length first-token features for full-width vector search. |
+| `token_weights[B, Q]` | Nonnegative lexical weights, one per input position. |
+
+To build the publisher's sparse representation, drop classification,
+end, padding and unknown tokens. Decode the remaining IDs individually
+and retain the maximum positive weight per distinct token. Process
+each row independently. No state passes to the next call.

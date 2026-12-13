@@ -1,0 +1,8 @@
+from llm.bert.rotary_retrieval import gte_retrieval;
+
+module gte_multilingual_base<B, Q>(
+    in ids[B, Q], in valid[B, Q], out cls[B, 768], out embedding[B, 768], out token_weights[B, Q]) {
+    model = gte_retrieval<
+        VOCAB=250048, D=768, H=12, F=3072, TYPES=1, LAYERS=12>(
+        ids=ids, valid=valid, cls=cls, embedding=embedding, token_weights=token_weights);
+}

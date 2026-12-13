@@ -1,0 +1,41 @@
+---
+title: Nomic Embed
+description: Prepare retrieval queries and documents, pool token features, and select a vector width for Nomic Embed Text.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Embed text
+
+<EntryInterfaces usage="embed-text" />
+
+| Checkpoint | Entry point | Maximum `Q` in this configuration | Full-width embedding |
+| --- | --- | ---: | --- |
+| v1 | `nomic_embed_text_v1` | 8,192 | L2-normalized token mean |
+| v1.5 | `nomic_embed_text_v1_5` | 2,048 | Layer-normalized token mean followed by L2 normalization |
+
+Set `B` to the number of texts and `Q` to the padded width including
+the task prefix and special tokens. Both sizes are positive. The v1.5
+entry uses the checkpoint's default rotary settings. For longer documents
+split the text into chunks before encoding.
+
+For retrieval, prepend `search_query: ` to each query and
+`search_document: ` to each candidate document. Tokenize with the
+uncased BERT tokenizer, including its classification and separator
+tokens. Supply integer `ids[B, Q]` in `0..30527` and Boolean
+`valid[B, Q]`. Use right padding with ID 0. True selects tokens for
+attention and averaging, including the prefix and special tokens.
+Each row needs at least one valid token.
+
+Both entries run the encoder in BF16. They accumulate the masked
+token mean in float32 and return two float32 matrices, `mean[B, 768]`
+and `embedding[B, 768]`. Encode the query and documents with the same
+checkpoint. Rank documents by the dot product of their normalized
+vectors with the query vector. No cache or other state is needed.
+
+### Shorter v1.5 vectors
+
+To obtain a 256-channel Matryoshka vector, start with `mean`. Apply
+layer normalization across all 768 channels with epsilon `1e-5` and
+no learned affine terms. Keep the first 256 channels and L2-normalize
+that prefix. Apply the same transformation to each document and query.
