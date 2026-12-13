@@ -14,7 +14,7 @@ const useCases = [
       'lfm25-retrieval', 'lighton-denseon', 'medextractor', 'mixedbread-rerank', 'mlateon',
       'mlateon-unsupervised', 'mmbert', 'mpnet', 'nemotron-3-embed', 'neomme-text', 'nomic-embed',
       'pii-tracer', 'privacy-filter', 'qwen3-embedding-0-6b', 'qwen3-embedding-4b',
-      'qwen3-embedding-8b', 'skill-venus', 'tencent-r3-embedding-0-6b', 'trident-text',
+      'qwen3-embedding-8b', 'sat', 'skill-venus', 'tencent-r3-embedding-0-6b', 'trident-text',
       'xlm-roberta-qa', 'yuanbao-reranker',
     ],
   },
