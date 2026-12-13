@@ -1,0 +1,101 @@
+from time_mixer import ttm_scale, ttm_projection, ttm_stack;
+from granite_smoothing import granite_residual;
+from granite_bands import granite_bands, granite_combine;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.shape_ops import unflatten, unfold, flatten, swap_axis, slice, expand, repeat, unsqueeze, cat;
+from torch.join_features import cat_four;
+from torch.forecast_reconstruction import mean_pool1d;
+from torch.binary_ops import mul, add;
+from torch.reduction_ops import mean;
+from torch.unary_ops import ones_like;
+from torch.patch_sequence_ops import zeros_like;
+from torch.layout_primitives import contiguous;
+
+module granite_project<B, C, T, PATCH, D, FACTOR>(
+    in x[B, C, T], out y[B, C, floor_div(T, FACTOR * PATCH), D]) {
+    static N = floor_div(T, FACTOR * PATCH);
+    static SKIP = floor_div(T, FACTOR) - N * PATCH;
+    down = mean_pool1d<FACTOR=FACTOR>(x=x);
+    recent = slice<AXIS=2, START=SKIP, STOP=SKIP + N * PATCH, STEP=1>(x=down.y);
+    pieces = unflatten<AXIS=2, FACTOR=N>(x=recent.y);
+    channels = flatten<AXIS=0>(x=pieces.y);
+    rows = flatten<AXIS=0>(x=channels.y);
+    projected = biased_fc<OUTPUT=D>(x=rows.y);
+    patches = unflatten<AXIS=0, FACTOR=B * C>(x=projected.y);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=patches.y, y=y);
+}
+
+module granite_pyramid<B, T, C, PATCH, D>(in x[B, T, C], out y) {
+    const registers[2, D];
+    windows = unfold<AXIS=1, SIZE=PATCH, STEP=PATCH>(x=x);
+    series = swap_axis<AXIS0=1, AXIS1=2>(x=windows.y);
+    ordered = contiguous(x=series.y);
+    source = flatten<AXIS=2>(x=ordered.y);
+    finest = granite_project<PATCH=PATCH, D=D, FACTOR=1>(x=source.y);
+    fine = granite_project<PATCH=PATCH, D=D, FACTOR=2>(x=source.y);
+    coarse = granite_project<PATCH=PATCH, D=D, FACTOR=4>(x=source.y);
+    coarsest = granite_project<PATCH=PATCH, D=D, FACTOR=8>(x=source.y);
+    pyramid = cat_four<AXIS=2>(a=coarsest.y, b=coarse.y, c=fine.y, d=finest.y);
+    first = unsqueeze<AXIS=0>(x=registers);
+    second = unsqueeze<AXIS=0>(x=first.y);
+    batch = expand<AXIS=0, SIZE=B>(x=second.y);
+    tokens = expand<AXIS=1, SIZE=C>(x=batch.y);
+    combined = cat<AXIS=2>(a=tokens.y, b=pyramid.y);
+    rows = flatten<AXIS=2>(x=combined.y);
+    normalized = vision_norm(x=rows.y);
+    static P = exact_div(T, PATCH);
+    static LENGTH = 2 + P + floor_div(P, 2) + floor_div(P, 4) + floor_div(P, 8);
+    patches = unflatten<AXIS=2, FACTOR=LENGTH>(x=normalized.y, y=y);
+}
+
+module granite_path<B, T, C, PATCH, D, DEC, DEPTH, LAYERS, EXPANSION>(
+    in x[B, T, C], out forecast[B, 30, C], out quantiles[B, 9, 30, C]) {
+    pyramid = granite_pyramid<PATCH=PATCH, D=D>(x=x);
+    encoder = ttm_stack<DEPTH=DEPTH, EXPANSION=EXPANSION>(x=pyramid.y);
+    IF (D == DEC) {
+        hidden = encoder.y;
+    }
+    else {
+        adapter = ttm_projection<OUT=DEC>(x=encoder.y, y=hidden);
+    }
+    decoder = ttm_stack<DEPTH=LAYERS, EXPANSION=EXPANSION>(x=hidden);
+    rows = flatten<AXIS=2>(x=decoder.y);
+    head = biased_fc<OUTPUT=30>(x=rows.y);
+    steps = swap_axis<AXIS0=1, AXIS1=2>(x=head.y);
+    bands = granite_bands(x=decoder.y, mean=steps.y);
+
+    // Both branches operate in the shared outer normalization.
+    ones = ones_like(x=x);
+    zeros = zeros_like(x=x);
+    scale = mean<AXIS=1, KEEPDIM=1>(x=ones.y);
+    offset = mean<AXIS=1, KEEPDIM=1>(x=zeros.y);
+    restored = mul(a=steps.y, b=scale.y);
+    point = add(a=restored.y, b=offset.y, y=forecast);
+    single_scale = unsqueeze<AXIS=1>(x=scale.y);
+    single_offset = unsqueeze<AXIS=1>(x=offset.y);
+    scales = repeat<REPEATS=(1, 9, 1, 1)>(x=single_scale.y);
+    offsets = repeat<REPEATS=(1, 9, 1, 1)>(x=single_offset.y);
+    adjusted = mul(a=bands.y, b=scales.y);
+    result = add(a=adjusted.y, b=offsets.y, y=quantiles);
+}
+
+module granite_decomposed<B, C, PATCH, D, DEC, DEPTH, LAYERS, TREND_PATCH, TREND_D, TREND_DEC,
+    TREND_DEPTH, TREND_LAYERS, EXPANSION>(
+    in values[B, 512, C], in observed[B, 512, C], out forecast[B, 30, C], out quantiles[B, 9, 30, C]) {
+    scaled = ttm_scale(values=values, observed=observed);
+    residual = granite_residual(x=scaled.y);
+    trend = granite_path<PATCH=TREND_PATCH, D=TREND_D, DEC=TREND_DEC, DEPTH=TREND_DEPTH,
+        LAYERS=TREND_LAYERS, EXPANSION=EXPANSION>(x=scaled.y);
+    recent = granite_path<PATCH=PATCH, D=D, DEC=DEC, DEPTH=DEPTH, LAYERS=LAYERS,
+        EXPANSION=EXPANSION>(x=residual.y);
+    point = add(a=trend.forecast, b=recent.forecast);
+    combined = granite_combine(trend=trend.quantiles, residual=recent.quantiles);
+    restored = mul(a=point.y, b=scaled.scale);
+    prediction = add(a=restored.y, b=scaled.center, y=forecast);
+    single_scale = unsqueeze<AXIS=1>(x=scaled.scale);
+    single_offset = unsqueeze<AXIS=1>(x=scaled.center);
+    scales = repeat<REPEATS=(1, 9, 1, 1)>(x=single_scale.y);
+    offsets = repeat<REPEATS=(1, 9, 1, 1)>(x=single_offset.y);
+    adjusted = mul(a=combined.y, b=scales.y);
+    result = add(a=adjusted.y, b=offsets.y, y=quantiles);
+}

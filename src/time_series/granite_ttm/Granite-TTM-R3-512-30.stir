@@ -1,0 +1,9 @@
+from granite_decomposed import granite_decomposed;
+
+module granite_ttm_r3_512_30<B, C>(
+    in values[B, 512, C], in observed[B, 512, C],
+    out forecast[B, 30, C], out quantiles[B, 9, 30, C]) {
+    model = granite_decomposed<PATCH=9, D=128, DEC=64, DEPTH=10, LAYERS=4,
+        TREND_PATCH=64, TREND_D=8, TREND_DEC=8, TREND_DEPTH=10, TREND_LAYERS=2, EXPANSION=3>(
+        values=values, observed=observed, forecast=forecast, quantiles=quantiles);
+}

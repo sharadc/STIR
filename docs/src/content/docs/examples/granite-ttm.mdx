@@ -1,0 +1,52 @@
+---
+title: Granite TinyTimeMixer
+description: Predict independent time series from a fixed history with a shared set of IBM Granite mixer weights.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Forecast 96 steps
+
+<EntryInterfaces usage="forecast-96-steps" />
+
+Use `granite_ttm_512_96` with the 512-to-96 release of either Granite
+TTM R1 or R2. Bind the selected release's weights. Set `B` to the number
+of examples and `C` to the number of independent channels. Both must be
+positive. All channels use the same weights and sampling interval.
+
+| Port | Type and layout | How to use it |
+| --- | --- | --- |
+| `values` | BF16 `[B,512,C]` | Supply the most recent 512 uniformly spaced steps, oldest first. Fill unavailable samples with zero. |
+| `observed` | Boolean `[B,512,C]` | Set true where a sample was measured. Mark missing samples and left padding false. |
+| `forecast` | BF16 `[B,96,C]` | Row 0 predicts the first step after the history. The output uses the original units of each channel. |
+
+Do not pass NaNs. The model computes a separate mean and scale per
+channel using observed samples and applies that transform to the
+entire filled sequence. For example, a pair of three-channel histories
+uses `granite_ttm_512_96<B=2,C=3>` and produces `[2,96,3]`.
+
+The call is stateless. To advance one step, drop the oldest row from both
+inputs and append the next measurement and its observation flags.
+
+## Forecast with quantiles
+
+<EntryInterfaces usage="forecast-with-quantiles" />
+
+Use `granite_ttm_r3_512_30` with the Granite TTM R3 weights. Set positive
+`B` and `C` as above. Pass 512 steps of BF16 `values[B,512,C]` and a
+boolean `observed[B,512,C]`. True marks a real measurement. Replace missing
+samples with zero before the call.
+
+This entry uses the whole history for one forecast and the last 90 steps
+of a detrended series for a residual forecast. The model handles the
+smoothing and combines the two forecasts. For each input channel it returns
+30 future steps in the original units.
+
+| BF16 output | Interpretation |
+| --- | --- |
+| `forecast[B,30,C]` | Point estimate, starting with the next time step. |
+| `quantiles[B,9,30,C]` | The second axis holds the 10th through 90th percentiles in increments of ten. Index 4 is the point estimate. |
+
+For example, read `quantiles[:,0,:,:]` and `quantiles[:,8,:,:]` for the
+model's central 80% interval. There is no state to carry forward. Update
+the history and observation flags when new samples arrive.

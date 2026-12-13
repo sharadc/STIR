@@ -1,0 +1,92 @@
+from torch.nn_ops import layer_norm, linear, softmax;
+from torch.unary_ops import sqrt, gelu, clamp_min;
+from torch.binary_ops import add, sub, mul, div, pow;
+from torch.reduction_ops import sum;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import flatten, unflatten, swap_axis, unfold;
+from vision.common.transformer_ops import biased_fc, projection_parameters, normalization_parameters;
+
+// The observed mask weights the statistics. The transform still acts on every supplied value.
+module ttm_scale<B, T, C>(
+    in values[B, T, C], in observed[B, T, C], out y[B, T, C], out center[B, 1, C], out scale[B, 1, C]) {
+    const minimum_scale[];
+    available = sum<AXIS=1, KEEPDIM=1>(x=observed);
+    denominator = clamp_min(x=available.y, minimum=1);
+    included = mul(a=values, b=observed);
+    total = sum<AXIS=1, KEEPDIM=1>(x=included.y);
+    mean = div(a=total.y, b=denominator.y, y=center);
+    centered = sub(a=values, b=center);
+    differences = mul(a=centered.y, b=observed);
+    squared = pow(a=differences.y, b=2);
+    energy = sum<AXIS=1, KEEPDIM=1>(x=squared.y);
+    variance = div(a=energy.y, b=denominator.y);
+    stabilized = add(a=variance.y, b=minimum_scale);
+    deviation = sqrt(x=stabilized.y, y=scale);
+    normalized = div(a=centered.y, b=scale, y=y);
+}
+
+module ttm_projection<B, C, P, D, OUT>(in x[B, C, P, D], out y[B, C, P, OUT]) {
+    const parameters: projection_parameters<OUT, D>;
+    project = linear(x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}
+
+module ttm_norm<B, C, P, D>(in x[B, C, P, D], out y[B, C, P, D]) {
+    const parameters: normalization_parameters<D>;
+    const epsilon[];
+    normalized = layer_norm(x=x, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon, y=y);
+}
+
+module ttm_gate<B, C, P, D, EXPANSION>(in x[B, C, P, D], out y[B, C, P, D]) {
+    up = ttm_projection<OUT=D * EXPANSION>(x=x);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = ttm_projection<OUT=D>(x=activated.y);
+    logits = ttm_projection<OUT=D>(x=down.y);
+    gate = softmax<AXIS=3>(x=logits.y);
+    output = mul(a=down.y, b=gate.y, y=y);
+}
+
+module ttm_layer<B, C, P, D, EXPANSION>(in x[B, C, P, D], out y[B, C, P, D]) {
+    patch_norm = ttm_norm(x=x);
+    series = swap_axis<AXIS0=2, AXIS1=3>(x=patch_norm.y);
+    patches = ttm_gate<EXPANSION=EXPANSION>(x=series.y);
+    restored = swap_axis<AXIS0=2, AXIS1=3>(x=patches.y);
+    residual = add(a=restored.y, b=x);
+    feature_norm = ttm_norm(x=residual.y);
+    features = ttm_gate<EXPANSION=EXPANSION>(x=feature_norm.y);
+    output = add(a=features.y, b=residual.y, y=y);
+}
+
+module ttm_stack<B, C, P, D, DEPTH, EXPANSION>(in x[B, C, P, D], out y[B, C, P, D]) {
+    FOR layers[i in 0:DEPTH] {
+        layer = ttm_layer<EXPANSION=EXPANSION>(x=i == 0 ? x : layers[i - 1].layer.y);
+    }
+    y = layers[DEPTH - 1].layer.y;
+}
+
+// Each stage sees the same number of elements, grouped into a different number of patches.
+module ttm_adaptive<B, C, P, D, FACTOR, DEPTH, EXPANSION>(in x[B, C, P, D], out y[B, C, P, D]) {
+    flat = flatten<AXIS=2>(x=x);
+    split = unflatten<AXIS=2, FACTOR=P * FACTOR>(x=flat.y);
+    stack = ttm_stack<DEPTH=DEPTH, EXPANSION=EXPANSION>(x=split.y);
+    merged = flatten<AXIS=2>(x=stack.y);
+    restored = unflatten<AXIS=2, FACTOR=P>(x=merged.y, y=y);
+}
+
+module tiny_time_mixer<B, C, T, PATCH, D, DEPTH, EXPANSION, DEC, LAYERS, HORIZON>(
+    in values[B, T, C], in observed[B, T, C], out forecast[B, HORIZON, C]) {
+    scaled = ttm_scale(values=values, observed=observed);
+    windows = unfold<AXIS=1, SIZE=PATCH, STEP=PATCH>(x=scaled.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=windows.y);
+    packed = contiguous(x=channels.y);
+    tokens = ttm_projection<OUT=D>(x=packed.y);
+    fine = ttm_adaptive<FACTOR=4, DEPTH=DEPTH, EXPANSION=EXPANSION>(x=tokens.y);
+    medium = ttm_adaptive<FACTOR=2, DEPTH=DEPTH, EXPANSION=EXPANSION>(x=fine.y);
+    coarse = ttm_adaptive<FACTOR=1, DEPTH=DEPTH, EXPANSION=EXPANSION>(x=medium.y);
+    adapter = ttm_projection<OUT=DEC>(x=coarse.y);
+    decoder = ttm_stack<DEPTH=LAYERS, EXPANSION=EXPANSION>(x=adapter.y);
+    rows = flatten<AXIS=2>(x=decoder.y);
+    head = biased_fc<OUTPUT=HORIZON>(x=rows.y);
+    steps = swap_axis<AXIS0=1, AXIS1=2>(x=head.y);
+    restored = mul(a=steps.y, b=scaled.scale);
+    prediction = add(a=restored.y, b=scaled.center, y=forecast);
+}

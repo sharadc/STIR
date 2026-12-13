@@ -1,0 +1,91 @@
+from torch.nn_ops import conv1d;
+from torch.scalar_creation import arange_interval;
+from torch.binary_ops import add, sub, mul, div, pow;
+from torch.unary_ops import exp, abs, clamp, ones_like;
+from torch.reduction_ops import sum, mean;
+from torch.order_ops import sort;
+from torch.codec_primitives import reflect_pad1d;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import slice, swap_axis, unflatten, unsqueeze, flatten, squeeze;
+
+// A width-77 Gaussian for a 512-step series, with sigma equal to one quarter of the width.
+module granite_kernel(out y[1, 1, 77]) {
+    const sigma[];
+    const exponent[];
+    const epsilon[];
+    offsets = arange_interval<START=-38, N=77, STEP=1>();
+    scaled = div(a=offsets.y, b=sigma);
+    square = pow(a=scaled.y, b=2);
+    power = mul(a=square.y, b=exponent);
+    weights = exp(x=power.y);
+    volume = sum<AXIS=0, KEEPDIM=0>(x=weights.y);
+    mass = add(a=volume.y, b=epsilon);
+    normalized = div(a=weights.y, b=mass.y);
+    rows = unsqueeze<AXIS=0>(x=normalized.y);
+    single = unsqueeze<AXIS=0>(x=rows.y, y=y);
+}
+
+module granite_series<B, C>(in x[B, 512, C], out y[B * C, 1, 512]) {
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    packed = contiguous(x=columns.y);
+    rows = flatten<AXIS=0>(x=packed.y);
+    single = unsqueeze<AXIS=1>(x=rows.y, y=y);
+}
+
+module granite_filter<B, C>(
+    in numerator[B * C, 1, 512], in mass[B * C, 1, 512],
+    in kernel[1, 1, 77], in center[B, 1, C], out y[B, 512, C]) {
+    const epsilon[];
+    pad_x = reflect_pad1d<LEFT=38, RIGHT=38>(x=numerator);
+    pad_w = reflect_pad1d<LEFT=38, RIGHT=38>(x=mass);
+    smooth = conv1d<STRIDE=1, DILATION=1, PADDING=0, GROUPS=1>(x=pad_x.y, weight=kernel);
+    density = conv1d<STRIDE=1, DILATION=1, PADDING=0, GROUPS=1>(x=pad_w.y, weight=kernel);
+    stable = add(a=density.y, b=epsilon);
+    average = div(a=smooth.y, b=stable.y);
+    rows = squeeze<AXIS=1>(x=average.y);
+    batch = unflatten<AXIS=0, FACTOR=B>(x=rows.y);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=batch.y);
+    packed = contiguous(x=columns.y);
+    drift = mean<AXIS=1, KEEPDIM=1>(x=packed.y);
+    centered = sub(a=packed.y, b=drift.y);
+    trend = add(a=centered.y, b=center, y=y);
+}
+
+// With an even history the median is the lower of the two middle elements.
+module granite_median<B, C>(in x[B, 512, C], out y[B, 1, C]) {
+    ordered = sort<AXIS=1, DESCENDING=0>(x=x);
+    middle = slice<AXIS=1, START=255, STOP=256, STEP=1>(x=ordered.values, y=y);
+}
+
+module granite_weights<B, C>(in x[B, 512, C], in trend[B, 512, C], out y[B * C, 1, 512]) {
+    const epsilon[];
+    deviation = sub(a=x, b=trend);
+    middle = granite_median(x=deviation.y);
+    residual = sub(a=deviation.y, b=middle.y);
+    magnitude = abs(x=residual.y);
+    median = granite_median(x=magnitude.y);
+    stable = add(a=median.y, b=epsilon);
+    scale = mul(a=stable.y, b=6);
+    ratio = div(a=residual.y, b=scale.y);
+    squared = pow(a=ratio.y, b=2);
+    bounded = clamp(x=squared.y, minimum=0, maximum=1);
+    remaining = sub(a=1, b=bounded.y);
+    scores = pow(a=remaining.y, b=2);
+    packed = granite_series(x=scores.y, y=y);
+}
+
+module granite_residual<B, C>(in x[B, 512, C], out y[B, 90, C]) {
+    series = granite_series(x=x);
+    ones = ones_like(x=series.y);
+    kernel = granite_kernel();
+    center = mean<AXIS=1, KEEPDIM=1>(x=x);
+    initial = granite_filter(numerator=series.y, mass=ones.y, kernel=kernel.y, center=center.y);
+    FOR iterations[i in 0:2] {
+        weights = granite_weights(x=x, trend=i == 0 ? initial.y : iterations[i - 1].filter.y);
+        weighted = mul(a=series.y, b=weights.y);
+        filter = granite_filter(numerator=weighted.y, mass=weights.y, kernel=kernel.y, center=center.y);
+    }
+    recent = slice<AXIS=1, START=422, STOP=512, STEP=1>(x=x);
+    tail = slice<AXIS=1, START=422, STOP=512, STEP=1>(x=iterations[1].filter.y);
+    residual = sub(a=recent.y, b=tail.y, y=y);
+}

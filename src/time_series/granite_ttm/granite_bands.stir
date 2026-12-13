@@ -1,0 +1,97 @@
+from time_mixer import ttm_projection;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, sub, mul, eq, pow;
+from torch.unary_ops import sqrt, sign, gelu, softplus;
+from torch.reduction_ops import cumsum;
+from torch.nn_ops import conv1d;
+from torch.audio_synthesis import instance_norm1d;
+from torch.patch_sequence_ops import zeros_like;
+from torch.layout_primitives import contiguous;
+from torch.forecast_reconstruction import cat_nine;
+from torch.shape_ops import slice, unsqueeze, unflatten, expand, swap_axis, flatten, permute, cat;
+from torch.creation_ops import arange;
+from torch.selection_ops import where;
+
+module granite_conv<B, D, OUT, K, PAD>(in x[B, D, 30], out y[B, OUT, 30]) {
+    const weight[OUT, D, K];
+    const bias[OUT];
+    filtered = conv1d<STRIDE=1, PADDING=PAD, DILATION=1, GROUPS=1>(
+        x=x, weight=weight, bias=bias, y=y);
+}
+
+module granite_instance<B>(in x[B, 1, 30], out y[B, 1, 30]) {
+    const weight[1];
+    const bias[1];
+    const epsilon[];
+    normalized = instance_norm1d(x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module granite_widths<B, C>(in x[B, C, 4, 30], out y[B, C, 4, 30]) {
+    const epsilon[];
+    sizes = softplus(x=x);
+    positive = add(a=sizes.y, b=epsilon);
+    cumulative = cumsum<AXIS=2>(x=positive.y, y=y);
+}
+
+module granite_bands<B, C, P, D>(in x[B, C, P, D], in mean[B, 30, C], out y[B, 9, 30, C]) {
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=mean);
+    forecast = contiguous(x=channels.y);
+    rows = flatten<AXIS=0>(x=forecast.y);
+    input = unsqueeze<AXIS=1>(x=rows.y);
+    filter = granite_conv<OUT=1, K=3, PAD=1>(x=input.y);
+    norm = granite_instance(x=filter.y);
+    projection = granite_conv<OUT=8, K=1, PAD=0>(x=norm.y);
+    features = gelu<APPROXIMATE=0>(x=projection.y);
+    embedding = ttm_projection<OUT=8>(x=x);
+    hidden = flatten<AXIS=2>(x=embedding.y);
+    condition = biased_fc<OUTPUT=8>(x=hidden.y);
+    examples = flatten<AXIS=0>(x=condition.y);
+    column = unsqueeze<AXIS=2>(x=examples.y);
+    repeated = expand<AXIS=2, SIZE=30>(x=column.y);
+    joined = cat<AXIS=1>(a=features.y, b=repeated.y);
+    readout = granite_conv<OUT=9, K=1, PAD=0>(x=joined.y);
+    parameters = unflatten<AXIS=0, FACTOR=B>(x=readout.y);
+
+    // The mean is the median. Channel 0 is reserved for versions with a learned median offset.
+    negative = slice<AXIS=2, START=1, STOP=5, STEP=1>(x=parameters.y);
+    positive = slice<AXIS=2, START=5, STOP=9, STEP=1>(x=parameters.y);
+    down = granite_widths(x=negative.y);
+    up = granite_widths(x=positive.y);
+    center = unsqueeze<AXIS=2>(x=forecast.y);
+    FOR bands[i in 0:4] {
+        low = slice<AXIS=2, START=i, STOP=i + 1, STEP=1>(x=down.y);
+        high = slice<AXIS=2, START=i, STOP=i + 1, STEP=1>(x=up.y);
+        lower = sub(a=center.y, b=low.y);
+        upper = add(a=center.y, b=high.y);
+    }
+    order = cat_nine(a=bands[3].lower.y, b=bands[2].lower.y, c=bands[1].lower.y, d=bands[0].lower.y,
+        e=center.y, f=bands[0].upper.y, g=bands[1].upper.y, h=bands[2].upper.y, i=bands[3].upper.y);
+    restored = permute<ORDER=(0, 2, 3, 1)>(x=order.y);
+    packed = contiguous(x=restored.y, y=y);
+}
+
+module granite_combine<B, C>(
+    in trend[B, 9, 30, C], in residual[B, 9, 30, C], out y[B, 9, 30, C]) {
+    const epsilon[];
+    first = slice<AXIS=1, START=4, STOP=5, STEP=1>(x=trend);
+    second = slice<AXIS=1, START=4, STOP=5, STEP=1>(x=residual);
+    center = add(a=first.y, b=second.y);
+    a = sub(a=trend, b=first.y);
+    b = sub(a=residual, b=second.y);
+    a2 = pow(a=a.y, b=2);
+    b2 = pow(a=b.y, b=2);
+    variance = add(a=a2.y, b=b2.y);
+    stable = add(a=variance.y, b=epsilon);
+    distance = sqrt(x=stable.y);
+    delta = add(a=a.y, b=b.y);
+    side = sign(x=delta.y);
+    offset = mul(a=side.y, b=distance.y);
+    ranks = arange<N=9>();
+    batch = unsqueeze<AXIS=0>(x=ranks.y);
+    steps = unsqueeze<AXIS=2>(x=batch.y);
+    channels = unsqueeze<AXIS=3>(x=steps.y);
+    median = eq(a=channels.y, b=4);
+    zeros = zeros_like(x=offset.y);
+    spread = where(condition=median.y, a=zeros.y, b=offset.y);
+    forecast = add(a=center.y, b=spread.y, y=y);
+}

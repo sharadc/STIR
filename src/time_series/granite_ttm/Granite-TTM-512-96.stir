@@ -1,0 +1,7 @@
+from time_mixer import tiny_time_mixer;
+
+module granite_ttm_512_96<B, C>(
+    in values[B, 512, C], in observed[B, 512, C], out forecast[B, 96, C]) {
+    model = tiny_time_mixer<T=512, PATCH=64, D=192, DEPTH=2, EXPANSION=2, DEC=128, LAYERS=2, HORIZON=96>(
+        values=values, observed=observed, forecast=forecast);
+}
