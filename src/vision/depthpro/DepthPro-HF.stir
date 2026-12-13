@@ -1,0 +1,197 @@
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.depth_anything.depth_anything import depth_image_tokens;
+from vision.dinov2.dino_ops import dino_block;
+from vision.video_depth_anything.video_depth_dpt import video_depth_adapter, video_depth_residual;
+from torch.binary_ops import add;
+from torch.cnn_primitives import conv2d;
+from torch.depth_primitives import bilinear2d;
+from torch.mask_prediction import conv_transpose2d;
+from torch.patch_primitives import unfold2d;
+from torch.shape_ops import cat, flatten, permute, select, slice, split, squeeze, unflatten;
+from torch.spatial_instance_ops import transpose_conv2d;
+from torch.unary_ops import relu;
+
+// Tile-major order keeps all images for a spatial location contiguous.
+module depthpro_tiles<B, H, SIDE, STEP, COUNT>(
+    in pixels[B, 3, H, H], out y[COUNT * B, 3, SIDE, SIDE]) {
+    packed = unfold2d<KH=SIDE, KW=SIDE, SH=STEP, SW=STEP, PH=0, PW=0, DH=1, DW=1>(x=pixels);
+    order = permute<ORDER=(2, 0, 1)>(x=packed.y);
+    rows = flatten<AXIS=0>(x=order.y);
+    channels = unflatten<AXIS=1, FACTOR=3>(x=rows.y);
+    grid = unflatten<AXIS=2, FACTOR=SIDE>(x=channels.y, y=y);
+}
+
+module depthpro_transformer<B, H, static V>(in pixels[B, 3, H, H],
+    out final[B, 1 + V.G * V.G, V.D], out middle, out early) {
+    embeddings = depth_image_tokens<D=V.D, BASE=V.G, PATCH=V.P>(pixels=pixels);
+    FOR layers[i in 0:V.L] {
+        x = i == 0 ? embeddings.y : layers[i - 1].block.y;
+        block = dino_block<HEADS=V.HEADS, FFN=4 * V.D>(x=x);
+    }
+    normalized = vision_norm(x=layers[V.L - 1].block.y, y=final);
+    middle = layers[V.MIDDLE].block.y;
+    early = layers[V.EARLY].block.y;
+}
+
+module depthpro_grid<N, D, G>(in tokens[N, 1 + G * G, D], out y[N, D, G, G]) {
+    patches = slice<AXIS=1, START=1, STOP=1 + G * G, STEP=1>(x=tokens);
+    grid = unflatten<AXIS=1, FACTOR=G>(x=patches.y);
+    channels = permute<ORDER=(0, 3, 1, 2)>(x=grid.y, y=y);
+}
+
+// Trim an overlap only on the sides facing another tile. The two
+// intermediate features use the first 25 tiles, all from the finest scale.
+module depthpro_join<N, B, D, G, SIDE, PAD, OUT>(in tokens[N, 1 + G * G, D],
+    out y[B, D, OUT, OUT]) {
+    grid = depthpro_grid<G=G>(tokens=tokens);
+    FOR rows[r in 0:SIDE] {
+        FOR columns[c in 0:SIDE] {
+            static FIRST = (r * SIDE + c) * B;
+            tile = slice<AXIS=0, START=FIRST, STOP=FIRST + B, STEP=1>(x=grid.y);
+            vertical = slice<AXIS=2, START=(r == 0 ? 0 : PAD),
+                STOP=(r == SIDE - 1 ? G : G - PAD), STEP=1>(x=tile.y);
+            crop = slice<AXIS=3, START=(c == 0 ? 0 : PAD),
+                STOP=(c == SIDE - 1 ? G : G - PAD), STEP=1>(x=vertical.y);
+            IF (c == 0) {
+                strip = crop.y;
+            } else {
+                append = cat<AXIS=3>(a=columns[c - 1].strip, b=crop.y, y=strip);
+            }
+        }
+        IF (r == 0) {
+            image = columns[SIDE - 1].strip;
+        } else {
+            stack = cat<AXIS=2>(a=rows[r - 1].image, b=columns[SIDE - 1].strip, y=image);
+        }
+    }
+    scaled = bilinear2d<OH=OUT, OW=OUT, ALIGN_CORNERS=0>(x=rows[SIDE - 1].image, y=y);
+}
+
+module depthpro_double<B, D, H>(in x[B, D, H, H], out y[B, D, 2 * H, 2 * H]) {
+    const weight[D, D, 2, 2];
+    up = transpose_conv2d<STRIDE=2, PAD=0>(x=x, weight=weight, y=y);
+}
+
+module depthpro_double_bias<B, D, H>(in x[B, D, H, H], out y[B, D, 2 * H, 2 * H]) {
+    const weight[D, D, 2, 2];
+    const bias[D];
+    up = conv_transpose2d<STRIDE=2>(x=x, weight=weight, bias=bias, y=y);
+}
+
+module depthpro_branch<B, D, H, C, STEPS>(in x[B, D, H, H], out y) {
+    const weight[C, D, 1, 1];
+    projected = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1, COG=C>(
+        x=x, weight=weight);
+    FOR stages[i in 0:STEPS] {
+        source = i == 0 ? projected.y : stages[i - 1].up.y;
+        up = depthpro_double(x=source);
+    }
+    y = stages[STEPS - 1].up.y;
+}
+
+module depthpro_fuse<B, C, H, UP>(
+    in x[B, C, H, H], in skip[B, C, H, H], out y) {
+    other = video_depth_residual(x=skip);
+    mixed = add(a=x, b=other.y);
+    residual = video_depth_residual(x=mixed.y);
+    IF (UP) {
+        enlarged = depthpro_double(x=residual.y, y=input_map);
+    } else {
+        input_map = residual.y;
+    }
+    out_map = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=input_map, y=y);
+}
+
+module depthpro_head<B, C, H>(in x[B, C, H, H], out depth[B, 2 * H, 2 * H]) {
+    reduce = spatial_conv<OUTPUT=exact_div(C, 2), KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=x);
+    up = depthpro_double_bias(x=reduce.y);
+    hidden = spatial_conv<OUTPUT=32, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=up.y);
+    act = relu(x=hidden.y);
+    project = spatial_conv<OUTPUT=1, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=act.y);
+    positive = relu(x=project.y);
+    map = squeeze<AXIS=1>(x=positive.y, y=depth);
+}
+
+module depthpro_fov<B, H, C, G, static V>(
+    in pixels[B, 3, H, H], in coarse[B, C, 2 * G, 2 * G], out degrees[B]) {
+    static SIDE = V.P * G;
+    resized = bilinear2d<OH=SIDE, OW=SIDE, ALIGN_CORNERS=0>(x=pixels);
+    encoder = depthpro_transformer<V=V>(pixels=resized.y);
+    neck = biased_fc<OUTPUT=exact_div(C, 2)>(x=encoder.final);
+    grid = depthpro_grid<G=G>(tokens=neck.y);
+    image = bilinear2d<OH=G, OW=G, ALIGN_CORNERS=0>(x=grid.y);
+    down = spatial_conv<OUTPUT=exact_div(C, 2), KERNEL=3, STRIDE=2, PADDING=1, GROUPS=1>(x=coarse);
+    act = relu(x=down.y);
+    mixed = add(a=image.y, b=act.y);
+    scaled = bilinear2d<OH=G, OW=G, ALIGN_CORNERS=0>(x=mixed.y);
+    first = spatial_conv<OUTPUT=exact_div(C, 4), KERNEL=3, STRIDE=2, PADDING=1, GROUPS=1>(x=scaled.y);
+    active = relu(x=first.y);
+    second = spatial_conv<OUTPUT=exact_div(C, 8), KERNEL=3, STRIDE=2, PADDING=1, GROUPS=1>(x=active.y);
+    hidden = relu(x=second.y);
+    project = spatial_conv<OUTPUT=1, KERNEL=exact_div(G, 4), STRIDE=1, PADDING=0, GROUPS=1>(x=hidden.y);
+    map = flatten<AXIS=2>(x=project.y);
+    row = flatten<AXIS=1>(x=map.y);
+    result = flatten<AXIS=0>(x=row.y, y=degrees);
+}
+
+// The wide and medium grids share one patch encoder with the thumbnail.
+// The global image and camera each have a distinct encoder.
+module depthpro<B, static V>(
+    in pixels[B, 3, 4 * V.P * V.G, 4 * V.P * V.G],
+    out inverse_depth[B, 64 * V.G, 64 * V.G], out degrees[B]) {
+    static SIDE = V.P * V.G;
+    static G = V.G;
+    static C = V.C;
+    low = bilinear2d<OH=SIDE, OW=SIDE, ALIGN_CORNERS=0>(x=pixels);
+    medium = bilinear2d<OH=2 * SIDE, OW=2 * SIDE, ALIGN_CORNERS=0>(x=pixels);
+    high = bilinear2d<OH=4 * SIDE, OW=4 * SIDE, ALIGN_CORNERS=0>(x=pixels);
+    fine_tiles = depthpro_tiles<SIDE=SIDE, STEP=exact_div(3 * SIDE, 4), COUNT=25>(pixels=high.y);
+    mid_tiles = depthpro_tiles<SIDE=SIDE, STEP=exact_div(SIDE, 2), COUNT=9>(pixels=medium.y);
+    both = cat<AXIS=0>(a=fine_tiles.y, b=mid_tiles.y);
+    patches = cat<AXIS=0>(a=both.y, b=low.y);
+    local = depthpro_transformer<V=V>(pixels=patches.y);
+    parts = split<AXIS=0, FIRST=25 * B>(x=local.final);
+    others = split<AXIS=0, FIRST=9 * B>(x=parts.second);
+    small_grid = depthpro_grid<G=G>(tokens=others.second);
+    small = bilinear2d<OH=G, OW=G, ALIGN_CORNERS=0>(x=small_grid.y);
+    mid = depthpro_join<B=B, G=G, SIDE=3, PAD=2 * V.PAD, OUT=2 * G>(tokens=others.first);
+    large = depthpro_join<B=B, G=G, SIDE=5, PAD=V.PAD, OUT=4 * G>(tokens=parts.first);
+    middle = depthpro_join<B=B, G=G, SIDE=5, PAD=V.PAD, OUT=4 * G>(tokens=local.middle);
+    early = depthpro_join<B=B, G=G, SIDE=5, PAD=V.PAD, OUT=4 * G>(tokens=local.early);
+
+    resized = bilinear2d<OH=SIDE, OW=SIDE, ALIGN_CORNERS=0>(x=pixels);
+    image = depthpro_transformer<V=V>(pixels=resized.y);
+    grid = depthpro_grid<G=G>(tokens=image.final);
+    scene = bilinear2d<OH=G, OW=G, ALIGN_CORNERS=0>(x=grid.y);
+    expanded = depthpro_double_bias(x=scene.y);
+
+    level0 = depthpro_branch<C=V.D, STEPS=1>(x=small.y);
+    level1 = depthpro_branch<C=V.D, STEPS=1>(x=mid.y);
+    level2 = depthpro_branch<C=exact_div(V.D, 2), STEPS=1>(x=large.y);
+    level3 = depthpro_branch<C=C, STEPS=2>(x=middle.y);
+    level4 = depthpro_branch<C=C, STEPS=3>(x=early.y);
+    joint = cat<AXIS=1>(a=level0.y, b=expanded.y);
+    global_map = spatial_conv<OUTPUT=V.D, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=joint.y);
+    coarse = video_depth_adapter<C=C>(x=global_map.y);
+    skip1 = video_depth_adapter<C=C>(x=level1.y);
+    skip2 = video_depth_adapter<C=C>(x=level2.y);
+    skip3 = video_depth_adapter<C=C>(x=level3.y);
+
+    start = video_depth_residual(x=coarse.y);
+    up = depthpro_double(x=start.y);
+    base = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=up.y);
+    path1 = depthpro_fuse<UP=1>(x=base.y, skip=skip1.y);
+    path2 = depthpro_fuse<UP=1>(x=path1.y, skip=skip2.y);
+    path3 = depthpro_fuse<UP=1>(x=path2.y, skip=skip3.y);
+    path4 = depthpro_fuse<UP=0>(x=path3.y, skip=level4.y);
+    estimate = depthpro_head(x=path4.y, depth=inverse_depth);
+    camera = depthpro_fov<V=V, G=G>(pixels=pixels, coarse=coarse.y, degrees=degrees);
+}
+
+static VIS = {G: 24, P: 16, D: 1024, C: 256, PAD: 3, HEADS: 16, L: 24, MIDDLE: 11, EARLY: 5};
+
+module depthpro_hf<B>(in pixels[B, 3, 1536, 1536],
+    out inverse_depth[B, 1536, 1536], out degrees[B]) {
+    model = depthpro<V=VIS>(pixels=pixels, inverse_depth=inverse_depth, degrees=degrees);
+}

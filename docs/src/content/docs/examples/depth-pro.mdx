@@ -1,0 +1,41 @@
+---
+title: Depth Pro
+description: Recover metric depth from a single RGB image using the inverse depth and predicted field of view.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/vision/depthpro/DepthPro-HF.stir?raw';
+
+## Predict inverse depth and field of view
+
+Use `depthpro_hf` for `apple/DepthPro-hf`. Set `B ≥ 1` to the
+number of images in the batch. Save the original height and width of
+each image. Resize each whole RGB image to 1536 × 1536 with bilinear
+interpolation. Divide the 8-bit channels by 255, then subtract 0.5
+and divide by 0.5. Supply BF16 `pixels[B,3,1536,1536]` in
+batch, channel, height, width order.
+
+The module makes its own overlapping crops and merges them in image
+order. Supply no crops, camera metadata or cache. Each call is
+independent.
+
+| Output | Meaning |
+| --- | --- |
+| `inverse_depth[B,1536,1536]` | BF16 inverse depth before camera scaling and resizing. Larger values indicate closer surfaces. |
+| `degrees[B]` | BF16 estimate of horizontal field of view in degrees for each image. |
+
+For a metric depth map, follow the [Depth Pro image processor](https://huggingface.co/docs/transformers/model_doc/depth_pro)
+with one original target size per image. Convert both outputs to
+FP32 for postprocessing. For example, for image `i` with original
+height `H` and width `W` in pixels, compute the following in order.
+
+1. Compute focal length in pixels as `f = 0.5 * W / tan(degrees[i] * π / 360)`.
+2. Multiply `inverse_depth[i]` by `W / f` and resize this map to
+   `H × W` using bilinear interpolation with unaligned corners.
+3. Clamp the resized inverse depth to `[1e-4, 1e4]` and take the
+   reciprocal to obtain depth in metres.
+
+<EntryInterfaces usage="predict-inverse-depth-and-field-of-view" />
+
+<Code code={model} lang="stir" title="DepthPro-HF.stir" />
