@@ -1,0 +1,9 @@
+from gte_new import gte_new_reranker;
+
+module gte_multilingual_reranker_base<B, Q>(
+    in ids[B, Q], in valid[B, Q], out logits[B, 1]) {
+    model = gte_new_reranker<
+        VOCAB=250048, D=768, H=12, F=3072, TYPES=1, LIMIT=8192,
+        TABLE=65536, LAYERS=12>(
+        ids=ids, valid=valid, logits=logits);
+}

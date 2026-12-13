@@ -1,0 +1,45 @@
+---
+title: GTE retrieval
+description: Encode English text for vector search and rank multilingual query and passage pairs with GTE.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Embed English text
+
+<EntryInterfaces usage="embed-english-text" />
+
+| Checkpoint | Module | Output width `D` |
+| --- | --- | ---: |
+| GTE Base EN v1.5 | `gte_base_en_v1_5` | 768 |
+| GTE Large EN v1.5 | `gte_large_en_v1_5` | 1,024 |
+
+Set `B` to the positive number of texts and `Q` to the padded sequence
+width, including special tokens. Use one text per row, with at most
+8,192 tokens. Pass the checkpoint tokenizer's integer `ids[B, Q]`
+in `0..30527` with the classification token first and ID 0 for right
+padding. Pass `valid[B, Q]` as a Boolean key mask. True includes real
+tokens and special tokens. Both entries derive positions starting at
+zero. Large uses the first token-type embedding throughout.
+
+Read `cls[B, D]` for the first-token features or `embedding[B, D]` for
+their L2-normalized vectors. Both are BF16. For cosine ranking, encode
+queries and passages with the same checkpoint and sort the dot products
+of unit vectors in descending order. The two batches can be encoded
+independently and neither call returns cache state.
+
+## Rank multilingual pairs
+
+<EntryInterfaces usage="rank-multilingual-pairs" />
+
+Call `gte_multilingual_reranker_base` on a batch of `B` query and passage
+pairs. Repeat a query for each candidate passage. Tokenize in pair mode
+with the query first and the classification token at position zero.
+Use right padding to a common length `Q`, up to 8,192 tokens including
+special tokens. Both sizes are positive.
+
+Supply integer `ids[B, Q]` in `0..250047` and Boolean `valid[B, Q]`.
+Use ID 1 for padding and mark only padding false. Token types and
+positions are internal. The reranker pools the first token and returns
+one BF16 relevance logit per pair in `logits[B, 1]`. Rank passages for
+each query by decreasing score. No state passes between batches.

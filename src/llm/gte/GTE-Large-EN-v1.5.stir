@@ -1,0 +1,9 @@
+from gte_new import gte_new_embedding;
+
+module gte_large_en_v1_5<B, Q>(
+    in ids[B, Q], in valid[B, Q], out cls[B, 1024], out embedding[B, 1024]) {
+    model = gte_new_embedding<
+        VOCAB=30528, D=1024, H=16, F=4096, TYPES=2, LIMIT=8192,
+        TABLE=16384, LAYERS=24>(
+        ids=ids, valid=valid, cls=cls, embedding=embedding);
+}

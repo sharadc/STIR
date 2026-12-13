@@ -1,0 +1,12 @@
+// Contiguous thirds of the fused projection, in query, key and value order.
+primitive module split_qkv<B, Q, D>(
+    in x[B, Q, 3 * D], out q[B, Q, D], out k[B, Q, D], out v[B, Q, D]);
+
+// Select a matrix row at every position of the index grid.
+primitive module index_rows<R, D, B, Q>(
+    in x[R, D], in indices[B, Q], out y[B, Q, D]);
+
+// Add a key bias after scaling QK by 1 / sqrt(D). All heads and queries share the bias.
+primitive module key_bias_sdpa<B, H, Q, K, D, V>(
+    in query[B, H, Q, D], in key[B, H, K, D], in value[B, H, K, V],
+    in bias[B, 1, 1, K], out y[B, H, Q, V]);
