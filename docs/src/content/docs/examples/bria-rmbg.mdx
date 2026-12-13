@@ -1,0 +1,45 @@
+---
+title: Bria RMBG-1.4
+description: Obtain an image foreground mask and six feature maps from an RGB batch.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Predict a foreground mask
+
+Call `rmbg_1_4<B>` with `B` set to the positive number of images.
+The [RMBG-1.4 pipeline](https://huggingface.co/briaai/RMBG-1.4/blob/main/MyPipe.py)
+uses the first mask to separate foreground from background.
+
+1. Convert each image to RGB. Save its original height and width.
+2. Bilinearly resize the channels to 1,024 by 1,024. For the release's
+   preprocessing, interpolate in floating point and cast the result
+   back to unsigned 8-bit pixels.
+3. Divide by 255 and subtract 0.5. Pass BF16 `pixels[B, 3, 1024, 1024]`
+   with channels in red, green, blue order.
+
+Read `mask[B, 1, 1024, 1024]` as foreground scores in the range 0 to 1.
+The model already applies sigmoid. For a display alpha channel, resize
+each mask to the corresponding original image with bilinear interpolation.
+The reference pipeline subtracts the image's minimum and divides by its
+range before scaling to 0–255. For a constant mask, keep its original
+score to avoid dividing by zero.
+
+The other five masks, `mask2` through `mask6`, have the same shape.
+Each comes from a progressively coarser feature map. There is no need
+to average the masks. The six BF16 feature outputs use channel-first
+layout, before the side projections and resizing.
+
+| Output | Channels | Height × width |
+| --- | ---: | ---: |
+| `level1` | 64 | 512 × 512 |
+| `level2` | 64 | 256 × 256 |
+| `level3` | 128 | 128 × 128 |
+| `level4` | 256 | 64 × 64 |
+| `level5` | 512 | 32 × 32 |
+| `level6` | 512 | 16 × 16 |
+
+Each call is independent. There are no phase selectors or buffers to
+pass to the next call.
+
+<EntryInterfaces usage="predict-a-foreground-mask" />
