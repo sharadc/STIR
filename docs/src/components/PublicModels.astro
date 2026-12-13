@@ -1,42 +1,117 @@
 ---
-import { publicModelInitials } from '../data/public-model-groups';
-import ModelEntryLinks from './ModelEntryLinks.astro';
+import { getCollection } from 'astro:content';
+import { modelUseCases } from '../data/model-use-cases';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const titles = new Map((await getCollection('docs')).map(({ id, data }) => [id, data.title]));
+const order = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+const sections = modelUseCases.map(({ id, label, paths }) => ({
+  id, label,
+  guides: paths.map((path) => {
+    const title = titles.get(path);
+    if (!title) throw new Error(`Missing family guide ${path}`);
+    return { path, title };
+  }).sort((a, b) => order.compare(a.title, b.title)),
+}));
+const total = sections.reduce((count, section) => count + section.guides.length, 0);
 ---
 
-{publicModelInitials.map(({ label, id, members }) => (
-  <section>
-    <h2 id={id}>{label}</h2>
-    {members.map(({ developer, id, families }) => (
-      <section>
-        <h3 id={id}>{developer}</h3>
-        {families.map(({ name, models }) => (
-          <section>
-            <h4>{name}</h4>
-            <table>
-              <thead>
-                <tr><th scope="col">Model</th><th scope="col">Entry point</th><th scope="col">Source</th></tr>
-              </thead>
-              <tbody>
-                {models.map((model) => (
-                  <tr id={model.id}>
-                    <th scope="row">
-                      <a href={`${base}/${model.guide}/`}>{model.name}</a>
-                    </th>
-                    <td><ModelEntryLinks model={model} /></td>
-                    <td>
-                      <a href={`https://github.com/sharadc/STIR/blob/main/src/${model.source.split('/').map(encodeURIComponent).join('/')}`}>
-                        {model.source.split('/').at(-1)}
-                      </a>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </section>
+<p>Browse <strong>{total}</strong> family guides by use case. For a specific checkpoint,
+  use the <a href={`${base}/models/hugging-face/`}>Hugging Face Model Map</a>.</p>
+
+<div class="guide-filter" hidden>
+  <label for="filter-guides">Filter by family or use case</label>
+  <input type="search" id="filter-guides" aria-controls="family-guides" placeholder="Try Qwen, audio or robotics" />
+  <output for="filter-guides" aria-live="polite"></output>
+</div>
+
+<div id="family-guides">
+  {sections.map(({ label, id, guides }) => (
+    <section>
+      <h2 id={id}>{label}</h2>
+      <ul role="list">
+        {guides.map(({ path, title }) => (
+          <li><a class="family-guide" href={`${base}/${path}/`}>{title}</a></li>
         ))}
-      </section>
-    ))}
-  </section>
-))}
+      </ul>
+    </section>
+  ))}
+</div>
+
+<script>
+  const filter = document.querySelector<HTMLInputElement>('#filter-guides')!;
+  const panel = filter.closest<HTMLElement>('.guide-filter')!;
+  const status = panel.querySelector('output')!;
+  const sections = [...document.querySelectorAll('#family-guides section')].map((section) => {
+    const heading = section.querySelector('h2')!;
+    const navigation = document.querySelectorAll(`a[href="#${heading.id}"]`);
+    const guides = [...section.querySelectorAll('li')].map((item) => ({
+      item, text: `${heading.textContent} ${item.textContent}`.toLowerCase(),
+    }));
+    return { section, navigation, guides };
+  });
+
+  function updateGuides() {
+    const query = filter.value.trim().toLowerCase();
+    const words = query.split(/\s+/);
+    let matches = 0;
+    for (const { section, navigation, guides } of sections) {
+      let visible = false;
+      for (const { item, text } of guides) {
+        item.hidden = !words.every((word) => text.includes(word));
+        if (!item.hidden) {
+          visible = true;
+          matches++;
+        }
+      }
+      section.toggleAttribute('hidden', !visible);
+      navigation.forEach((link) => link.closest('li')?.toggleAttribute('hidden', !visible));
+    }
+    status.value = !query ? '' : matches === 0 ? 'No guides found. Try a different family or use case.'
+      : `${matches} matching ${matches === 1 ? 'guide' : 'guides'}`;
+  }
+
+  panel.hidden = false;
+  filter.addEventListener('input', updateGuides);
+  updateGuides();
+</script>
+
+<style>
+  .guide-filter label,
+  .guide-filter output {
+    display: block;
+    font-size: var(--sl-text-sm);
+  }
+  .guide-filter label {
+    font-weight: 600;
+    color: var(--sl-color-white);
+  }
+  .guide-filter input {
+    margin-block-start: 0.375rem;
+    width: 100%;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--sl-color-gray-4);
+    border-radius: 0.5rem;
+    background: var(--sl-color-bg);
+    color: var(--sl-color-white);
+    font: inherit;
+  }
+  .guide-filter output:not(:empty) {
+    margin-block-start: 0.5rem;
+  }
+  #family-guides section {
+    margin-block-start: 2rem;
+  }
+  #family-guides ul {
+    columns: 2 17rem;
+    column-gap: 2rem;
+    padding: 0;
+    list-style: none;
+  }
+  #family-guides li {
+    break-inside: avoid;
+    margin: 0;
+    padding-block: 0.25rem;
+    line-height: 1.45;
+  }
+</style>
