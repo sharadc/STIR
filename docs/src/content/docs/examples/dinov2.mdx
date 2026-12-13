@@ -1,6 +1,6 @@
 ---
-title: DINOv2 image features and classification
-description: Extract class and patch features, apply a patch mask or classify images with a DINOv2 checkpoint.
+title: DINO and DINOv2 image features and classification
+description: Extract class and patch features, apply a patch mask or classify images with a DINO or DINOv2 checkpoint.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -20,6 +20,30 @@ from the source grid, the model resizes the spatial position embeddings
 with bicubic interpolation and retains the class position.
 
 <EntryInterfaces />
+
+## timm image features
+
+Call the matching `timm_dino_*` or `timm_dinov2_*` entry with a
+positive batch size `B`. Supply only `pixels[B, 3, side, side]`, in
+BF16 and RGB order. Use bicubic resize and a center crop. Resize the
+shorter side to 248 for DINO and 518 for DINOv2. Scale RGB to `[0, 1]`,
+subtract `(0.485, 0.456, 0.406)`, then divide by
+`(0.229, 0.224, 0.225)` channel by channel.
+
+| Variant | Input side | Patch grid | Tokens | Width |
+| --- | --- | --- | --- | --- |
+| DINO Small / Base | 224 | 14 × 14 | 197 | 384 / 768 |
+| DINOv2 Small / Base / Large | 518 | 37 × 37 | 1,370 | 384 / 768 / 1,024 |
+| DINOv2 `reg4` Small / Base / Large | 518 | 37 × 37 | 1,374 | 384 / 768 / 1,024 |
+
+`tokens[B, tokens, width]` contains the final layer-normalized
+sequence. `pooled[B, width]` is the first token, the default timm
+feature output. Neither output needs to be carried to the next call.
+For a spatial map, drop the first five rows on `reg4` releases and
+the first row on all others. Reshape the remaining patch tokens to
+the grid in row-major order.
+
+<EntryInterfaces usage="timm-image-features" />
 
 ## Call `dino_registers_small_resized`
 

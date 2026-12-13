@@ -1,0 +1,77 @@
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from vision.convnext.convnext_ops import spatial_conv;
+from dino_ops import dino_scale;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.quantile_ops import cat_three;
+from torch.shape_ops import cat, flatten, unflatten, select, swap_axis, permute, expand;
+
+module timm_dino_attention<B, T, D, HEADS>(in x[B, T, D], out y[B, T, D]) {
+    const scale[];
+    projection = biased_fc<OUTPUT=3 * D>(x=x);
+    split = unflatten<AXIS=2, FACTOR=3>(x=projection.y);
+    heads = unflatten<AXIS=3, FACTOR=HEADS>(x=split.y);
+    ordered = permute<ORDER=(2, 0, 3, 1, 4)>(x=heads.y);
+    q = select<AXIS=0, INDEX=0>(x=ordered.y);
+    k = select<AXIS=0, INDEX=1>(x=ordered.y);
+    v = select<AXIS=0, INDEX=2>(x=ordered.y);
+    query = mul(a=q.y, b=scale);
+    key = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    score = matmul(a=query.y, b=key.y);
+    weights = softmax<AXIS=3>(x=score.y);
+    context = matmul(a=weights.y, b=v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module timm_dino_block<B, T, D, HEADS, FFN, SCALED>(in x[B, T, D], out y[B, T, D]) {
+    before = vision_norm(x=x);
+    attention = timm_dino_attention<HEADS=HEADS>(x=before.y);
+    IF (SCALED) {
+        first = dino_scale(x=attention.y, y=branch);
+    }
+    else {
+        branch = attention.y;
+    }
+    skip = add(a=x, b=branch);
+    after = vision_norm(x=skip.y);
+    feed = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=after.y);
+    IF (SCALED) {
+        second = dino_scale(x=feed.y, y=residual);
+    }
+    else {
+        residual = feed.y;
+    }
+    result = add(a=skip.y, b=residual, y=y);
+}
+
+// The four-register checkpoints have no learned position on prefix tokens.
+module timm_dino<B, C, SIDE, PATCH, D, FFN, HEADS, LAYERS, REGISTERS, SCALED>(
+    in pixels[B, C, SIDE, SIDE], out tokens[B, 1 + REGISTERS + exact_div(SIDE, PATCH) * exact_div(SIDE, PATCH), D],
+    out pooled[B, D]) {
+    static GRID = exact_div(SIDE, PATCH);
+    const class_token[1, 1, D];
+    const positions[1, GRID * GRID + (REGISTERS > 0 ? 0 : 1), D];
+    patches = spatial_conv<OUTPUT=D, KERNEL=PATCH, STRIDE=PATCH, PADDING=0, GROUPS=1>(x=pixels);
+    spatial = flatten<AXIS=2>(x=patches.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=spatial.y);
+    cls = expand<AXIS=0, SIZE=B>(x=class_token);
+    IF (REGISTERS > 0) {
+        const registers[1, REGISTERS, D];
+        learned = expand<AXIS=0, SIZE=B>(x=registers);
+        positioned = add(a=rows.y, b=positions);
+        sequence = cat_three<AXIS=1>(a=cls.y, b=learned.y, c=positioned.y, y=initial);
+    }
+    else {
+        joined = cat<AXIS=1>(a=cls.y, b=rows.y);
+        positioned = add(a=joined.y, b=positions, y=initial);
+    }
+    FOR blocks[i in 0:LAYERS] {
+        block = timm_dino_block<HEADS=HEADS, FFN=FFN, SCALED=SCALED>(
+            x=i == 0 ? initial : blocks[i - 1].block.y);
+    }
+    norm = vision_norm(x=blocks[LAYERS - 1].block.y, y=tokens);
+    feature = select<AXIS=1, INDEX=0>(x=tokens, y=pooled);
+}
