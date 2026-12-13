@@ -1,0 +1,28 @@
+from vit_text import vit_text_image, vit_text_prefill, vit_text_decode;
+from llm.t5.t5 import layer_cache;
+
+module manga_ocr_base_image<B>(in pixels[B, 3, 224, 224], out encoded[B, 197, 768]) {
+    model = vit_text_image<D=768, PATCH=16, HEADS=12, FFN=3072, LAYERS=12>(
+        pixels=pixels, encoded=encoded);
+}
+
+module manga_ocr_base<B, Q>(
+    in encoded[B, 197, 768], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, 6144], out self_cache: layer_cache<2, B, 12, Q, 64>,
+    out cross_cache: layer_cache<2, B, 12, 197, 64>) {
+    model = vit_text_prefill<D=768, VOCAB=6144, LIMIT=512, H=12, FFN=3072, L=2, GPT2=0>(
+        encoded=encoded, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}
+
+module manga_ocr_base_decode<B, Q>(
+    in extent past[], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<2, B, 12, past, 64>,
+    in context_cache: layer_cache<2, B, 12, 197, 64>,
+    out logits[B, Q, 6144], out self_cache: layer_cache<2, B, 12, past + Q, 64>,
+    out cross_cache: layer_cache<2, B, 12, 197, 64>) {
+    model = vit_text_decode<D=768, VOCAB=6144, LIMIT=512, H=12, FFN=3072, L=2, GPT2=0>(
+        past=past, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache,
+        logits=logits, self_cache=self_cache, cross_cache=cross_cache);
+}

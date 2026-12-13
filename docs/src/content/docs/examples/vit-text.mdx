@@ -1,0 +1,85 @@
+---
+title: ViT captioning and Manga OCR
+description: Encode an image, then generate a caption or read Japanese text with two reusable attention caches.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode an image
+
+Choose the image module that goes with your decoder. The two checkpoints
+use the same shapes but have different learned parameters.
+
+| Model | Image module | Input preparation |
+| --- | --- | --- |
+| [ViT GPT-2 Captioning](https://huggingface.co/nlpconnect/vit-gpt2-image-captioning) | `vit_gpt2_captioning_image` | Convert the photograph to RGB. |
+| [Manga OCR Base](https://huggingface.co/kha-white/manga-ocr-base) | `manga_ocr_base_image` | Crop a text region, convert it to grayscale and replicate it across three channels, as in the [publisher's reader](https://github.com/kha-white/manga-ocr/blob/master/manga_ocr/ocr.py). |
+
+Set `B` to the number of images. Resize each to 224 by 224 with bilinear
+interpolation. For byte values `p`, normalize each channel as
+`(p / 255 - 0.5) / 0.5`. Pass BF16 `pixels[B,3,224,224]` in channel-first
+order. Keep all of `encoded[B,197,768]`, including the leading class token
+and the 14 by 14 grid of patch tokens. This call has no other state.
+
+<EntryInterfaces usage="encode-an-image" />
+
+## Generate captions
+
+Call `vit_gpt2_captioning<B,Q>` with the complete image sequence from
+`vit_gpt2_captioning_image`. To start a caption, set `Q=1` and pass
+`decoder_ids[B,1]` filled with **50256** and a zero `decoder_bias[B,1,1,1]`.
+The output `logits[B,1,50257]` predicts the first caption token. Stop a row
+when the model emits **50256**. Use the checkpoint's GPT-2 tokenizer.
+
+To supply a longer prefix, include the start token in `Q` and use the
+[causal bias and caches](#continue-with-cached-state) below. Save
+`self_cache` and `cross_cache` for `vit_gpt2_captioning_decode`.
+
+<EntryInterfaces usage="generate-captions" />
+
+## Read manga text
+
+Call `manga_ocr_base<B,Q>` with the complete image sequence from
+`manga_ocr_base_image`. Start with `Q=1`, the ID **2** in each row of
+`decoder_ids[B,1]` and a zero `decoder_bias[B,1,1,1]`. The two BERT
+decoder layers attend to the text prefix and the full image. Read
+`logits[B,1,6144]` with the checkpoint's Japanese tokenizer. Predict one
+token at a time until ID **3**. The padding ID is **0**.
+
+For a known prefix, count the start token in `Q` and supply the causal
+bias below. Keep `self_cache` and `cross_cache` for `manga_ocr_base_decode`.
+
+<EntryInterfaces usage="read-manga-text" />
+
+## Continue with cached state
+
+Set `B` to the number of rows and `Q` to the number of new tokens per
+row. Use positive sizes and batch equal-length prefixes together.
+One scalar `past` counts all previously consumed tokens per row,
+including the start token. Keep `past + Q` within the model's limit.
+
+| Continuation | Layers `L` | Vocabulary `V` | Token limit |
+| --- | ---: | ---: | ---: |
+| `vit_gpt2_captioning_decode` | 12 | 50,257 | 1,024 |
+| `manga_ocr_base_decode` | 2 | 6,144 | 512 |
+
+| Call | What to pass | Returned state |
+| --- | --- | --- |
+| First prefix | `encoded`, IDs and bias. The prefix starts at zero. | Text keys and values for `Q` tokens and image keys and values for all 197 positions. |
+| Continuation | `past`, new IDs, extended bias, `past_cache` and `context_cache`. | Text keys and values for `past + Q` tokens and the unchanged image cache. |
+
+Use int64 `decoder_ids[B,Q]` in the range `0` through `V - 1`.
+The additive BF16 `decoder_bias[B,1,Q,past + Q]` is zero at columns
+through `past + i` for query row `i` and the most negative finite BF16
+value at future columns. On the first call use `[B,1,Q,Q]`. Read the last
+row of BF16 `logits[B,Q,V]` to select the next ID for each sequence.
+
+Both cache bundles carry BF16 `keys` and `values` in
+`[L,B,12,length,64]` order. For example, after a one-token start, pass
+`self_cache` as `past_cache` and `cross_cache` as `context_cache`.
+Set `past=1` and `Q=1`, supply the predicted ID and an all-zero
+`[B,1,1,2]` bias. The next call uses `past=2` and the returned pair
+of caches. With beam search, apply the same row permutation to both
+caches. Start over when changing the image.
+
+<EntryInterfaces usage="continue-with-cached-state" />
