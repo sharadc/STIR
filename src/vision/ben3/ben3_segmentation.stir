@@ -1,0 +1,130 @@
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.dinov3.dinov3_features import dinov3_rotary, dinov3_block;
+from vision.video_depth_anything.video_depth_dpt import video_depth_adapter;
+from vision.common.transformer_ops import biased_fc;
+from vision.resnet.resnet_ops import inference_batch_norm;
+from torch.binary_ops import add;
+from torch.cnn_primitives import conv2d;
+from torch.reduction_ops import mean;
+from torch.mask_prediction import conv_transpose2d;
+from torch.depth_primitives import bilinear2d;
+from torch.mask_upsampling import conv_transpose2d_padded;
+from torch.quantile_ops import cat_three;
+from torch.scaled_resize_primitives import bilinear2d_scale;
+from torch.shape_ops import expand, flatten, slice, squeeze, swap_axis, unflatten;
+from torch.unary_ops import relu;
+
+module ben_embeddings<B, G, D>(in pixels[B, 3, G * 16, G * 16], out y[B, G * G + 5, D]) {
+    const class_token[1, 1, D];
+    const registers[1, 4, D];
+    patches = spatial_conv<OUTPUT=D, KERNEL=16, STRIDE=16, PADDING=0, GROUPS=1>(x=pixels);
+    flat = flatten<AXIS=2>(x=patches.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=flat.y);
+    cls = expand<AXIS=0, SIZE=B>(x=class_token);
+    extra = expand<AXIS=0, SIZE=B>(x=registers);
+    encoded = cat_three<AXIS=1>(a=cls.y, b=extra.y, c=rows.y, y=y);
+}
+
+// Keep the patch-to-grid view as supplied to the projection.
+module ben_reassemble<N, G, D, C, ADJUST>(in x[N, G * G, D],
+    out y[N, C, ADJUST == 0 ? floor_div(G + 1, 2) : G * ADJUST,
+        ADJUST == 0 ? floor_div(G + 1, 2) : G * ADJUST]) {
+    const projection_weight[C, D, 1, 1];
+    const projection_bias[C];
+    by_channel = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    spatial = unflatten<AXIS=2, FACTOR=G>(x=by_channel.y);
+    projected = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1, COG=C>(
+        x=spatial.y, weight=projection_weight, bias=projection_bias);
+    IF (ADJUST > 1) {
+        const resize_weight[C, C, ADJUST, ADJUST];
+        const resize_bias[C];
+        upsampled = conv_transpose2d<STRIDE=ADJUST>(x=projected.y, weight=resize_weight, bias=resize_bias, y=y);
+    }
+    else {
+        IF (ADJUST == 0) {
+            const resize_weight[C, C, 3, 3];
+            const resize_bias[C];
+            downsampled = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=1, COG=C>(
+                x=projected.y, weight=resize_weight, bias=resize_bias, y=y);
+        }
+        else {
+            y = projected.y;
+        }
+    }
+}
+
+module ben_grid<B, G, D, OUT, C, SCALE>(in x[B, G * G + 5, D], out y) {
+    patches = slice<AXIS=1, START=5, STOP=G * G + 5, STEP=1>(x=x);
+    grid = ben_reassemble<G=G, C=OUT, ADJUST=SCALE>(x=patches.y);
+    features = video_depth_adapter<C=C>(x=grid.y, y=y);
+}
+
+module ben_residual<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    active = relu(x=x);
+    first = spatial_conv<OUTPUT=C, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=active.y);
+    norm1 = inference_batch_norm(x=first.y);
+    hidden = relu(x=norm1.y);
+    second = spatial_conv<OUTPUT=C, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=hidden.y);
+    norm2 = inference_batch_norm(x=second.y);
+    combined = add(a=norm2.y, b=x, y=y);
+}
+
+module ben_fusion<B, C, H, W, SIZE, DOUBLE>(in x[B, C, H, W], out y[B, C, SIZE, SIZE]) {
+    refined = ben_residual(x=x);
+    IF (DOUBLE == 1) {
+        upscaled = bilinear2d_scale<H_NUM=2, H_DEN=1, W_NUM=2, W_DEN=1>(x=refined.y, y=larger);
+    } else {
+        aligned = bilinear2d<OH=SIZE, OW=SIZE, ALIGN_CORNERS=0>(x=refined.y, y=larger);
+    }
+    projected = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=larger, y=y);
+}
+
+module ben_skip<B, C, H, W, DOUBLE>(in x[B, C, H, W], in lateral[B, C, H, W], out y[B, C, 2 * H, 2 * W]) {
+    skip = ben_residual(x=lateral);
+    merged = add(a=x, b=skip.y);
+    fusion = ben_fusion<SIZE=H * 2, DOUBLE=DOUBLE>(x=merged.y, y=y);
+}
+
+module ben_masks<B, G, C, MID>(in x[B, C, G * 8, G * 8], out masks[B, 3, G * 16, G * 16]) {
+    const kernel[exact_div(C, 2), 2 * MID, 4, 4];
+    const bias[2 * MID];
+    reduced = spatial_conv<OUTPUT=exact_div(C, 2), KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=x);
+    large = conv_transpose2d_padded<STRIDE=2, PAD=1>(x=reduced.y, weight=kernel, bias=bias);
+    active = relu(x=large.y);
+    combined = spatial_conv<OUTPUT=2 * MID, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=active.y);
+    hidden = relu(x=combined.y);
+    image = bilinear2d<OH=G * 16, OW=G * 16, ALIGN_CORNERS=0>(x=hidden.y);
+    FOR heads[j in 0:3] {
+        features = spatial_conv<OUTPUT=MID, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=image.y);
+        activated = relu(x=features.y);
+        mask = spatial_conv<OUTPUT=1, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=activated.y);
+    }
+    candidates = cat_three<AXIS=1>(a=heads[0].mask.y, b=heads[1].mask.y, c=heads[2].mask.y, y=masks);
+}
+
+module ben3_predict<B, G, D, HEADS, FFN, C, MID, FIRST, SECOND, THIRD, LAST>(
+    in pixels[B, 3, G * 16, G * 16], out masks[B, 3, G * 16, G * 16], out scores[B, 3]) {
+    embeddings = ben_embeddings<G=G, D=D>(pixels=pixels);
+    rotary = dinov3_rotary<ROWS=G, COLS=G, HD=exact_div(D, HEADS)>();
+    // Publisher indices include the embeddings at zero. The final tap
+    // precedes the last encoder layer and the final normalization.
+    FOR layers[i in 0:LAST] {
+        block = dinov3_block<HEADS=HEADS, PREFIX=5, QV_BIAS=1, FFN=FFN, GATED=0>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, c=rotary.cosine, s=rotary.sine);
+    }
+    fine = ben_grid<G=G, OUT=C, C=C, SCALE=4>(x=layers[FIRST - 1].block.y);
+    mid = ben_grid<G=G, OUT=2 * C, C=C, SCALE=2>(x=layers[SECOND - 1].block.y);
+    coarse = ben_grid<G=G, OUT=4 * C, C=C, SCALE=1>(x=layers[THIRD - 1].block.y);
+    low = ben_grid<G=G, OUT=4 * C, C=C, SCALE=0>(x=layers[LAST - 1].block.y);
+    path4 = ben_fusion<SIZE=G, DOUBLE=0>(x=low.y);
+    path3 = ben_skip<DOUBLE=0>(x=path4.y, lateral=coarse.y);
+    path2 = ben_skip<DOUBLE=0>(x=path3.y, lateral=mid.y);
+    path1 = ben_skip<DOUBLE=1>(x=path2.y, lateral=fine.y);
+    pool = mean<AXIS=(2, 3), KEEPDIM=1>(x=path1.y);
+    rows = squeeze<AXIS=3>(x=pool.y);
+    vector = squeeze<AXIS=2>(x=rows.y);
+    first = biased_fc<OUTPUT=2 * MID>(x=vector.y);
+    activated = relu(x=first.y);
+    classifier = biased_fc<OUTPUT=3>(x=activated.y, y=scores);
+    masks_head = ben_masks<G=G, MID=MID>(x=path1.y, masks=masks);
+}
