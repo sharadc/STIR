@@ -279,3 +279,32 @@ These predictions describe model outputs and cannot establish a speaker’s
 age or identity.
 
 <EntryInterfaces usage="read-age-and-class-scores" />
+
+## Classify English speech
+
+Call `xlsr_english_emotion` for the eight-label RAVDESS classifier
+`ehcalabres/wav2vec2-lg-xlsr-en-speech-emotion-recognition`.
+Use `B ≥ 1` complete mono recordings, each with the same `T ≥ 400`
+samples at 16 kHz. Resample first, subtract the mean of each recording
+and divide by `sqrt(population variance + 1e-7)`. Pass these values as
+BF16 `waveform[B,T]`. The mean over encoder frames includes every
+frame, so group recordings by length and keep padding out of the call.
+
+Read `logits[B,8]` in this order.
+
+| Column | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Label | angry | calm | disgust | fearful | happy | neutral | sad | surprised |
+
+For example, `B=2, T=16000` returns a separate set of scores for each
+one-second recording. Apply softmax over each row for probabilities.
+The scores describe the model's training labels. No state carries
+between calls.
+
+This checkpoint stores a dense layer and a separate eight-way output
+layer. The entry follows the [public inference example](https://huggingface.co/spaces/FatimahEmadEldin/asr-emo/blob/64fa710a662e4e3f3ff8b21e3751f76a7dfa3939/app.py)
+that pools frames before the dense layer and applies `tanh` before
+classification. When comparing with another implementation,
+[check that it loads both layers](https://huggingface.co/ehcalabres/wav2vec2-lg-xlsr-en-speech-emotion-recognition/discussions/12).
+
+<EntryInterfaces usage="classify-english-speech" />
