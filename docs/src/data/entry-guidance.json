@@ -1,5 +1,35 @@
 {
   "selectors": {
+    "FROM_LANG": {
+      "values": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9
+      ],
+      "description": "Choose one source language per batch in the order de, el, en, es, fr, it, nl, pl, pt, ro."
+    },
+    "TO_LANG": {
+      "values": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9
+      ],
+      "description": "Choose a different target language in the same order as FROM_LANG."
+    },
     "CACHED": {"values": [0, 1], "description": "Use 0 to initialize the entry’s cache and 1 to continue from the saved cache."},
     "COMMIT": {"values": [0, 1], "description": "Use 0 to sample against the prefix and 1 to append the sampled block’s keys and values."},
     "DECODE": {"values": [0, 1], "description": "Use 0 for prefill or a cached chunk and 1 for the single-token decode mode. Use a query width of one for that mode."},
@@ -34,6 +64,18 @@
     "VIDEO_FRAMES": {"description": "Supply the frame records for VIDEO_GRID. Use [] when no video is present.", "fields": {"stop": "Cumulative video patch count through this frame."}, "example": "[{stop: 24}, {stop: 48}]"}
   },
   "entries": {
+    "versormt_eu10_(?:encode|step)": {
+      "S": {
+        "values": "1–512",
+        "description": "Padded source length. Keep this width unchanged across decoder calls."
+      }
+    },
+    "versormt_eu10_step": {
+      "P": {
+        "values": "0–511",
+        "description": "Set 0 for BOS, then use the number of positions in the saved self-attention state."
+      }
+    },
     "sdxl_base_1_0_predict": {
       "H": {
         "values": "Positive multiples of 4",

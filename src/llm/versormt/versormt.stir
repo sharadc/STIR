@@ -1,0 +1,230 @@
+from llm.t5.t5 import attention_cache, layer_cache, fc;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.advanced_index_3d import index_axis;
+from torch.audio_sequence_ops import key_masked_sdpa, masked_zero;
+from torch.binary_ops import add, eq, mul, sub;
+from torch.clipping import clamp_max;
+from torch.linalg_ops import bmm, matmul;
+from torch.nn_ops import embedding, linear;
+from torch.quantile_ops import full_vector;
+from torch.reduction_ops import argmax, norm;
+from torch.shape_ops import cat, chunk, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp_min, reciprocal, silu;
+from torch.vae_primitives import sdpa;
+
+module versor_split<B, S, D, H>(in x[B, S, D], out y[B, H, S, exact_div(D, H)]) {
+    groups = unflatten<AXIS=2, FACTOR=H>(x=x);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=groups.y, y=y);
+}
+
+module versor_rotate<B, H, S, D, LIMIT, OFFSET>(in x[B, H, S, D], out y[B, H, S, D]) {
+    const cosines[LIMIT, exact_div(D, 2)];
+    const sines[LIMIT, exact_div(D, 2)];
+    c = slice<AXIS=0, START=OFFSET, STOP=OFFSET + S, STEP=1>(x=cosines);
+    s = slice<AXIS=0, START=OFFSET, STOP=OFFSET + S, STEP=1>(x=sines);
+    parts = chunk<AXIS=3>(x=x);
+    ac = mul(a=parts.left, b=c.y);
+    bs = mul(a=parts.right, b=s.y);
+    left = sub(a=ac.y, b=bs.y);
+    asine = mul(a=parts.left, b=s.y);
+    bc = mul(a=parts.right, b=c.y);
+    right = add(a=asine.y, b=bc.y);
+    joined = cat<AXIS=3>(a=left.y, b=right.y, y=y);
+}
+
+module versor_qkv<B, S, D, H, LIMIT, OFFSET>(in x[B, S, D],
+    out q[B, H, S, exact_div(D, H)], out k[B, H, S, exact_div(D, H)], out v[B, H, S, exact_div(D, H)]) {
+    fused = biased_fc<OUTPUT=3 * D>(x=x);
+    query = slice<AXIS=2, START=0, STOP=D, STEP=1>(x=fused.y);
+    key = slice<AXIS=2, START=D, STOP=2 * D, STEP=1>(x=fused.y);
+    value = slice<AXIS=2, START=2 * D, STOP=3 * D, STEP=1>(x=fused.y);
+    q_heads = versor_split<H=H>(x=query.y);
+    k_heads = versor_split<H=H>(x=key.y);
+    rotated_q = versor_rotate<LIMIT=LIMIT, OFFSET=OFFSET>(x=q_heads.y, y=q);
+    rotated_k = versor_rotate<LIMIT=LIMIT, OFFSET=OFFSET>(x=k_heads.y, y=k);
+    v_heads = versor_split<H=H>(x=value.y, y=v);
+}
+
+module versor_merge<B, H, S, HD>(in x[B, H, S, HD], out y[B, S, H * HD]) {
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    flat = flatten<AXIS=2>(x=rows.y);
+    mixed = biased_fc<OUTPUT=H * HD>(x=flat.y, y=y);
+}
+
+module versor_swiglu<B, S, D, WIDTH>(in x[B, S, D], out y[B, S, D]) {
+    up = fc<OUTPUT=2 * WIDTH>(x=x);
+    parts = chunk<AXIS=2>(x=up.y);
+    gate = silu(x=parts.left);
+    gated = mul(a=gate.y, b=parts.right);
+    down = fc<OUTPUT=D>(x=gated.y, y=y);
+}
+
+module versor_encoder_layer<B, S, D, H, WIDTH, LIMIT>(
+    in x[B, S, D], in valid[B, 1, 1, S], out y[B, S, D]) {
+    self = versor_qkv<H=H, LIMIT=LIMIT, OFFSET=0>(x=x);
+    attended = key_masked_sdpa(query=self.q, key=self.k, value=self.v, key_mask=valid);
+    output = versor_merge(x=attended.y);
+    added = add(a=x, b=output.y);
+    normalized = vision_norm(x=added.y);
+    feed = versor_swiglu<WIDTH=WIDTH>(x=normalized.y);
+    residual = add(a=normalized.y, b=feed.y);
+    final = vision_norm(x=residual.y, y=y);
+}
+
+module versor_context<B, S, D, H>(in memory[B, S, D], in folded[2 * D, D],
+    out keys[B, H, S, exact_div(D, H)], out values[B, H, S, exact_div(D, H)]) {
+    const bias[3 * D];
+    kv_bias = slice<AXIS=0, START=D, STOP=3 * D, STEP=1>(x=bias);
+    encoded = linear(x=memory, weight=folded, bias=kv_bias.y);
+    kv = chunk<AXIS=2>(x=encoded.y);
+    k = versor_split<H=H>(x=kv.left, y=keys);
+    v = versor_split<H=H>(x=kv.right, y=values);
+}
+
+module versor_encode<B, S, FROM_LANG, TO_LANG, LANGS, V, E, D, H, N, LOOPS, WIDTH, L, LIMIT>(
+    in ids[B, S], in padding[B, S], out valid[B, 1, 1, S],
+    out context: layer_cache<L, B, H, S, exact_div(D, H)>) {
+    const tokens[V, E];
+    const maps[LANGS, E, E];
+    // Each cross-attention weight already includes the target rotation.
+    const folded[LANGS, L, 2 * D, D];
+    target = select<AXIS=0, INDEX=TO_LANG>(x=maps);
+    transpose = swap_axis<AXIS0=0, AXIS1=1>(x=target.y);
+    pairs = matmul(a=maps, b=transpose.y);
+    source = full_vector<B=B>(value=FROM_LANG);
+    transform = index_axis<AXIS=0>(x=pairs.y, indices=source.y);
+    words = embedding(indices=ids, weight=tokens);
+    column = unsqueeze<AXIS=2>(x=padding);
+    masked = masked_zero(x=words.y, mask=column.y);
+    mapped = bmm(a=masked.y, b=transform.y);
+    initial = biased_fc<OUTPUT=D>(x=mapped.y);
+    head_axis = unsqueeze<AXIS=1>(x=padding);
+    positions = unsqueeze<AXIS=2>(x=head_axis.y);
+    invert = bitwise_not(x=positions.y, y=valid);
+
+    // Each pass reuses the same N layers in order.
+    FOR passes[p in 0:LOOPS] {
+        FOR layers[i in 0:N] {
+            block = versor_encoder_layer<H=H, WIDTH=WIDTH, LIMIT=LIMIT>(
+                x=i > 0 ? layers[i - 1].block.y : (p == 0 ? initial.y : passes[p - 1].memory),
+                valid=valid);
+        }
+        memory = layers[N - 1].block.y;
+    }
+    selected = select<AXIS=0, INDEX=TO_LANG>(x=folded);
+    FOR decoder[i in 0:L] {
+        weight = select<AXIS=0, INDEX=i>(x=selected.y);
+        kv = versor_context<H=H>(memory=passes[LOOPS - 1].memory, folded=weight.y);
+        key = unsqueeze<AXIS=0>(x=kv.keys);
+        value = unsqueeze<AXIS=0>(x=kv.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        } else {
+            append_k = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_v = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    context.keys = decoder[L - 1].keys;
+    context.values = decoder[L - 1].values;
+}
+
+module versor_cross<B, S, D, H>(
+    in x[B, 1, D], in valid[B, 1, 1, S],
+    in context: attention_cache<B, H, S, exact_div(D, H)>, out y[B, 1, D]) {
+    const weight[3 * D, D];
+    const bias[3 * D];
+    const cap[];
+    const epsilon[];
+    q_weight = slice<AXIS=0, START=0, STOP=D, STEP=1>(x=weight);
+    q_bias = slice<AXIS=0, START=0, STOP=D, STEP=1>(x=bias);
+    projected = linear(x=x, weight=q_weight.y, bias=q_bias.y);
+    query = versor_split<H=H>(x=projected.y);
+    length = norm<AXIS=3, KEEPDIM=1>(x=query.y);
+    guarded = clamp_min(x=length.y, minimum=epsilon);
+    inverse = reciprocal(x=guarded.y);
+    scale = mul(a=inverse.y, b=cap);
+    limited = clamp_max(x=scale.y, maximum=1);
+    scaled = mul(a=query.y, b=limited.y);
+    attended = key_masked_sdpa(query=scaled.y, key=context.keys, value=context.values, key_mask=valid);
+    merged = versor_merge(x=attended.y, y=y);
+}
+
+// Fixed-shape export path. Add the argmax expert with unit weight.
+module versor_experts<B, D, SHARED, EXPERT, COUNT>(in x[B, 1, D], out y[B, 1, D]) {
+    scores = fc<OUTPUT=COUNT>(x=x);
+    pick = argmax<AXIS=2, KEEPDIM=1>(x=scores.y);
+    shared = versor_swiglu<WIDTH=SHARED>(x=x);
+    FOR experts[j in 0:COUNT] {
+        selected = eq(a=pick.y, b=j);
+        value = versor_swiglu<WIDTH=EXPERT>(x=x);
+        contribution = mul(a=selected.y, b=value.y);
+        summed = add(a=j == 0 ? shared.y : experts[j - 1].summed.y, b=contribution.y);
+    }
+    y = experts[COUNT - 1].summed.y;
+}
+
+module versor_step_layer<B, S, P, D, H, SHARED, EXPERT, COUNT, LIMIT>(
+    in x[B, 1, D], in valid[B, 1, 1, S],
+    in context: attention_cache<B, H, S, exact_div(D, H)>,
+    in past: attention_cache<B, H, P, exact_div(D, H)>,
+    out y[B, 1, D], out present: attention_cache<B, H, P + 1, exact_div(D, H)>) {
+    self = versor_qkv<H=H, LIMIT=LIMIT, OFFSET=P>(x=x);
+    keys = cat<AXIS=2>(a=past.keys, b=self.k);
+    values = cat<AXIS=2>(a=past.values, b=self.v);
+    present.keys = keys.y;
+    present.values = values.y;
+    attended = sdpa<CAUSAL=0>(query=self.q, key=keys.y, value=values.y);
+    output = versor_merge(x=attended.y);
+    added = add(a=x, b=output.y);
+    normalized = vision_norm(x=added.y);
+    cross = versor_cross<H=H>(x=normalized.y, valid=valid, context=context);
+    residual = add(a=normalized.y, b=cross.y);
+    combined = vision_norm(x=residual.y);
+    feed = versor_experts<SHARED=SHARED, EXPERT=EXPERT, COUNT=COUNT>(x=combined.y);
+    updated = add(a=combined.y, b=feed.y);
+    final = vision_norm(x=updated.y, y=y);
+}
+
+module versor_step<B, S, P, V, E, D, H, SHARED, EXPERT, COUNT, L, LIMIT>(
+    in token[B, 1], in valid[B, 1, 1, S],
+    in context: layer_cache<L, B, H, S, exact_div(D, H)>,
+    in past: layer_cache<L, B, H, P, exact_div(D, H)>,
+    out logits[B, V], out present: layer_cache<L, B, H, P + 1, exact_div(D, H)>) {
+    const tokens[V, E];
+    const bos[D];
+    // The output table replaces the reserved embedding rows with head_extra.
+    const output_table[V, E];
+    const bias[V];
+    words = embedding(indices=token, weight=tokens);
+    projection = biased_fc<OUTPUT=D>(x=words.y);
+    start = eq(a=token, b=1);
+    flag = unsqueeze<AXIS=2>(x=start.y);
+    offset = mul(a=flag.y, b=bos);
+    initial = add(a=projection.y, b=offset.y);
+    FOR decoder[i in 0:L] {
+        k = select<AXIS=0, INDEX=i>(x=past.keys);
+        v = select<AXIS=0, INDEX=i>(x=past.values);
+        mk = select<AXIS=0, INDEX=i>(x=context.keys);
+        mv = select<AXIS=0, INDEX=i>(x=context.values);
+        block = versor_step_layer<H=H, SHARED=SHARED, EXPERT=EXPERT, COUNT=COUNT, LIMIT=LIMIT>(
+            x=i == 0 ? initial.y : decoder[i - 1].block.y, valid=valid,
+            context.keys=mk.y, context.values=mv.y, past.keys=k.y, past.values=v.y);
+        key = unsqueeze<AXIS=0>(x=block.present.keys);
+        value = unsqueeze<AXIS=0>(x=block.present.values);
+        IF (i == 0) {
+            keys = key.y;
+            values = value.y;
+        } else {
+            append_k = cat<AXIS=0>(a=decoder[i - 1].keys, b=key.y, y=keys);
+            append_v = cat<AXIS=0>(a=decoder[i - 1].values, b=value.y, y=values);
+        }
+    }
+    present.keys = decoder[L - 1].keys;
+    present.values = decoder[L - 1].values;
+    row = select<AXIS=1, INDEX=0>(x=decoder[L - 1].block.y);
+    head = biased_fc<OUTPUT=E>(x=row.y);
+    table = swap_axis<AXIS0=0, AXIS1=1>(x=output_table);
+    scores = matmul(a=head.y, b=table.y);
+    adjusted = add(a=scores.y, b=bias, y=logits);
+}

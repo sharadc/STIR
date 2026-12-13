@@ -1,0 +1,68 @@
+---
+title: VersorMT EU10
+description: Encode a batch for one European language pair and translate it with a shared encoder and a one-token expert decoder.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode the source
+
+Use `versormt_eu10_encode` once for each batch of sentences with the
+same source and target languages. At elaboration set `FROM_LANG` and
+`TO_LANG` to **different** indices from this table.
+
+| Index | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Code | de | el | en | es | fr | it | nl | pl | pt | ro |
+
+Set `B` to the positive sentence count. Set `S` to the padded source
+width, from 1 to 512 tokens. Tokenize each sentence with the release
+tokenizer. Split long passages before tokenizing if you want to avoid
+truncation. Return empty text directly for empty sequences.
+
+Pass Int64 `ids[B,S]` in the range 0–99,999 and Boolean `padding[B,S]`.
+Right-pad with token 0. Mark only those added positions `true`. Token
+0 can also stand for an unknown word, so compute the mask from lengths.
+Each sequence needs at least one unmasked token.
+
+The encoder runs its five layers twice with shared weights. Save both
+outputs for the entire translation.
+
+| Output | Shape | Use |
+| --- | --- | --- |
+| `valid` | `[B,1,1,S]` | Boolean, **true for a usable source key**. This reverses the input padding polarity. |
+| `context.keys` and `context.values` | `[3,B,8,S,64]` each | BF16 cross-attention state in decoder layer, batch, head, source, channel order. |
+
+<EntryInterfaces usage="encode-the-source" />
+
+## Predict one token
+
+Call `versormt_eu10_step` with the saved `valid` and `context` and
+an Int64 `token[B,1]`. Use the same `S` as the encoder. For greedy
+decoding keep `B` unchanged. Set `P` to the number of decoder tokens
+already processed, shared by the entire batch. Use 0 through 511 for
+the rotary positions available in this entry.
+
+| Call | Settings | Inputs | Save |
+| --- | --- | --- | --- |
+| Start | `P=0` | BOS token 1 and empty BF16 `past.keys` and `past.values` of shape `[3,B,8,0,64]` | `present` with one position |
+| Continue | `P=1` | The first chosen token and the previous `present` as `past` | `present` with two positions |
+
+Each call returns BF16 `logits[B,100000]` for the next token and
+`present.keys` and `present.values`, each BF16 `[3,B,8,P+1,64]`.
+Pass these back as `past.keys` and `past.values`, then increment `P`.
+Select tokens outside STIR. Stop each sentence at EOS token 2.
+
+For example, translate one English sentence to Polish with `B=1`,
+`FROM_LANG=2` and `TO_LANG=7`. Start with `token=[[1]]`. If the first
+prediction is token 840, pass `[[840]]` on the second call and reuse
+the original context unchanged.
+
+The publisher defaults to four beams. Repeat the source state for
+each beam, set the decoder batch size to four times the sentence count
+and reorder the self-attention state by the selected parent beams
+after each step. Suppress token 0 and repeated trigrams. The default
+length penalty exponent is 0.6. The default search counts BOS toward
+its 512-token limit, so it predicts at most 511 tokens.
+
+<EntryInterfaces usage="predict-one-token" />
