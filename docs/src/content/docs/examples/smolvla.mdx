@@ -9,17 +9,26 @@ SmolVLA predicts 50 actions from one observation and a task description.
 Bind the same checkpoint to all three entries. Use `B` for the positive
 batch size throughout. Each batch row represents one observation.
 
-| LeRobot checkpoint | Usual camera slots | State width | Action width | Actions used before replanning |
+| Checkpoint | Usual camera slots | State width | Action width | Actions used before replanning |
 | --- | --- | --- | --- | --- |
 | [Base](https://huggingface.co/lerobot/smolvla_base) | 3 | 6 | 6 | 50 |
 | [LIBERO](https://huggingface.co/lerobot/smolvla_libero/blob/1611e7bf8e0769ca05e39c7604fdee32a96dd82d/config.json) | 2 | 8 | 7 | 10 |
+| [Hugging Face LIBERO 32L](https://huggingface.co/HuggingFaceVLA/smolvla_libero) | 2 | 8 | 7 | 1 |
 | [LIBERO Plus](https://huggingface.co/lerobot/smolvla_libero_plus) | 2 real and 2 empty | 8 | 7 | 50 |
 | [Meta-World](https://huggingface.co/lerobot/smolvla_metaworld) | 1 | 4 | 4 | 50 |
 | [VLABench](https://huggingface.co/lerobot/smolvla_vlabench) | 3 | 7 | 7 | 50 |
 
+Choose the three modules from the same row. `L` counts the cached
+language layers and is fixed by the checkpoint.
+
+| Checkpoint | Camera | Context | Velocity | `L` |
+| --- | --- | --- | --- | --- |
+| LeRobot releases | `smolvla_base_camera` | `smolvla_base_context` | `smolvla_base_velocity` | 16 |
+| Hugging Face LIBERO 32L | `smolvla_libero_32_camera` | `smolvla_libero_32_context` | `smolvla_libero_32_velocity` | 32 |
+
 ## Encode a camera
 
-Call `smolvla_base_camera` once per view. Take the latest RGB frame,
+Call the camera module once per view. Take the latest RGB frame,
 convert bytes to FP32 in `[0, 1]` and resize the longer side to 512.
 Use bilinear interpolation without aligning corners. Round the shorter
 size down and pad to a square with zeros on the **top or left**.
@@ -34,12 +43,14 @@ leading camera axis in configuration order.
 
 ## Cache the observation
 
-Call `smolvla_base_context` once for the whole observation. Set
+Call the context module once for the whole observation. Set
 `CAMERAS` to the number of stacked slots, between 1 and 4. Include
 available views in order, then any empty slots. For LIBERO Plus, append
 two views encoded from pixels filled with `-1` and mark both absent.
 At least one view must be present. Set `Q` to the padded instruction
-length, normally 48.
+length. Use 48 for the LeRobot releases. For Hugging Face LIBERO 32L,
+truncate to 48 and right-pad to the longest instruction in the batch.
+Use the two views `image` and `image2` in that order.
 
 | Input | What to pass |
 | --- | --- |
@@ -53,15 +64,17 @@ Set `P = 64 * CAMERAS + Q + 1`. The tokens appear in camera,
 instruction and state order. `encoded[B, P, 960]` is the BF16
 context representation. For sampling, keep `prefix_valid[B, P]` and
 both BF16 tensors `prefix_keys` and `prefix_values`, each laid out
-as `[16, B, 5, P, 64]` (layer, batch, KV head, position, channel).
+as `[L, B, 5, P, 64]` (layer, batch, KV head, position, channel).
 Use the complete length, including masked positions. For example,
-two cameras and 48 tokens give `P=177`.
+two cameras and 48 tokens give `P=177`. For the 32-layer release,
+two views and a 12-token instruction give `P=141`. Pass both caches
+with shape `[32, B, 5, 141, 64]` to its velocity module.
 
 <EntryInterfaces usage="cache-the-observation" />
 
 ## Predict action velocity
 
-Set `P` to the cached length and call `smolvla_base_velocity` ten
+Set `P` to the cached length and call the velocity module ten
 times with the same `prefix_valid`, `prefix_keys` and `prefix_values`.
 Pass FP32 `actions[B, 50, 32]` and `time[B]`. The output is a velocity
 with the same shape and dtype as `actions`. Apply the Euler update
