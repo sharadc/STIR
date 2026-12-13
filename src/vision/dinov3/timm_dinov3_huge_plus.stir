@@ -1,0 +1,7 @@
+from timm_dinov3 import timm_dinov3;
+
+module timm_dinov3_huge_plus<B, H, W>(in pixels[B, 3, H, W],
+    out tokens[B, 5 + exact_div(H, 16) * exact_div(W, 16), 1280], out pooled[B, 1280]) {
+    model = timm_dinov3<PATCH=16, D=1280, FFN=5120, HEADS=20, LAYERS=32, R=4, GATED=1>(
+        pixels=pixels, tokens=tokens, pooled=pooled);
+}
