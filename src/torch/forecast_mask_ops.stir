@@ -1,0 +1,14 @@
+// Attention visibility is shared by all heads of the same batch row.
+primitive module visible_sdpa<B, H, Q, K, D>(
+    in query[B, H, Q, D], in key[B, H, K, D], in value[B, H, K, D],
+    in visible[B, 1, Q, K], out y[B, H, Q, D]);
+
+// Boolean masks. The triangle includes its main diagonal.
+primitive module identity_mask<N>(out y[N, N]);
+primitive module lower_triangle_mask<N>(out y[N, N]);
+primitive module false_cube<B, N, M>(out y[B, N, M]);
+
+primitive module unfold_patches<B, C, T, P>(
+    in x[B, C, T], out y[B, C, exact_div(T, P), P]);
+
+generic primitive module isinf(in x&, out y&x.dim);

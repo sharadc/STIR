@@ -1,0 +1,176 @@
+from torch.patch_sequence_ops import zero_matrix;
+from timestral_attention import timestral_rotary, timestral_time, timestral_variate, timestral_mlp, timestral_norm;
+from timestral_masks import timestral_visibility, timestral_rows, timestral_time_mask, timestral_window_mask;
+from timestral_masks import timestral_role_mask, timestral_diagonal;
+from timestral_scaling import timestral_causal_scale, timestral_known_scale, timestral_restore;
+from llm.t5.t5 import fc;
+from vision.common.transformer_ops import biased_fc;
+from torch.audio_primitives import flip;
+from torch.binary_ops import add, eq, mul, sub;
+from torch.creation_ops import arange;
+from torch.quantile_ops import cat_three;
+from torch.reduction_ops import cumsum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, flatten, select, slice, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp, silu, softplus;
+
+module timestral_embedding<R, N, P, D>(
+    in scaled[R, N * P], in observed[R, N * P], out y[R, N, D]) {
+    values = unflatten<AXIS=1, FACTOR=N>(x=scaled);
+    absent = bitwise_not(x=observed);
+    missing = unflatten<AXIS=1, FACTOR=N>(x=absent.y);
+    features = cat<AXIS=2>(a=values.y, b=missing.y);
+    up = biased_fc<OUTPUT=4 * D>(x=features.y);
+    active = silu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=active.y);
+    skip = biased_fc<OUTPUT=D>(x=features.y);
+    combined = add(a=down.y, b=skip.y, y=y);
+}
+
+// Construct ordered quantiles from positive increments on both sides of
+// a free median. The widths account for the uneven outer probability gaps.
+module timestral_quantiles<R, M, P, K, D>(
+    in x[R, M, D], out y[R, M * P, K]) {
+    const widths[K];
+    const factor[];
+    const minimum[];
+    const maximum[];
+    static MID = floor_div(K, 2);
+    up = fc<OUTPUT=4 * D>(x=x);
+    active = silu(x=up.y);
+    down = fc<OUTPUT=P * K>(x=active.y);
+    skip = fc<OUTPUT=P * K>(x=x);
+    combined = add(a=down.y, b=skip.y);
+    raw = unflatten<AXIS=2, FACTOR=P>(x=combined.y);
+    scaled = mul(a=widths, b=factor);
+    positive = softplus(x=raw.y);
+    increments = mul(a=scaled.y, b=positive.y);
+    median = slice<AXIS=3, START=MID, STOP=MID + 1, STEP=1>(x=raw.y);
+    upper = slice<AXIS=3, START=MID + 1, STOP=K, STEP=1>(x=increments.y);
+    larger = cumsum<AXIS=3>(x=upper.y);
+    lower = slice<AXIS=3, START=0, STOP=MID, STEP=1>(x=increments.y);
+    reverse = flip<AXIS=3>(x=lower.y);
+    running = cumsum<AXIS=3>(x=reverse.y);
+    smaller = flip<AXIS=3>(x=running.y);
+    left = sub(a=median.y, b=smaller.y);
+    right = add(a=median.y, b=larger.y);
+    ordered = cat_three<AXIS=3>(a=left.y, b=median.y, c=right.y);
+    bounded = clamp(x=ordered.y, minimum=minimum, maximum=maximum);
+    steps = flatten<AXIS=1>(x=bounded.y, y=y);
+}
+
+module timestral_streams<R, N, M, P, K, D, H, WIDTH, L>(
+    in scaled[R, N * P], in observed[R, N * P],
+    in temporal[R, 1, N + M, N + M], in variate[N + M, 1, R, R],
+    in positions[R, N + M], out predictions[R, M * P, K]) {
+    const query[D];
+    encoder = timestral_embedding<N=N, P=P, D=D>(scaled=scaled, observed=observed);
+    row = unsqueeze<AXIS=0>(x=query);
+    vector = unsqueeze<AXIS=0>(x=row.y);
+    rows = expand<AXIS=0, SIZE=R>(x=vector.y);
+    decoder = expand<AXIS=1, SIZE=M>(x=rows.y);
+    initial = cat<AXIS=1>(a=encoder.y, b=decoder.y);
+    rotary = timestral_rotary<HD=exact_div(D, H)>(positions=positions);
+    FOR layers[i in 0:L] {
+        time = timestral_time<N=N, H=H>(x=i == 0 ? initial.y : layers[i - 1].feed.y,
+            visible=temporal, c=rotary.cosine, s=rotary.sine);
+        IF ((i + 1) % 4 == 0) {
+            rows_attention = timestral_variate<H=H>(x=time.y, visible=variate, y=attended);
+        } else {
+            attended = time.y;
+        }
+        feed = timestral_mlp<WIDTH=WIDTH>(x=attended);
+    }
+    normalized = timestral_norm(x=layers[L - 1].feed.y);
+    output = slice<AXIS=1, START=N, STOP=N + M, STEP=1>(x=normalized.y);
+    head = timestral_quantiles<P=P, K=K>(x=output.y, y=predictions);
+}
+
+module timestral_anchor<R, N, P, C>(in x[R, N * P], out y[R, 1, 1]) {
+    blocks = unflatten<AXIS=1, FACTOR=N>(x=x);
+    first = select<AXIS=2, INDEX=0>(x=blocks.y);
+    last = slice<AXIS=1, START=C - 1, STOP=C, STEP=1>(x=first.y);
+    channel = unsqueeze<AXIS=2>(x=last.y, y=y);
+}
+
+module timestral_positions<R, T>(in first[R], out y[R, T]) {
+    sequence = arange<N=T>();
+    grid = unsqueeze<AXIS=0>(x=sequence.y);
+    offset = unsqueeze<AXIS=1>(x=first);
+    shifted = sub(a=grid.y, b=offset.y, y=y);
+}
+
+module timestral_forecast<R, C, F, P, K, D, H, WIDTH, L>(
+    in history[R, C * P], in observed[R, C * P], in group_ids[R], out quantiles[R, F * P, K]) {
+    scale = timestral_causal_scale<P=P>(values=history, observed=observed);
+    masks = timestral_visibility<N=C, P=P>(observed=observed, group_ids=group_ids);
+    temporal = timestral_time_mask<F=F>(valid=masks.valid);
+    rows = timestral_rows<F=F>(valid=masks.valid, same=masks.same);
+    variate = timestral_diagonal(allowed=rows.allowed);
+    positions = timestral_positions<T=C + F>(first=masks.first);
+    streams = timestral_streams<N=C, M=F, P=P, K=K, D=D, H=H, WIDTH=WIDTH, L=L>(
+        scaled=scale.scaled, observed=observed, temporal=temporal.visible,
+        variate=variate.y, positions=positions.y);
+    anchor = timestral_anchor<N=C, P=P, C=C>(x=scale.location);
+    width = timestral_anchor<N=C, P=P, C=C>(x=scale.scale);
+    result = timestral_restore(quantiles=streams.predictions, location=anchor.y, scale=width.y, y=quantiles);
+}
+
+module timestral_window<R, C, F, P, K, D, H, WIDTH, L, BLOCK, KNOWN>(
+    in full[R, (C + F) * P], in available[R, (C + F) * P], in group_ids[R], in roles[R],
+    out quantiles[R, F * P, K]) {
+    static N = C + F;
+    targets = eq(a=roles, b=0);
+    known = eq(a=roles, b=2);
+    causal = timestral_causal_scale<P=P>(values=full, observed=available);
+    IF (KNOWN == 1) {
+        shared = timestral_known_scale(values=full, observed=available);
+        choose = unsqueeze<AXIS=1>(x=known.y);
+        merged = where(condition=choose.y, a=shared.scaled, b=causal.scaled);
+        center = where(condition=choose.y, a=shared.location, b=causal.location);
+        spread = where(condition=choose.y, a=shared.scale, b=causal.scale);
+        scaled = merged.y;
+        location = center.y;
+        scale = spread.y;
+    } else {
+        scaled = causal.scaled;
+        location = causal.location;
+        scale = causal.scale;
+    }
+    masks = timestral_visibility<N=N, P=P>(observed=available, group_ids=group_ids);
+    temporal = timestral_window_mask<C=C, BLOCK=BLOCK>(valid=masks.valid, known=known.y);
+    rows = timestral_rows<F=N>(valid=masks.valid, same=masks.same);
+    filtered = timestral_role_mask(allowed=rows.allowed, target=targets.y, known=known.y);
+    variate = timestral_diagonal(allowed=filtered.y);
+    row = timestral_positions<T=N>(first=masks.first);
+    positions = cat<AXIS=1>(a=row.y, b=row.y);
+    streams = timestral_streams<N=N, M=N, P=P, K=K, D=D, H=H, WIDTH=WIDTH, L=L>(
+        scaled=scaled, observed=available, temporal=temporal.visible,
+        variate=variate.y, positions=positions.y);
+    blocks = unflatten<AXIS=1, FACTOR=N>(x=streams.predictions);
+    future_only = slice<AXIS=1, START=C, STOP=N, STEP=1>(x=blocks.y);
+    predicted = flatten<AXIS=1>(x=future_only.y);
+    anchor = timestral_anchor<N=N, P=P, C=C>(x=location);
+    width = timestral_anchor<N=N, P=P, C=C>(x=scale);
+    result = timestral_restore(quantiles=predicted.y, location=anchor.y, scale=width.y, y=quantiles);
+}
+
+module timestral_covariates<R, C, F, P, K, D, H, WIDTH, L, BLOCK>(
+    in history[R, C * P], in observed[R, C * P], in group_ids[R], in roles[R],
+    in future[R, F * P], in known_mask[R, F * P], out quantiles[R, F * P, K]) {
+    full = cat<AXIS=1>(a=history, b=future);
+    available = cat<AXIS=1>(a=observed, b=known_mask);
+    window = timestral_window<C=C, F=F, P=P, K=K, D=D, H=H, WIDTH=WIDTH, L=L, BLOCK=BLOCK, KNOWN=1>(
+        full=full.y, available=available.y, group_ids=group_ids, roles=roles, quantiles=quantiles);
+}
+
+module timestral_past<R, C, F, P, K, D, H, WIDTH, L, BLOCK>(
+    in history[R, C * P], in observed[R, C * P], in group_ids[R], in roles[R],
+    out quantiles[R, F * P, K]) {
+    blank = zero_matrix<R=R, C=F * P>();
+    missing = zero_matrix<R=R, C=F * P>();
+    full = cat<AXIS=1>(a=history, b=blank.y);
+    available = cat<AXIS=1>(a=observed, b=missing.y);
+    window = timestral_window<C=C, F=F, P=P, K=K, D=D, H=H, WIDTH=WIDTH, L=L, BLOCK=BLOCK, KNOWN=0>(
+        full=full.y, available=available.y, group_ids=group_ids, roles=roles, quantiles=quantiles);
+}

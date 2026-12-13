@@ -1,0 +1,23 @@
+from timestral import timestral_forecast, timestral_covariates, timestral_past;
+
+module timestral_5m<R, C, F>(
+    in history[R, C * 32], in observed[R, C * 32], in group_ids[R], out quantiles[R, F * 32, 21]) {
+    model = timestral_forecast<C=C, F=F, P=32, K=21, H=3, D=192, WIDTH=512, L=8>(
+        history=history, observed=observed, group_ids=group_ids, quantiles=quantiles);
+}
+
+module timestral_5m_covariates<R, C, F>(
+    in history[R, C * 32], in observed[R, C * 32], in group_ids[R], in roles[R],
+    in future[R, F * 32], in known_mask[R, F * 32], out quantiles[R, F * 32, 21]) {
+    model = timestral_covariates<C=C, F=F, P=32, K=21, H=3, D=192, WIDTH=512, L=8, BLOCK=32>(
+        history=history, observed=observed, group_ids=group_ids, roles=roles,
+        future=future, known_mask=known_mask, quantiles=quantiles);
+}
+
+module timestral_5m_past<R, C, F>(
+    in history[R, C * 32], in observed[R, C * 32], in group_ids[R], in roles[R],
+    out quantiles[R, F * 32, 21]) {
+    model = timestral_past<C=C, F=F, P=32, K=21, H=3, D=192, WIDTH=512, L=8, BLOCK=32>(
+        history=history, observed=observed, group_ids=group_ids, roles=roles,
+        quantiles=quantiles);
+}

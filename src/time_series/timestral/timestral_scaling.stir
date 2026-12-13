@@ -1,0 +1,129 @@
+from torch.audio_sequence_ops import masked_zero;
+from torch.binary_ops import add, bitwise_and, bitwise_or, div, eq, mul, pow, sub;
+from torch.forecast_mask_ops import isinf, unfold_patches;
+from torch.hyperbolic_ops import asinh;
+from torch.patch_sequence_ops import zeros_like;
+from torch.quantile_ops import infinity, isfinite;
+from torch.reduction_ops import all, amax, amin, any, cumsum, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import repeat_interleave, select, slice, slice_scatter, squeeze, unsqueeze;
+from torch.time_series_ops import sinh;
+from torch.unary_ops import bitwise_not, clamp_min, ones_like, sqrt;
+
+// The reference scans observations in FP64. Each patch uses the statistics
+// at its right edge, including any observations in that same patch.
+module timestral_patch_frame<R, T, P>(in x[R, 1, T], out y[R, 1, T]) {
+    blocks = unfold_patches<P=P>(x=x);
+    last = select<AXIS=3, INDEX=P - 1>(x=blocks.y);
+    expanded = repeat_interleave<AXIS=2, REPEATS=P>(x=last.y, y=y);
+}
+
+module timestral_statistics<R, T, P>(in x[R, 1, T], in observed[R, 1, T],
+    out location[R, 1, T], out scale[R, 1, T]) {
+    const minimum[];
+    units = ones_like(x=x);
+    weights = mul(a=units.y, b=observed);
+    weighted = mul(a=weights.y, b=x);
+    counts = cumsum<AXIS=2>(x=weights.y);
+    totals = cumsum<AXIS=2>(x=weighted.y);
+    denom = clamp_min(x=counts.y, minimum=1);
+    means = div(a=totals.y, b=denom.y);
+    zero = zeros_like(x=means.y);
+    previous = slice<AXIS=2, START=0, STOP=T - 1, STEP=1>(x=means.y);
+    shifted = slice_scatter<AXIS=2, START=1, STOP=T, STEP=1>(x=zero.y, src=previous.y);
+    left = sub(a=x, b=shifted.y);
+    right = sub(a=x, b=means.y);
+    delta = mul(a=left.y, b=right.y);
+    increment = mul(a=delta.y, b=weights.y);
+    m2 = cumsum<AXIS=2>(x=increment.y);
+    dof = sub(a=denom.y, b=1);
+    safe = clamp_min(x=dof.y, minimum=1);
+    variance = div(a=m2.y, b=safe.y);
+    root = sqrt(x=variance.y);
+    protected = clamp_min(x=root.y, minimum=minimum);
+    center = timestral_patch_frame<P=P>(x=means.y, y=location);
+    width = timestral_patch_frame<P=P>(x=protected.y, y=scale);
+}
+
+module timestral_affine<R, T, W>(in values[R, T], in observed[R, T],
+    in location[R, W], in scale[R, W], out y[R, T]) {
+    const epsilon[];
+    centered = sub(a=values, b=location);
+    guarded = clamp_min(x=scale, minimum=epsilon);
+    scaled = div(a=centered.y, b=guarded.y);
+    missing = bitwise_not(x=observed);
+    filled = masked_zero(x=scaled.y, mask=missing.y, y=y);
+}
+
+module timestral_causal_scale<R, T, P>(in values[R, T], in observed[R, T],
+    out scaled[R, T], out location[R, T], out scale[R, T]) {
+    data = unsqueeze<AXIS=1>(x=values);
+    mask = unsqueeze<AXIS=1>(x=observed);
+    frames = timestral_statistics<P=P>(x=data.y, observed=mask.y);
+    loc = squeeze<AXIS=1>(x=frames.location);
+    std = squeeze<AXIS=1>(x=frames.scale);
+    linear = timestral_affine(values=values, observed=observed, location=loc.y, scale=std.y);
+    compressed = asinh(x=linear.y);
+    result = where(condition=observed, a=compressed.y, b=linear.y, y=scaled);
+    location = loc.y;
+    scale = std.y;
+}
+
+// Known future rows use all observed data. Binary indicators are preserved.
+module timestral_known_scale<R, T>(in values[R, T], in observed[R, T],
+    out scaled[R, T], out location[R, 1], out scale[R, 1]) {
+    const minimum[];
+    counts = sum<AXIS=1, KEEPDIM=1>(x=observed);
+    safe = clamp_min(x=counts.y, minimum=1);
+    weighted = mul(a=values, b=observed);
+    total = sum<AXIS=1, KEEPDIM=1>(x=weighted.y);
+    loc = div(a=total.y, b=safe.y);
+    difference = sub(a=values, b=loc.y);
+    centered = mul(a=difference.y, b=observed);
+    square = pow(a=centered.y, b=2);
+    ss = sum<AXIS=1, KEEPDIM=1>(x=square.y);
+    variance = div(a=ss.y, b=safe.y);
+    root = sqrt(x=variance.y);
+    std = clamp_min(x=root.y, minimum=minimum);
+    zeros = eq(a=values, b=0);
+    ones = eq(a=values, b=1);
+    indicator = bitwise_or(a=zeros.y, b=ones.y);
+    absent = bitwise_not(x=observed);
+    allowed = bitwise_or(a=indicator.y, b=absent.y);
+    every = all<AXIS=1, KEEPDIM=1>(x=allowed.y);
+    seen = any<AXIS=1, KEEPDIM=1>(x=observed);
+    binary = bitwise_and(a=every.y, b=seen.y);
+    origin = zeros_like(x=loc.y);
+    unit = ones_like(x=std.y);
+    base = where(condition=binary.y, a=origin.y, b=loc.y);
+    width = where(condition=binary.y, a=unit.y, b=std.y);
+    linear = timestral_affine(values=values, observed=observed, location=base.y, scale=width.y);
+    compressed = asinh(x=linear.y);
+    numeric = bitwise_not(x=binary.y);
+    transform = bitwise_and(a=observed, b=numeric.y);
+    result = where(condition=transform.y, a=compressed.y, b=linear.y, y=scaled);
+    location = base.y;
+    scale = width.y;
+}
+
+module timestral_restore<R, T, K>(
+    in quantiles[R, T, K], in location[R, 1, 1], in scale[R, 1, 1], out y[R, T, K]) {
+    linear = sinh(x=quantiles);
+    scaled = mul(a=linear.y, b=scale);
+    raw = add(a=scaled.y, b=location);
+    // Replace an overflow by the outermost finite quantile at the same step.
+    high = infinity<NEGATIVE=0>();
+    low = infinity<NEGATIVE=1>();
+    valid = isfinite(x=raw.y);
+    upper = where(condition=valid.y, a=raw.y, b=low.y);
+    lower = where(condition=valid.y, a=raw.y, b=high.y);
+    maximum = amax<AXIS=2, KEEPDIM=1>(x=upper.y);
+    minimum = amin<AXIS=2, KEEPDIM=1>(x=lower.y);
+    negative = eq(a=raw.y, b=low.y);
+    positive = eq(a=raw.y, b=high.y);
+    above = where(condition=negative.y, a=minimum.y, b=raw.y);
+    clipped = where(condition=positive.y, a=maximum.y, b=above.y);
+    exhausted = isinf(x=clipped.y);
+    fallback = zeros_like(x=clipped.y);
+    result = where(condition=exhausted.y, a=fallback.y, b=clipped.y, y=y);
+}

@@ -1,0 +1,127 @@
+from llm.t5.t5 import fc;
+from torch.binary_ops import add, mul, pow;
+from torch.forecast_mask_ops import visible_sdpa;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.reduction_ops import mean;
+from torch.shape_ops import cat, chunk, expand, flatten, permute, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.vae_primitives import sdpa;
+from torch.unary_ops import cos, neg, rsqrt, sigmoid, silu, sin;
+
+module timestral_norm<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const scale[D];
+    const epsilon[];
+    square = pow(a=x, b=2);
+    average = mean<AXIS=2, KEEPDIM=1>(x=square.y);
+    stable = add(a=average.y, b=epsilon);
+    inv = rsqrt(x=stable.y);
+    normalized = mul(a=x, b=inv.y);
+    weighted = mul(a=normalized.y, b=scale, y=y);
+}
+
+module timestral_rotary<R, T, HD>(
+    in positions[R, T], out cosine[R, T, 1, HD], out sine[R, T, 1, HD]) {
+    const frequencies[exact_div(HD, 2)];
+    row = unsqueeze<AXIS=0>(x=frequencies);
+    column = unsqueeze<AXIS=2>(x=row.y);
+    repeated = expand<AXIS=0, SIZE=R>(x=column.y);
+    grid = unsqueeze<AXIS=1>(x=positions);
+    angles = matmul(a=repeated.y, b=grid.y);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=angles.y);
+    both = cat<AXIS=2>(a=ordered.y, b=ordered.y);
+    c = cos(x=both.y);
+    s = sin(x=both.y);
+    c_head = unsqueeze<AXIS=2>(x=c.y, y=cosine);
+    s_head = unsqueeze<AXIS=2>(x=s.y, y=sine);
+}
+
+module timestral_rotate<R, T, H, HD>(
+    in x[R, T, H, HD], in c[R, T, 1, HD], in s[R, T, 1, HD], out y[R, T, H, HD]) {
+    direct = mul(a=x, b=c);
+    pair = chunk<AXIS=3>(x=x);
+    negative = neg(x=pair.right);
+    rotated = cat<AXIS=3>(a=negative.y, b=pair.left);
+    cross = mul(a=rotated.y, b=s);
+    sum = add(a=direct.y, b=cross.y, y=y);
+}
+
+// Heads are interleaved within each projection in the published layout.
+module timestral_qkv<B, T, D, H>(in x[B, T, D],
+    out q[B, T, H, exact_div(D, H)], out k[B, T, H, exact_div(D, H)], out v[B, T, H, exact_div(D, H)]) {
+    dense = contiguous(x=x);
+    joint = fc<OUTPUT=3 * D>(x=dense.y);
+    projections = unflatten<AXIS=2, FACTOR=3>(x=joint.y);
+    heads = unflatten<AXIS=3, FACTOR=exact_div(D, H)>(x=projections.y);
+    ordered = permute<ORDER=(2, 0, 1, 4, 3)>(x=heads.y);
+    query = select<AXIS=0, INDEX=0>(x=ordered.y);
+    key = select<AXIS=0, INDEX=1>(x=ordered.y);
+    value = select<AXIS=0, INDEX=2>(x=ordered.y);
+    queries = contiguous(x=query.y, y=q);
+    keys = contiguous(x=key.y, y=k);
+    values = contiguous(x=value.y, y=v);
+}
+
+module timestral_attention<B, Q, K, H, HD, MASKED>(
+    in q[B, Q, H, HD], in k[B, K, H, HD], in v[B, K, H, HD],
+    in visible[B, 1, Q, K], out y[B, Q, H * HD]) {
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=q);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=k);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=v);
+    IF (MASKED == 1) {
+        masked = visible_sdpa(query=queries.y, key=keys.y, value=values.y, visible=visible, y=attended);
+    } else {
+        single = sdpa<CAUSAL=0>(query=queries.y, key=keys.y, value=values.y, y=attended);
+    }
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=attended);
+    dense = contiguous(x=ordered.y);
+    merged = flatten<AXIS=2>(x=dense.y, y=y);
+}
+
+module timestral_gate<B, T, D>(in x[B, T, D], in attention[B, T, D], out y[B, T, D]) {
+    logits = fc<OUTPUT=D>(x=x);
+    gate = sigmoid(x=logits.y);
+    gated = mul(a=attention, b=gate.y, y=y);
+}
+
+module timestral_time<R, T, D, H, N>(
+    in x[R, T, D], in visible[R, 1, T, T],
+    in c[R, T, 1, exact_div(D, H)], in s[R, T, 1, exact_div(D, H)], out y[R, T, D]) {
+    norm = timestral_norm(x=x);
+    qkv = timestral_qkv<H=H>(x=norm.y);
+    query = timestral_rotate(x=qkv.q, c=c, s=s);
+    key = timestral_rotate(x=qkv.k, c=c, s=s);
+    eqs = slice<AXIS=1, START=0, STOP=N, STEP=1>(x=query.y);
+    eks = slice<AXIS=1, START=0, STOP=N, STEP=1>(x=key.y);
+    evs = slice<AXIS=1, START=0, STOP=N, STEP=1>(x=qkv.v);
+    first = slice<AXIS=2, START=0, STOP=N, STEP=1>(x=visible);
+    enc_mask = slice<AXIS=3, START=0, STOP=N, STEP=1>(x=first.y);
+    enc = timestral_attention<MASKED=1>(q=eqs.y, k=eks.y, v=evs.y, visible=enc_mask.y);
+    dqs = slice<AXIS=1, START=N, STOP=T, STEP=1>(x=query.y);
+    dec_mask = slice<AXIS=2, START=N, STOP=T, STEP=1>(x=visible);
+    dec = timestral_attention<MASKED=1>(q=dqs.y, k=key.y, v=qkv.v, visible=dec_mask.y);
+    combined = cat<AXIS=1>(a=enc.y, b=dec.y);
+    gate = timestral_gate(x=norm.y, attention=combined.y);
+    output = fc<OUTPUT=D>(x=gate.y);
+    residual = add(a=x, b=output.y, y=y);
+}
+
+module timestral_variate<R, T, D, H>(in x[R, T, D], in visible[T, 1, R, R], out y[R, T, D]) {
+    norm = timestral_norm(x=x);
+    rows = swap_axis<AXIS0=0, AXIS1=1>(x=norm.y);
+    qkv = timestral_qkv<H=H>(x=rows.y);
+    attention = timestral_attention<MASKED=(R > 1 ? 1 : 0)>(q=qkv.q, k=qkv.k, v=qkv.v, visible=visible);
+    gate = timestral_gate(x=rows.y, attention=attention.y);
+    steps = swap_axis<AXIS0=0, AXIS1=1>(x=gate.y);
+    output = fc<OUTPUT=D>(x=steps.y);
+    residual = add(a=x, b=output.y, y=y);
+}
+
+module timestral_mlp<R, T, D, WIDTH>(in x[R, T, D], out y[R, T, D]) {
+    norm = timestral_norm(x=x);
+    up = fc<OUTPUT=2 * WIDTH>(x=norm.y);
+    pair = chunk<AXIS=2>(x=up.y);
+    active = silu(x=pair.right);
+    gated = mul(a=pair.left, b=active.y);
+    down = fc<OUTPUT=D>(x=gated.y);
+    residual = add(a=x, b=down.y, y=y);
+}

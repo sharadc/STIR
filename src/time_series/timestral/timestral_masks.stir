@@ -1,0 +1,147 @@
+from torch.binary_ops import add, bitwise_and, bitwise_or, eq, floor_divide, ge, lt, mul, sub;
+from torch.creation_ops import arange;
+from torch.forecast_mask_ops import false_cube, identity_mask, lower_triangle_mask;
+from torch.forecast_ops import ones_matrix;
+from torch.patch_sequence_ops import zero_matrix, zeros_like;
+from torch.quantile_ops import full_vector;
+from torch.reduction_ops import any, argmax, cummax;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, expand, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, clamp_min;
+
+// Positions start at the first observed patch in the row's series group.
+// Using equal group identifiers keeps the operation independent of how
+// many distinct identifiers occur at runtime.
+module timestral_visibility<R, N, P>(
+    in observed[R, N * P], in group_ids[R],
+    out valid[R, N], out same[R, R], out first[R]) {
+    patches = unflatten<AXIS=1, FACTOR=N>(x=observed);
+    present = any<AXIS=2, KEEPDIM=0>(x=patches.y);
+    started = cummax<AXIS=1>(x=present.y);
+    allowed = bitwise_or(a=present.y, b=started.values, y=valid);
+    row = unsqueeze<AXIS=1>(x=group_ids);
+    column = unsqueeze<AXIS=0>(x=group_ids);
+    related = eq(a=row.y, b=column.y);
+    same = related.y;
+    groups = unsqueeze<AXIS=2>(x=related.y);
+    data = unsqueeze<AXIS=0>(x=present.y);
+    matches = bitwise_and(a=groups.y, b=data.y);
+    combined = any<AXIS=1, KEEPDIM=0>(x=matches.y);
+    offset = argmax<AXIS=1, KEEPDIM=0>(x=combined.y, y=first);
+}
+
+module timestral_causal<R, N>(in valid[R, N], out y[R, N, N]) {
+    causal = lower_triangle_mask<N=N>();
+    diagonal = identity_mask<N=N>();
+    triangle = unsqueeze<AXIS=0>(x=causal.y);
+    columns = unsqueeze<AXIS=1>(x=valid);
+    allowed = bitwise_and(a=triangle.y, b=columns.y);
+    self = unsqueeze<AXIS=0>(x=diagonal.y);
+    visible = bitwise_or(a=allowed.y, b=self.y, y=y);
+}
+
+module timestral_time_mask<R, N, F>(in valid[R, N], out visible[R, 1, N + F, N + F]) {
+    observed = timestral_causal(valid=valid);
+    blank = false_cube<B=R, N=N, M=F>();
+    history = unsqueeze<AXIS=1>(x=valid);
+    from_future = expand<AXIS=1, SIZE=F>(x=history.y);
+    causal = lower_triangle_mask<N=F>();
+    one = unsqueeze<AXIS=0>(x=causal.y);
+    future = expand<AXIS=0, SIZE=R>(x=one.y);
+    top = cat<AXIS=2>(a=observed.y, b=blank.y);
+    bottom = cat<AXIS=2>(a=from_future.y, b=future.y);
+    joined = cat<AXIS=1>(a=top.y, b=bottom.y);
+    heads = unsqueeze<AXIS=1>(x=joined.y, y=visible);
+}
+
+module timestral_block_layout<R, N, C, BLOCK>(out anchor[R, N], out active[R, N]) {
+    start = full_vector<B=R>(value=C);
+    grid = arange<N=N>();
+    rows = unsqueeze<AXIS=0>(x=grid.y);
+    minimum = unsqueeze<AXIS=1>(x=start.y);
+    forecast = ge(a=rows.y, b=minimum.y);
+    active = forecast.y;
+    relative = sub(a=rows.y, b=minimum.y);
+    offset = clamp_min(x=relative.y, minimum=0);
+    number = floor_divide(a=offset.y, b=BLOCK);
+    block_start = mul(a=number.y, b=BLOCK);
+    border = add(a=minimum.y, b=block_start.y);
+    none = zeros_like(x=border.y);
+    selected = where(condition=forecast.y, a=border.y, b=none.y, y=anchor);
+}
+
+// With covariates both streams span the whole window. Only known rows
+// read their future observations. Every query may read its own position.
+module timestral_window_mask<R, N, C, BLOCK>(
+    in valid[R, N], in known[R], out visible[R, 1, 2 * N, 2 * N]) {
+    layout = timestral_block_layout<R=R, N=N, C=C, BLOCK=BLOCK>();
+    causal = lower_triangle_mask<N=N>();
+    triangle = unsqueeze<AXIS=0>(x=causal.y);
+    key = unsqueeze<AXIS=1>(x=valid);
+    seq = arange<N=N>();
+    line = unsqueeze<AXIS=0>(x=seq.y);
+    grid = unsqueeze<AXIS=0>(x=line.y);
+    eye = identity_mask<N=N>();
+    self = unsqueeze<AXIS=0>(x=eye.y);
+    past = timestral_causal(valid=valid);
+    all_keys = expand<AXIS=1, SIZE=N>(x=key.y);
+    bi = bitwise_or(a=all_keys.y, b=self.y);
+    row = unsqueeze<AXIS=1>(x=known);
+    role = unsqueeze<AXIS=2>(x=row.y);
+    encoder = where(condition=role.y, a=bi.y, b=past.y);
+    blank = false_cube<B=R, N=N, M=N>();
+    queries = unsqueeze<AXIS=2>(x=layout.active);
+    keys = unsqueeze<AXIS=1>(x=layout.active);
+    start = unsqueeze<AXIS=2>(x=layout.anchor);
+    stop = unsqueeze<AXIS=1>(x=layout.anchor);
+    earlier = lt(a=grid.y, b=start.y);
+    usable = bitwise_and(a=queries.y, b=earlier.y);
+    cross = bitwise_and(a=usable.y, b=key.y);
+    common = eq(a=start.y, b=stop.y);
+    local = bitwise_and(a=common.y, b=triangle.y);
+    active = bitwise_and(a=local.y, b=queries.y);
+    pairs = bitwise_and(a=active.y, b=keys.y);
+    future = bitwise_or(a=pairs.y, b=self.y);
+    top = cat<AXIS=2>(a=encoder.y, b=blank.y);
+    bottom = cat<AXIS=2>(a=cross.y, b=future.y);
+    joined = cat<AXIS=1>(a=top.y, b=bottom.y);
+    heads = unsqueeze<AXIS=1>(x=joined.y, y=visible);
+}
+
+module timestral_rows<R, N, F>(
+    in valid[R, N], in same[R, R], out allowed[N + F, 1, R, R]) {
+    future = ones_matrix<R=R, C=F>();
+    combined = cat<AXIS=1>(a=valid, b=future.y);
+    sequence = swap_axis<AXIS0=0, AXIS1=1>(x=combined.y);
+    batch = unsqueeze<AXIS=1>(x=sequence.y);
+    columns = unsqueeze<AXIS=1>(x=batch.y);
+    group = unsqueeze<AXIS=0>(x=same);
+    rows = unsqueeze<AXIS=0>(x=group.y);
+    mask = bitwise_and(a=rows.y, b=columns.y, y=allowed);
+}
+
+module timestral_role_mask<R, T>(
+    in allowed[T, 1, R, R], in target[R], in known[R], out y[T, 1, R, R]) {
+    none = zero_matrix<R=R, C=R>();
+    other = bitwise_not(x=target);
+    auxiliary = unsqueeze<AXIS=1>(x=other.y);
+    blocked = unsqueeze<AXIS=0>(x=target);
+    target_keys = bitwise_and(a=auxiliary.y, b=blocked.y);
+    primary = bitwise_or(a=none.y, b=target_keys.y);
+    fixed = unsqueeze<AXIS=1>(x=known);
+    causal = bitwise_not(x=known);
+    history = unsqueeze<AXIS=0>(x=causal.y);
+    past_keys = bitwise_and(a=fixed.y, b=history.y);
+    forbid = bitwise_or(a=primary.y, b=past_keys.y);
+    permit = bitwise_not(x=forbid.y);
+    head = unsqueeze<AXIS=0>(x=permit.y);
+    columns = unsqueeze<AXIS=0>(x=head.y);
+    limited = bitwise_and(a=allowed, b=columns.y, y=y);
+}
+
+module timestral_diagonal<R, T>(in allowed[T, 1, R, R], out y[T, 1, R, R]) {
+    diagonal = identity_mask<N=R>();
+    rows = unsqueeze<AXIS=0>(x=diagonal.y);
+    self = unsqueeze<AXIS=0>(x=rows.y);
+    visible = bitwise_or(a=allowed, b=self.y, y=y);
+}

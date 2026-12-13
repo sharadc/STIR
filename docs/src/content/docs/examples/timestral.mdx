@@ -1,0 +1,92 @@
+---
+title: Timestral
+description: Forecast 21 quantiles with Timestral, pack related series and supply past or known future covariates.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Timestral forecasts one block at a time. Choose the entry for the rows
+you have. All three interfaces return predictions in the original units.
+
+| Checkpoint | Target rows only | Past features | Known future | Width | Layers |
+| --- | --- | --- | --- | ---: | ---: |
+| 5M | `timestral_5m` | `timestral_5m_past` | `timestral_5m_covariates` | 192 | 8 |
+| 28M | `timestral_28m` | `timestral_28m_past` | `timestral_28m_covariates` | 384 | 12 |
+| 123M | `timestral_123m` | `timestral_123m_past` | `timestral_123m_covariates` | 640 | 20 |
+| 209M | `timestral_209m` | `timestral_209m_past` | `timestral_209m_covariates` | 768 | 24 |
+
+## Forecast a target series
+
+At elaboration set `R` to the number of rows, `C` to the number of
+history patches and `F` to the number of forecast patches. All three
+counts must be positive. A patch holds **32 time steps**. The release
+defaults to at most 32,768 history steps and a block of at most 32
+forecast patches. For 100 observations and a 48-step forecast, set
+`C=4` and `F=2`. Left-pad the history with 28 missing samples and keep
+the first 48 of the 64 predictions.
+
+| Input | What to pass |
+| --- | --- |
+| `history[R,C * 32]` | FP32 values ordered from oldest to newest. Use zero at each missing or padded position. |
+| `observed[R,C * 32]` | Boolean, true for a measured value, including a measured zero. |
+| `group_ids[R]` | Int64 series identifiers. Use a distinct ID per independent series. Rows sharing an ID can attend to one another. |
+
+Align the timestamps of rows that share an ID. For example, use
+`group_ids=[7,7,9]` for two channels of one series and one independent
+series. The model computes its own location and scale. Supply values
+in the original units.
+
+The FP32 output `quantiles[R,F * 32,21]` is ordered by row, time
+and increasing probability. Column 0 is the 1st percentile, columns
+1–19 are the 5th through 95th percentiles at intervals of five and
+column 20 is the 99th percentile. Column 10 is the median.
+
+Each call takes a complete history. To update a forecast after new
+measurements arrive, advance the history and observation mask together.
+There is no hidden cache.
+
+<EntryInterfaces usage="forecast-a-target-series" />
+
+## Use past-only features
+
+Choose the `_past` entry if all additional features end at the
+forecast cutoff. Count all rows in `R` and use 1–32 forecast patches.
+Pass the same `history`, `observed` and `group_ids` inputs as above,
+plus Int64 `roles[R]`. Use 0 for a target and 1 for a past-only feature.
+Each group should have at least one target.
+
+For example, group sales and historical foot traffic as
+`group_ids=[5,5]`, `roles=[0,1]`. The entry creates the blank forecast
+window internally. Read row 0 of the returned FP32
+`quantiles[R,F * 32,21]` to forecast sales. On the next call supply
+the updated window. There is no cache.
+
+<EntryInterfaces usage="use-past-only-features" />
+
+## Forecast with covariates
+
+Choose the `_covariates` entry when at least one feature has known future values.
+Supply the same `history`, `observed` and `group_ids` tensors and count
+**all** rows in `R`. Set `C` as above and `F` between 1 and 32.
+
+Assign one Int64 `roles[R]` value per row. Pass the FP32
+`future[R,F * 32]` and Boolean `known_mask[R,F * 32]` for all rows.
+
+| Role | Row meaning | Future values and mask |
+| ---: | --- | --- |
+| 0 | Target to forecast | Zeros and false |
+| 1 | Past-only feature | Zeros and false |
+| 2 | Known future feature | Values and true where available. Use zero and false for unknown positions. |
+
+For example, pack sales, measured foot traffic and a holiday indicator
+as `roles=[0,1,2]` with `group_ids=[5,5,5]`. Put the future holiday
+schedule in row 2. A known non-holiday is a zero with a true mask.
+The known rows use the full observed window for normalization. Binary
+indicators retain their original 0 and 1 values.
+
+The call returns the same FP32 `quantiles[R,F * 32,21]` layout.
+Keep the role 0 rows as forecasts. In the example, use
+`quantiles[0,:,10]` for median sales. Refresh the covariate inputs
+when the window moves. No decoder state carries over.
+
+<EntryInterfaces usage="forecast-with-covariates" />
