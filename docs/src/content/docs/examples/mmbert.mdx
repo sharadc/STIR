@@ -298,3 +298,38 @@ sigmoid to each logit for the bounded score returned by the default
 cross-encoder interface. Each batch is independent.
 
 <EntryInterfaces usage="rerank-a-query-and-document" />
+
+## Score browser options
+
+Use `browser_decision_base` for a request and its candidate actions.
+Set `B` to the positive number of requests, `Q` to the common token
+width after right padding, and `K` to the largest number of options
+in a row. Use 2 through 12 options per request. The publisher's
+scoring helper truncates at 1,024 tokens. Preserve all option markers
+when shortening the text.
+
+Build a string by prefixing each option with `<<LABEL>>`. Write
+`name: definition`, or just the name if it has no definition. Append
+`<<SEP>>` and the request. Tokenize with the release tokenizer so
+the first token represents the complete input.
+
+| Input | INT64 contents |
+| --- | --- |
+| `ids[B,Q]` | Token IDs from 0 through 50,369. The label marker is 50,368 and the text separator is 50,369. |
+| `valid[B,Q]` | 1 for real tokens, including special tokens, and 0 for padding |
+| `markers[B,K]` | Zero-based label marker positions in option order. Fill unused slots with −1. |
+
+For example, two requests with three and two options can share
+`K=3`. If their markers are at offsets 1, 5, 9 and 1, 4, pass
+`markers = [[1,5,9],[1,4,-1]]`. The encoder compares each marker
+with the first token in its own sequence.
+
+Both outputs are BF16 of shape `[B,K]`. `logits` holds the raw scores,
+with a −10,000 penalty for missing options before BF16 rounding.
+`calibrated` divides the scores by the checkpoint temperature
+(about 0.49653). Ignore unused slots. Convert the calibrated scores
+to FP32 and use softmax across options to choose one, or sigmoid per
+option for independent decisions. Each call starts from a complete
+request and carries no state.
+
+<EntryInterfaces usage="score-browser-options" />

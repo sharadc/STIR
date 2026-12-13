@@ -1,0 +1,46 @@
+from llm.granite.embedding.modernbert_encoder import modernbert_encoder;
+from torch.binary_ops import add, div, ge, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import bmm;
+from torch.selection_ops import gather;
+from torch.shape_ops import expand, select, squeeze, swap_axis, unsqueeze;
+from torch.unary_ops import clamp_min, gelu;
+from vision.common.transformer_ops import biased_fc;
+
+module sb_decision<B, Q, K, VOCAB, D, H, F, RADIUS, PROJECT, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in markers[B, K],
+    out logits[B, K], out calibrated[B, K]) {
+    const zero[];
+    const one[];
+    const penalty[];
+    const temperature[];
+    sequence = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=sequence.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    encoder = modernbert_encoder<VOCAB=VOCAB, D=D, H=H, F=F, RADIUS=RADIUS, SILU=0, PLAN=PLAN>(
+        ids=ids, valid=valid, positions=positions.y);
+
+    // Each marker identifies a label definition. The first token represents the request.
+    available = ge(a=markers, b=zero);
+    safe = clamp_min(x=markers, minimum=zero);
+    indices = unsqueeze<AXIS=2>(x=safe.y);
+    channels = expand<AXIS=2, SIZE=D>(x=indices.y);
+    labels = gather<AXIS=1>(x=encoder.tokens, indices=channels.y);
+    class_up = biased_fc<OUTPUT=PROJECT>(x=labels.y);
+    class_active = gelu<APPROXIMATE=0>(x=class_up.y);
+    class_down = biased_fc<OUTPUT=D>(x=class_active.y);
+    first = select<AXIS=1, INDEX=0>(x=encoder.tokens);
+    text_up = biased_fc<OUTPUT=PROJECT>(x=first.y);
+    text_active = gelu<APPROXIMATE=0>(x=text_up.y);
+    text_down = biased_fc<OUTPUT=D>(x=text_active.y);
+
+    query = unsqueeze<AXIS=1>(x=text_down.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=class_down.y);
+    scores = bmm(a=query.y, b=keys.y);
+    flat = squeeze<AXIS=1>(x=scores.y);
+    active = mul(a=flat.y, b=available.y);
+    missing = sub(a=available.y, b=one);
+    blocked = mul(a=missing.y, b=penalty);
+    raw = add(a=active.y, b=blocked.y, y=logits);
+    adjusted = div(a=raw.y, b=temperature, y=calibrated);
+}
