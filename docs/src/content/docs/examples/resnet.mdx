@@ -23,6 +23,31 @@ Use `resnet_50_kidney_v4` for ResNet-50 Kidney V4. Pass 224 × 224 preprocessed 
 
 <EntryInterfaces />
 
+## timm checkpoints
+
+Use the corresponding ResNet entry for each timm release below. Set
+`B` to the number of RGB images and `H` and `W` to the positive spatial
+dimensions after preprocessing. Feed a BF16 tensor `pixels[B, 3, H, W]`.
+The result is `logits[B, 1000]` in ImageNet class order, before softmax.
+There is no state to carry between images.
+
+| Checkpoint under `timm/` | Entry | Default side / crop fraction | Test side / crop fraction |
+| --- | --- | --- | --- |
+| `resnet18.a1_in1k` | `resnet_18` | 224 / 0.95 | 288 / 1.0 |
+| `resnet18.a3_in1k` | `resnet_18` | 160 / 0.95 | 224 / 0.95 |
+| `resnet34.a1_in1k` | `resnet_34` | 224 / 0.95 | 288 / 1.0 |
+| `resnet50.a1_in1k` | `resnet_50` | 224 / 0.95 | 288 / 1.0 |
+| `resnet50.fb_swsl_ig1b_ft_in1k` | `resnet_50` | 224 / 0.875 | Same |
+| `wide_resnet50_2.racm_in1k` | `wide_resnet_50_2` | 224 / 0.875 | 288 / 0.95 |
+
+Choose the side and crop fraction from the same column. Resize the
+shorter edge to `floor(side / crop fraction)`, then center crop to the
+chosen square. Use bicubic interpolation except for the `fb_swsl`
+release, which uses bilinear. Convert RGB to `[0, 1]`, subtract
+`(0.485, 0.456, 0.406)` and divide by `(0.229, 0.224, 0.225)` per channel.
+
+<EntryInterfaces usage="timm-checkpoints" />
+
 ## Follow the image through the model
 
 The stem applies convolution and max pooling. The stage plan requests two
@@ -43,6 +68,7 @@ projection. The stage plan selects the block type and depth.
 | ResNet-26 | Bottleneck | 2, 2, 2, 2 |
 | ResNet-34 | Basic | 3, 4, 6, 3 |
 | ResNet-50 | Bottleneck | 3, 4, 6, 3 |
+| Wide ResNet-50-2 | Double-width bottleneck | 3, 4, 6, 3 |
 | ResNet-101 | Bottleneck | 3, 4, 23, 3 |
 | ResNet-152 | Bottleneck | 3, 8, 36, 3 |
 
