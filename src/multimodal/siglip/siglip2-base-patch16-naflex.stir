@@ -1,0 +1,14 @@
+from siglip_naflex import siglip_naflex;
+
+// One patch grid per image. P includes the masked patch rows at the end of each image.
+module siglip2_base_patch16_naflex<P, T, Q, static GRIDS>(
+    in patches[len(GRIDS), P, 768], in patch_bias[len(GRIDS), 1, 1, P],
+    in ids[T, Q], in positions[T, Q], in text_bias[T, 1, Q, Q],
+    out image_embeddings, out text_embeddings, out logits_per_image, out logits_per_text,
+    out image_hidden, out text_hidden) {
+    model = siglip_naflex<GRIDS=GRIDS, BASE=16, VD=768, VFFN=3072, VH=12, VL=12, VAPPROX=1,
+        VOCAB=256000, POSITIONS=64, TD=768, TFFN=3072, TH=12, TL=12, TAPPROX=1>(
+        patches=patches, patch_bias=patch_bias, ids=ids, positions=positions, text_bias=text_bias,
+        image_embeddings=image_embeddings, text_embeddings=text_embeddings, logits_per_image=logits_per_image,
+        logits_per_text=logits_per_text, image_hidden=image_hidden, text_hidden=text_hidden);
+}

@@ -63,6 +63,7 @@
     "WINDOWED": {"values": [0, 1], "description": "Use 0 for the 4× merge path and 1 for the 16× windowed path with the processor’s window permutation."}
   },
   "staticData": {
+    "GRIDS": {"description": "Give the resized patch grid for each image, in batch order. The list length sets the image count.", "fields": {"h": "Positive count of 16-pixel patch rows.", "w": "Positive count of 16-pixel patch columns."}, "example": "[{h: 16, w: 16}, {h: 12, w: 21}]"},
     "LENGTHS": {"description": "Supply one record per replay row, in the same order as replay_indices.", "fields": {"length": "Number of valid suffix tokens in that replay row."}, "example": "[{length: 2}, {length: 4}]"},
     "GRID": {"description": "Supply one grid record per media item.", "fields": {"t": "Frame count.", "h": "Patch rows per frame.", "w": "Patch columns per frame.", "stop": "Cumulative patch count through this item."}, "example": "[{t: 1, h: 4, w: 6, stop: 24}]"},
     "FRAMES": {"description": "Supply one record per frame in grid order.", "fields": {"stop": "Cumulative patch count through this frame."}, "example": "[{stop: 24}]"},
@@ -72,6 +73,13 @@
     "VIDEO_FRAMES": {"description": "Supply the frame records for VIDEO_GRID. Use [] when no video is present.", "fields": {"stop": "Cumulative video patch count through this frame."}, "example": "[{stop: 24}, {stop: 48}]"}
   },
   "entries": {
+    "siglip2_(?:base|so400m)_patch16_naflex": {
+      "P": {
+        "kind": "size",
+        "values": "At least the largest h × w in GRIDS",
+        "description": "Use the processor capacity, normally 256. If h × w is below P, append copies of the first position to that image’s interpolated grid. Otherwise use the grid directly."
+      }
+    },
     "da3_single_large": {
       "H": {
         "kind": "size",

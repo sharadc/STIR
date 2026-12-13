@@ -111,3 +111,46 @@ rightmost six columns. Still pass the complete 384 × 384 image.
 | `siglip2-so400m-patch16-512` | 512 | 16 | 1,024 | 256,000 | 64 | 1,152 |
 
 <EntryInterfaces usage="pair-images-and-texts" />
+
+## Pair images of different shapes
+
+Use NaFlex when the images have different aspect ratios. The two
+entries share one call. Choose the corresponding processor and
+checkpoint. Both vocabularies contain 256,000 tokens.
+
+| Entry | Feature width `D` | Patch side | Default capacity `P` |
+| --- | ---: | ---: | ---: |
+| `siglip2_base_patch16_naflex` | 768 | 16 | 256 |
+| `siglip2_so400m_patch16_naflex` | 1,152 | 16 | 256 |
+
+Set `P` to the common number of patch slots after padding. Supply
+`GRIDS` at elaboration as a nonempty list in image order. For example,
+`P=256` and `GRIDS=[{h: 16, w: 16}, {h: 12, w: 21}]` describe a
+square image and a wide image. The second uses 252 rows and pads four.
+Each height and width counts patches and must be positive. The entry
+interpolates the learned position table independently for each grid.
+It copies the first position to fill any unused rows.
+
+- Let `I` be the number of grid records. Pass BF16 `patches[I, P, 768]`.
+  Use the processor's aspect-preserving resize, normalize each RGB
+  channel with mean and standard deviation 0.5 on a [0, 1] scale, and
+  take 16 × 16 patches in row-major order. Flatten each patch in
+  height, width, RGB order. Right-pad with zero rows.
+- Pass BF16 `patch_bias[I, 1, 1, P]`. For each image use zero for the
+  first `h * w` columns and the most negative finite BF16 value for
+  padding. The encoder and the pooling query share this key mask.
+- Set `T` to the positive text count and `Q` to the padded length from
+  1 through 64. Use 64 for the checkpoint's usual last-position pooling.
+  Supply int64 `ids[T, Q]`, zero-based int64 `positions[T, Q]` and
+  BF16 `text_bias[T, 1, Q, Q]`. Allow a key with zero and exclude it
+  with the most negative finite BF16 value.
+
+Read normalized BF16 `image_embeddings[I, D]` and
+`text_embeddings[T, D]`. The scaled, biased similarity scores are
+`logits_per_image[I, T]` and its transpose `logits_per_text[T, I]`.
+Apply sigmoid to a score for the corresponding pair probability.
+`image_hidden[I, P, D]` includes padded rows, so use only the first
+`h * w` rows for each image. `text_hidden[T, Q, D]` includes the
+pooled position at `Q - 1`. Calls share no state.
+
+<EntryInterfaces usage="pair-images-of-different-shapes" />
