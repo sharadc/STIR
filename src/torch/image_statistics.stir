@@ -1,0 +1,8 @@
+// Apply batch statistics without affine parameters, running tensors or state updates.
+// Compute mean and biased variance per channel over B and N, then divide by sqrt(var + epsilon).
+primitive module batch_norm_no_running_stats<B, C, N>(
+    in x[B, C, N], in epsilon[], out y[B, C, N]);
+
+// Add zeros on all four spatial boundaries in a single operation.
+primitive module spatial_pad2d<static LEFT, static RIGHT, static TOP, static BOTTOM, B, C, H, W>(
+    in x[B, C, H, W], out y[B, C, H + TOP + BOTTOM, W + LEFT + RIGHT]);

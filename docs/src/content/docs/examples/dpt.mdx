@@ -1,0 +1,33 @@
+---
+title: Intel DPT
+description: Estimate relative depth from a batch of RGB images with Intel's Dense Prediction Transformers.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Estimate relative depth
+
+Choose a module by checkpoint. All three use the same pixel conventions.
+The image side `S` is fixed by the module.
+
+| Checkpoint | Entry | Encoder | S |
+| --- | --- | --- | ---: |
+| [DPT Large](https://huggingface.co/Intel/dpt-large) | `dpt_large_384` | ViT | 384 |
+| [DPT Hybrid MiDaS](https://huggingface.co/Intel/dpt-hybrid-midas) | `dpt_hybrid_midas` | BiT and ViT | 384 |
+| [DPT BEiT Large](https://huggingface.co/Intel/dpt-beit-large-512) | `dpt_beit_large_512` | BEiT | 512 |
+
+Set `B` to the positive number of images at elaboration. To prepare
+`pixels[B, 3, S, S]`, convert to RGB and resize each whole image to
+the square grid with bilinear interpolation. Divide the 8-bit channels
+by 255, subtract 0.5 and divide by 0.5. Place the channels before the
+height and width and cast to BF16. Each entry computes its own features
+and readout. There are no masks or additional phase settings.
+
+Read `depth[B, S, S]` as a nonnegative relative depth map. Use larger
+values for nearer regions within an image. The values have no fixed
+scale in meters. For example, with `dpt_large_384<B=2>` pass a tensor of
+shape `[2, 3, 384, 384]`. Resize each of the two output maps to its own
+original height and width with bicubic interpolation and
+`align_corners=false`. Calls are independent and carry no state.
+
+<EntryInterfaces usage="estimate-relative-depth" />

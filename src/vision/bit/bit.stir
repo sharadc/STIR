@@ -1,0 +1,79 @@
+from torch.binary_ops import add;
+from torch.cnn_primitives import conv2d, max_pool2d;
+from torch.image_statistics import batch_norm_no_running_stats, spatial_pad2d;
+from torch.shape_ops import flatten, unflatten, unsqueeze, squeeze;
+from torch.unary_ops import relu;
+from torch.vae_primitives import group_norm2d;
+
+// Standardize each output filter independently before convolving.
+module bit_filter<B, C, H, W, OUTPUT, K, STRIDE>(in x[B, C, H, W], out y) {
+    const weight[OUTPUT, C, K, K];
+    const epsilon[];
+    kernels = flatten<AXIS=2>(x=weight);
+    vectors = flatten<AXIS=1>(x=kernels.y);
+    batch = unsqueeze<AXIS=0>(x=vectors.y);
+    scaled = batch_norm_no_running_stats(x=batch.y, epsilon=epsilon);
+    rows = squeeze<AXIS=0>(x=scaled.y);
+    channels = unflatten<AXIS=1, FACTOR=C>(x=rows.y);
+    filters = unflatten<AXIS=2, FACTOR=K>(x=channels.y);
+
+    static P = STRIDE == 1 ? floor_div(K, 2) : 0;
+    IF (STRIDE == 2 ? K > 1 : 0) {
+        static L = floor_div(K - 2, 2);
+        padded = spatial_pad2d<LEFT=L, RIGHT=L + 1, TOP=L, BOTTOM=L + 1>(x=x, y=input);
+    }
+    else {
+        input = x;
+    }
+    convolved = conv2d<SH=STRIDE, SW=STRIDE, PH=P, PW=P, DH=1, DW=1, GROUPS=1>(
+        x=input, weight=filters.y, y=y);
+}
+
+module bit_norm<B, C, H, W, GROUPS>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const weight[C];
+    const bias[C];
+    const epsilon[];
+    norm = group_norm2d<GROUPS=GROUPS, CPG=exact_div(C, GROUPS)>(
+        x=x, weight=weight, bias=bias, epsilon=epsilon, y=y);
+}
+
+module bit_bottleneck<B, C, H, W, OUTPUT, STRIDE, GROUPS, PROJECT>(in x[B, C, H, W], out y) {
+    IF (PROJECT) {
+        projection = bit_filter<OUTPUT=OUTPUT, K=1, STRIDE=STRIDE>(x=x);
+        skip = bit_norm<GROUPS=GROUPS>(x=projection.y, y=residual);
+    }
+    else {
+        residual = x;
+    }
+    reduce = bit_filter<OUTPUT=OUTPUT / 4, K=1, STRIDE=1>(x=x);
+    first = bit_norm<GROUPS=GROUPS>(x=reduce.y);
+    active = relu(x=first.y);
+    spatial = bit_filter<OUTPUT=OUTPUT / 4, K=3, STRIDE=STRIDE>(x=active.y);
+    second = bit_norm<GROUPS=GROUPS>(x=spatial.y);
+    middle = relu(x=second.y);
+    restore = bit_filter<OUTPUT=OUTPUT, K=1, STRIDE=1>(x=middle.y);
+    third = bit_norm<GROUPS=GROUPS>(x=restore.y);
+    joined = add(a=third.y, b=residual);
+    output = relu(x=joined.y, y=y);
+}
+
+module bit_stage<B, C, H, W, OUTPUT, STRIDE, DEPTH, GROUPS>(in x[B, C, H, W], out y) {
+    FOR stages[i in 0:DEPTH] {
+        block = bit_bottleneck<OUTPUT=OUTPUT, STRIDE=(i == 0 ? STRIDE : 1), GROUPS=GROUPS, PROJECT=(i == 0)>(
+            x=i == 0 ? x : stages[i - 1].block.y);
+    }
+    y = stages[DEPTH - 1].block.y;
+}
+
+module bit_pyramid<B, G, STEM, C1, C2, C3, D1, D2, D3, GROUPS>(
+    in pixels[B, 3, 16 * G, 16 * G],
+    out low[B, C1, 4 * G, 4 * G], out mid[B, C2, 2 * G, 2 * G], out high[B, C3, G, G]) {
+    stem = bit_filter<OUTPUT=STEM, K=7, STRIDE=2>(x=pixels);
+    norm = bit_norm<GROUPS=GROUPS>(x=stem.y);
+    active = relu(x=norm.y);
+    wide = spatial_pad2d<LEFT=0, RIGHT=1, TOP=0, BOTTOM=1>(x=active.y);
+    pool = max_pool2d<KH=3, KW=3, SH=2, SW=2, PH=0, PW=0, DH=1, DW=1, CEIL=0>(x=wide.y);
+    first = bit_stage<OUTPUT=C1, STRIDE=1, DEPTH=D1, GROUPS=GROUPS>(x=pool.y, y=low);
+    second = bit_stage<OUTPUT=C2, STRIDE=2, DEPTH=D2, GROUPS=GROUPS>(x=first.y, y=mid);
+    third = bit_stage<OUTPUT=C3, STRIDE=2, DEPTH=D3, GROUPS=GROUPS>(x=second.y, y=high);
+}

@@ -1,0 +1,77 @@
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.binary_ops import add, mul;
+from torch.depth_primitives import bilinear2d;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.selection_ops import index_select;
+from torch.shape_ops import cat, expand, flatten, permute, slice, swap_axis, unflatten, unsqueeze;
+
+// The last three rows encode class-to-patch, patch-to-class and class-to-class scores.
+module beit_relative<G, HEADS>(
+    in indices[1 + G * G, 1 + G * G], out y[1, HEADS, 1 + G * G, 1 + G * G]) {
+    const table[(2 * G - 1) * (2 * G - 1) + 3, HEADS];
+    static R = 2 * G - 1;
+    image = slice<AXIS=0, START=0, STOP=R * R, STEP=1>(x=table);
+    extra = slice<AXIS=0, START=R * R, STOP=R * R + 3, STEP=1>(x=table);
+    grid = unflatten<AXIS=0, FACTOR=R>(x=image.y);
+    singleton = unsqueeze<AXIS=0>(x=grid.y);
+    channels = permute<ORDER=(0, 3, 1, 2)>(x=singleton.y);
+    resized = bilinear2d<OH=R, OW=R, ALIGN_CORNERS=0>(x=channels.y);
+    restored = permute<ORDER=(0, 2, 3, 1)>(x=resized.y);
+    spatial = flatten<AXIS=1>(x=restored.y);
+    values = flatten<AXIS=0>(x=spatial.y);
+    combined = cat<AXIS=0>(a=values.y, b=extra.y);
+    offsets = flatten<AXIS=0>(x=indices);
+    entries = index_select<AXIS=0>(x=combined.y, indices=offsets.y);
+    matrix = unflatten<AXIS=0, FACTOR=1 + G * G>(x=entries.y);
+    heads = permute<ORDER=(2, 0, 1)>(x=matrix.y);
+    ordered = contiguous(x=heads.y);
+    scores = unsqueeze<AXIS=0>(x=ordered.y, y=y);
+}
+
+module beit_block<B, G, D, HEADS>(
+    in x[B, 1 + G * G, D], in indices[1 + G * G, 1 + G * G], out y[B, 1 + G * G, D]) {
+    const key_weight[D, D];
+    const scale[];
+    const attention_gain[D];
+    const mlp_gain[D];
+
+    bias = beit_relative<G=G, HEADS=HEADS>(indices=indices);
+    before = vision_norm(x=x);
+    query = biased_fc<OUTPUT=D>(x=before.y);
+    key = linear(x=before.y, weight=key_weight);
+    value = biased_fc<OUTPUT=D>(x=before.y);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    keys = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    dot = matmul(a=q.y, b=keys.y);
+    scaled = mul(a=dot.y, b=scale);
+    biased = add(a=scaled.y, b=bias.y);
+    weights = softmax<AXIS=3>(x=biased.y);
+    attended = matmul(a=weights.y, b=v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    dense = contiguous(x=tokens.y);
+    merged = flatten<AXIS=2>(x=dense.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y);
+    contribution = mul(a=attention_gain, b=output.y);
+    residual = add(a=contribution.y, b=x);
+    after = vision_norm(x=residual.y);
+    mlp = vision_mlp<FFN=4 * D, APPROXIMATE=0>(x=after.y);
+    update = mul(a=mlp_gain, b=mlp.y);
+    combined = add(a=update.y, b=residual.y, y=y);
+}
+
+module beit_stem<B, G, D>(in pixels[B, 3, 16 * G, 16 * G], out y[B, 1 + G * G, D]) {
+    const class_token[1, 1, D];
+    patches = spatial_conv<OUTPUT=D, KERNEL=16, STRIDE=16, PADDING=0, GROUPS=1>(x=pixels);
+    flat = flatten<AXIS=2>(x=patches.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=flat.y);
+    cls = expand<AXIS=0, SIZE=B>(x=class_token);
+    joined = cat<AXIS=1>(a=cls.y, b=tokens.y, y=y);
+}
