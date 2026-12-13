@@ -1,0 +1,9 @@
+from qwen_image import qwen_image_model;
+
+module qwen_image<B, N, S>(
+    in latent[B, N, 64], in timestep[B], in text[B, S, 3584], in valid[B, S],
+    in image_rope[N, 64, 2], in text_rope[S, 64, 2], out velocity[B, N, 64]) {
+    model = qwen_image_model<C=64, E=3584, D=3072, H=24, K=128, LAYERS=60>(
+        latent=latent, timestep=timestep, text=text, valid=valid,
+        image_rope=image_rope, text_rope=text_rope, velocity=velocity);
+}

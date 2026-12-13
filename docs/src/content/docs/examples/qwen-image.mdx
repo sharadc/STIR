@@ -82,3 +82,40 @@ separate positive and negative prefixes and combine their predictions
 before advancing the same target.
 
 <EntryInterfaces usage="reuse-the-prefix" />
+
+## Denoise a packed image
+
+The original [Qwen Image](https://huggingface.co/Qwen/Qwen-Image)
+uses `qwen_image` once per scheduler step. All 60 layers attend jointly
+to the prompt and image, so prompt features inside the transformer
+depend on the current noisy image. Run the complete entry at each step.
+
+Set positive `B` for the batch, `N` for the number of packed image
+positions and `S` for the padded prompt length. Use the same image
+grid for the whole batch. Given pixel dimensions divisible by 16, set
+`h = height / 16`, `w = width / 16` and `N = h * w`. For example, a
+1024 by 768 image gives a 64 by 48 grid with `N = 3072`.
+
+| Input | What to supply |
+| --- | --- |
+| `latent[B,N,64]` | BF16 noisy latents. Group the 16-channel VAE grid into 2 by 2 cells in row order. Within a cell, flatten channel, row, then column, with column changing fastest. |
+| `timestep[B]` | BF16 scheduler timestep divided by 1,000. |
+| `text[B,S,3584]` | BF16 final Qwen2.5-VL hidden states. Apply the release prompt template, remove padding and the first 34 template tokens per row, then right-pad the remaining rows to `S`. The default pipeline allows up to 1,024 positions after the template. |
+| `valid[B,S]` | Boolean. True admits a text key. Image keys are always visible. |
+| `image_rope[N,64,2]` and `text_rope[S,64,2]` | FP32 rotary factors in real, imaginary order. Both tables are shared across the batch. |
+
+For the rotary tables, pass `[[(1, h, w)]] * B` to the transformer's
+`pos_embed` with `max_txt_seq_len=S` and take `torch.view_as_real` of
+each result. The three axes use 16, 56 and 56 real channels. The
+image uses frame zero with centered spatial coordinates. Text begins
+at `max(h // 2, w // 2)`, and the last text index must be below 4,096.
+
+1. Call with the initial packed noise. Read BF16 `velocity[B,N,64]`
+   in the input layout. If using guidance, combine the two prompt
+   predictions before passing the result to the scheduler.
+2. Pass the scheduler's updated `latent` and next `timestep` with the
+   same `text`, `valid` and rotary tables. Carry any scheduler history
+   outside STIR. After the last step, undo the packing and the VAE's
+   latent normalization before decoding.
+
+<EntryInterfaces usage="denoise-a-packed-image" />

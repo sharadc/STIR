@@ -1,0 +1,116 @@
+from qwen_image_21_blocks import qi21_rotate;
+from vision.common.transformer_ops import biased_fc, vision_mlp;
+from vision.stable_diffusion.stable_diffusion_conditioning import sd_frequencies, sd_time_mlp;
+from torch.binary_ops import add, mul, pow;
+from torch.unary_ops import silu, rsqrt;
+from torch.reduction_ops import mean;
+from torch.nn_ops import layer_norm;
+from torch.shape_ops import cat, chunk, split, flatten, unflatten, unsqueeze, swap_axis, slice;
+from torch.forecast_ops import ones_matrix;
+from torch.audio_sequence_ops import key_masked_sdpa;
+
+module qwen_image_text<B, S, E, D>(in x[B, S, E], out y[B, S, D]) {
+    const weight[E];
+    const epsilon[];
+    const two[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    bounded = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=bounded.y);
+    normalized = mul(a=x, b=inverse.y);
+    scaled = mul(a=normalized.y, b=weight);
+    projected = biased_fc<OUTPUT=D>(x=scaled.y, y=y);
+}
+
+module qwen_image_modulate<B, Q, D>(
+    in x[B, Q, D], in parameters[B, 3 * D], out y[B, Q, D], out gate[B, 1, D]) {
+    const epsilon[];
+    const one[];
+    norm = layer_norm(x=x, epsilon=epsilon);
+    bias = split<AXIS=1, FIRST=D>(x=parameters);
+    pair = chunk<AXIS=1>(x=bias.second);
+    shift = unsqueeze<AXIS=1>(x=bias.first);
+    scale = unsqueeze<AXIS=1>(x=pair.left);
+    coefficient = unsqueeze<AXIS=1>(x=pair.right, y=gate);
+    offset = add(a=one, b=scale.y);
+    product = mul(a=norm.y, b=offset.y);
+    result = add(a=product.y, b=shift.y, y=y);
+}
+
+module qwen_image_heads<B, Q, D, H, K>(
+    in x[B, Q, D], in step[B, D], in rope[Q, exact_div(K, 2), 2],
+    out query[B, Q, H, K], out key[B, Q, H, K], out value[B, Q, H, K],
+    out gate[B, 1, D], out modulation[B, 3 * D]) {
+    active = silu(x=step);
+    params = biased_fc<OUTPUT=6 * D>(x=active.y);
+    pieces = chunk<AXIS=1>(x=params.y);
+    input = qwen_image_modulate(x=x, parameters=pieces.left, gate=gate);
+    queries = biased_fc<OUTPUT=D>(x=input.y);
+    keys = biased_fc<OUTPUT=D>(x=input.y);
+    values = biased_fc<OUTPUT=D>(x=input.y);
+    q = unflatten<AXIS=2, FACTOR=H>(x=queries.y);
+    k = unflatten<AXIS=2, FACTOR=H>(x=keys.y);
+    v = unflatten<AXIS=2, FACTOR=H>(x=values.y, y=value);
+    normalized_q = qi21_rotate(x=q.y, rope=rope, y=query);
+    normalized_k = qi21_rotate(x=k.y, rope=rope, y=key);
+    modulation = pieces.right;
+}
+
+module qwen_image_update<B, Q, D>(
+    in x[B, Q, D], in features[B, Q, D], in gate[B, 1, D], in modulation[B, 3 * D], out y[B, Q, D]) {
+    output = biased_fc<OUTPUT=D>(x=features);
+    weighted = mul(a=gate, b=output.y);
+    residual = add(a=x, b=weighted.y);
+    modulated = qwen_image_modulate(x=residual.y, parameters=modulation);
+    ffn = vision_mlp<FFN=4 * D, APPROXIMATE=1>(x=modulated.y);
+    update = mul(a=modulated.gate, b=ffn.y);
+    combined = add(a=residual.y, b=update.y, y=y);
+}
+
+module qwen_image_model<B, N, S, C, E, D, H, K, LAYERS>(
+    in latent[B, N, C], in timestep[B], in text[B, S, E], in valid[B, S],
+    in image_rope[N, exact_div(K, 2), 2], in text_rope[S, exact_div(K, 2), 2],
+    out velocity[B, N, C]) {
+    const epsilon[];
+    const one[];
+    image = biased_fc<OUTPUT=D>(x=latent);
+    language = qwen_image_text<D=D>(x=text);
+    encoding = sd_frequencies<D=256>(values=timestep);
+    step = sd_time_mlp<OUTPUT=D>(x=encoding.y);
+    known = ones_matrix<R=B, C=N>();
+    flags = cat<AXIS=1>(a=valid, b=known.y);
+    expanded = unsqueeze<AXIS=1>(x=flags.y);
+    mask = unsqueeze<AXIS=2>(x=expanded.y);
+    FOR layers[i in 0:LAYERS] {
+        pixels = i == 0 ? image.y : layers[i - 1].visual.y;
+        prompt = i == 0 ? language.y : layers[i - 1].textual.y;
+        img = qwen_image_heads<H=H, K=K>(x=pixels, step=step.y, rope=image_rope);
+        txt = qwen_image_heads<H=H, K=K>(x=prompt, step=step.y, rope=text_rope);
+        queries = cat<AXIS=1>(a=txt.query, b=img.query);
+        keys = cat<AXIS=1>(a=txt.key, b=img.key);
+        values = cat<AXIS=1>(a=txt.value, b=img.value);
+        q = swap_axis<AXIS0=1, AXIS1=2>(x=queries.y);
+        k = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+        v = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+        attended = key_masked_sdpa(query=q.y, key=k.y, value=v.y, key_mask=mask.y);
+        rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+        merged = flatten<AXIS=2>(x=rows.y);
+        suffix = slice<AXIS=1, START=S, STOP=S + N, STEP=1>(x=merged.y);
+        visual = qwen_image_update(x=pixels, features=suffix.y, gate=img.gate, modulation=img.modulation);
+        // Only an ensuing joint attention layer reads a new prompt representation.
+        IF (i + 1 < LAYERS) {
+            prefix = slice<AXIS=1, START=0, STOP=S, STEP=1>(x=merged.y);
+            textual = qwen_image_update(x=prompt, features=prefix.y, gate=txt.gate, modulation=txt.modulation);
+        }
+    }
+    activated = silu(x=step.y);
+    affine = biased_fc<OUTPUT=2 * D>(x=activated.y);
+    parts = chunk<AXIS=1>(x=affine.y);
+    norm = layer_norm(x=layers[LAYERS - 1].visual.y, epsilon=epsilon);
+    coefficient = add(a=one, b=parts.left);
+    scale = unsqueeze<AXIS=1>(x=coefficient.y);
+    shift = unsqueeze<AXIS=1>(x=parts.right);
+    product = mul(a=norm.y, b=scale.y);
+    features = add(a=product.y, b=shift.y);
+    prediction = biased_fc<OUTPUT=C>(x=features.y, y=velocity);
+}
