@@ -1,0 +1,29 @@
+from "Qwen2.5-CascadeRL-RM-72B.stir" import qwen2_reward_block;
+from llm.gemma3.gemma3_ops import gemma_rope;
+from llm.llama.ops import embedding, rms_norm;
+from multimodal.qwen3_vl.qwen3_vl_retrieval import retrieval_mask;
+from torch.binary_ops import sub;
+from torch.nn_ops import linear;
+from torch.shape_ops import flatten, select, slice, unflatten, unsqueeze;
+
+module mxbai_ranking<B, Q, VOCAB, D, FFN, H, KV, HD, LAYERS>(
+    in ids[B, Q], in attention_mask[B, Q], in positions[B, Q], out scores[B, 1]) {
+    const projection[VOCAB, D];
+    flattened_ids = flatten<AXIS=0>(x=ids);
+    words = embedding<ROWS=VOCAB, D=D>(indices=flattened_ids.y);
+    mask = retrieval_mask(attention_mask=attention_mask);
+    rotary = gemma_rope<HD=HD>(positions=positions);
+    FOR layers[i in 0:LAYERS] {
+        block = qwen2_reward_block<FFN=FFN, H=H, KV=KV, HD=HD>(
+            x=i == 0 ? words.y : layers[i - 1].block.y, rope=rotary.rope, bias=mask.bias);
+    }
+    final_norm = rms_norm(x=layers[LAYERS - 1].block.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=final_norm.y);
+    last = slice<AXIS=1, START=Q - 1, STOP=Q, STEP=1>(x=batches.y);
+    logits = linear(x=last.y, weight=projection);
+    row = select<AXIS=1, INDEX=0>(x=logits.y);
+    relevant = select<AXIS=1, INDEX=16>(x=row.y);
+    irrelevant = select<AXIS=1, INDEX=15>(x=row.y);
+    difference = sub(a=relevant.y, b=irrelevant.y);
+    score = unsqueeze<AXIS=1>(x=difference.y, y=scores);
+}

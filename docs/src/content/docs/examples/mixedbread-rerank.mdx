@@ -1,0 +1,32 @@
+---
+title: Mixedbread Rerank
+description: Rank query and document pairs with the two-token relevance head from Mixedbread v2.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score a pair
+
+<EntryInterfaces usage="score-a-pair" />
+
+Use `mxbai_rerank_base_v2` for Base or `mxbai_rerank_large_v2` for Large.
+For Mixedbread v1, see [DeBERTa document ranking](../deberta/#rank-documents).
+
+Format each pair with the matching checkpoint's chat template. Supply
+the `query` message first and the `document` message second. Keep the
+template's final assistant prefix. Set `B` to the positive number of pairs
+and `Q` to the padded width from 1 through 32,768, including the template.
+Truncate long documents before formatting so the last column remains
+the position used to predict relevance.
+
+| Input | Type and contents |
+| --- | --- |
+| `ids[B,Q]` | int64 in `[0,151936)`. Left-pad shorter prompts with 151645. |
+| `attention_mask[B,Q]` | int64. Use 0 for left padding and 1 for template and content tokens. The pad ID is also EOS, so track padding separately. |
+| `positions[B,Q]` | int64 rotary indices from 0 through 32767. Use consecutive positions for the unpadded tokens in each row. |
+
+Read BF16 `scores[B,1]`. Each value is the final logit for token 16
+(`1`) minus the logit for token 15 (`0`). Higher means more relevant.
+For one query and four candidates, use four rows with the same query
+and sort the scores in descending order. Apply sigmoid to the difference
+if a bounded score is needed. Each call is independent.
