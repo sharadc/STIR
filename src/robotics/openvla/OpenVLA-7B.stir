@@ -1,0 +1,15 @@
+from openvla import openvla_prefill, openvla_step;
+
+// A single unpadded instruction and two normalized views of the same RGB image.
+module openvla_7b_prefill<Q>(in extent past[], in token_ids[1, Q],
+    in pixels[1, 6, 224, 224], out logits[1, Q + 256, 32064]) {
+    model = openvla_prefill<SIDE=224, A=1024, AH=16, AFFN=4096, AL=24,
+        V=1152, VH=16, VFFN=4304, VL=27, D=4096, H=32, HD=128, FFN=11008,
+        LAYERS=32, MAX_T=2048, VOCAB=32064>(past=past, token_ids=token_ids, pixels=pixels, logits=logits);
+}
+
+// Reuse the prompt cache for the remaining coordinates of this action.
+module openvla_7b_step(in extent past[], in token_ids[1, 1], out logits[1, 1, 32064]) {
+    model = openvla_step<D=4096, H=32, HD=128, FFN=11008, LAYERS=32, MAX_T=2048, VOCAB=32064>(
+        past=past, token_ids=token_ids, logits=logits);
+}

@@ -1,0 +1,105 @@
+from openvla_vision import openvla_vision;
+from torch.linalg_ops import matmul;
+from torch.unary_ops import cos, sin;
+from llm.granite.ops import norm;
+from llm.llama.ops import apply_rope, rope_tensors;
+from llm.qwen3_5.ops import fc, ffn;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding;
+from torch.quantile_ops import cat_three;
+from torch.shape_ops import cat, expand, flatten, slice, swap_axis, unflatten, unsqueeze;
+from torch.vae_primitives import sdpa;
+
+module openvla_rotary<Q, HD>(in positions[1, Q], out rope: rope_tensors<1, Q, HD>) {
+    const inv_freq[exact_div(HD, 2)];
+    row = unsqueeze<AXIS=0>(x=inv_freq);
+    column = unsqueeze<AXIS=2>(x=row.y);
+    batch = expand<AXIS=0, SIZE=1>(x=column.y);
+    time = unsqueeze<AXIS=1>(x=positions);
+    phase = matmul(a=batch.y, b=time.y);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=phase.y);
+    doubled = cat<AXIS=2>(a=ordered.y, b=ordered.y);
+    c = cos(x=doubled.y);
+    s = sin(x=doubled.y);
+    scaled_cosine = mul(a=c.y, b=1, y=rope.cosine);
+    scaled_sine = mul(a=s.y, b=1, y=rope.sine);
+}
+
+module openvla_attention<Q, D, HEADS, HD, MAX_T, static CAUSAL>(
+    in extent past[], in x[1, Q, D], in rope: rope_tensors<1, Q, HD>, out y[1, Q, D]) {
+    state keys[1, HEADS, (past:MAX_T), HD];
+    state values[1, HEADS, (past:MAX_T), HD];
+    query = fc<OUTPUT_DIM=HEADS * HD>(x=x);
+    key = fc<OUTPUT_DIM=HEADS * HD>(x=x);
+    value = fc<OUTPUT_DIM=HEADS * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    rotated_q = apply_rope(x=q.y, rope=rope);
+    rotated_k = apply_rope(x=k.y, rope=rope);
+    history_k = cat<AXIS=2>(a=keys, b=rotated_k.y, y=next(keys));
+    history_v = cat<AXIS=2>(a=values, b=v.y, y=next(values));
+    ordered_q = contiguous(x=rotated_q.y);
+    ordered_k = contiguous(x=history_k.y);
+    ordered_v = contiguous(x=history_v.y);
+    context = sdpa<CAUSAL=CAUSAL>(query=ordered_q.y, key=ordered_k.y, value=ordered_v.y);
+    time = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    ordered = contiguous(x=time.y);
+    merge = flatten<AXIS=2>(x=ordered.y);
+    output = fc<OUTPUT_DIM=D>(x=merge.y, y=y);
+}
+
+module openvla_block<Q, D, H, HD, FFN, MAX_T, static CAUSAL>(
+    in extent past[], in x[1, Q, D], in rope: rope_tensors<1, Q, HD>, out y[1, Q, D]) {
+    first = norm(x=x);
+    attention = openvla_attention<HEADS=H, MAX_T=MAX_T, CAUSAL=CAUSAL>(past=past, x=first.y, rope=rope);
+    residual = add(a=x, b=attention.y);
+    second = norm(x=residual.y);
+    mlp = ffn<FFN_DIM=FFN>(x=second.y);
+    output = add(a=residual.y, b=mlp.y, y=y);
+}
+
+module openvla_decoder<Q, D, H, HD, FFN, LAYERS, MAX_T, VOCAB, static CAUSAL>(
+    in extent past[], in embeddings[1, Q, D], out logits[1, Q, VOCAB]) {
+    offsets = arange<N=Q>();
+    IF (CAUSAL) {
+        positions = offsets.y;
+    }
+    else {
+        shifted = add(a=offsets.y, b=past, y=positions);
+    }
+    ids = unsqueeze<AXIS=0>(x=positions);
+    rope = openvla_rotary<HD=HD>(positions=ids.y);
+    FOR layers[i in 0:LAYERS] {
+        block = openvla_block<H=H, FFN=FFN, MAX_T=MAX_T, CAUSAL=CAUSAL>(
+            past=past, x=i == 0 ? embeddings : layers[i - 1].block.y, rope=rope.rope);
+    }
+    normalized = norm(x=layers[LAYERS - 1].block.y);
+    head = fc<OUTPUT_DIM=VOCAB>(x=normalized.y, y=logits);
+}
+
+// Insert the projected image immediately after the beginning-of-sequence token.
+module openvla_prefill<Q, SIDE, A, AH, AFFN, AL, V, VH, VFFN, VL, D, H, HD, FFN, LAYERS, MAX_T, VOCAB>(
+    in extent past[], in token_ids[1, Q], in pixels[1, 6, SIDE, SIDE], out logits[1, Q + exact_div(SIDE * SIDE, 196), VOCAB]) {
+    const words[VOCAB, D];
+    image = openvla_vision<A=A, AH=AH, AFFN=AFFN, AL=AL, V=V, VH=VH, VFFN=VFFN, VL=VL, D=D>(pixels=pixels);
+    text = embedding(indices=token_ids, weight=words);
+    bos = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=text.y);
+    suffix = slice<AXIS=1, START=1, STOP=Q, STEP=1>(x=text.y);
+    prompt = cat_three<AXIS=1>(a=bos.y, b=image.y, c=suffix.y);
+    decoder = openvla_decoder<H=H, HD=HD, FFN=FFN, LAYERS=LAYERS, MAX_T=MAX_T, VOCAB=VOCAB, CAUSAL=1>(
+        past=past, embeddings=prompt.y, logits=logits);
+}
+
+module openvla_step<D, H, HD, FFN, LAYERS, MAX_T, VOCAB>(
+    in extent past[], in token_ids[1, 1], out logits[1, 1, VOCAB]) {
+    const words[VOCAB, D];
+    text = embedding(indices=token_ids, weight=words);
+    decoder = openvla_decoder<H=H, HD=HD, FFN=FFN, LAYERS=LAYERS, MAX_T=MAX_T, VOCAB=VOCAB, CAUSAL=0>(
+        past=past, embeddings=text.y, logits=logits);
+}

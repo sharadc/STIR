@@ -1,0 +1,71 @@
+---
+title: OpenVLA
+description: Predict seven action tokens from an RGB image and an instruction with OpenVLA 7B.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+OpenVLA 7B uses one observation per call. Prefill once, then reuse the
+decoder cache to predict the remaining six coordinates of the action.
+
+## Prefill an observation
+
+Call `openvla_7b_prefill` with an empty cache and `past=0`.
+Set `Q` to the number of text tokens, including the beginning token
+and the final space. Use 2–1786 tokens to leave room for the 256
+image tokens and six subsequent inputs in the 2048-position cache.
+
+- Prepare the instruction in the form `In: What action should the robot take to pick up the cup?\nOut:`,
+  using a newline before `Out:`. Use the checkpoint tokenizer and
+  append ID 29871 if it is missing at the end. Supply int64
+  `token_ids[1,Q]`. Do not pad or insert image placeholders.
+- Resize the RGB image to 224 × 224 with bicubic interpolation and
+  antialiasing. Scale to [0, 1] and normalize two copies in FP32
+  by subtracting the mean and dividing by the standard deviation.
+  Concatenate them in the order below and cast to BF16 for
+  `pixels[1,6,224,224]`. The axes are batch, channel, height and width.
+
+| Channels | Encoder | RGB means | RGB standard deviations |
+| --- | --- | --- | --- |
+| 0–2 | DINOv2 | 0.485, 0.456, 0.406 | 0.229, 0.224, 0.225 |
+| 3–5 | SigLIP | 0.5, 0.5, 0.5 | 0.5, 0.5, 0.5 |
+
+The model inserts the image features after the first text token.
+The output is BF16 `logits[1,Q+256,32064]`. For greedy prediction,
+take the highest scoring ID at the last position. This is action
+token 1. Save the updated `keys` and `values` in every layer.
+
+<EntryInterfaces usage="prefill-an-observation" />
+
+## Predict the next coordinate
+
+Call `openvla_7b_step` with the previous action token as int64
+`token_ids[1,1]` and the current cache length as `past`. There are
+no elaboration settings. Pass both BF16 cache tensors from each of
+the 32 layers. Each has shape `[1,32,past,128]` in batch, head,
+time and channel order. Each call appends one position and returns
+BF16 `logits[1,1,32064]`.
+
+| Call for a 32-token instruction | `past` | Input | Result |
+| --- | ---: | --- | --- |
+| Prefill | 0 | Instruction and image | Token 1 and 288 cached positions |
+| First step | 288 | Token 1 and both caches from prefill | Token 2 and 289 cached positions |
+| Second step | 289 | Token 2 and both updated caches | Token 3 and 290 cached positions |
+
+Stop when you have seven tokens. Clear the cache before the next
+observation. Do not feed token 7 back to start another action.
+
+### Decode the seven IDs
+
+Choose the dataset key that matches your action statistics, such as
+`bridge_orig` in `norm_stats`. For each token `id`, compute
+`i = clamp(31999 − id, 0, 254)`. The normalized value is the midpoint
+`u = −1 + (2 × i + 1) / 255`. The extra 64 padded vocabulary rows
+are excluded from the bin numbering.
+
+For each of the first six coordinates use
+`q01 + (u + 1) × (q99 − q01) / 2` with that coordinate's
+`action.q01` and `action.q99`. Keep the seventh value normalized
+as specified by the release's action mask.
+
+<EntryInterfaces usage="predict-the-next-coordinate" />
