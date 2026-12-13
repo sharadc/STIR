@@ -1,0 +1,44 @@
+from medextractor_windows import end_windows;
+from vision.common.transformer_ops import biased_fc;
+from torch.shape_ops import unsqueeze, cat, squeeze, swap_axis;
+from torch.creation_ops import arange;
+from torch.vision_primitives import index2d;
+from torch.window_selection import index_vector, masked_fill, row_max;
+from torch.binary_ops import add, div, le;
+from torch.unary_ops import bitwise_not;
+from torch.linalg_ops import bmm;
+from torch.audio_sequence_ops import to_float;
+from torch.log_softmax_ops import log_softmax;
+from torch.quantile_ops import infinity;
+
+module medextractor_ends<B, F, Q, P, N, W>(
+    in field_states[B, F, P], in memory[B, Q, P], in end_keys[B, Q, P],
+    in batch[N], in field[N], in start[N], in lengths[B],
+    out end_position[N], out log_probability[N]) {
+    const divisor[];
+    offsets = arange<N=W>();
+    row = unsqueeze<AXIS=0>(x=offsets.y);
+    column = unsqueeze<AXIS=1>(x=start);
+    positions = add(a=column.y, b=row.y);
+    limits = index_vector(x=lengths, indices=batch);
+    last = unsqueeze<AXIS=1>(x=limits.y);
+    valid = le(a=positions.y, b=last.y);
+
+    selected = index2d(x=field_states, rows=batch, columns=field);
+    source = index2d(x=memory, rows=batch, columns=start);
+    keys = end_windows(keys=end_keys, batch=batch, positions=positions.y);
+    pair = cat<AXIS=1>(a=selected.y, b=source.y);
+    query = biased_fc<OUTPUT=P>(x=pair.y);
+    vector = unsqueeze<AXIS=1>(x=query.y);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    dots = bmm(a=vector.y, b=columns.y);
+    matrix = squeeze<AXIS=1>(x=dots.y);
+    raw = div(a=matrix.y, b=divisor);
+    scores = to_float(x=raw.y);
+    invalid = bitwise_not(x=valid.y);
+    penalty = infinity<NEGATIVE=1>();
+    masked = masked_fill(x=scores.y, mask=invalid.y, value=penalty.y);
+    probabilities = log_softmax<AXIS=1>(x=masked.y);
+    best = row_max(x=probabilities.y, values=log_probability);
+    absolute = add(a=start, b=best.indices, y=end_position);
+}

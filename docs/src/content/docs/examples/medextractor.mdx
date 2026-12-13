@@ -1,0 +1,83 @@
+---
+title: MedExtractor Liquid
+description: Score several fields in one note and turn candidate starts into complete text spans.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+[MedExtractor Liquid](https://huggingface.co/lion-ai/medextractor-liquid)
+uses one bidirectional encoder pass for all fields in a schema. The first
+entry scores possible starts. The second selects an inclusive end for
+each start you keep. Neither entry retains state after the call.
+
+## Score fields
+
+Call `medextractor_liquid<B,Q,F>` for `B` notes and `F` fields. Use a
+positive batch size and 1–24 fields. Set `Q` to the longest packed row
+including the schema, up to 2,048 tokens. Split larger schemas into
+separate calls.
+
+Tokenize each note, the header `\n\n### Fields\n` and each field line
+separately with automatic special tokens disabled. Concatenate BOS, the
+note tokens, the header and the field lines in order. Each line starts
+with `[F] ` and contains the field name, type and description separated
+by ` | `, with a final newline. For example, the line for one field might
+be `[F] author | text | author of the report\n`. Use `list[text]` for
+multiple authors. Reserve space for the header and complete schema
+before truncating the note. Right-pad shorter rows and keep each note's
+token offsets and retained length `T`.
+
+| Input | Shape and dtype | Values |
+| --- | --- | --- |
+| `ids` | int64 `[B,Q]` | Token IDs 0–65,535. Start with BOS 1 and pad with 0. |
+| `valid` | Boolean `[B,Q]` | True for the whole packed row including the schema, false for padding. |
+| `mean_w` | FP32 `[B,F,Q]` | For a field line spanning `[a,b)`, set its weights from `a` through `b-1` to `1/(b-a)`. Set the other weights to zero. |
+| `last_idx` | int64 `[B,F]` | The final token index `b-1` in each line, measured from BOS at index zero. |
+| `base_type` | int64 `[B,F]` | 0 for text, 1 for number, 2 for date or 3 for duration. Use the element type for a list. |
+| `is_list` | int64 `[B,F]` | 0 for one result or 1 for a list. |
+| `active` | Boolean `[B,F]` | True for each real field. Keep at least one active field per row and discard scores for inactive fields. |
+
+Read BF16 `start_logits[B,F,Q]` and `null_logits[B,F]`. Convert the
+scores to FP32 before selecting candidates. Restrict starts to note
+positions 1 through `T` for each sequence, so the header, schema, BOS and
+padding cannot become part of the answer.
+
+| Field | Publisher defaults for choosing starts |
+| --- | --- |
+| Scalar | Apply softmax to the null score and note scores together. Keep up to five starts with probability at least `1e-5`. Return null when the null probability is at least 0.3 or no start survives. |
+| List | For each note position compute `sigmoid(start_logit - null_logit)`. Keep probabilities strictly above 0.6. |
+
+Carry `field_states[B,F,256]`, `memory[B,Q,256]` and `end_keys[B,Q,256]`
+forward in BF16. Skip the second call when no candidate survives.
+
+<EntryInterfaces usage="score-fields" />
+
+## Select span ends
+
+Use `medextractor_liquid_ends<B,Q,F,N>` with the same batch, packed
+width and field count. Set `N` to the number of candidates in this call.
+The [publisher's implementation](https://huggingface.co/lion-ai/medextractor-liquid/blob/07bb5800a96a9626a826d717a326adf65457a21c/modeling_medextractor.py)
+groups up to 8,192 candidates per call. Reuse the three BF16 tensors from
+[Score fields](#score-fields) for every group.
+
+Pass int64 vectors `batch[N]` and `field[N]` containing the zero-based
+row and field index for each candidate. Pass `start[N]` as int64 packed
+positions, and `lengths[B]` as the retained note lengths, excluding BOS,
+the entire schema and padding. Each candidate must satisfy
+`1 ≤ start ≤ lengths[batch]`.
+
+Read int64 `end_position[N]` and FP32 `log_probability[N]`. The selected
+end lies between the start and the smaller of `start + 95` and that
+note's last position. Add the log of the chosen start probability to
+the returned log probability to rank complete spans. For a scalar, use
+the highest score. For a list, accept spans in descending score order,
+skip overlaps and then sort by position. Convert the inclusive endpoints
+to character offsets using the note tokenizer's rows `start - 1` and
+`end_position - 1`.
+
+For example, after a first call with `B=2` and `F=3`, two candidates for
+field 1 in the second note give `N=2`, `batch=[1,1]` and `field=[1,1]`.
+For `lengths=[8,4]` and `start=[2,4]` the second end must be 4. The first
+end may be 2, 3 or 4.
+
+<EntryInterfaces usage="select-span-ends" />

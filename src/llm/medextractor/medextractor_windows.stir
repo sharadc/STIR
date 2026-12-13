@@ -1,0 +1,11 @@
+from torch.shape_ops import unsqueeze;
+from torch.index_primitives import index2d;
+from torch.clipping import clamp_max;
+
+// Clipping keeps padded lookups in range. The end scorer masks every slot beyond the note.
+module end_windows<B, Q, P, N, W>(
+    in keys[B, Q, P], in batch[N], in positions[N, W], out y[N, W, P]) {
+    rows = unsqueeze<AXIS=1>(x=batch);
+    safe = clamp_max(x=positions, maximum=Q - 1);
+    windows = index2d(x=keys, rows=rows.y, columns=safe.y, y=y);
+}

@@ -1,0 +1,60 @@
+from medextractor_blocks import field_routing, field_decoder;
+from llm.lfm2.lfm25_encoder_features import lfm25_encoder_features;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.tensor_primitives import to_index;
+from torch.creation_ops import arange;
+from torch.shape_ops import unsqueeze, expand, squeeze, swap_axis;
+from torch.index_primitives import index2d;
+from torch.nn_ops import embedding;
+from torch.linalg_ops import bmm;
+from torch.binary_ops import add, div;
+
+module medextractor_fields<B, Q, F, D, H, KV, HD, FFN, KERNEL, VOCAB, P, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in mean_w[B, F, Q], in last_idx[B, F],
+    in base_type[B, F], in is_list[B, F], in active[B, F],
+    out field_states[B, F, P], out memory[B, Q, P], out null_logits[B, F],
+    out start_logits[B, F, Q], out end_keys[B, Q, P]) {
+    const type_table[4, P];
+    const list_table[2, P];
+    const divisor[];
+
+    sequence = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=sequence.y);
+    positions = expand<AXIS=0, SIZE=B>(x=row.y);
+    mask = to_index(x=valid);
+    encoder = lfm25_encoder_features<
+        D=D, H=H, KV=KV, HD=HD, F=FFN, KERNEL=KERNEL, VOCAB=VOCAB, PLAN=PLAN>(
+        ids=ids, valid=mask.y, positions=positions.y);
+    features = vision_norm(x=encoder.hidden);
+    tokens = biased_fc<OUTPUT=P>(x=features.y, y=memory);
+
+    pooled = bmm(a=mean_w, b=features.y);
+    batch = arange<N=B>();
+    rows = unsqueeze<AXIS=1>(x=batch.y);
+    final = index2d(x=features.y, rows=rows.y, columns=last_idx);
+    means = biased_fc<OUTPUT=P>(x=pooled.y);
+    last = biased_fc<OUTPUT=P>(x=final.y);
+    types = embedding(indices=base_type, weight=type_table);
+    lists = embedding(indices=is_list, weight=list_table);
+    summary = add(a=means.y, b=last.y);
+    typed = add(a=summary.y, b=types.y);
+    queries = add(a=typed.y, b=lists.y);
+    FOR route[i in 0:2] {
+        block = field_routing(x=i == 0 ? queries.y : route[i - 1].block.y,
+            memory=tokens.y, valid=valid);
+    }
+    FOR joint[i in 0:2] {
+        block = field_decoder(x=i == 0 ? route[1].block.y : joint[i - 1].block.y,
+            memory=tokens.y, valid=valid, active=active);
+    }
+
+    fields = vision_norm(x=joint[1].block.y, y=field_states);
+    absent = biased_fc<OUTPUT=1>(x=fields.y);
+    null_scores = squeeze<AXIS=2>(x=absent.y, y=null_logits);
+    starts = biased_fc<OUTPUT=P>(x=fields.y);
+    keys = biased_fc<OUTPUT=P>(x=tokens.y);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    dots = bmm(a=starts.y, b=columns.y);
+    scores = div(a=dots.y, b=divisor, y=start_logits);
+    ends = biased_fc<OUTPUT=P>(x=tokens.y, y=end_keys);
+}

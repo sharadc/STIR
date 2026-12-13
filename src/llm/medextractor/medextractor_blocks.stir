@@ -1,0 +1,45 @@
+from torch.key_padding_attention import padding_multihead_attention;
+from torch.binary_ops import add;
+from torch.unary_ops import bitwise_not, gelu, relu;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module field_attention<B, Q, K, D>(
+    in query[B, Q, D], in memory[B, K, D], in visible[B, K], out y[B, Q, D]) {
+    const input_weight[3 * D, D];
+    const input_bias[3 * D];
+    const output_weight[D, D];
+    const output_bias[D];
+    padding = bitwise_not(x=visible);
+    attention = padding_multihead_attention<HEADS=4>(
+        query=query, key=memory, value=memory, padding=padding.y,
+        input_weight=input_weight, input_bias=input_bias,
+        output_weight=output_weight, output_bias=output_bias, y=y);
+}
+
+// Each field reads the entire input before the joint blocks mix fields.
+module field_routing<B, F, Q, P>(
+    in x[B, F, P], in memory[B, Q, P], in valid[B, Q], out y[B, F, P]) {
+    normalized = vision_norm(x=x);
+    read = field_attention(query=normalized.y, memory=memory, visible=valid);
+    residual = add(a=x, b=read.y);
+    feed_forward = vision_norm(x=residual.y);
+    up = biased_fc<OUTPUT=4 * P>(x=feed_forward.y);
+    activated = gelu<APPROXIMATE=0>(x=up.y);
+    down = biased_fc<OUTPUT=P>(x=activated.y);
+    output = add(a=residual.y, b=down.y, y=y);
+}
+
+module field_decoder<B, F, Q, P>(
+    in x[B, F, P], in memory[B, Q, P], in valid[B, Q], in active[B, F], out y[B, F, P]) {
+    inputs = vision_norm(x=x);
+    mix = field_attention(query=inputs.y, memory=inputs.y, visible=active);
+    mixed = add(a=x, b=mix.y);
+    queries = vision_norm(x=mixed.y);
+    read = field_attention(query=queries.y, memory=memory, visible=valid);
+    residual = add(a=mixed.y, b=read.y);
+    feed_forward = vision_norm(x=residual.y);
+    up = biased_fc<OUTPUT=4 * P>(x=feed_forward.y);
+    activated = relu(x=up.y);
+    down = biased_fc<OUTPUT=P>(x=activated.y);
+    output = add(a=residual.y, b=down.y, y=y);
+}
