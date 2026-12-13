@@ -1,0 +1,49 @@
+from llm.m2m_100.m2m import m2m_prefill, m2m_decode;
+from llm.bart.bart import bart_embedding;
+from documents.donut.donut import donut_ffn;
+from llm.t5.t5 import layer_cache;
+from torch.binary_ops import add;
+
+module mbart_embedding<B, Q, D, VOCAB, LIMIT, static TARGET>(
+    in ids[B, Q], in extent past[], out y[B, Q, D]) {
+    learned = bart_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT, TARGET=TARGET>(past=past, ids=ids, y=y);
+}
+
+module mbart_prefill<B, E, Q, D, VOCAB, LIMIT, H, FFN, L, static GELU>(
+    in ids[B, E], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, Q],
+    out logits[B, Q, VOCAB], out encoded[B, E, D],
+    out self_cache: layer_cache<L, B, H, Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    const bias[1, VOCAB];
+    body = m2m_prefill<D=D, VOCAB=VOCAB, LIMIT=LIMIT, H=H, FFN=FFN, EL=L, L=L>(
+        ids=ids, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        encoded=encoded, self_cache=self_cache, cross_cache=cross_cache);
+    replace body.source with mbart_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT, TARGET=0>;
+    replace body.target with mbart_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT, TARGET=1>;
+    IF (GELU) {
+        FOR (i in 0:L) {
+            replace body.encoder[i].block.ffn with donut_ffn<FFN=FFN>;
+            replace body.decoder[i].block.ffn with donut_ffn<FFN=FFN>;
+        }
+    }
+    adjusted = add(a=body.logits, b=bias, y=logits);
+}
+
+module mbart_decode<B, E, Q, D, VOCAB, LIMIT, H, FFN, L, static GELU>(
+    in extent past[], in encoder_mask[B, E], in decoder_ids[B, Q], in decoder_bias[B, 1, Q, past + Q],
+    in past_cache: layer_cache<L, B, H, past, exact_div(D, H)>,
+    in context_cache: layer_cache<L, B, H, E, exact_div(D, H)>,
+    out logits[B, Q, VOCAB], out self_cache: layer_cache<L, B, H, past + Q, exact_div(D, H)>,
+    out cross_cache: layer_cache<L, B, H, E, exact_div(D, H)>) {
+    const bias[1, VOCAB];
+    body = m2m_decode<D=D, VOCAB=VOCAB, LIMIT=LIMIT, H=H, FFN=FFN, L=L>(
+        past=past, encoder_mask=encoder_mask, decoder_ids=decoder_ids, decoder_bias=decoder_bias,
+        past_cache=past_cache, context_cache=context_cache, self_cache=self_cache, cross_cache=cross_cache);
+    replace body.target with mbart_embedding<D=D, VOCAB=VOCAB, LIMIT=LIMIT, TARGET=1>;
+    IF (GELU) {
+        FOR (i in 0:L) {
+            replace body.decoder[i].block.ffn with donut_ffn<FFN=FFN>;
+        }
+    }
+    adjusted = add(a=body.logits, b=bias, y=logits);
+}

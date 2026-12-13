@@ -1,0 +1,68 @@
+---
+title: mBART
+description: Translate or summarize text with mBART and mBART-50 using language tokens and explicit decoder caches.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Start generation
+
+<EntryInterfaces usage="start-generation" />
+
+Choose the tokenizer and weights for your checkpoint. The token ordering
+depends on the release. Include the special tokens in the source length.
+
+| Release | Module | Vocabulary `V` | Source row before padding | First decoder IDs |
+| --- | --- | ---: | --- | --- |
+| Meta many-to-many translation | `mbart_large_50` | 250054 | Source language, text, EOS | `2`, target language ID |
+| TradeNewsSum | `mbart_large_50` | 250054 | Source language, text, EOS | `2`, then the requested summary language ID when forcing the language |
+| Gazeta | `mbart_large_cc25` | 250027 | Text, EOS, source language | `250021` (Russian) |
+| ARTeLab Fanpage, Il Post and MLSUM | `mbart_large_cc25` | 250027 | Text, EOS, source language | `250011` (Italian) |
+
+For mBART-50 translation, including both decoder IDs in the first call
+forces the target language. With a one-token prefix of `2`, pass the
+target language ID on the first continuation. Use the
+[release's language codes](https://huggingface.co/docs/transformers/en/model_doc/mbart).
+Gazeta has its own output projection. All releases share the input table
+between encoder and decoder.
+
+Set `B` to the positive batch size, `E` to the padded source width and
+`Q` to the decoder prefix width. Both widths range from 1 through 1024.
+Each input row must contain at least one valid source token.
+
+| Input | Type and layout | Contents |
+| --- | --- | --- |
+| `ids` | int64 `[B,E]` | Source IDs in `[0,V)`. Use EOS 2 and pad on the right with 1. |
+| `encoder_mask` | bool `[B,E]` | True for tokens to attend to, including special tokens. False for padding. |
+| `decoder_ids` | int64 `[B,Q]` | The decoder prefix, with no padding. |
+| `decoder_bias` | BF16 `[B,1,Q,Q]` | Zero through the diagonal. Use the most negative finite BF16 value for future columns. |
+
+Read `logits[B,Q,V]` at the last position to choose the next ID.
+`encoded[B,E,1024]` holds the normalized source features. Keep the source
+mask and both caches. Each cache contains `keys` and `values` in layer,
+batch, head, position, channel order. The self cache has shape
+`[12,B,16,Q,64]` and the cross cache has shape `[12,B,16,E,64]`.
+All outputs are BF16.
+
+## Continue generation
+
+<EntryInterfaces usage="continue-generation" />
+
+Use the matching `_decode` module, keeping `B` and `E` fixed. Pass the
+previous `self_cache` as `past_cache` and `cross_cache` as `context_cache`.
+Set the scalar extent `past` to the number of decoder tokens already cached
+across the batch. All rows share this length. Pass the same `encoder_mask`
+and only the `Q` new `decoder_ids`. Choose `Q ≥ 1` and `past + Q ≤ 1024`.
+
+Supply `decoder_bias[B,1,Q,past+Q]`. For query `i` starting at zero, expose
+columns through `past+i` with zero and block later columns as in prefill.
+The decoder returns new `logits[B,Q,V]`, appends `Q` positions to each self
+tensor and returns the cross cache unchanged.
+
+| Call | What to pass | What to keep |
+| --- | --- | --- |
+| `mbart_large_50<B=1,E=32,Q=2>` | A tokenized source, its mask, `[2, target_language_id]` and a causal bias. | Save both caches and the mask. Choose token `a` from the second row of logits. |
+| `mbart_large_50_decode<B=1,E=32,Q=1>` | `past=2`, both saved caches, the mask, `[a]` and a zero bias of shape `[1,1,1,3]`. | Keep the returned self and cross caches. Use `past=3` for the next call. |
+
+Stop at generated EOS or the chosen output limit. Start a new prefill
+when the source changes.
