@@ -1,6 +1,6 @@
 ---
 title: EfficientNet image classifiers
-description: EfficientNet B0 through B7 inference in STIR.
+description: EfficientNet and EfficientNetV2 image classification in STIR.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -29,3 +29,35 @@ configurations scale channel widths and block repetitions.
 Set `B`, `H`, and `W` to the batch size and the input height and width. Supply the checkpoint processor’s RGB tensor as `[batch, channel, height, width]`. Use the checkpoint’s image resize and normalization. Each call processes the supplied image batch independently.
 
 <EntryInterfaces />
+
+## timm classification
+
+Call once per image batch, with no state between calls. Set `B`, `H`
+and `W` to the positive batch size, height and width of the processed
+RGB images. Pass BF16 `pixels[B, 3, H, W]`. The output
+`features[B, D, ceil(H/32), ceil(W/32)]` comes from the final activated
+convolution, immediately before global pooling. `logits[B, classes]`
+contains the unnormalized scores in checkpoint label order.
+
+| Checkpoint under `timm/` | Default side | Test side | Channels D | Classes |
+| --- | --- | --- | --- | --- |
+| `efficientnet_b0.ra_in1k` | 224 | 224 | 1,280 | 1,000 |
+| `efficientnet_b3.ra2_in1k` | 288 | 320 | 1,536 | 1,000 |
+| `efficientnetv2_rw_s.ra2_in1k` | 288 | 384 | 1,792 | 1,000 |
+| `efficientnetv2_rw_m.agc_in1k` | 320 | 416 | 2,152 | 1,000 |
+| `tf_efficientnetv2_s.in21k_ft_in1k` | 300 | 384 | 1,280 | 1,000 |
+| `tf_efficientnetv2_s.in21k` | 300 | 384 | 1,280 | 21,843 |
+
+Use bicubic resize and a square center crop. Resize the shorter edge
+to 256 for B0 and to the desired side for the other entries. Scale RGB
+to `[0, 1]`. For the two `tf_` releases, map it to `[-1, 1]` with
+`2 * image - 1`. For all others subtract `(0.485, 0.456, 0.406)` and
+divide by `(0.229, 0.224, 0.225)`.
+
+At each 3 × 3 stride-two convolution, the `tf_` entries pad an even
+dimension only on its trailing edge and an odd dimension on both
+edges. The next layer uses the parity of its own input. For example,
+height 300 becomes 150 and then 75. Supply the processed pixels
+directly, without adding this convolution padding yourself.
+
+<EntryInterfaces usage="timm-classification" />

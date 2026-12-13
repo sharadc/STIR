@@ -1,0 +1,14 @@
+from timm_efficientnet import timm_efficientnet;
+
+module timm_tf_efficientnetv2_s_in21k<B, H, W>(in pixels[B, 3, H, W],
+    out features[B, 1280, floor_div(H + 31, 32), floor_div(W + 31, 32)], out logits[B, 21843]) {
+    model = timm_efficientnet<STEM=24, HIDDEN=1280, CLASSES=21843, TF=1,
+        PLAN=[
+            {kind: 0, width: 24, depth: 2, kernel: 3, expand: 1, stride: 1},
+            {kind: 1, width: 48, depth: 4, kernel: 3, expand: 4, stride: 2},
+            {kind: 1, width: 64, depth: 4, kernel: 3, expand: 4, stride: 2},
+            {kind: 3, width: 128, depth: 6, kernel: 3, expand: 4, stride: 2},
+            {kind: 3, width: 160, depth: 9, kernel: 3, expand: 6, stride: 1},
+            {kind: 3, width: 256, depth: 15, kernel: 3, expand: 6, stride: 2}]>(
+        pixels=pixels, features=features, logits=logits);
+}

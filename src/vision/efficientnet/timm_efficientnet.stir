@@ -1,0 +1,81 @@
+from efficientnet_ops import eff_conv, eff_squeeze;
+from vision.mobilenet.mobilenet_ops import same_padding;
+from vision.resnet.resnet_ops import resnet_projection;
+from torch.binary_ops import add;
+from torch.cnn_primitives import adaptive_avg_pool2d;
+from torch.image_statistics import spatial_pad2d;
+from torch.shape_ops import flatten;
+
+// Stride-two convolutions in the TensorFlow exports pad odd and even
+// lengths differently. The other checkpoints use symmetric padding.
+module timm_eff_spatial<B, C, H, W, OUTPUT, KERNEL, STRIDE, GROUPS, TF>(
+    in x[B, C, H, W], out y) {
+    static ASYMMETRIC = TF ? STRIDE == 2 : 0;
+    IF (ASYMMETRIC) {
+        static PX = same_padding(W, KERNEL, STRIDE);
+        static PY = same_padding(H, KERNEL, STRIDE);
+        static LEFT = floor_div(PX, 2);
+        static TOP = floor_div(PY, 2);
+        padded = spatial_pad2d<LEFT=LEFT, RIGHT=PX - LEFT, TOP=TOP, BOTTOM=PY - TOP>(x=x, y=input);
+    }
+    else {
+        input = x;
+    }
+    layer = eff_conv<OUTPUT=OUTPUT, KERNEL=KERNEL, STRIDE=STRIDE, GROUPS=GROUPS,
+        PADDING=(ASYMMETRIC ? 0 : floor_div(KERNEL, 2)), ACT=1>(x=input, y=y);
+}
+
+// KIND 0 is a single convolution, 1 a fused expansion, 2 a depthwise
+// separable block, and 3 an inverted residual with a pointwise expansion.
+module timm_eff_block<B, C, H, W, OUTPUT, KIND, KERNEL, EXPAND, STRIDE, TF>(
+    in x[B, C, H, W], out y) {
+    static INNER = KIND == 0 ? OUTPUT : C * EXPAND;
+    IF (KIND == 3) {
+        expansion = eff_conv<OUTPUT=INNER, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1, ACT=1>(
+            x=x, y=expanded);
+    }
+    else {
+        expanded = x;
+    }
+    spatial = timm_eff_spatial<OUTPUT=INNER, KERNEL=KERNEL, STRIDE=STRIDE,
+        GROUPS=(KIND >= 2 ? INNER : 1), TF=TF>(x=expanded);
+    IF (KIND >= 2) {
+        squeeze = eff_squeeze<SQUEEZE=exact_div(C, 4)>(x=spatial.y, y=hidden);
+    }
+    else {
+        hidden = spatial.y;
+    }
+    IF (KIND == 0) {
+        main = hidden;
+    }
+    else {
+        project = eff_conv<OUTPUT=OUTPUT, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1, ACT=0>(
+            x=hidden, y=main);
+    }
+    IF (C == OUTPUT ? STRIDE == 1 : 0) {
+        residual = add(a=main, b=x, y=y);
+    }
+    else {
+        y = main;
+    }
+}
+
+module timm_efficientnet<B, C, H, W, STEM, HIDDEN, CLASSES, TF, static PLAN>(
+    in pixels[B, C, H, W], out features, out logits[B, CLASSES]) {
+    stem = timm_eff_spatial<OUTPUT=STEM, KERNEL=3, STRIDE=2, GROUPS=1, TF=TF>(x=pixels);
+    FOR stages[i in 0:len(PLAN)] {
+        FOR blocks[j in 0:PLAN[i].depth] {
+            block = timm_eff_block<OUTPUT=PLAN[i].width, KIND=PLAN[i].kind,
+                KERNEL=PLAN[i].kernel, EXPAND=PLAN[i].expand,
+                STRIDE=(j == 0 ? PLAN[i].stride : 1), TF=TF>(
+                x=j > 0 ? blocks[j - 1].block.y : (i == 0 ? stem.y : stages[i - 1].last));
+        }
+        last = blocks[PLAN[i].depth - 1].block.y;
+    }
+    head = eff_conv<OUTPUT=HIDDEN, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1, ACT=1>(
+        x=stages[len(PLAN) - 1].last, y=features);
+    pool = adaptive_avg_pool2d<OH=1, OW=1>(x=features);
+    spatial = flatten<AXIS=2>(x=pool.y);
+    vector = flatten<AXIS=1>(x=spatial.y);
+    classifier = resnet_projection<OUTPUT=CLASSES>(x=vector.y, y=logits);
+}

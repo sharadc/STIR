@@ -1,0 +1,15 @@
+from timm_efficientnet import timm_efficientnet;
+
+module timm_efficientnet_b3<B, H, W>(in pixels[B, 3, H, W],
+    out features[B, 1536, floor_div(H + 31, 32), floor_div(W + 31, 32)], out logits[B, 1000]) {
+    model = timm_efficientnet<STEM=40, HIDDEN=1536, CLASSES=1000, TF=0,
+        PLAN=[
+            {kind: 2, width: 24, depth: 2, kernel: 3, expand: 1, stride: 1},
+            {kind: 3, width: 32, depth: 3, kernel: 3, expand: 6, stride: 2},
+            {kind: 3, width: 48, depth: 3, kernel: 5, expand: 6, stride: 2},
+            {kind: 3, width: 96, depth: 5, kernel: 3, expand: 6, stride: 2},
+            {kind: 3, width: 136, depth: 5, kernel: 5, expand: 6, stride: 1},
+            {kind: 3, width: 232, depth: 6, kernel: 5, expand: 6, stride: 2},
+            {kind: 3, width: 384, depth: 2, kernel: 3, expand: 6, stride: 1}]>(
+        pixels=pixels, features=features, logits=logits);
+}
