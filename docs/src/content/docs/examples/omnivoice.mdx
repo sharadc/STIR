@@ -1,0 +1,49 @@
+---
+title: OmniVoice
+description: Predict the next audio codes for a partially filled grid with bidirectional attention.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Denoise a token grid
+
+Call `omnivoice_step` once per iteration. Set `B` to the number of
+rows and `Q` to the padded column count, including the prompt and
+reference audio. Use at least one row and 1 to 40,960 columns.
+
+| Input | What to pass |
+| --- | --- |
+| `input_ids[B,8,Q]` | Int64 IDs. Repeat each text ID (0–151675) across all eight codebooks. In audio columns, put one code (0–1023) per book or 1024 for an unfilled slot. Use 1024 for padding. |
+| `audio_mask[B,Q]` | Boolean. True for reference and target audio, including unfilled slots. False for text and padding. |
+| `visible[B,1,Q,Q]` | Boolean. True lets the query in the first column axis attend to the key in the second. Set the entire square of valid columns to true in each row. |
+| `positions[B,Q]` | Int64 positions from 0 to `Q − 1` in each row. |
+
+The output `logits[B,8,Q,1025]` contains BF16 scores for each
+codebook and column. Keep only the target columns. Convert the
+scores to FP32 for guidance and exclude 1024 when choosing codes.
+
+### Carry the grid between calls
+
+For classifier-free guidance on `N` prompts use `B = 2 × N`. The
+first `N` rows contain text, optional reference audio and then the
+target. The last `N` rows contain only the corresponding target,
+starting at column zero. Pad on the right. Leave padding visibility
+false except on the diagonal of the target-only rows.
+
+For example, use `B=2` and `Q=9` with a five-column prompt and four
+target columns. Columns are numbered from zero.
+
+1. Pass 1024 in all eight books of columns 5–8 in row 0 and columns
+   0–3 in row 1. Combine each pair of target scores and choose slots
+   to fill according to your sampling schedule.
+2. If book 0 of the first target column receives code 87, put 87 in
+   both `input_ids[0,0,5]` and `input_ids[1,0,0]`. Keep all earlier
+   selections and pass the updated grid with the same masks and
+   positions.
+
+Repeat until the grid is full, then pass its eight code streams to
+the audio decoder. The caller owns the schedule and the grid. There
+is no key/value cache. Audio encoding and waveform synthesis are
+separate steps.
+
+<EntryInterfaces usage="denoise-a-token-grid" />

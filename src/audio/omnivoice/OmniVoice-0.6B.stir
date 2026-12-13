@@ -1,0 +1,9 @@
+from omnivoice import omnivoice_model;
+
+// One bidirectional denoising step. The caller owns the mask schedule.
+module omnivoice_step<B, Q>(in input_ids[B, 8, Q], in audio_mask[B, Q], in visible[B, 1, Q, Q],
+    in positions[B, Q], out logits[B, 8, Q, 1025]) {
+    model = omnivoice_model<C=8, AUDIO=1025, VOCAB=151676, D=1024, H=16, KV=8, HD=128,
+        FFN=3072, LAYERS=28>(
+        input_ids=input_ids, audio_mask=audio_mask, visible=visible, positions=positions, logits=logits);
+}
