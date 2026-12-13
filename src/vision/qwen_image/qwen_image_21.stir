@@ -1,0 +1,79 @@
+from qwen_image_21_blocks import qi21_linear, qi21_text, qi21_condition, qi21_qkv, qi21_update, qi21_output;
+from torch.shape_ops import cat, select, slice, unsqueeze, swap_axis;
+from torch.selection_ops import index_select;
+from torch.forecast_ops import ones_matrix;
+from torch.patch_sequence_ops import zero_matrix;
+from torch.forecast_mask_ops import visible_sdpa;
+from torch.audio_sequence_ops import key_masked_sdpa;
+
+// M counts all image tokens. P contains the T text tokens and any reference images.
+module qi21_extract<B, M, T, P, IN, OUT, E, D, H, K, FFN, LAYERS>(
+    in latent[B, M, IN], in text[B, T, E], in prefix_order[P], in timestep[B],
+    in rope[T + M, exact_div(K, 2), 2], in visible[B, 1, T + M, T + M],
+    out velocity[B, T + M - P, OUT],
+    out keys[LAYERS, B, P, H, K], out values[LAYERS, B, P, H, K]) {
+    projected = qi21_linear<CO=D>(x=latent);
+    language = qi21_text<D=D>(x=text);
+    combined = cat<AXIS=1>(a=language.y, b=projected.y);
+    prefix = index_select<AXIS=1>(x=combined.y, indices=prefix_order);
+    suffix = slice<AXIS=1, START=P, STOP=T + M, STEP=1>(x=combined.y);
+    sequence = cat<AXIS=1>(a=prefix.y, b=suffix.y);
+    frozen = zero_matrix<R=1, C=P>();
+    noisy = ones_matrix<R=1, C=T + M - P>();
+    together = cat<AXIS=1>(a=frozen.y, b=noisy.y);
+    target = unsqueeze<AXIS=2>(x=together.y);
+    step = qi21_condition<D=D>(timestep=timestep);
+    FOR layers[i in 0:LAYERS] {
+        input = i == 0 ? sequence.y : layers[i - 1].block.y;
+        heads = qi21_qkv<H=H, K=K>(x=input, modulation=step.modulation, target=target.y, rope=rope);
+        q = swap_axis<AXIS0=1, AXIS1=2>(x=heads.query);
+        k = swap_axis<AXIS0=1, AXIS1=2>(x=heads.key);
+        v = swap_axis<AXIS0=1, AXIS1=2>(x=heads.value);
+        attention = visible_sdpa(query=q.y, key=k.y, value=v.y, visible=visible);
+        rows = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+        block = qi21_update<FFN=FFN>(x=input, attended=rows.y, gate=heads.gate,
+            modulation=heads.after, target=target.y);
+        prefix_k = slice<AXIS=1, START=0, STOP=P, STEP=1>(x=heads.key);
+        prefix_v = slice<AXIS=1, START=0, STOP=P, STEP=1>(x=heads.value);
+        key_row = unsqueeze<AXIS=0>(x=prefix_k.y);
+        value_row = unsqueeze<AXIS=0>(x=prefix_v.y);
+        IF (i == 0) {
+            saved_k = key_row.y;
+            saved_v = value_row.y;
+        } else {
+            joined_k = cat<AXIS=0>(a=layers[i - 1].saved_k, b=key_row.y, y=saved_k);
+            joined_v = cat<AXIS=0>(a=layers[i - 1].saved_v, b=value_row.y, y=saved_v);
+        }
+    }
+    result = qi21_output<OUT=OUT>(x=layers[LAYERS - 1].block.y, embedding=step.embedding, target=target.y);
+    image = slice<AXIS=1, START=P, STOP=T + M, STEP=1>(x=result.y, y=velocity);
+    keys = layers[LAYERS - 1].saved_k;
+    values = layers[LAYERS - 1].saved_v;
+}
+
+module qi21_cached<B, N, P, IN, OUT, D, H, K, FFN, LAYERS>(
+    in latent[B, N, IN], in timestep[B], in rope[N, exact_div(K, 2), 2],
+    in valid[B, 1, 1, P + N], in keys[LAYERS, B, P, H, K], in values[LAYERS, B, P, H, K],
+    out velocity[B, N, OUT]) {
+    projected = qi21_linear<CO=D>(x=latent);
+    noisy = ones_matrix<R=1, C=N>();
+    target = unsqueeze<AXIS=2>(x=noisy.y);
+    step = qi21_condition<D=D>(timestep=timestep);
+    FOR layers[i in 0:LAYERS] {
+        input = i == 0 ? projected.y : layers[i - 1].block.y;
+        heads = qi21_qkv<H=H, K=K>(x=input, modulation=step.modulation, target=target.y, rope=rope);
+        prefix_k = select<AXIS=0, INDEX=i>(x=keys);
+        prefix_v = select<AXIS=0, INDEX=i>(x=values);
+        joined_k = cat<AXIS=1>(a=prefix_k.y, b=heads.key);
+        joined_v = cat<AXIS=1>(a=prefix_v.y, b=heads.value);
+        q = swap_axis<AXIS0=1, AXIS1=2>(x=heads.query);
+        k = swap_axis<AXIS0=1, AXIS1=2>(x=joined_k.y);
+        v = swap_axis<AXIS0=1, AXIS1=2>(x=joined_v.y);
+        attention = key_masked_sdpa(query=q.y, key=k.y, value=v.y, key_mask=valid);
+        rows = swap_axis<AXIS0=1, AXIS1=2>(x=attention.y);
+        block = qi21_update<FFN=FFN>(x=input, attended=rows.y, gate=heads.gate,
+            modulation=heads.after, target=target.y);
+    }
+    result = qi21_output<OUT=OUT>(x=layers[LAYERS - 1].block.y, embedding=step.embedding,
+        target=target.y, y=velocity);
+}

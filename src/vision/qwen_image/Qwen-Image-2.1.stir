@@ -1,0 +1,20 @@
+from qwen_image_21 import qi21_extract, qi21_cached;
+
+// M includes reference tokens followed by target image tokens. P is the fixed prefix length.
+module qwen_image_21_extract<B, M, T, P>(
+    in latent[B, M, 64], in text[B, T, 4096], in prefix_order[P], in timestep[B],
+    in rope[T + M, 64, 2], in visible[B, 1, T + M, T + M],
+    out velocity[B, T + M - P, 64],
+    out keys[32, B, P, 32, 128], out values[32, B, P, 32, 128]) {
+    model = qi21_extract<IN=64, OUT=64, E=4096, D=4096, H=32, K=128, FFN=12288, LAYERS=32>(
+        latent=latent, text=text, prefix_order=prefix_order, timestep=timestep, rope=rope,
+        visible=visible, velocity=velocity, keys=keys, values=values);
+}
+
+// N counts only target tokens. Neither state tensor changes during denoising.
+module qwen_image_21_cached<B, N, P>(
+    in latent[B, N, 64], in timestep[B], in rope[N, 64, 2], in valid[B, 1, 1, P + N],
+    in keys[32, B, P, 32, 128], in values[32, B, P, 32, 128], out velocity[B, N, 64]) {
+    model = qi21_cached<IN=64, OUT=64, D=4096, H=32, K=128, FFN=12288, LAYERS=32>(
+        latent=latent, timestep=timestep, rope=rope, valid=valid, keys=keys, values=values, velocity=velocity);
+}

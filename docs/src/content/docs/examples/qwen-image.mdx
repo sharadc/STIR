@@ -1,0 +1,84 @@
+---
+title: Qwen Image
+description: Denoise a target image from text or reference images, and reuse the prompt across timesteps.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+The [Qwen Image 2.1](https://huggingface.co/Qwen/Qwen-Image-2.1)
+entries implement the diffusion transformer. The caller prepares the
+Qwen3-VL prompt and VAE latents, advances the scheduler and decodes the
+result. Start with `qwen_image_21_extract`, then use
+`qwen_image_21_cached` for the remaining steps.
+
+## Extract the prefix
+
+Use `B` rows with the same token layout. For each image use positive
+pixel dimensions divisible by 32. Divide each dimension by 16 to get its
+latent grid. Flatten that grid by rows, with columns changing fastest.
+Each position has 64 channels.
+
+| Size | What it counts |
+| --- | --- |
+| `T` | Text positions, including padding. Remove the VLM's image placeholder rows. |
+| `M` | All reference positions, then the target positions. |
+| `P` | Length of the fixed prefix after interleaving text with reference positions. `P=T` for text alone. |
+| `N` | Target positions, computed as `T+M-P`. The target is always last. |
+
+Set positive `B`, `M`, `T` and `P` at elaboration. Require
+`T ≤ P < T+M`. In the following table `Q=T+M`.
+
+| Input | Contents |
+| --- | --- |
+| `latent[B,M,64]` | BF16. Concatenate the encoded references in prompt order and the initial noisy target. |
+| `text[B,T,4096]` | BF16 prompt embeddings in text order. |
+| `prefix_order[P]` | Int64 indices into the concatenation of projected text and projected images. Use every index from 0 through `P-1` once. |
+| `timestep[B]` | BF16 flow scheduler timestep divided by 1,000. The transformer supplies time zero for prefix tokens. |
+| `rope[Q,64,2]` | FP32 real and imaginary pairs in joint token order. Use the same table for all rows. |
+| `visible[B,1,Q,Q]` | Boolean mask by query and key. True admits the key. Exclude padded keys from every row. |
+
+For a text query, admit keys through that position. For a reference
+image query, admit keys through the end of that image, including every
+position in that image. Target queries can see all valid keys. This keeps
+the prefix independent of the target. Each image placeholder in the
+Qwen3-VL prompt expands into four image positions.
+
+For example, six text positions with one 2 by 2 reference grid after the
+third text position give `P=10` and
+`prefix_order=[0,1,2,6,7,8,9,3,4,5]`. With an additional 2 by 4
+target grid, set `M=12`. The 18 joint positions yield eight target rows.
+For a text-only prompt, use `prefix_order=[0,...,T-1]`.
+
+To prepare `rope`, use the checkpoint's `QwenImage21Rope` with theta
+10,000 and axis widths `[16,56,56]`. Supply one `(1,h,w)` per reference
+followed by the target, plus a length-`Q` Boolean vector marking image
+positions. Convert the result with `torch.view_as_real`. The first axis
+advances by one per text token and by `max(h,w)` per image. Keep the
+positive indices below 8,192 and the negative spatial indices at or above
+−1,024.
+
+Read BF16 `velocity[B,N,64]` and the BF16 prefix tensors `keys` and
+`values`, each `[32,B,P,32,128]` in layer, batch, position, head and
+channel order. The keys already have rotary position encoding.
+
+<EntryInterfaces usage="extract-the-prefix" />
+
+## Reuse the prefix
+
+Set `B` and `P` as in the first call. Set `N` to the positive number
+of target grid positions. Call `qwen_image_21_cached` at each later step.
+
+| Step | Inputs | Outputs and state |
+| --- | --- | --- |
+| First timestep | Call the extraction entry with the whole sequence. | Apply `velocity` to the target through the scheduler. Save `keys` and `values`. |
+| Next timestep | Pass the updated BF16 `latent[B,N,64]`, the new BF16 `timestep[B]` divided by 1,000, and the saved tensors. Use only the final `N` rows of the FP32 rotary table. | Read BF16 `velocity[B,N,64]`. Keep both prefix tensors unchanged. |
+
+Supply Boolean `valid[B,1,1,P+N]` for cached attention. True admits
+a key. Reuse the key visibility of a target query in the first call.
+The cached rotary input is `rope[N,64,2]`. Keep the scheduler history
+outside STIR. Changing the prompt, references, grid layout or padding
+requires a fresh extraction. For classifier-free guidance, maintain
+separate positive and negative prefixes and combine their predictions
+before advancing the same target.
+
+<EntryInterfaces usage="reuse-the-prefix" />

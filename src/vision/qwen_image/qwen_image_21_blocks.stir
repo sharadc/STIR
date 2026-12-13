@@ -1,0 +1,144 @@
+from torch.binary_ops import add, mul, pow;
+from torch.unary_ops import cos, sin, silu, rsqrt, tanh, gelu;
+from torch.reduction_ops import mean;
+from torch.selection_ops import where;
+from torch.nn_ops import layer_norm, linear;
+from torch.shape_ops import cat, flatten, unflatten, unsqueeze, squeeze, chunk, slice, view_as_complex, view_as_real;
+from torch.patch_sequence_ops import zero_matrix;
+
+module qi21_linear<B, Q, CI, CO>(in x[B, Q, CI], out y[B, Q, CO]) {
+    const weight[CO, CI];
+    result = linear(x=x, weight=weight, y=y);
+}
+
+module qi21_text<B, T, E, D>(in x[B, T, E], out y[B, T, D]) {
+    const weight[E];
+    const epsilon[];
+    const one[];
+    const two[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    bounded = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=bounded.y);
+    normalized = mul(a=x, b=inverse.y);
+    shifted = add(a=weight, b=one);
+    scaled = mul(a=normalized.y, b=shifted.y);
+    first = qi21_linear<CO=D>(x=scaled.y);
+    activated = gelu<APPROXIMATE=1>(x=first.y);
+    second = qi21_linear<CO=D>(x=activated.y, y=y);
+}
+
+// The final row is the fixed time-zero condition for all prefix positions.
+module qi21_condition<B, D>(in timestep[B], out embedding[B + 1, D], out modulation[B + 1, 4 * D]) {
+    const frequencies[128];
+    const factor[];
+    const first[D, 256];
+    const second[D, D];
+    const projection[4 * D, D];
+    zeros = zero_matrix<R=1, C=1>();
+    zero = squeeze<AXIS=0>(x=zeros.y);
+    batch = cat(a=timestep, b=zero.y);
+    scaled = mul(a=factor, b=batch.y);
+    times = unsqueeze<AXIS=1>(x=scaled.y);
+    table = unsqueeze<AXIS=0>(x=frequencies);
+    phase = mul(a=times.y, b=table.y);
+    cosine = cos(x=phase.y);
+    sine = sin(x=phase.y);
+    features = cat<AXIS=1>(a=cosine.y, b=sine.y);
+    lifted = linear(x=features.y, weight=first);
+    activation = silu(x=lifted.y);
+    embedded = linear(x=activation.y, weight=second, y=embedding);
+    activated = silu(x=embedding);
+    params = linear(x=activated.y, weight=projection, y=modulation);
+}
+
+module qi21_choose<B, Q, D>(in x[B + 1, D], in target[1, Q, 1], out y[B, Q, D]) {
+    times = slice<AXIS=0, START=0, STOP=B, STEP=1>(x=x);
+    fixed = slice<AXIS=0, START=B, STOP=B + 1, STEP=1>(x=x);
+    varied = unsqueeze<AXIS=1>(x=times.y);
+    shared = unsqueeze<AXIS=0>(x=fixed.y);
+    selected = where(condition=target, a=varied.y, b=shared.y, y=y);
+}
+
+module qi21_modulate<B, Q, D>(
+    in x[B, Q, D], in modulation[B + 1, 2 * D], in target[1, Q, 1],
+    out y[B, Q, D], out gate[B, Q, D]) {
+    const epsilon[];
+    const one[];
+    norm = layer_norm(x=x, epsilon=epsilon);
+    parts = chunk<AXIS=1>(x=modulation);
+    scale = qi21_choose<B=B>(x=parts.left, target=target);
+    coefficient = qi21_choose<B=B>(x=parts.right, target=target, y=gate);
+    shifted = add(a=one, b=scale.y);
+    scaled = mul(a=norm.y, b=shifted.y, y=y);
+}
+
+module qi21_rotate<B, Q, H, K>(
+    in x[B, Q, H, K], in rope[Q, exact_div(K, 2), 2], out y[B, Q, H, K]) {
+    const weight[K];
+    const epsilon[];
+    const two[];
+    squared = pow(a=x, b=two);
+    variance = mean<AXIS=3, KEEPDIM=1>(x=squared.y);
+    bounded = add(a=variance.y, b=epsilon);
+    inverse = rsqrt(x=bounded.y);
+    normalized = mul(a=x, b=inverse.y);
+    scaled = mul(a=normalized.y, b=weight);
+    pairs = unflatten<AXIS=3, FACTOR=exact_div(K, 2)>(x=scaled.y);
+    z = view_as_complex(x=pairs.y);
+    coefficients = view_as_complex(x=rope);
+    table = unsqueeze<AXIS=1>(x=coefficients.y);
+    rotated = mul(a=z.y, b=table.y);
+    reals = view_as_real(x=rotated.y);
+    flat = flatten<AXIS=3>(x=reals.y, y=y);
+}
+
+module qi21_qkv<B, Q, D, H, K>(
+    in x[B, Q, D], in modulation[B + 1, 4 * D], in target[1, Q, 1], in rope[Q, exact_div(K, 2), 2],
+    out query[B, Q, H, K], out key[B, Q, H, K], out value[B, Q, H, K],
+    out gate[B, Q, D], out after[B + 1, 2 * D]) {
+    halves = chunk<AXIS=1>(x=modulation);
+    before = qi21_modulate(x=x, modulation=halves.left, target=target, gate=gate);
+    queries = qi21_linear<CO=H * K>(x=before.y);
+    keys = qi21_linear<CO=H * K>(x=before.y);
+    values = qi21_linear<CO=H * K>(x=before.y);
+    q = unflatten<AXIS=2, FACTOR=H>(x=queries.y);
+    k = unflatten<AXIS=2, FACTOR=H>(x=keys.y);
+    v = unflatten<AXIS=2, FACTOR=H>(x=values.y, y=value);
+    normalized_q = qi21_rotate(x=q.y, rope=rope, y=query);
+    normalized_k = qi21_rotate(x=k.y, rope=rope, y=key);
+    after = halves.right;
+}
+
+module qi21_update<B, Q, D, H, K, FFN>(
+    in x[B, Q, D], in attended[B, Q, H, K], in gate[B, Q, D],
+    in modulation[B + 1, 2 * D], in target[1, Q, 1], out y[B, Q, D]) {
+    merged = flatten<AXIS=2>(x=attended);
+    attention = qi21_linear<CO=D>(x=merged.y);
+    factor = tanh(x=gate);
+    weighted = mul(a=factor.y, b=attention.y);
+    residual = add(a=x, b=weighted.y);
+    after = qi21_modulate(x=residual.y, modulation=modulation, target=target);
+    up = qi21_linear<CO=FFN>(x=after.y);
+    control = qi21_linear<CO=FFN>(x=after.y);
+    activation = silu(x=control.y);
+    product = mul(a=activation.y, b=up.y);
+    down = qi21_linear<CO=D>(x=product.y);
+    second = tanh(x=after.gate);
+    update = mul(a=second.y, b=down.y);
+    result = add(a=residual.y, b=update.y, y=y);
+}
+
+module qi21_output<B, Q, D, OUT>(
+    in x[B, Q, D], in embedding[B + 1, D], in target[1, Q, 1], out y[B, Q, OUT]) {
+    const epsilon[];
+    const one[];
+    const weight[D, D];
+    activation = silu(x=embedding);
+    projected = linear(x=activation.y, weight=weight);
+    scale = qi21_choose<B=B>(x=projected.y, target=target);
+    norm = layer_norm(x=x, epsilon=epsilon);
+    shifted = add(a=one, b=scale.y);
+    features = mul(a=norm.y, b=shifted.y);
+    output = qi21_linear<CO=OUT>(x=features.y, y=y);
+}
