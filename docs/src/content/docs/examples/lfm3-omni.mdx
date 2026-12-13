@@ -1,17 +1,32 @@
 ---
-title: LFM3 Omni
+title: LFM3 Omni and LFM3 Audio
 description: Assemble a multimodal prompt, continue the hybrid decoder and convert speech between waveforms and codebooks.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
-[LiquidAI/LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B)
-uses one sequence of 2,048-wide embeddings for language, images, video
-and speech. The caller runs the checkpoint processor and replaces
-placeholder rows before running the language backbone. For example,
-to transcribe a recording, embed the formatted prompt, replace its
-audio rows with the valid embeddings from [Encode audio](#encode-audio)
-and prefill the language backbone.
+[LFM3 Omni 2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) and
+[LFM3 Audio 2B](https://huggingface.co/LiquidAI/LFM3-Audio-2B)
+use the same speech interfaces. Choose the modules for one checkpoint
+and keep its parameters and caches together.
+
+| Operation | LFM3 Omni | LFM3 Audio |
+| --- | --- | --- |
+| [Embed text](#embed-text) | `lfm3_omni_2b_tokens` | `lfm3_audio_2b_tokens` |
+| [Encode images and video](#encode-images-and-video) | `lfm3_omni_2b_vision` | Unavailable |
+| [Encode audio](#encode-audio) | `lfm3_omni_2b_audio` | `lfm3_audio_2b_audio` |
+| [Run the language backbone](#run-the-language-backbone) | `lfm3_omni_2b_language` | `lfm3_audio_2b_language` |
+| [Predict speech codes](#predict-speech-codes) | `lfm3_omni_2b_depth` | `lfm3_audio_2b_depth` |
+| [Feed back speech](#feed-back-speech) | `lfm3_omni_2b_feedback` | `lfm3_audio_2b_feedback` |
+| [Encode reference speech](#encode-reference-speech) | `lfm3_omni_2b_encode` | `lfm3_audio_2b_encode` |
+| [Render speech](#render-speech) | `lfm3_omni_2b_decode` | `lfm3_audio_2b_decode` |
+
+Both checkpoints take a sequence of 2,048-wide embeddings. To
+transcribe a recording, embed the processor's formatted prompt, replace
+its audio rows with the valid [audio embeddings](#encode-audio) and
+prefill the language backbone. Only Omni accepts visual placeholders.
+For speech, use 16 kHz when encoding a prompt and 24 kHz when converting
+reference audio to codebook IDs.
 
 | Source | Placeholder ID | Replacement |
 | --- | ---: | --- |
@@ -28,7 +43,8 @@ Waveform ports use FP32. All size parameters are positive integers.
 
 ## Embed text
 
-Call `lfm3_omni_2b_tokens<B,Q>` on `ids[B,Q]` from the checkpoint
+Call `lfm3_omni_2b_tokens<B,Q>` or
+`lfm3_audio_2b_tokens<B,Q>` on `ids[B,Q]` from the checkpoint
 tokenizer, including control tokens. IDs range from 0 to 127,999.
 The result `embeddings[B,Q,2048]` uses the same table as the language
 output projection. Use `Q=1` to embed an individual sampled text token.
@@ -67,7 +83,8 @@ filter bank to the power spectrum. Take a base-10 logarithm, clamp
 from below at −12, add 4 and divide by 4.
 
 Set `B` to the clip count and `T` to the longest frame count. Pass
-`mel[B,128,T]` and `valid[B,T]` to `lfm3_omni_2b_audio`. Right-pad
+`mel[B,128,T]` and `valid[B,T]` to `lfm3_omni_2b_audio` or
+`lfm3_audio_2b_audio`. Right-pad
 shorter clips and set only real frames to true. Each row needs at
 least one valid frame. The output `embeddings[B,ceil(T/8),2048]` is
 padded. Read the first `count[b]` positions of clip `b`, where the
@@ -79,6 +96,7 @@ and two from the second. This entry encodes complete clips.
 
 ## Run the language backbone
 
+Call `lfm3_omni_2b_language` or `lfm3_audio_2b_language`.
 Set `B` to the number of sequences and `Q` to the number of new
 positions per sequence, including any media rows. Pass the assembled
 `embeddings[B,Q,2048]` and `past[B]`, the number of previously
@@ -115,7 +133,8 @@ last 255, and each convolution retains the last seven inputs. Advance
 
 ## Predict speech codes
 
-Call `lfm3_omni_2b_depth<N>` on `N` speech frames. Each frame needs
+Call `lfm3_omni_2b_depth<N>` or
+`lfm3_audio_2b_depth<N>` on `N` speech frames. Each frame needs
 the language `hidden[N,2048]` immediately preceding it. Supply
 `codes[N,12]` and `masked[N,12]`. True means that slot is unknown.
 Every code must be in 0–2,016, including the values behind the mask.
@@ -140,7 +159,8 @@ from the waveform. Otherwise save all 12 codes for synthesis.
 
 ## Feed back speech
 
-Call `lfm3_omni_2b_feedback<N>` with completed `codes[N,12]` in
+Call `lfm3_omni_2b_feedback<N>` or
+`lfm3_audio_2b_feedback<N>` with completed `codes[N,12]` in
 codebook order. Supply the local IDs in 0–2,016. The entry applies
 the codebook offsets and sums the embeddings, returning
 `embeddings[N,2048]`. Use one vector per corresponding speech
@@ -152,7 +172,8 @@ Carry the backbone caches and the sampled frame history separately.
 
 ## Encode reference speech
 
-Use `lfm3_omni_2b_encode<B,S>` for the 24 kHz speech codec. Pass
+Use `lfm3_omni_2b_encode<B,S>` or
+`lfm3_audio_2b_encode<B,S>` for the 24 kHz speech codec. Pass
 finite mono `audio[B,S]` in [−1, 1]. Use equal sample counts within
 a batch. The entry zero-pads the last partial 1,920-sample frame and
 returns `codes[B,12,ceil(S/1920)]` in 0–2,015. Save the original
@@ -164,7 +185,8 @@ to frame-major order before feeding it to the feedback entry.
 ## Render speech
 
 Set `B` to the clip count and `T` to the number of completed frames
-per clip. Call `lfm3_omni_2b_decode` with `codes[B,12,T]` in
+per clip. Call `lfm3_omni_2b_decode` or
+`lfm3_audio_2b_decode` with `codes[B,12,T]` in
 0–2,015. Transpose frame-major predictions and remove any end
 frame first. At 12.5 frames per second, 25 frames return two seconds
 of mono `audio[B,48000]` at 24 kHz. In general the output contains
