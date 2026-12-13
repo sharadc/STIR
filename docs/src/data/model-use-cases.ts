@@ -12,9 +12,10 @@ const useCases = [
       'harrier-oss-v1-270m', 'harrier-oss-v1-27b', 'iris-content-guard', 'jina-reranker', 'lateon',
       'lateon-hpool-regularized', 'laya', 'lfm25-encoder', 'lfm25-pii', 'lfm25-policy',
       'lfm25-retrieval', 'lighton-denseon', 'medextractor', 'mixedbread-rerank', 'mlateon',
-      'mlateon-unsupervised', 'mmbert', 'mpnet', 'nemotron-3-embed', 'neomme-text', 'privacy-filter',
-      'qwen3-embedding-0-6b', 'qwen3-embedding-4b', 'qwen3-embedding-8b', 'skill-venus',
-      'tencent-r3-embedding-0-6b', 'trident-text', 'xlm-roberta-qa', 'yuanbao-reranker',
+      'mlateon-unsupervised', 'mmbert', 'mpnet', 'nemotron-3-embed', 'neomme-text', 'nomic-embed',
+      'privacy-filter', 'qwen3-embedding-0-6b', 'qwen3-embedding-4b', 'qwen3-embedding-8b',
+      'skill-venus', 'tencent-r3-embedding-0-6b', 'trident-text', 'xlm-roberta-qa',
+      'yuanbao-reranker',
     ],
   },
   {
