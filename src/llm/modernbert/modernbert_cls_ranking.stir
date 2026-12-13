@@ -1,0 +1,27 @@
+from llm.granite.embedding.modernbert_encoder import modernbert_encoder;
+from modernbert_sequence_classifier import modernbert_biasless_layer_norm;
+from torch.nn_ops import linear;
+from torch.shape_ops import select;
+from torch.unary_ops import gelu, silu;
+
+module modernbert_cls_ranking<B, Q, VOCAB, D, H, F, RADIUS, static SILU_HEAD, static PLAN>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, 1]) {
+    const transform_weight[D, D];
+    const norm_weight[D];
+    const norm_epsilon[];
+    const classifier_weight[1, D];
+    const classifier_bias[1];
+
+    encoder = modernbert_encoder<VOCAB=VOCAB, D=D, H=H, F=F, RADIUS=RADIUS, SILU=0, PLAN=PLAN>(
+        ids=ids, valid=valid, positions=positions);
+    first = select<AXIS=1, INDEX=0>(x=encoder.tokens);
+    transform = linear(x=first.y, weight=transform_weight);
+    IF (SILU_HEAD) {
+        gate = silu(x=transform.y, y=activated);
+    }
+    else {
+        gaussian = gelu<APPROXIMATE=0>(x=transform.y, y=activated);
+    }
+    normalize = modernbert_biasless_layer_norm(x=activated, weight=norm_weight, epsilon=norm_epsilon);
+    classify = linear(x=normalize.y, weight=classifier_weight, bias=classifier_bias, y=logits);
+}

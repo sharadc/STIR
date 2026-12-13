@@ -1,0 +1,16 @@
+from modernbert_cls_ranking import modernbert_cls_ranking;
+
+static LAYERS = [
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}, {local: 1}, {local: 1}, {local: 0}, {local: 1}, {local: 1},
+    {local: 0}
+];
+
+module modernbert_cls_25l_768d_v102400_gelu<B, Q>(
+    in ids[B, Q], in valid[B, Q], in positions[B, Q], out logits[B, 1]) {
+    model = modernbert_cls_ranking<
+        VOCAB=102400, D=768, H=12, F=3072, RADIUS=64, SILU_HEAD=0, PLAN=LAYERS>(
+        ids=ids, valid=valid, positions=positions, logits=logits);
+}

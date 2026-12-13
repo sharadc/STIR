@@ -71,6 +71,33 @@ special tokens and padding. Their rotary position IDs run from 0 to 2,047.
 
 <EntryInterfaces usage="sequence-classification" />
 
+## Score query and document pairs
+
+<EntryInterfaces usage="score-query-and-document-pairs" />
+
+Tokenize each query first and its document second with the selected
+checkpoint. Use a positive `B` for the number of pairs and `Q` for their
+common padded length, from 1 through 8,192 including special tokens.
+The caller may truncate earlier to match the retrieval pipeline.
+
+| Checkpoint | Pooling | Vocabulary | Padding ID |
+| --- | --- | ---: | ---: |
+| Alibaba GTE Reranker ModernBERT Base | Mean | 50,368 | 50,283 |
+| Horizon Labs Multilingual Reranker Small and Base | Mean | 256,000 | 0 |
+| IBM Granite Embedding Reranker English R2 | First token | 50,368 | 50,283 |
+| Ruri v3 Reranker 310M and Japanese Reranker XSmall v2 | First token | 102,400 | 3 |
+
+Pass three int64 tensors, each with shape `[B,Q]`. Put the token IDs in
+`ids` and use `valid=1` for real tokens and `valid=0` for right padding.
+Set `positions` to the zero-based index of each column in every row.
+Keep the classification token visible at position zero. Mean pooling
+uses all visible positions. First-token pooling reads position zero
+after contextualizing the whole pair.
+
+The result is BF16 `logits[B,1]`. Rank candidates for the same query by
+descending logit. Apply sigmoid outside the module if the caller needs
+the bounded Horizon Labs score. No cache or state crosses calls.
+
 ## Token classification
 
 Set `B` to the positive batch size and `Q` to the padded token width from 1
