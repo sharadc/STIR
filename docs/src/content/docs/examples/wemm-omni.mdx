@@ -1,0 +1,90 @@
+---
+title: WeMM Omni
+description: Embed text, images, video and audio with the dense Tencent WeMM Omni checkpoints.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the same checkpoint for every step, including the query and the items
+you index. A text query needs only the text entry. For a media prompt,
+first encode each image, video or audio segment and then insert those rows
+into the prompt with the media entry.
+
+| Checkpoint | Width `D` | Prefix widths | Mel bins | Rows per audio chunk |
+| --- | ---: | --- | ---: | ---: |
+| 0.9B | 1024 | 64, 128, 256, 512, 1024 | 80 | 150 |
+| 3B | 2048 | 64, 128, 256, 512, 1024, 2048 | 128 | 150 |
+| 5B | 2560 | 64, 128, 256, 512, 1024, 2560 | 128 | 300 |
+| 9B | 4096 | 64, 128, 256, 512, 1024, 2048, 4096 | 128 | 300 |
+
+## Embed text
+
+Call `wemm_omni_0_9b_text`, `wemm_omni_3b_text`, `wemm_omni_5b_text`, `wemm_omni_9b_text`. Set `B` to the number of prompts and `Q` to
+the padded prompt length. Stay within the processor's 32,768-token limit,
+including media and special tokens. Pass int64 `ids[B,Q]` from the WeMM
+template and int64 `attention_mask[B,Q]`. Each row has at least one valid
+token. Mark a contiguous prefix with ones and right padding with zeros.
+The last valid token must be `<embedding>`, ID `248077`.
+
+Read `embedding[B,D]` in FP32 for full-width retrieval. The model takes
+the hidden state at the final valid token and L2-normalizes it in BF16
+before converting it to FP32. For a shorter width from the table, take
+that many leading columns of the BF16 output `pooled[B,D]`, L2-normalize
+each row in BF16 with epsilon `1e-12` and convert to FP32. Use matching
+widths on both sides of a dot product. Each call starts with empty state.
+
+<EntryInterfaces usage="embed-text" />
+
+## Embed a media prompt
+
+Call `wemm_omni_0_9b_media`, `wemm_omni_3b_media`, `wemm_omni_5b_media`, `wemm_omni_9b_media`. Use the same ids, mask, `B`, `Q` and outputs as
+[the text entry](#embed-text). Supply the processor's three-axis int64
+`positions[3,B,Q]` in temporal, height and width order. Mark image
+(`248056`), video (`248057`) and audio (`248076`) placeholders in the
+boolean tensor `placeholders[B,Q]`. Keep their surrounding delimiters false.
+
+Set `M` to the number of true cells across the batch. Pass exactly `M` BF16
+rows in `media[M,D]`, following the placeholders from left to right,
+one prompt after another. For example, if prompt 0 contains a 150-row
+audio chunk followed by a four-row image and prompt 1 has only text,
+set `M=154`. The first 150 rows come from audio and the last four from
+vision. Each placeholder consumes one row. Keep no state for the next
+batch.
+
+<EntryInterfaces usage="embed-a-media-prompt" />
+
+## Encode images and video
+
+Call `wemm_omni_0_9b_vision`, `wemm_omni_3b_vision`, `wemm_omni_5b_vision`, `wemm_omni_9b_vision`. Use the checkpoint processor's normalized patches
+and its grid for each item. For RGB values scaled to 0–1, subtract 0.5
+and divide by 0.5 on all three channels. Set `N` to the total patch count, summing
+`T × H × W` over the grids. Each grid has even spatial dimensions.
+Pass BF16 `pixels[N,1536]` with each row flattened in channel, time,
+height and width order (`3 × 2 × 16 × 16`). Keep each 2 × 2 merge group
+adjacent. A still image repeats the frame for the temporal pair.
+
+Use one attention segment per temporal slice. Pass the int64 scalar
+`segments` and int32 cumulative `boundaries[segments + 1]`, starting at
+zero and ending at `N`. For each patch supply int64 row and column
+`positions[N,2]`, int64 `interp_indices[N,4]` and BF16
+`interp_weights[N,4]`. Use the four bilinear corners in top-left,
+top-right, bottom-left, bottom-right order, aligned to the same patch
+order. For grids `(1,4,6)` and `(2,2,4)` the boundaries are
+`[0,24,32,40]`. The result `merged[N/4,D]` has ten BF16 rows in this
+example. Keep those rows for the corresponding image or video
+placeholders. No attention state passes between calls.
+
+<EntryInterfaces usage="encode-images-and-video" />
+
+## Encode audio
+
+Call `wemm_omni_0_9b_audio`, `wemm_omni_3b_audio`, `wemm_omni_5b_audio`, `wemm_omni_9b_audio`. Use the processor's 16 kHz mono audio and
+Whisper log-mel features. Set `B` to the number of padded 30-second
+chunks in this call and pass BF16 `features[B,mel_bins,3000]` with time
+last. Each chunk produces the full number of BF16 rows in the table,
+including a final short chunk padded by the processor. Flatten the
+first two axes of `embeddings[B,rows,D]` in chunk order. Match those
+rows to the processor's audio placeholders, preserving their order
+among the other media. Chunks are independent and require no cache.
+
+<EntryInterfaces usage="encode-audio" />

@@ -1,0 +1,87 @@
+from multimodal.qwen3_5.qwen35_multimodal import qwen35_embeddings;
+from multimodal.qwen3_5.qwen35_prompt_hidden import qwen35_prompt_hidden, qwen35_text_positions;
+from multimodal.qwen.packed_vision import qwen_packed_vision;
+from multimodal.qwen3_vl.qwen3_vl_retrieval_pixels import retrieval_legacy_positions;
+from robotics.dexter.dexter_language import dexter_position_encoding;
+from llm.olmo.olmicro.olmicro_delta_core import chunk_delta;
+from llm.gigachat4.gdn_bf16_block import gigachat4_gdn_causal_chunk;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, div, mul, sub;
+from torch.creation_ops import arange;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.reduction_ops import norm, sum;
+from torch.selection_ops import index_select;
+from torch.shape_ops import expand, flatten, unsqueeze;
+from torch.unary_ops import clamp_min;
+
+// Each right-padded row ends with exactly one valid <embedding> position.
+// Keep the pre-normalization vector for callers requesting shorter prefixes.
+module wemm_omni_readout<B, Q, D>(in hidden[B, Q, D], in attention_mask[B, Q],
+    out pooled[B, D], out embedding[B, D]) {
+    const epsilon[];
+    lengths = sum<AXIS=1, KEEPDIM=0>(x=attention_mask);
+    last = sub(a=lengths.y, b=1);
+    rows = arange<N=B>();
+    offsets = mul(a=rows.y, b=Q);
+    indices = add(a=offsets.y, b=last.y);
+    flattened = flatten<AXIS=0>(x=hidden);
+    selected = index_select<AXIS=0>(x=flattened.y, indices=indices.y, y=pooled);
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=selected.y);
+    denominator = clamp_min(x=magnitude.y, minimum=epsilon);
+    columns = expand<AXIS=1, SIZE=D>(x=denominator.y);
+    normalized = div(a=selected.y, b=columns.y);
+    result = to_float(x=normalized.y, y=embedding);
+}
+
+module wemm_omni_text<B, Q, static TEXT, static PLAN>(in ids[B, Q], in attention_mask[B, Q],
+    out pooled[B, TEXT.D], out embedding[B, TEXT.D]) {
+    const extent empty_past[B];
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    positions = qwen35_text_positions<B=B, Q=Q>();
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, x=embedded.y, positions=positions.positions);
+    FOR (i in 0:len(PLAN)) {
+        IF (PLAN[i].attention == 0) {
+            replace decoder.layers[i].block.linear_attention.core with chunk_delta<CACHED=0, CHUNK=TEXT.CHUNK>;
+            replace decoder.layers[i].block.linear_attention.core.chunks[*].step with gigachat4_gdn_causal_chunk;
+        }
+    }
+    readout = wemm_omni_readout(
+        hidden=decoder.hidden, attention_mask=attention_mask, pooled=pooled, embedding=embedding);
+}
+
+// Pack audio, image and video rows in the order their placeholders occur.
+// Time and spatial positions come from the same prompt as the placeholder mask.
+module wemm_omni_media<B, Q, M, static TEXT, static PLAN>(
+    in ids[B, Q], in attention_mask[B, Q], in positions[3, B, Q],
+    in placeholders[B, Q], in media[M, TEXT.D], out pooled[B, TEXT.D], out embedding[B, TEXT.D]) {
+    const extent empty_past[B];
+    embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
+    mask = unsqueeze<AXIS=2>(x=placeholders);
+    inserted = masked_scatter(x=embedded.y, mask=mask.y, source=media);
+    decoder = qwen35_prompt_hidden<TEXT=TEXT, PLAN=PLAN>(
+        past=empty_past, x=inserted.y, positions=positions);
+    replace decoder.tables with dexter_position_encoding<D=TEXT.ROPE_DIM,
+        MROPE_H=TEXT.MROPE_H, MROPE_W=TEXT.MROPE_W>;
+    FOR (i in 0:len(PLAN)) {
+        IF (PLAN[i].attention == 0) {
+            replace decoder.layers[i].block.linear_attention.core with chunk_delta<CACHED=0, CHUNK=TEXT.CHUNK>;
+            replace decoder.layers[i].block.linear_attention.core.chunks[*].step with gigachat4_gdn_causal_chunk;
+        }
+    }
+    readout = wemm_omni_readout(
+        hidden=decoder.hidden, attention_mask=attention_mask, pooled=pooled, embedding=embedding);
+}
+
+module wemm_omni_vision<N, OUTPUT, static VISION>(
+    in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, VISION.C * VISION.TP * VISION.PATCH * VISION.PATCH],
+    in positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    out merged[exact_div(N, VISION.MERGE * VISION.MERGE), OUTPUT]) {
+    tower = qwen_packed_vision<C=VISION.C, TP=VISION.TP, PATCH=VISION.PATCH, D=VISION.D,
+        FFN=VISION.FFN, H=VISION.H, L=VISION.L, TABLE=VISION.TABLE, MERGE=VISION.MERGE,
+        OUTPUT=OUTPUT>(segments=segments, boundaries=boundaries, pixels=pixels,
+        positions=positions, interp_indices=interp_indices, interp_weights=interp_weights,
+        merged=merged);
+    replace tower.positions_lookup with retrieval_legacy_positions<TABLE=VISION.TABLE, D=VISION.D>;
+}

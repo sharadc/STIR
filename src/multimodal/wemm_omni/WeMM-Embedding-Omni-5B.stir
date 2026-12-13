@@ -1,0 +1,64 @@
+from wemm_omni import wemm_omni_text, wemm_omni_media, wemm_omni_vision;
+from audio.wemm.wemm_audio import wemm_audio;
+
+static TEXT = {VOCAB: 248078, D: 2560, FFN: 9216, H: 16, KV: 4, HD: 256, ROPE_DIM: 64, KH: 16, VH: 32, KD: 128, VD: 128, KERNEL: 4, CHUNK: 64, MAX_T: 262144, MROPE_H: 11, MROPE_W: 10};
+static VISION = {C: 3, TP: 2, PATCH: 16, D: 1024, FFN: 4096, H: 16, L: 24, TABLE: 2304, MERGE: 2};
+static PLAN = [
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1},
+    {attention: 0},
+    {attention: 0},
+    {attention: 0},
+    {attention: 1}
+];
+
+module wemm_omni_5b_text<B, Q>(in ids[B, Q], in attention_mask[B, Q],
+    out pooled[B, 2560], out embedding[B, 2560]) {
+    model = wemm_omni_text<TEXT=TEXT, PLAN=PLAN>(
+        ids=ids, attention_mask=attention_mask, pooled=pooled, embedding=embedding);
+}
+
+module wemm_omni_5b_media<B, Q, M>(in ids[B, Q], in attention_mask[B, Q],
+    in positions[3, B, Q], in placeholders[B, Q], in media[M, 2560],
+    out pooled[B, 2560], out embedding[B, 2560]) {
+    model = wemm_omni_media<TEXT=TEXT, PLAN=PLAN>(ids=ids, attention_mask=attention_mask,
+        positions=positions, placeholders=placeholders, media=media, pooled=pooled, embedding=embedding);
+}
+
+module wemm_omni_5b_vision<N>(in extent segments[], in extent boundaries[segments + 1],
+    in pixels[N, 1536], in positions[N, 2], in interp_indices[N, 4], in interp_weights[N, 4],
+    out merged[exact_div(N, 4), 2560]) {
+    model = wemm_omni_vision<VISION=VISION, OUTPUT=2560>(segments=segments, boundaries=boundaries,
+        pixels=pixels, positions=positions, interp_indices=interp_indices,
+        interp_weights=interp_weights, merged=merged);
+}
+
+module wemm_omni_5b_audio<B>(in features[B, 128, 3000], out embeddings[B, 300, 2560]) {
+    model = wemm_audio<MEL=128, SOURCE=1500, D=1280, FFN=5120, H=20, L=32, WINDOW=5, STRIDE=5, QD=4104, QH=12, QFFN=12288, QL=2, QUERIES=1, OUT=2560>(features=features, y=embeddings);
+}
