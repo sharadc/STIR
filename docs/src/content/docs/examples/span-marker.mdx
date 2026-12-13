@@ -1,0 +1,70 @@
+---
+title: SpanMarker
+description: Pack candidate word spans into a BERT sequence, isolate marker pairs and read entity or keyphrase scores.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score marker pairs
+
+Choose the entry for your `tomaarsen/span-marker-` checkpoint. Set `B`
+to the positive number of packed rows and `Q` to their common even
+width. The released collator uses `Q=512`, with 256 places for text
+and a reserve of 128 marker pairs. A shorter even width works when
+all the rows fit. Each checkpoint fixes the longest candidate in
+words and the number of output labels `C`.
+
+| Checkpoint suffix | Module | Start / end IDs | Max words | `C` |
+| --- | --- | --- | ---: | ---: |
+| bert-base-acronyms | `span_marker_bert_base_acronyms` | 28996 / 28997 | 8 | 3 |
+| bert-base-cross-ner | `span_marker_bert_base_cross_ner` | 28996 / 28997 | 8 | 40 |
+| bert-base-fewnerd-fine-super | `span_marker_bert_base_fewnerd_fine_super` | 28996 / 28997 | 8 | 67 |
+| bert-base-ncbi-disease | `span_marker_bert_base_binary` | 28996 / 28997 | 8 | 2 |
+| bert-base-orgs | `span_marker_bert_base_binary` | 28996 / 28997 | 8 | 2 |
+| bert-base-uncased-acronyms | `span_marker_bert_base_uncased_acronyms` | 30522 / 30523 | 8 | 3 |
+| bert-base-uncased-bionlp | `span_marker_bert_base_uncased_bionlp` | 30522 / 30523 | 8 | 6 |
+| bert-base-uncased-cross-ner | `span_marker_bert_base_uncased_cross_ner` | 30522 / 30523 | 8 | 40 |
+| bert-base-uncased-keyphrase-inspec | `span_marker_bert_base_uncased_keyphrase_inspec` | 30522 / 30523 | 8 | 2 |
+| bert-base-uncased-sourcedata | `span_marker_bert_base_uncased_sourcedata` | 30522 / 30523 | 8 | 10 |
+| bert-tiny-conll03 | `span_marker_bert_tiny_conll03` | 30522 / 30523 | 5 | 5 |
+| bert-tiny-fewnerd-coarse-super | `span_marker_bert_tiny_fewnerd_coarse_super` | 30522 / 30523 | 8 | 9 |
+| mbert-base-fewnerd-fine-super | `span_marker_mbert_base_fewnerd_fine_super` | 119547 / 119548 | 8 | 67 |
+| mbert-base-multinerd | `span_marker_mbert_base_multinerd` | 119547 / 119548 | 8 | 16 |
+| mbert-base-tlunified | `span_marker_mbert_base_tlunified` | 119547 / 119548 | 8 | 4 |
+
+Use the checkpoint's tokenizer and keep the word-to-subword mapping.
+Enumerate candidate spans of consecutive words up to the listed maximum.
+Keep that order for all the opening markers, all the closing markers
+and the output rows. Supply the following inputs for each packed row.
+
+1. Write `n` text IDs into `ids[B,Q]` (INT32), including the initial
+   classification token and final separator. Use at most 256 text IDs.
+   Round `n` up to an even index `f` and put `f` in `first[B]` (INT64).
+2. Write the number of candidates `c` in `counts[B]` (INT64), with
+   `1 ≤ c ≤ (Q - f) / 2`. Write `c` start IDs from `f` and `c` end IDs
+   from `f + c`. Fill every unused slot with ID 0, including the alignment
+   gap before the markers. Split excess candidates across additional
+   rows and repeat the text in each.
+3. In `positions[B,Q]` (INT32), number text slots from 2. Give each
+   opening marker the position of its first subword and its partner
+   the position of its last subword, inclusive. Use 1 for padding.
+4. In the Boolean `mask[B,Q,Q]`, true means a query can read a key.
+   Text can read all text. Each marker can read all text, itself and
+   its partner. Set every other cell to false, including padding.
+
+For example, five text tokens and two candidate spans fit in `Q=10`.
+Set `first=6` and `counts=2` for that row. Slot 5 is padding. The
+opening markers at slots 6 and 7 pair with slots 8 and 9 respectively.
+If the first candidate spans text slots 1 through 3, put 3 and 5
+in position slots 6 and 8.
+
+Read the first `counts[b]` rows of BF16 `logits[b,Q/2,C]` for each
+batch item. The unused rows contain the classifier bias. Apply softmax
+over `C` and select the winning label per span. Use the checkpoint's
+label list even when two models share the same module. For flat
+extraction, discard class 0 (`O`), then take the remaining predictions
+in descending confidence, skipping spans that overlap accepted words.
+Combine the candidates for the same text before resolving overlaps.
+Calls carry no state.
+
+<EntryInterfaces usage="score-marker-pairs" />

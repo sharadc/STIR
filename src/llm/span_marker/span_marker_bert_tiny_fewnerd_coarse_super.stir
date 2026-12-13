@@ -1,0 +1,9 @@
+from span_marker import span_marker_bert;
+
+module span_marker_bert_tiny_fewnerd_coarse_super<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q, Q], in first[B], in counts[B],
+    out logits[B, exact_div(Q, 2), 9]) {
+    model = span_marker_bert<VOCAB=30524, POSITIONS=512, D=128, FFN=512, HEADS=2,
+        LAYERS=2, LABELS=9>(
+        ids=ids, positions=positions, mask=mask, first=first, counts=counts, logits=logits);
+}

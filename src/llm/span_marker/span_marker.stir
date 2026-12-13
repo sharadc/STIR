@@ -1,0 +1,95 @@
+from llm.bert.bert_ops import bert_embeddings, bert_linear, bert_norm;
+from torch.binary_ops import add, div, lt, mul, sub;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.patch_sequence_ops import zeros_like;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, expand, flatten, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu;
+
+// A marker can read the text and its partner but never any other marker pair.
+module marker_bias<B, Q>(in mask[B, Q, Q], out bias[B, 1, Q, Q]) {
+    const one[];
+    const minimum[];
+    expanded = unsqueeze<AXIS=1>(x=mask);
+    blocked = sub(a=one, b=expanded.y);
+    scaled = mul(a=blocked.y, b=minimum, y=bias);
+}
+
+module marker_attention<B, Q, D, HEADS>(in x[B, Q, D], in bias[B, 1, Q, Q],
+    out y[B, Q, D]) {
+    const divisor[];
+    query = bert_linear<OUTPUT=D>(x=x);
+    key = bert_linear<OUTPUT=D>(x=x);
+    value = bert_linear<OUTPUT=D>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = div(a=product.y, b=divisor);
+    scores = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=scores.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = bert_linear<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module marker_block<B, Q, D, FFN, HEADS>(in x[B, Q, D], in bias[B, 1, Q, Q],
+    out y[B, Q, D]) {
+    attention = marker_attention<HEADS=HEADS>(x=x, bias=bias);
+    residual = add(a=attention.y, b=x);
+    attention_norm = bert_norm(x=residual.y);
+    up = bert_linear<OUTPUT=FFN>(x=attention_norm.y);
+    activation = gelu<APPROXIMATE=0>(x=up.y);
+    down = bert_linear<OUTPUT=D>(x=activation.y);
+    mlp_residual = add(a=down.y, b=attention_norm.y);
+    output_norm = bert_norm(x=mlp_residual.y, y=y);
+}
+
+module marker_rows<B, Q, M, D>(in hidden[B, Q, D], in indices[B, M], out y[B, M, D]) {
+    column = unsqueeze<AXIS=2>(x=indices);
+    all_features = expand<AXIS=2, SIZE=D>(x=column.y);
+    selected = gather<AXIS=1>(x=hidden, indices=all_features.y, y=y);
+}
+
+// Pairs occupy two contiguous runs. Their base offsets and lengths vary by row.
+module marker_pairs<B, Q, D, M>(
+    in hidden[B, Q, D], in first[B], in counts[B], out features[B, M, 2 * D]) {
+    const index_zero[];
+    const zero[];
+    slots = arange<N=M>();
+    lengths = unsqueeze<AXIS=1>(x=counts);
+    base = unsqueeze<AXIS=1>(x=first);
+    valid = lt(a=slots.y, b=lengths.y);
+    starts = add(a=base.y, b=slots.y);
+    ends = add(a=starts.y, b=lengths.y);
+    left = where(condition=valid.y, a=starts.y, b=index_zero);
+    right = where(condition=valid.y, a=ends.y, b=index_zero);
+    opening = marker_rows(hidden=hidden, indices=left.y);
+    closing = marker_rows(hidden=hidden, indices=right.y);
+    joined = cat<AXIS=2>(a=opening.y, b=closing.y);
+    active = unsqueeze<AXIS=2>(x=valid.y);
+    padded = where(condition=active.y, a=joined.y, b=zero, y=features);
+}
+
+module span_marker_bert<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS, LABELS>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q, Q], in first[B], in counts[B],
+    out logits[B, exact_div(Q, 2), LABELS]) {
+    types = zeros_like(x=ids);
+    embeddings = bert_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, TYPES=2, D=D>(
+        ids=ids, positions=positions, types=types.y);
+    attention = marker_bias(mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = marker_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, bias=attention.bias);
+    }
+    pairs = marker_pairs<M=exact_div(Q, 2)>(
+        hidden=layers[LAYERS - 1].block.y, first=first, counts=counts);
+    classifier = bert_linear<OUTPUT=LABELS>(x=pairs.features, y=logits);
+}

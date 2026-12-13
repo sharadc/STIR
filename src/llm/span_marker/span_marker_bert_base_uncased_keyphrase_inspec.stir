@@ -1,0 +1,9 @@
+from span_marker import span_marker_bert;
+
+module span_marker_bert_base_uncased_keyphrase_inspec<B, Q>(
+    in ids[B, Q], in positions[B, Q], in mask[B, Q, Q], in first[B], in counts[B],
+    out logits[B, exact_div(Q, 2), 2]) {
+    model = span_marker_bert<VOCAB=30524, POSITIONS=512, D=768, FFN=3072, HEADS=12,
+        LAYERS=12, LABELS=2>(
+        ids=ids, positions=positions, mask=mask, first=first, counts=counts, logits=logits);
+}
