@@ -24,4 +24,5 @@ Use the language reference when writing a contract or composing a model.
 ## Examples
 
 - Follow a loop carry through a runtime branch and a structural replacement. [Runtime regions](./examples/runtime-regions/)
-- Browse model entry points, source files, and family guides. [Public Models](./models/)
+- Browse [Public Models](./models/) by use case and architecture family.
+- Look up a checkpoint in the [Hugging Face Model Map](./models/hugging-face/).

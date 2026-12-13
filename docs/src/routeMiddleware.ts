@@ -1,8 +1,9 @@
 import { defineRouteMiddleware } from '@astrojs/starlight/route-data';
-import { huggingFaceProviderInitials, publicModelInitials } from './data/public-model-groups';
+import { huggingFaceProviderInitials } from './data/public-model-groups';
+import { modelUseCases } from './data/model-use-cases';
 
-const catalogueInitials = new Map([
-  ['models', publicModelInitials.map(({ label, id }) => ({ label, id }))],
+const catalogueSections = new Map([
+  ['models', modelUseCases.map(({ label, id }) => ({ label, id }))],
   ['models/hugging-face', huggingFaceProviderInitials.map(({ label, id }) => ({ label, id }))],
 ]);
 
@@ -13,7 +14,7 @@ export const onRequest = defineRouteMiddleware(({ locals }, next) => {
 
   // Starlight adds a link to the page title before the section headings.
   toc.items = toc.items.filter(({ slug }) => slug !== '_top');
-  const groups = catalogueInitials.get(route.id);
+  const groups = catalogueSections.get(route.id);
   if (groups) {
     toc.items.push(...groups.map(({ label, id }) => ({
       depth: 2,

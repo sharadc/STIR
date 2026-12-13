@@ -17,7 +17,8 @@ weight values, numerical datatypes, and primitive implementations.
 
 - Follow a projection from its input and weight shapes to an inferred output. [A first module](https://sharadc.github.io/STIR/getting-started/)
 - Read the rules for modules, shapes, control flow, and state. [Language reference](https://sharadc.github.io/STIR/)
-- Browse released STIR sources by developer and family. [Public Models](https://sharadc.github.io/STIR/models/)
+- Browse [Public Models](https://sharadc.github.io/STIR/models/) by use case and architecture family.
+- Find the STIR entry for a checkpoint in the [Hugging Face Model Map](https://sharadc.github.io/STIR/models/hugging-face/).
 - Build the documentation site locally or publish it to GitHub Pages. [Documentation site](docs/README.md)
 
 ## STIR sources

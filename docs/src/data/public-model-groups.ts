@@ -43,20 +43,6 @@ const developerLabels = new Map(models.map(({ developer }) => developer).toSorte
   .map((developer) => [developer.toLowerCase(), developer] as const));
 const developerLabel = (name: string) => developerLabels.get(name.toLowerCase()) ?? name;
 
-const publicModelGroups = groupSections(models, (model) => developerLabel(model.developer))
-  .map(({ label: developer, slug, models }) => ({
-    developer,
-    slug,
-    id: `developer-${slug}`,
-    families: groupSections(models, (model) => model.family).map(({ label, slug, models }) => ({
-      name: label,
-      id: `family-${slug}`,
-      models,
-    })),
-  }));
-
-export const publicModelInitials = groupByInitial(publicModelGroups, ({ developer }) => developer);
-
 type QuantizedRelease = { id: string; base: string; format: string; formats?: string[]; component?: string };
 type HuggingFaceMapping = Pick<PublicModel, 'id' | 'source' | 'family'> & ModelEntries & {
   kind: 'direct' | 'alias' | 'quantized';
