@@ -31,3 +31,39 @@ foreground probabilities. Resize each probability map to its original
 image dimensions with bilinear interpolation. For a binary mask, threshold
 the restored probabilities, for example at 0.5. Each image is independent.
 The next call takes only the next batch of pixels.
+
+## Segment with two scales
+
+<EntryInterfaces usage="segment-with-two-scales" />
+
+The original BiRefNet and BiRefNet lite run one Swin encoder at two
+resolutions. Supply **one** normalized image per batch item. The entry
+creates the half-size view and combines both sets of features.
+
+Set `B` to the number of images, at least one. Choose positive multiples
+of 32 for the input height `H` and width `W`. Use the same spatial size
+for every image in the batch. Resize each RGB image and normalize the
+channels as in [Segment an image](#segment-an-image). Pass BF16
+`pixels[B, 3, H, W]` in channel-first order.
+
+| Checkpoint | Suggested input | Encoder | Output interpretation |
+| --- | --- | --- | --- |
+| BiRefNet | 1024 × 1024 | Swin Large | Foreground |
+| BiRefNet lite | 1024 × 1024 | Swin Tiny | Foreground |
+| HR | 2048 × 2048 | Swin Large | High-resolution foreground |
+| Portrait | 1024 × 1024 | Swin Large | Portrait foreground |
+| Matting | 1024 × 1024 | Swin Large | Alpha matte |
+| HR matting | 2048 × 2048 | Swin Large | High-resolution alpha matte |
+| Dynamic | Multiples of 32 in the training range of 256–2304 pixels | Swin Large | Foreground |
+| DIS5K TR TEs | 1024 × 1024 | Swin Large | Object mask |
+
+The encoder pads each feature grid to whole windows of 12 × 12 patches
+for Large or 7 × 7 for Tiny. It removes this padding after attention.
+If a height or width is divisible by 32 but not by 64, the half-size
+view also needs a final row or column of padding at its last patch merge.
+For example, `B=2, H=768, W=1056` accepts two images of shape
+`[3, 768, 1056]` and pads the half-size grid along the width.
+
+Read BF16 `logits[B, 1, H, W]`. Apply sigmoid, then resize each map
+to the saved original dimensions. Keep fractional alpha values for
+matting. Each invocation is independent, with no state to carry.

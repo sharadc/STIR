@@ -1,0 +1,10 @@
+from birefnet import birefnet;
+
+module birefnet_lite<B, H, W>(
+    in pixels[B, 3, H, W], out logits[B, 1, H, W]) {
+    static ENCODER = [{heads: 3, depth: 2, ffn: 384},
+                         {heads: 6, depth: 2, ffn: 768},
+                         {heads: 12, depth: 6, ffn: 1536},
+                         {heads: 24, depth: 2, ffn: 3072}];
+    model = birefnet<D=96, WINDOW=7, PLAN=ENCODER>(pixels=pixels, logits=logits);
+}

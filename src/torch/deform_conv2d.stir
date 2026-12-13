@@ -1,0 +1,8 @@
+// Unit stride and dilation, one offset group and symmetric padding (K - 1) / 2.
+// K is odd. For each output pixel, tap t = row * K + column uses offsets
+// [2*t, 2*t+1] in (y,x) pixel units. Interpolate the input bilinearly with
+// zero extension, multiply by modulation[t], then apply the learned weight.
+primitive module deform_conv2d<B, C, H, W, O, K>(
+    in x[B, C, H, W], in offset[B, 2 * K * K, H, W],
+    in modulation[B, K * K, H, W], in weight[O, C, K, K],
+    out y[B, O, H, W]);

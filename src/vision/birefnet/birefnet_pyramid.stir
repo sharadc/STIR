@@ -1,0 +1,69 @@
+from birefnet_features import birefnet_conv;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.resnet.resnet_ops import inference_batch_norm;
+from torch.binary_ops import mul;
+from torch.cnn_primitives import adaptive_avg_pool2d;
+from torch.deform_conv2d import deform_conv2d;
+from torch.depth_primitives import bilinear2d;
+from torch.join_features import cat_five;
+from torch.shape_ops import flatten, permute, unflatten;
+from torch.unary_ops import relu, sigmoid;
+
+module biref_deform<B, H, W, K>(in x[B, 64, H, W], out y[B, 256, H, W]) {
+    static P = floor_div(K, 2);
+    const weight[256, 64, K, K];
+    shift = spatial_conv<OUTPUT=2 * K * K, KERNEL=K, STRIDE=1, PADDING=P, GROUPS=1>(x=x);
+    logits = spatial_conv<OUTPUT=K * K, KERNEL=K, STRIDE=1, PADDING=P, GROUPS=1>(x=x);
+    gate = sigmoid(x=logits.y);
+    modulation = mul(a=gate.y, b=2);
+    sample = deform_conv2d<K=K>(x=x, offset=shift.y, modulation=modulation.y, weight=weight);
+    norm = inference_batch_norm(x=sample.y);
+    active = relu(x=norm.y, y=y);
+}
+
+// The two 1x1 branches learn separate offsets and modulation maps.
+module biref_aspp<B, H, W>(in x[B, 64, H, W], out y[B, 64, H, W]) {
+    first = biref_deform<K=1>(x=x);
+    point = biref_deform<K=1>(x=x);
+    local = biref_deform<K=3>(x=x);
+    wide = biref_deform<K=7>(x=x);
+    pooled = adaptive_avg_pool2d<OH=1, OW=1>(x=x);
+    project = birefnet_conv<O=256, K=1, DILATION=1, GROUPS=1>(x=pooled.y);
+    global_norm = inference_batch_norm(x=project.y);
+    context = relu(x=global_norm.y);
+    image = bilinear2d<OH=H, OW=W, ALIGN_CORNERS=1>(x=context.y);
+    joined = cat_five<AXIS=1>(a=first.y, b=point.y, c=local.y, d=wide.y, e=image.y);
+    mix = birefnet_conv<O=64, K=1, DILATION=1, GROUPS=1>(x=joined.y);
+    norm = inference_batch_norm(x=mix.y);
+    output = relu(x=norm.y, y=y);
+}
+
+module biref_decoder<B, C, H, W, O>(in x[B, C, H, W], out y[B, O, H, W]) {
+    project = spatial_conv<OUTPUT=64, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=x);
+    before = inference_batch_norm(x=project.y);
+    active = relu(x=before.y);
+    pyramid = biref_aspp(x=active.y);
+    output = spatial_conv<OUTPUT=O, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=pyramid.y);
+    after = inference_batch_norm(x=output.y, y=y);
+}
+
+module biref_gradient<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    project = spatial_conv<OUTPUT=16, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=x);
+    norm = inference_batch_norm(x=project.y);
+    active = relu(x=norm.y);
+    logits = spatial_conv<OUTPUT=1, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=active.y);
+    gate = sigmoid(x=logits.y);
+    weighted = mul(a=x, b=gate.y, y=y);
+}
+
+// Each channel group takes a different grid tile of the source image.
+module biref_inward<B, H, W, S, O>(in pixels[B, 3, S * H, S * W], out y[B, O, H, W]) {
+    rows = unflatten<AXIS=2, FACTOR=S>(x=pixels);
+    grid = unflatten<AXIS=4, FACTOR=S>(x=rows.y);
+    tiles = permute<ORDER=(0, 1, 2, 4, 3, 5)>(x=grid.y);
+    groups = flatten<AXIS=1>(x=tiles.y);
+    packed = flatten<AXIS=1>(x=groups.y);
+    image = bilinear2d<OH=H, OW=W, ALIGN_CORNERS=1>(x=packed.y);
+    first = spatial_conv<OUTPUT=64, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=image.y);
+    second = spatial_conv<OUTPUT=O, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=first.y, y=y);
+}

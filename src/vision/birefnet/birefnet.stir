@@ -1,0 +1,57 @@
+from birefnet_swin import biref_swin;
+from birefnet_pyramid import biref_decoder, biref_gradient, biref_inward;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.binary_ops import add;
+from torch.depth_primitives import bilinear2d;
+from torch.join_features import cat_four;
+from torch.shape_ops import cat;
+
+module biref_pair<B, C, H, W, R, S>(
+    in full[B, C, H, W], in small[B, C, R, S], out y[B, 2 * C, H, W]) {
+    resized = bilinear2d<OH=H, OW=W, ALIGN_CORNERS=1>(x=small);
+    joined = cat<AXIS=1>(a=full, b=resized.y, y=y);
+}
+
+module birefnet<B, H, W, D, WINDOW, static PLAN>(in pixels[B, 3, H, W], out logits[B, 1, H, W]) {
+    static R = exact_div(H, 32);
+    static S = exact_div(W, 32);
+    // Both image scales share the same Swin parameters.
+    encoder = biref_swin<H=2 * R, W=2 * S, D=D, WINDOW=WINDOW, PLAN=PLAN>(pixels=pixels);
+    smaller = bilinear2d<OH=exact_div(H, 2), OW=exact_div(W, 2), ALIGN_CORNERS=1>(x=pixels);
+    reduced = biref_swin<H=R, W=S, D=D, WINDOW=WINDOW, PLAN=PLAN>(pixels=smaller.y);
+    fine = biref_pair(full=encoder.fine, small=reduced.fine);
+    low = biref_pair(full=encoder.low, small=reduced.low);
+    middle = biref_pair(full=encoder.middle, small=reduced.middle);
+    coarse = biref_pair(full=encoder.coarse, small=reduced.coarse);
+    first = bilinear2d<OH=R, OW=S, ALIGN_CORNERS=1>(x=fine.y);
+    second = bilinear2d<OH=R, OW=S, ALIGN_CORNERS=1>(x=low.y);
+    third = bilinear2d<OH=R, OW=S, ALIGN_CORNERS=1>(x=middle.y);
+    context = cat_four<AXIS=1>(a=first.y, b=second.y, c=third.y, d=coarse.y);
+    squeeze = biref_decoder<O=16 * D>(x=context.y);
+
+    static LEVELS = [{step: 32, detail: 2 * D, output: 8 * D}, {step: 16, detail: 2 * D, output: 4 * D},
+                     {step: 8, detail: D, output: 2 * D}, {step: 4, detail: exact_div(D, 2), output: D}];
+    FOR stages[i in 0:4] {
+        static STEP = LEVELS[i].step;
+        static HEIGHT = exact_div(H, STEP);
+        static WIDTH = exact_div(W, STEP);
+        IF (i == 0) {
+            features = squeeze.y;
+        } else {
+            up = bilinear2d<OH=HEIGHT, OW=WIDTH, ALIGN_CORNERS=1>(x=stages[i - 1].gradient.y);
+            lateral = spatial_conv<OUTPUT=2 * LEVELS[i].output, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(
+                x=i == 1 ? middle.y : i == 2 ? low.y : fine.y);
+            skip = add(a=up.y, b=lateral.y, y=features);
+        }
+        detail = biref_inward<H=HEIGHT, W=WIDTH, S=STEP, O=LEVELS[i].detail>(pixels=pixels);
+        merged = cat<AXIS=1>(a=features, b=detail.y);
+        decoder = biref_decoder<O=LEVELS[i].output>(x=merged.y);
+        IF (i < 3) {
+            gradient = biref_gradient(x=decoder.y);
+        }
+    }
+    detail = biref_inward<H=H, W=W, S=1, O=exact_div(D, 4)>(pixels=pixels);
+    image = bilinear2d<OH=H, OW=W, ALIGN_CORNERS=1>(x=stages[3].decoder.y);
+    merged = cat<AXIS=1>(a=image.y, b=detail.y);
+    projection = spatial_conv<OUTPUT=1, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=merged.y, y=logits);
+}
