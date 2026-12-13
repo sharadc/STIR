@@ -1,0 +1,85 @@
+from vision.dinov3.timm_dinov3 import timm_dinov3_block;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.binary_ops import add;
+from torch.cnn_primitives import adaptive_avg_pool2d, conv2d;
+from torch.depth_primitives import bilinear2d;
+from torch.join_features import cat_five;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import layer_norm;
+from torch.quantile_ops import cat_three;
+from torch.shape_ops import expand, flatten, permute, slice, split, unflatten;
+from torch.unary_ops import gelu;
+
+// Drop the class token and four register tokens at each requested depth.
+module birefnet_grid<B, H, W, D>(in x[B, 5 + H * W, D], out y[B, D, H, W]) {
+    patches = slice<AXIS=1, START=5, STOP=5 + H * W, STEP=1>(x=x);
+    grid = unflatten<AXIS=1, FACTOR=H>(x=patches.y);
+    channels = permute<ORDER=(0, 3, 1, 2)>(x=grid.y);
+    aligned = contiguous(x=channels.y, y=y);
+}
+
+module birefnet_dinov3<B, H, W, D, HEADS, FFN, GATED, static TAPS>(
+    in pixels[B, 3, H * 16, W * 16],
+    out first[B, D, H, W], out second[B, D, H, W], out third[B, D, H, W], out fourth[B, D, H, W]) {
+    const class_token[1, 1, D];
+    const registers[1, 4, D];
+    const rotary[H * W, 2 * exact_div(D, HEADS)];
+    patches = spatial_conv<OUTPUT=D, KERNEL=16, STRIDE=16, PADDING=0, GROUPS=1>(x=pixels);
+    ordered = permute<ORDER=(0, 2, 3, 1)>(x=patches.y);
+    rows = flatten<AXIS=1>(x=ordered.y);
+    cls = expand<AXIS=0, SIZE=B>(x=class_token);
+    extra = expand<AXIS=0, SIZE=B>(x=registers);
+    sequence = cat_three<AXIS=1>(a=cls.y, b=extra.y, c=rows.y);
+    angles = split<AXIS=1, FIRST=exact_div(D, HEADS)>(x=rotary);
+    FOR blocks[i in 0:TAPS[3].layer + 1] {
+        block = timm_dinov3_block<HEADS=HEADS, PREFIX=5, FFN=FFN, GATED=GATED>(
+            x=i == 0 ? sequence.y : blocks[i - 1].block.y, sine=angles.first, cosine=angles.second);
+    }
+    one = birefnet_grid<H=H, W=W>(x=blocks[TAPS[0].layer].block.y, y=first);
+    two = birefnet_grid<H=H, W=W>(x=blocks[TAPS[1].layer].block.y, y=second);
+    three = birefnet_grid<H=H, W=W>(x=blocks[TAPS[2].layer].block.y, y=third);
+    four = birefnet_grid<H=H, W=W>(x=blocks[TAPS[3].layer].block.y, y=fourth);
+}
+
+module birefnet_norm<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const weight[C];
+    const bias[C];
+    const epsilon[];
+    last = permute<ORDER=(0, 2, 3, 1)>(x=x);
+    normalized = layer_norm(x=last.y, weight=weight, bias=bias, epsilon=epsilon);
+    first = permute<ORDER=(0, 3, 1, 2)>(x=normalized.y, y=y);
+}
+
+module birefnet_conv<B, C, H, W, O, K, DILATION, GROUPS>(in x[B, C, H, W], out y[B, O, H, W]) {
+    static P = floor_div(K, 2) * DILATION;
+    const weight[O, exact_div(C, GROUPS), K, K];
+    conv = conv2d<SH=1, SW=1, PH=P, PW=P, DH=DILATION, DW=DILATION, GROUPS=GROUPS>(
+        x=x, weight=weight, y=y);
+}
+
+module birefnet_atrous<B, H, W, K, RATE>(in x[B, 64, H, W], out y[B, 256, H, W]) {
+    project = birefnet_conv<O=256, K=K, DILATION=RATE, GROUPS=1>(x=x);
+    norm = birefnet_norm(x=project.y);
+    active = gelu<APPROXIMATE=0>(x=norm.y, y=y);
+}
+
+// Combine four receptive fields with an image-wide context vector.
+module birefnet_squeeze<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    project = spatial_conv<OUTPUT=64, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=x);
+    norm = birefnet_norm(x=project.y);
+    input = gelu<APPROXIMATE=0>(x=norm.y);
+    point = birefnet_atrous<K=1, RATE=1>(x=input.y);
+    near = birefnet_atrous<K=3, RATE=6>(x=input.y);
+    middle = birefnet_atrous<K=3, RATE=12>(x=input.y);
+    far = birefnet_atrous<K=3, RATE=18>(x=input.y);
+    global_mean = adaptive_avg_pool2d<OH=1, OW=1>(x=input.y);
+    context = birefnet_atrous<K=1, RATE=1>(x=global_mean.y);
+    resized = bilinear2d<OH=H, OW=W, ALIGN_CORNERS=1>(x=context.y);
+    combined = cat_five<AXIS=1>(a=point.y, b=near.y, c=middle.y, d=far.y, e=resized.y);
+    down = birefnet_conv<O=64, K=1, DILATION=1, GROUPS=1>(x=combined.y);
+    merged = birefnet_norm(x=down.y);
+    activated = gelu<APPROXIMATE=0>(x=merged.y);
+    output = spatial_conv<OUTPUT=C, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=activated.y);
+    result = birefnet_norm(x=output.y);
+    residual = add(a=result.y, b=x, y=y);
+}

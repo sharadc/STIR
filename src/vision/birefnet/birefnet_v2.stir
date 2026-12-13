@@ -1,0 +1,48 @@
+from birefnet_features import birefnet_dinov3, birefnet_squeeze;
+from birefnet_detail import birefnet_detail, birefnet_window_gate, birefnet_image_gate;
+from birefnet_decoder import birefnet_decoder_block, birefnet_gradient;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.binary_ops import add;
+from torch.cnn_primitives import conv2d;
+from torch.depth_primitives import bilinear2d;
+from torch.shape_ops import cat;
+
+module birefnet_v2<B, H, W, D, HEADS, FFN, GATED, static TAPS, WINDOW>(
+    in pixels[B, 3, H, W], out logits[B, 1, H, W]) {
+    backbone = birefnet_dinov3<
+        H=exact_div(H, 16), W=exact_div(W, 16), D=D, HEADS=HEADS, FFN=FFN, GATED=GATED, TAPS=TAPS>(
+        pixels=pixels);
+    squeeze = birefnet_squeeze(x=backbone.fourth);
+
+    // Four intermediate transformer outputs feed the decoder in reverse depth order.
+    static PLAN = [{stride: 32, channels: 1536, output: 768}, {stride: 16, channels: 768, output: 384},
+                   {stride: 8, channels: 384, output: 192}, {stride: 4, channels: 192, output: 96}];
+    FOR stages[i in 0:4] {
+        static STEP = PLAN[i].stride;
+        static HEIGHT = exact_div(H, STEP);
+        static WIDTH = exact_div(W, STEP);
+        level = bilinear2d<OH=HEIGHT, OW=WIDTH, ALIGN_CORNERS=1>(
+            x=i == 0 ? squeeze.y : i == 1 ? backbone.third : i == 2 ? backbone.second : backbone.first);
+        neck = spatial_conv<OUTPUT=PLAN[i].channels, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=level.y);
+        IF (i == 0) {
+            input = neck.y;
+        } else {
+            up = bilinear2d<OH=HEIGHT, OW=WIDTH, ALIGN_CORNERS=1>(x=stages[i - 1].gradient.y);
+            skip = add(a=up.y, b=neck.y, y=input);
+        }
+        patches = birefnet_detail<H=HEIGHT, W=WIDTH, STEP=STEP>(pixels=pixels);
+        inward = birefnet_window_gate<S=WINDOW>(features=input, detail=patches.y);
+        decoder = birefnet_decoder_block<O=PLAN[i].output>(x=input, detail=inward.y);
+        IF (i < 3) {
+            gradient = birefnet_gradient(x=decoder.y);
+        }
+    }
+    image = bilinear2d<OH=H, OW=W, ALIGN_CORNERS=1>(x=stages[3].decoder.y);
+    detail = birefnet_detail<H=H, W=W, STEP=1>(pixels=pixels);
+    refined = birefnet_image_gate(features=image.y, detail=detail.y);
+    fused = cat<AXIS=1>(a=image.y, b=refined.y);
+    const weight[1, 192, 1, 1];
+    const bias[1];
+    prediction = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(
+        x=fused.y, weight=weight, bias=bias, y=logits);
+}

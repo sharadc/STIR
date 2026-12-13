@@ -1,0 +1,33 @@
+---
+title: BiRefNet
+description: Predict one foreground logit per pixel from a normalized RGB batch.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Segment an image
+
+<EntryInterfaces usage="segment-an-image" />
+
+Choose a V2 release for the kind of foreground you want to isolate. The
+checkpoint determines the encoder. All four releases use the same call.
+
+| Release | Encoder | Task |
+| --- | --- | --- |
+| V2 DIS5K | DINOv3 Large | Dichotomous image segmentation |
+| V2 lite DIS5K | DINOv3 Small Plus | Dichotomous image segmentation |
+| V2 COD | DINOv3 Large | Camouflaged object detection |
+| V2 HRSOD | DINOv3 Large | High-resolution salient object detection |
+
+Set `B` at elaboration to the positive number of images. For each image,
+save the original height and width, convert to RGB and resize to
+1024 × 1024 using bilinear interpolation. Divide the 8-bit samples by 255.
+In RGB order, subtract `[0.485, 0.456, 0.406]` and divide by
+`[0.229, 0.224, 0.225]`. Stack the results as BF16
+`pixels[B, 3, 1024, 1024]` with channels first.
+
+The result is FP32 `logits[B, 1, 1024, 1024]`. Apply sigmoid to get
+foreground probabilities. Resize each probability map to its original
+image dimensions with bilinear interpolation. For a binary mask, threshold
+the restored probabilities, for example at 0.5. Each image is independent.
+The next call takes only the next batch of pixels.

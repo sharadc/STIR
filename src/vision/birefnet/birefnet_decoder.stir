@@ -1,0 +1,77 @@
+from birefnet_features import birefnet_conv, birefnet_norm;
+from vision.common.transformer_ops import vision_mlp, vision_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.binary_ops import add, mul, sub;
+from torch.cnn_primitives import conv2d;
+from torch.shape_ops import cat, flatten, swap_axis, unflatten;
+from torch.unary_ops import gelu, sigmoid;
+
+module birefnet_context<B, H, W>(in x[B, 64, H, W], out y[B, 64, H, W]) {
+    const weight[64, 1, 7, 7];
+    const bias[64];
+    norm = birefnet_norm(x=x);
+    project = spatial_conv<OUTPUT=64, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=norm.y);
+    active = gelu<APPROXIMATE=0>(x=project.y);
+    local = spatial_conv<OUTPUT=64, KERNEL=5, STRIDE=1, PADDING=2, GROUPS=64>(x=active.y);
+    dilated = conv2d<SH=1, SW=1, PH=9, PW=9, DH=3, DW=3, GROUPS=64>(
+        x=local.y, weight=weight, bias=bias);
+    point = spatial_conv<OUTPUT=64, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=dilated.y);
+    weighted = mul(a=active.y, b=point.y);
+    output = spatial_conv<OUTPUT=64, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=weighted.y);
+    residual = add(a=x, b=output.y);
+    features = flatten<AXIS=2>(x=residual.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=features.y);
+    norm2 = vision_norm(x=sequence.y);
+    ffn = vision_mlp<FFN=128, APPROXIMATE=0>(x=norm2.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=ffn.y);
+    image = unflatten<AXIS=2, FACTOR=H>(x=channels.y);
+    skip = add(a=residual.y, b=image.y, y=y);
+}
+
+module birefnet_dual<B, H, W>(in x[B, 64, H, W], out y[B, 64, H, W]) {
+    const scale[];
+    first = birefnet_conv<O=64, K=3, DILATION=1, GROUPS=64>(x=x);
+    norm1 = birefnet_norm(x=first.y);
+    active = gelu<APPROXIMATE=0>(x=norm1.y);
+    second = birefnet_conv<O=64, K=3, DILATION=1, GROUPS=64>(x=active.y);
+    boundary = birefnet_norm(x=second.y);
+    context = birefnet_context(x=x);
+    combined = cat<AXIS=1>(a=boundary.y, b=context.y);
+    logits = spatial_conv<OUTPUT=64, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=combined.y);
+    gate = sigmoid(x=logits.y);
+    fused = spatial_conv<OUTPUT=64, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=combined.y);
+    local = mul(a=gate.y, b=boundary.y);
+    complement = sub(a=1, b=gate.y);
+    wide = mul(a=complement.y, b=context.y);
+    mixed = add(a=local.y, b=wide.y);
+    scaled = mul(a=fused.y, b=scale);
+    result = add(a=mixed.y, b=scaled.y, y=y);
+}
+
+module birefnet_decoder_block<B, C, H, W, O>(
+    in x[B, C, H, W], in detail[B, 96, H, W], out y[B, O, H, W]) {
+    input = cat<AXIS=1>(a=x, b=detail);
+    skip = birefnet_conv<O=O, K=1, DILATION=1, GROUPS=1>(x=input.y);
+    shortcut = birefnet_norm(x=skip.y);
+    project = spatial_conv<OUTPUT=64, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=input.y);
+    norm = birefnet_norm(x=project.y);
+    active = gelu<APPROXIMATE=0>(x=norm.y);
+    dual = birefnet_dual(x=active.y);
+    output = spatial_conv<OUTPUT=O, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=dual.y);
+    normalized = birefnet_norm(x=output.y);
+    residual = add(a=normalized.y, b=shortcut.y, y=y);
+}
+
+// Refine the first three decoder outputs with a learned gradient attention map.
+module birefnet_gradient<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    depth = birefnet_conv<O=C, K=3, DILATION=1, GROUPS=C>(x=x);
+    norm = birefnet_norm(x=depth.y);
+    active = gelu<APPROXIMATE=0>(x=norm.y);
+    point = birefnet_conv<O=16, K=1, DILATION=1, GROUPS=1>(x=active.y);
+    norm2 = birefnet_norm(x=point.y);
+    features = gelu<APPROXIMATE=0>(x=norm2.y);
+    projection = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=features.y);
+    gate = sigmoid(x=projection.y);
+    gain = add(a=1, b=gate.y);
+    weighted = mul(a=x, b=gain.y, y=y);
+}

@@ -1,0 +1,8 @@
+from birefnet_v2 import birefnet_v2;
+
+module birefnet_v2_dis5k<B>(
+    in pixels[B, 3, 1024, 1024], out logits[B, 1, 1024, 1024]) {
+    model = birefnet_v2<
+        H=1024, W=1024, D=1024, HEADS=16, FFN=4096, GATED=0, WINDOW=16,
+        TAPS=[{layer: 5}, {layer: 11}, {layer: 17}, {layer: 23}]>(pixels=pixels, logits=logits);
+}
