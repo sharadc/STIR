@@ -1,0 +1,81 @@
+// GPT-Neo uses unscaled FP32 scores. Each layer binds its own causal or sliding-window mask.
+from llm.gpt2.gpt2_decoder import gpt2_normalize, gpt2_gelu;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.scalar_creation import arange_interval;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+
+module neo_projection<B, Q, D, H, K>(in x[B, Q, D], out y[B, H, Q, K]) {
+    const weight[H * K, D];
+    projected = linear(x=x, weight=weight);
+    heads = unflatten<AXIS=2, FACTOR=H>(x=projected.y);
+    mixed = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y, y=y);
+}
+
+module neo_attention<B, Q, P, D, H, K, M>(
+    in x[B, Q, D], in past_keys[B, H, P, K], in past_values[B, H, P, K],
+    out y[B, Q, D], out keys[B, H, P + Q, K], out values[B, H, P + Q, K]) {
+    const visible[1, 1, M, M];
+    const minimum_score[];
+    q = neo_projection<H=H, K=K>(x=x);
+    k = neo_projection<H=H, K=K>(x=x);
+    v = neo_projection<H=H, K=K>(x=x);
+    history = cat<AXIS=2>(a=past_keys, b=k.y, y=keys);
+    contents = cat<AXIS=2>(a=past_values, b=v.y, y=values);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=history.y);
+    scores = matmul(a=q.y, b=transposed.y);
+    rows = slice<AXIS=2, START=P, STOP=P + Q, STEP=1>(x=visible);
+    mask = slice<AXIS=3, START=0, STOP=P + Q, STEP=1>(x=rows.y);
+    allowed = where(condition=mask.y, a=scores.y, b=minimum_score);
+    probabilities = softmax<AXIS=3>(x=allowed.y);
+    context = matmul(a=probabilities.y, b=contents.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module neo_block<B, Q, P, D, H, K, M, F>(
+    in x[B, Q, D], in past_keys[B, H, P, K], in past_values[B, H, P, K],
+    out y[B, Q, D], out keys[B, H, P + Q, K], out values[B, H, P + Q, K]) {
+    before = gpt2_normalize(x=x);
+    attention = neo_attention<M=M>(x=before.y, past_keys=past_keys, past_values=past_values,
+        keys=keys, values=values);
+    joined = add(a=attention.y, b=x);
+    after = gpt2_normalize(x=joined.y);
+    up = biased_fc<OUTPUT=F>(x=after.y);
+    activated = gpt2_gelu(x=up.y);
+    down = biased_fc<OUTPUT=D>(x=activated.y);
+    result = add(a=joined.y, b=down.y, y=y);
+}
+
+module gpt_neo_blocks<B, Q, P, D, H, K, M, F, LAYERS>(
+    in x[B, Q, D], in past_keys[LAYERS, B, H, P, K], in past_values[LAYERS, B, H, P, K],
+    out y[B, Q, D], out keys[LAYERS, B, H, P + Q, K], out values[LAYERS, B, H, P + Q, K]) {
+    const positions[M, D];
+    offsets = arange_interval<START=P, N=Q, STEP=1>();
+    row = unsqueeze<AXIS=0>(x=offsets.y);
+    position = embedding(indices=row.y, weight=positions);
+    input = add(a=x, b=position.y);
+    FOR layers[i in 0:LAYERS] {
+        k = select<AXIS=0, INDEX=i>(x=past_keys);
+        v = select<AXIS=0, INDEX=i>(x=past_values);
+        block = neo_block<M=M, F=F>(
+            x=i == 0 ? input.y : layers[i - 1].block.y, past_keys=k.y, past_values=v.y);
+        key = unsqueeze<AXIS=0>(x=block.keys);
+        value = unsqueeze<AXIS=0>(x=block.values);
+        IF (i == 0) {
+            all_keys = key.y;
+            all_values = value.y;
+        }
+        else {
+            accumulated_k = cat<AXIS=0>(a=layers[i - 1].all_keys, b=key.y, y=all_keys);
+            accumulated_v = cat<AXIS=0>(a=layers[i - 1].all_values, b=value.y, y=all_values);
+        }
+    }
+    output = gpt2_normalize(x=layers[LAYERS - 1].block.y, y=y);
+    keys = layers[LAYERS - 1].all_keys;
+    values = layers[LAYERS - 1].all_values;
+}

@@ -1,0 +1,9 @@
+// Biased 2D transposed convolution with unit dilation and equal spatial settings.
+primitive module conv_transpose2d_output_padding<static STRIDE, static PAD, static OUTPUT_PADDING, B, CI, CO, H, W, K>(
+    in x[B, CI, H, W], in weight[CI, CO, K, K], in bias[CO],
+    out y[B, CO, (H - 1) * STRIDE + K - 2 * PAD + OUTPUT_PADDING,
+        (W - 1) * STRIDE + K - 2 * PAD + OUTPUT_PADDING]);
+
+// Nearest-neighbor interpolation to an explicit spatial size.
+primitive module resize_nearest2d<static OH, static OW, B, C, H, W>(
+    in x[B, C, H, W], out y[B, C, OH, OW]);

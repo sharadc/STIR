@@ -1,0 +1,78 @@
+from torch.binary_ops import mul;
+from torch.cnn_primitives import conv2d, adaptive_avg_pool2d;
+from torch.codec_primitives import leaky_relu;
+from torch.nn_ops import linear;
+from torch.shape_ops import flatten, unflatten, squeeze, unsqueeze, expand;
+from torch.spatial_instance_ops import instance_norm2d;
+from torch.spatial_upsampling import conv_transpose2d_output_padding, resize_nearest2d;
+from torch.unary_ops import sigmoid, tanh, relu;
+from vision.common.transformer_ops import biased_fc;
+
+module jat_channels<B, C, S>(in x[B, C, S, S], out y[B, C, S, S]) {
+    const reduce[exact_div(C, 8), C];
+    const project[C, exact_div(C, 8)];
+    pooled = adaptive_avg_pool2d<OH=1, OW=1>(x=x);
+    rows = squeeze<AXIS=3>(x=pooled.y);
+    features = squeeze<AXIS=2>(x=rows.y);
+    hidden = linear(x=features.y, weight=reduce);
+    activated = relu(x=hidden.y);
+    logits = linear(x=activated.y, weight=project);
+    coefficients = sigmoid(x=logits.y);
+    h = unsqueeze<AXIS=2>(x=coefficients.y);
+    w = unsqueeze<AXIS=3>(x=h.y);
+    height = expand<AXIS=2, SIZE=S>(x=w.y);
+    width = expand<AXIS=3, SIZE=S>(x=height.y);
+    gated = mul(a=x, b=width.y, y=y);
+}
+
+module jat_frame_activation<B, C, S>(in x[B, C, S, S], out y[B, C, S, S]) {
+    const epsilon[];
+    const slope[];
+    norm = instance_norm2d(x=x, epsilon=epsilon);
+    activated = leaky_relu(x=norm.y, slope=slope, y=y);
+}
+
+module jat_reduce_frame<B, CI, CO, S>(
+    in x[B, CI, S, S], out y[B, CO, floor_div(S + 1, 2), floor_div(S + 1, 2)]) {
+    const weight[CO, CI, 3, 3];
+    const bias[CO];
+    down = conv2d<SH=2, SW=2, PH=1, PW=1, DH=1, DW=1, GROUPS=1>(
+        x=x, weight=weight, bias=bias);
+    features = jat_frame_activation(x=down.y);
+    channels = jat_channels(x=features.y, y=y);
+}
+
+module jat_frame_encoder<B, Q, D>(in x[B, Q, 4, 84, 84], out y[B, Q, D]) {
+    frames = flatten<AXIS=0>(x=x);
+    stage1 = jat_reduce_frame<CO=32>(x=frames.y);
+    stage2 = jat_reduce_frame<CO=64>(x=stage1.y);
+    stage3 = jat_reduce_frame<CO=128>(x=stage2.y);
+    grid = flatten<AXIS=2>(x=stage3.y);
+    features = flatten<AXIS=1>(x=grid.y);
+    projected = biased_fc<OUTPUT=D>(x=features.y);
+    output = unflatten<AXIS=0, FACTOR=B>(x=projected.y, y=y);
+}
+
+module jat_expand_frame<B, CI, CO, S>(in x[B, CI, S, S], out y[B, CO, 2 * S, 2 * S]) {
+    const weight[CI, CO, 3, 3];
+    const bias[CO];
+    up = conv_transpose2d_output_padding<STRIDE=2, PAD=1, OUTPUT_PADDING=1>(
+        x=x, weight=weight, bias=bias, y=y);
+}
+
+module jat_frame_decoder<B, Q, D>(in x[B, Q, D], out y[B, Q, 4, 84, 84]) {
+    tokens = flatten<AXIS=0>(x=x);
+    projected = biased_fc<OUTPUT=128 * 11 * 11>(x=tokens.y);
+    channels = unflatten<AXIS=1, FACTOR=128>(x=projected.y);
+    grid = unflatten<AXIS=2, FACTOR=11>(x=channels.y);
+    stage1 = jat_expand_frame<CO=64>(x=grid.y);
+    features1 = jat_frame_activation(x=stage1.y);
+    resized = resize_nearest2d<OH=21, OW=21>(x=features1.y);
+    channels1 = jat_channels(x=resized.y);
+    stage2 = jat_expand_frame<CO=32>(x=channels1.y);
+    features2 = jat_frame_activation(x=stage2.y);
+    channels2 = jat_channels(x=features2.y);
+    stage3 = jat_expand_frame<CO=4>(x=channels2.y);
+    pixels = tanh(x=stage3.y);
+    output = unflatten<AXIS=0, FACTOR=B>(x=pixels.y, y=y);
+}

@@ -1,0 +1,121 @@
+from llm.gpt_neo.gpt_neo_blocks import gpt_neo_blocks;
+from jat_frames import jat_frame_encoder, jat_frame_decoder;
+from torch.cnn_primitives import conv2d;
+from torch.empty_history import empty_history;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import cat, flatten, repeat, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import relu;
+from vision.common.transformer_ops import biased_fc;
+
+// JAT tiles a complete vector, then truncates the final repetition.
+module jat_expand<B, Q, X, C>(in x[B, Q, X], out y[B, Q, C]) {
+    tiled = repeat<REPEATS=(1, 1, floor_div(C + X - 1, X))>(x=x);
+    kept = slice<AXIS=2, START=0, STOP=C, STEP=1>(x=tiled.y, y=y);
+}
+
+module jat_interleave<B, Q, D>(in observations[B, Q, D], in actions[B, Q, D], out y[B, 2 * Q, D]) {
+    pairs = cat<AXIS=2>(a=observations, b=actions);
+    streams = unflatten<AXIS=2, FACTOR=2>(x=pairs.y);
+    sequence = flatten<AXIS=1>(x=streams.y, y=y);
+}
+
+module jat_continuous_model<B, Q, P, O, A, D, H, K, F, M, LAYERS, C>(
+    in observations[B, Q, O], in rewards[B, Q], in actions[B, Q, A],
+    in past_keys[LAYERS, B, H, P, K], in past_values[LAYERS, B, H, P, K],
+    out predicted_actions[B, Q, A], out predicted_observations[B, Q, O],
+    out keys[LAYERS, B, H, P + 2 * Q, K], out values[LAYERS, B, H, P + 2 * Q, K]) {
+    const encoder_weight[D, C];
+    const encoder_bias[D];
+    const decoder_weight[C, D];
+    const decoder_bias[C];
+    reward = unsqueeze<AXIS=2>(x=rewards);
+    features = cat<AXIS=2>(a=observations, b=reward.y);
+    obs = jat_expand<C=C>(x=features.y);
+    act = jat_expand<C=C>(x=actions);
+    observed = linear(x=obs.y, weight=encoder_weight, bias=encoder_bias);
+    acted = linear(x=act.y, weight=encoder_weight, bias=encoder_bias);
+    tokens = jat_interleave(observations=observed.y, actions=acted.y);
+    decoder = gpt_neo_blocks<M=M, F=F>(x=tokens.y, past_keys=past_keys, past_values=past_values,
+        keys=keys, values=values);
+    even = slice<AXIS=1, START=0, STOP=2 * Q, STEP=2>(x=decoder.y);
+    odd = slice<AXIS=1, START=1, STOP=2 * Q, STEP=2>(x=decoder.y);
+    next_obs = linear(x=odd.y, weight=decoder_weight, bias=decoder_bias);
+    next_action = linear(x=even.y, weight=decoder_weight, bias=decoder_bias);
+    observed_result = slice<AXIS=2, START=0, STOP=O, STEP=1>(x=next_obs.y, y=predicted_observations);
+    acted_result = slice<AXIS=2, START=0, STOP=A, STEP=1>(x=next_action.y, y=predicted_actions);
+}
+
+module jat_discrete_model<B, Q, P, D, H, K, F, M, LAYERS, V, X, E>(
+    in observations[B, Q, X], in rewards[B, Q], in actions[B, Q],
+    in past_keys[LAYERS, B, H, P, K], in past_values[LAYERS, B, H, P, K],
+    out action_logits[B, Q, V], out keys[LAYERS, B, H, P + 2 * Q, K], out values[LAYERS, B, H, P + 2 * Q, K]) {
+    const tokens[V, D];
+    const projection[E, D];
+    const bias[E];
+    const head[V, D];
+    features = embedding(indices=observations, weight=tokens);
+    reduced = linear(x=features.y, weight=projection, bias=bias);
+    active = relu(x=reduced.y);
+    joined = flatten<AXIS=2>(x=active.y);
+    compressed = biased_fc<OUTPUT=D - 1>(x=joined.y);
+    reward = unsqueeze<AXIS=2>(x=rewards);
+    observed = cat<AXIS=2>(a=compressed.y, b=reward.y);
+    acted = embedding(indices=actions, weight=tokens);
+    sequence = jat_interleave(observations=observed.y, actions=acted.y);
+    decoder = gpt_neo_blocks<M=M, F=F>(x=sequence.y, past_keys=past_keys, past_values=past_values,
+        keys=keys, values=values);
+    even = slice<AXIS=1, START=0, STOP=2 * Q, STEP=2>(x=decoder.y);
+    logits = linear(x=even.y, weight=head, y=action_logits);
+}
+
+module jat_arcade_model<B, Q, P, D, H, K, F, M, LAYERS, V>(
+    in frames[B, Q, 4, 84, 84], in actions[B, Q],
+    in past_keys[LAYERS, B, H, P, K], in past_values[LAYERS, B, H, P, K],
+    out action_logits[B, Q, V], out predicted_frames[B, Q, 4, 84, 84],
+    out keys[LAYERS, B, H, P + 2 * Q, K], out values[LAYERS, B, H, P + 2 * Q, K]) {
+    const tokens[V, D];
+    const head[V, D];
+    observed = jat_frame_encoder<D=D>(x=frames);
+    acted = embedding(indices=actions, weight=tokens);
+    sequence = jat_interleave(observations=observed.y, actions=acted.y);
+    decoder = gpt_neo_blocks<M=M, F=F>(x=sequence.y, past_keys=past_keys, past_values=past_values,
+        keys=keys, values=values);
+    even = slice<AXIS=1, START=0, STOP=2 * Q, STEP=2>(x=decoder.y);
+    odd = slice<AXIS=1, START=1, STOP=2 * Q, STEP=2>(x=decoder.y);
+    predicted = jat_frame_decoder(x=odd.y, y=predicted_frames);
+    logits = linear(x=even.y, weight=head, y=action_logits);
+}
+
+module jat_text_model<B, Q, P, D, H, K, F, M, LAYERS, V>(
+    in token_ids[B, Q], in past_keys[LAYERS, B, H, P, K], in past_values[LAYERS, B, H, P, K],
+    out logits[B, Q, V], out keys[LAYERS, B, H, P + Q, K], out values[LAYERS, B, H, P + Q, K]) {
+    const tokens[V, D];
+    const head[V, D];
+    sequence = embedding(indices=token_ids, weight=tokens);
+    decoder = gpt_neo_blocks<M=M, F=F>(x=sequence.y, past_keys=past_keys, past_values=past_values,
+        keys=keys, values=values);
+    predicted = linear(x=decoder.y, weight=head, y=logits);
+}
+
+module jat_caption_model<B, Q, D, H, K, F, M, LAYERS, V, S, PATCH>(
+    in pixels[B, 3, S, S], in token_ids[B, Q],
+    out logits[B, exact_div(S, PATCH) * exact_div(S, PATCH) + Q, V],
+    out keys[LAYERS, B, H, exact_div(S, PATCH) * exact_div(S, PATCH) + Q, K],
+    out values[LAYERS, B, H, exact_div(S, PATCH) * exact_div(S, PATCH) + Q, K]) {
+    const tokens[V, D];
+    const head[V, D];
+    const kernel[D, 3, PATCH, PATCH];
+    const bias[D];
+    patches = conv2d<SH=PATCH, SW=PATCH, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(
+        x=pixels, weight=kernel, bias=bias);
+    grid = flatten<AXIS=2>(x=patches.y);
+    image = swap_axis<AXIS0=1, AXIS1=2>(x=grid.y);
+    text = embedding(indices=token_ids, weight=tokens);
+    sequence = cat<AXIS=1>(a=image.y, b=text.y);
+    initial = empty_history<B=LAYERS * B * H, D=K>();
+    layers = unflatten<AXIS=0, FACTOR=LAYERS>(x=initial.y);
+    cache = unflatten<AXIS=1, FACTOR=B>(x=layers.y);
+    decoder = gpt_neo_blocks<M=M, F=F>(x=sequence.y, past_keys=cache.y, past_values=cache.y,
+        keys=keys, values=values);
+    predicted = linear(x=decoder.y, weight=head, y=logits);
+}

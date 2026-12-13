@@ -1,0 +1,122 @@
+---
+title: JAT
+description: Choose actions from observations, encode a caption prompt or extend an unpadded sequence with JAT.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+[JAT](https://huggingface.co/jat-project/jat) uses one GPT-Neo
+transformer for control, language and captioning. Choose the entry
+that matches the task. The five entries share the same checkpoint.
+All floating-point ports use BF16. Use int64 for IDs and discrete
+actions. The token vocabulary contains 50,257 entries numbered from
+0 through 50,256.
+
+## Cache layout and action replay
+
+Use positive `B` for batch size, positive `Q` for the number of new
+steps or text tokens per row and `P` for the common number of cached
+token positions. Batch together unpadded sequences of equal length.
+The positional table has 512 rows. Layers alternate between global
+causal attention and a 256-position causal window, beginning with
+global attention.
+
+Pass `past_keys` and `past_values` in layer, batch, head, time, channel
+order, each `[12,B,12,P,64]`. Use empty tensors with `P=0` at the start.
+The outputs `keys` and `values` use the same layout with the new positions
+appended. Reset the cache at the beginning of an episode or prompt.
+
+Each control step contributes two positions, observation followed by
+action. Set `P + 2 * Q ≤ 512`. The observation position predicts the
+action. Where supported, the action position predicts the next
+observation. Historical actions are the actions actually taken.
+Use a zero action as the last placeholder when requesting a decision.
+
+| Call | Settings and input | What to keep |
+| --- | --- | --- |
+| First decision | `P=0`, `Q=1`. Supply the first observation, its reward where applicable, and the placeholder. | Choose the last predicted action. Save the observation, reward and chosen action. Drop the last two positions of each returned cache, leaving an empty prefix. |
+| Second decision | `P=0`, `Q=2`. Replay the first observation with its chosen action, then the new observation with a placeholder. | The first two positions in each returned cache now represent a completed step. Retain them and save the most recent observation, reward and chosen action. |
+| Subsequent decisions | Pass the retained prefix with `Q=2`. Replay the saved pair before the new observation and placeholder. | Keep the latest 510 positions of each returned cache, then remove the final two. This leaves at most 508 positions for the next call. |
+
+The replay replaces the placeholder. Keeping its cache positions
+would condition the next prediction on a zero action. For a discrete
+action space of size `n`, take the first `n` logits of the last step
+and use argmax or sample from their softmax.
+
+## Predict continuous actions
+
+Use `jat_continuous` for continuous observations and continuous actions.
+Set `O` to the observation width from 1 to 376 and `A` to the action
+width from 1 to 377. Pass `observations[B,Q,O]`, `rewards[B,Q]` and
+`actions[B,Q,A]` alongside the cache. Use zero for a missing reward.
+The model appends the reward to the observation and repeats each
+vector cyclically up to 377 features.
+
+Read `predicted_actions[B,Q,A]`, `predicted_observations[B,Q,O]`,
+`keys` and `values`. For online control, use the final action vector
+and follow [action replay](#cache-layout-and-action-replay). The last
+observation prediction includes the placeholder, so use the prediction
+from the replayed pair when evaluating a chosen action.
+
+<EntryInterfaces usage="predict-continuous-actions" />
+
+## Choose a discrete action
+
+For `jat_discrete`, pass `observations[B,Q,212]` as vocabulary IDs,
+`rewards[B,Q]` as scalars and `actions[B,Q]` as discrete IDs, plus the
+cache. With a text instruction, the publisher's processor appends
+64 padded text IDs to the 148 environment IDs. Each complete vector
+must have 212 entries. Use zero for a missing reward.
+
+Read `action_logits[B,Q,50257]`, `keys` and `values`. Select from the
+valid actions and follow [action replay](#cache-layout-and-action-replay).
+The publisher does not predict discrete observations.
+
+<EntryInterfaces usage="choose-a-discrete-action" />
+
+## Act on stacked frames
+
+For `jat_arcade`, pass `frames[B,Q,4,84,84]`, with four grayscale
+frames in channel order at each step. Rescale unsigned bytes using
+`(pixel / 255 - 0.5) / 0.5`. Pass `actions[B,Q]` and both caches.
+The image encoder ignores rewards, so this entry has no reward port.
+
+Read `action_logits[B,Q,50257]`, `predicted_frames[B,Q,4,84,84]` and
+the updated `keys` and `values`. Use [action replay](#cache-layout-and-action-replay)
+for the next decision. The predicted frames are in the normalized
+range and depend on the action supplied at that step.
+
+<EntryInterfaces usage="act-on-stacked-frames" />
+
+## Continue text
+
+For `jat_text` use `token_ids[B,Q]` from the release's GPT-2 tokenizer
+and the two caches. Require `P + Q ≤ 512`. The result is
+`logits[B,Q,50257]` and both caches with `P+Q` positions.
+
+1. For a new prompt use `P=0` and `Q` equal to the prompt length.
+   Choose a token from the final row of logits. Save the entire
+   returned `keys` and `values`.
+2. Pass the chosen token with `Q=1`, set `P` to the previous cache
+   length and pass both saved tensors. Repeat until the end token
+   50,256 or the position limit. Text generation keeps every position.
+
+<EntryInterfaces usage="continue-text" />
+
+## Start an image caption
+
+Use `jat_caption` only for the initial call. Supply
+`pixels[B,3,224,224]` and `token_ids[B,Q]` for 1 through 316 prompt
+tokens. Convert to RGB, resize the short edge to 224 with bicubic
+interpolation and center-crop to 224 by 224. Scale bytes to 0–1 and
+normalize channels using means `[0.48145466,0.4578275,0.40821073]`
+and standard deviations `[0.26862954,0.26130258,0.27577711]`.
+
+The image supplies 196 patch positions before the prompt. Read
+`logits[B,196+Q,50257]` and `keys` and `values`, each
+`[12,B,12,196+Q,64]`. Choose a token from the final logits row.
+For the next call, switch to [`jat_text`](#continue-text) with `Q=1`,
+`P=196 + previous Q`, both complete caches and just the new token.
+Stop if the first call already filled all 512 positions.
+
+<EntryInterfaces usage="start-an-image-caption" />

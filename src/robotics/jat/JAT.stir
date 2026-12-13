@@ -1,0 +1,51 @@
+from jat_inference import jat_continuous_model, jat_discrete_model, jat_arcade_model, jat_text_model, jat_caption_model;
+
+module jat_continuous<B, Q, P, O, A>(
+    in observations[B, Q, O], in rewards[B, Q], in actions[B, Q, A],
+    in past_keys[12, B, 12, P, 64], in past_values[12, B, 12, P, 64],
+    out predicted_actions[B, Q, A], out predicted_observations[B, Q, O],
+    out keys[12, B, 12, P + 2 * Q, 64], out values[12, B, 12, P + 2 * Q, 64]) {
+    model = jat_continuous_model<D=768, H=12, K=64, F=3072, M=512, LAYERS=12, C=377>(
+        observations=observations, rewards=rewards, actions=actions,
+        past_keys=past_keys, past_values=past_values, predicted_actions=predicted_actions,
+        predicted_observations=predicted_observations, keys=keys, values=values);
+}
+
+module jat_discrete<B, Q, P>(
+    in observations[B, Q, 212], in rewards[B, Q], in actions[B, Q],
+    in past_keys[12, B, 12, P, 64], in past_values[12, B, 12, P, 64],
+    out action_logits[B, Q, 50257], out keys[12, B, 12, P + 2 * Q, 64], out values[12, B, 12, P + 2 * Q, 64]) {
+    model = jat_discrete_model<D=768, H=12, K=64, F=3072, M=512, LAYERS=12, V=50257, X=212, E=15>(
+        observations=observations, rewards=rewards, actions=actions,
+        past_keys=past_keys, past_values=past_values, action_logits=action_logits,
+        keys=keys, values=values);
+}
+
+module jat_arcade<B, Q, P>(
+    in frames[B, Q, 4, 84, 84], in actions[B, Q],
+    in past_keys[12, B, 12, P, 64], in past_values[12, B, 12, P, 64],
+    out action_logits[B, Q, 50257], out predicted_frames[B, Q, 4, 84, 84],
+    out keys[12, B, 12, P + 2 * Q, 64], out values[12, B, 12, P + 2 * Q, 64]) {
+    model = jat_arcade_model<D=768, H=12, K=64, F=3072, M=512, LAYERS=12, V=50257>(
+        frames=frames, actions=actions, past_keys=past_keys,
+        past_values=past_values, action_logits=action_logits, predicted_frames=predicted_frames,
+        keys=keys, values=values);
+}
+
+module jat_text<B, Q, P>(
+    in token_ids[B, Q], in past_keys[12, B, 12, P, 64], in past_values[12, B, 12, P, 64],
+    out logits[B, Q, 50257], out keys[12, B, 12, P + Q, 64], out values[12, B, 12, P + Q, 64]) {
+    model = jat_text_model<D=768, H=12, K=64, F=3072, M=512, LAYERS=12, V=50257>(
+        token_ids=token_ids, past_keys=past_keys, past_values=past_values,
+        logits=logits, keys=keys, values=values);
+}
+
+module jat_caption<B, Q>(
+    in pixels[B, 3, 224, 224], in token_ids[B, Q],
+    out logits[B, 196 + Q, 50257],
+    out keys[12, B, 12, 196 + Q, 64],
+    out values[12, B, 12, 196 + Q, 64]) {
+    model = jat_caption_model<D=768, H=12, K=64, F=3072, M=512, LAYERS=12, V=50257, S=224, PATCH=16>(
+        pixels=pixels, token_ids=token_ids, logits=logits,
+        keys=keys, values=values);
+}
