@@ -44,7 +44,7 @@ const useCases = [
   },
   {
     id: 'generation', label: 'Image, video and motion generation',
-    guides: ['flux2-vae', 'hy-motion', 'wan'],
+    guides: ['flux2-vae', 'hy-motion', 'shap-e', 'stable-diffusion', 'wan'],
   },
   {
     id: 'robotics', label: 'Robotics and control', root: 'robotics',
