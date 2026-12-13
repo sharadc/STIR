@@ -1,0 +1,40 @@
+---
+title: PixAI Tagger
+description: Prepare a square RGB batch for PixAI Tagger and turn 30,877 independent logits into named tags.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Tag images
+
+Call `pixai_tagger_v1` with `B` set to a positive image count.
+Pass BF16 `pixels[B,3,1008,1008]` in RGB channel order.
+
+1. Composite transparency onto white and scale RGB values to the range 0 to 1.
+2. Multiply both dimensions by `1008 / max(height, width)`. Round each
+   result down and resize with bilinear interpolation.
+3. Center the resized image in a black 1008 × 1008 square. Put any odd
+   extra pixel on the right or bottom. For a 1600 × 900 image this gives
+   1008 × 567 pixels, with 220 rows above and 221 below.
+4. Normalize each channel with `(x - 0.5) / 0.5`. The padding becomes −1.
+
+The result is BF16 `logits[B,30877]`. Apply sigmoid independently
+to each logit. Column `i` corresponds to `tags[i]` in the checkpoint
+configuration. Several tags may apply to one image.
+
+To reproduce the default filtering, walk `tags_split` in order and
+keep a tag when its probability **exceeds** the threshold for that
+category. The table uses zero-based, inclusive column ranges.
+
+| Category | Columns | Threshold |
+| --- | ---: | ---: |
+| General | 0–15,042 | 0.17 |
+| Character | 15,043–23,350 | 0.27 |
+| Copyright | 23,351–25,810 | 0.24 |
+| Style | 25,811–30,727 | 0.15 |
+| Meta | 30,728–30,872 | 0.17 |
+| Rating | 30,873–30,876 | 0.41 |
+
+Each batch is independent. There is no state to carry between calls.
+
+<EntryInterfaces usage="tag-images" />
