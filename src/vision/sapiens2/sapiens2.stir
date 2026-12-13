@@ -1,0 +1,115 @@
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.common.transformer_ops import biased_fc;
+from vision.dinov2.dino_ops import dino_scale;
+from vision.dinov3.dinov3_features import dinov3_rotary, dinov3_rotate;
+from llm.t5.t5 import t5_norm;
+from llm.lfm2.ops import head_norm;
+from torch.binary_ops import add, mul;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import cat, expand, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import silu;
+from torch.quantile_ops import cat_three;
+
+module sapiens2_embeddings<B, H, W, D, PATCH, R>(
+    in pixels[B, 3, H, W], out y[B, 1 + R + exact_div(H, PATCH) * exact_div(W, PATCH), D]) {
+    const cls[1, 1, D];
+    const registers[1, R, D];
+    patches = spatial_conv<OUTPUT=D, KERNEL=PATCH, STRIDE=PATCH, PADDING=0, GROUPS=1>(x=pixels);
+    flat = flatten<AXIS=2>(x=patches.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=flat.y);
+    first = expand<AXIS=0, SIZE=B>(x=cls);
+    extra = expand<AXIS=0, SIZE=B>(x=registers);
+    tokens = cat_three<AXIS=1>(a=first.y, b=extra.y, c=rows.y, y=y);
+}
+
+module sapiens2_groups<B, KV, T, HD, H>(in x[B, KV, T, HD], out y[B, H, T, HD]) {
+    IF (KV == H) {
+        y = x;
+    }
+    else {
+        axis = unsqueeze<AXIS=2>(x=x);
+        groups = expand<AXIS=2, SIZE=exact_div(H, KV)>(x=axis.y);
+        flat = flatten<AXIS=1>(x=groups.y, y=y);
+    }
+}
+
+module sapiens2_attention<B, T, D, HEADS, KV, PREFIX>(
+    in x[B, T, D], in c[T - PREFIX, exact_div(D, HEADS)], in s[T - PREFIX, exact_div(D, HEADS)],
+    out y[B, T, D]) {
+    const gain[];
+    static HD = exact_div(D, HEADS);
+    q = biased_fc<OUTPUT=D>(x=x);
+    k = biased_fc<OUTPUT=KV * HD>(x=x);
+    v = biased_fc<OUTPUT=KV * HD>(x=x);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=q.y);
+    key_heads = unflatten<AXIS=2, FACTOR=KV>(x=k.y);
+    value_heads = unflatten<AXIS=2, FACTOR=KV>(x=v.y);
+    queries = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    keys = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    q_norm = head_norm(x=queries.y);
+    k_norm = head_norm(x=keys.y);
+    rotated_q = dinov3_rotate<PREFIX=PREFIX>(x=q_norm.y, c=c, s=s);
+    rotated_k = dinov3_rotate<PREFIX=PREFIX>(x=k_norm.y, c=c, s=s);
+    key_groups = sapiens2_groups<H=HEADS>(x=rotated_k.y);
+    value_groups = sapiens2_groups<H=HEADS>(x=values.y);
+    transpose = swap_axis<AXIS0=2, AXIS1=3>(x=key_groups.y);
+    products = matmul(a=rotated_q.y, b=transpose.y);
+    scaled = mul(a=products.y, b=gain);
+    weights = softmax<AXIS=3>(x=scaled.y);
+    mixed = matmul(a=weights.y, b=value_groups.y);
+    patches = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    ordered = contiguous(x=patches.y);
+    joined = flatten<AXIS=2>(x=ordered.y);
+    output = biased_fc<OUTPUT=D>(x=joined.y, y=y);
+}
+
+module sapiens2_block<B, T, D, HEADS, KV, PREFIX, FFN>(
+    in x[B, T, D], in c[T - PREFIX, exact_div(D, HEADS)], in s[T - PREFIX, exact_div(D, HEADS)],
+    out y[B, T, D]) {
+    norm1 = t5_norm(x=x);
+    attention = sapiens2_attention<HEADS=HEADS, KV=KV, PREFIX=PREFIX>(x=norm1.y, c=c, s=s);
+    scaled = dino_scale(x=attention.y);
+    residual = add(a=scaled.y, b=x);
+    norm2 = t5_norm(x=residual.y);
+    gate = biased_fc<OUTPUT=FFN>(x=norm2.y);
+    up = biased_fc<OUTPUT=FFN>(x=norm2.y);
+    activated = silu(x=gate.y);
+    gated = mul(a=activated.y, b=up.y);
+    down = biased_fc<OUTPUT=D>(x=gated.y);
+    output = add(a=down.y, b=residual.y, y=y);
+}
+
+// Full attention at the two ends of the stack, with grouped keys and values in the middle.
+module sapiens2_encoder<B, H, W, D, PATCH, R, HEADS, KV, FIRST, LAST, FFN, LAYERS>(
+    in pixels[B, 3, H, W], out y[B, 1 + R + exact_div(H, PATCH) * exact_div(W, PATCH), D]) {
+    embeddings = sapiens2_embeddings<D=D, PATCH=PATCH, R=R>(pixels=pixels);
+    rotary = dinov3_rotary<ROWS=exact_div(H, PATCH), COLS=exact_div(W, PATCH), HD=exact_div(D, HEADS)>();
+    FOR layers[i in 0:LAYERS] {
+        block = sapiens2_block<HEADS=HEADS, KV=(i < FIRST ? HEADS : (i >= LAYERS - LAST ? HEADS : KV)),
+            PREFIX=R + 1, FFN=FFN>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, c=rotary.cosine, s=rotary.sine);
+    }
+    normalized = t5_norm(x=layers[LAYERS - 1].block.y, y=y);
+}
+
+module sapiens2_features<B, H, W, D, PATCH, R, HEADS, KV, FIRST, LAST, FFN, LAYERS>(
+    in pixels[B, 3, H, W], out hidden[B, 1 + R + exact_div(H, PATCH) * exact_div(W, PATCH), D],
+    out pooled[B, D]) {
+    encoder = sapiens2_encoder<D=D, PATCH=PATCH, R=R, HEADS=HEADS, KV=KV, FIRST=FIRST, LAST=LAST,
+        FFN=FFN, LAYERS=LAYERS>(pixels=pixels, y=hidden);
+    cls = select<AXIS=1, INDEX=0>(x=encoder.y, y=pooled);
+}
+
+module sapiens2_grid<B, H, W, D, PATCH, R, HEADS, KV, FIRST, LAST, FFN, LAYERS>(
+    in pixels[B, 3, H, W], out y[B, D, exact_div(H, PATCH), exact_div(W, PATCH)]) {
+    static ROWS = exact_div(H, PATCH);
+    static COLS = exact_div(W, PATCH);
+    encoder = sapiens2_encoder<D=D, PATCH=PATCH, R=R, HEADS=HEADS, KV=KV, FIRST=FIRST, LAST=LAST,
+        FFN=FFN, LAYERS=LAYERS>(pixels=pixels);
+    patches = slice<AXIS=1, START=1 + R, STOP=1 + R + ROWS * COLS, STEP=1>(x=encoder.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=patches.y);
+    grid = unflatten<AXIS=2, FACTOR=ROWS>(x=channels.y, y=y);
+}

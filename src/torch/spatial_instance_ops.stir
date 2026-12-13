@@ -1,0 +1,8 @@
+// Per-channel spatial normalization, without affine parameters or running statistics.
+primitive module instance_norm2d<B, C, H, W>(
+    in x[B, C, H, W], in epsilon[], out y[B, C, H, W]);
+
+// Bias-free transposed convolution with unit dilation and no output padding.
+primitive module transpose_conv2d<B, CI, CO, H, W, K, static STRIDE, static PAD>(
+    in x[B, CI, H, W], in weight[CI, CO, K, K],
+    out y[B, CO, (H - 1) * STRIDE + K - 2 * PAD, (W - 1) * STRIDE + K - 2 * PAD]);

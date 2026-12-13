@@ -1,0 +1,97 @@
+from sapiens2 import sapiens2_grid;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.common.transformer_ops import biased_fc;
+from torch.spatial_instance_ops import instance_norm2d, transpose_conv2d;
+from torch.layout_primitives import pixel_shuffle;
+from torch.shape_ops import flatten;
+from torch.unary_ops import silu;
+
+module sapiens2_response<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const epsilon[];
+    norm = instance_norm2d(x=x, epsilon=epsilon);
+    activation = silu(x=norm.y, y=y);
+}
+
+module sapiens2_filter<B, C, H, W, OUT, K, STRIDE>(in x[B, C, H, W], out y) {
+    projection = spatial_conv<OUTPUT=OUT, KERNEL=K, STRIDE=STRIDE, PADDING=floor_div(K, 2), GROUPS=1>(x=x);
+    response = sapiens2_response(x=projection.y, y=y);
+}
+
+module sapiens2_expand<B, C, H, W, OUT, SHUFFLE>(in x[B, C, H, W], out y[B, OUT, H * 2, W * 2]) {
+    IF (SHUFFLE) {
+        projection = spatial_conv<OUTPUT=4 * OUT, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=x);
+        shuffled = pixel_shuffle<FACTOR=2, C=OUT>(x=projection.y, y=expanded);
+    }
+    else {
+        const weight[C, OUT, 4, 4];
+        upsampled = transpose_conv2d<STRIDE=2, PAD=1>(x=x, weight=weight, y=expanded);
+    }
+    response = sapiens2_response(x=expanded, y=y);
+}
+
+module sapiens2_map<B, D, H, W, SHUFFLE, U0, U1, U2, U3, C0, C1, C2, LABELS>(
+    in x[B, D, H, W], out y[B, LABELS, H * 16, W * 16]) {
+    IF (SHUFFLE) {
+        input = sapiens2_filter<OUT=D, K=3, STRIDE=1>(x=x, y=features);
+    }
+    else {
+        features = x;
+    }
+    stage0 = sapiens2_expand<OUT=U0, SHUFFLE=SHUFFLE>(x=features);
+    stage1 = sapiens2_expand<OUT=U1, SHUFFLE=SHUFFLE>(x=stage0.y);
+    stage2 = sapiens2_expand<OUT=U2, SHUFFLE=SHUFFLE>(x=stage1.y);
+    stage3 = sapiens2_expand<OUT=U3, SHUFFLE=SHUFFLE>(x=stage2.y);
+    static K = SHUFFLE ? 3 : 1;
+    filter0 = sapiens2_filter<OUT=C0, K=K, STRIDE=1>(x=stage3.y);
+    filter1 = sapiens2_filter<OUT=C1, K=K, STRIDE=1>(x=filter0.y);
+    IF (SHUFFLE) {
+        filter2 = sapiens2_filter<OUT=C2, K=K, STRIDE=1>(x=filter1.y, y=refined);
+    }
+    else {
+        refined = filter1.y;
+    }
+    predictor = spatial_conv<OUTPUT=LABELS, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=refined, y=y);
+}
+
+module sapiens2_scale<B, H, W, D, S0, S1, S2, F0, F1>(in x[B, D, H, W], out y[B, 1]) {
+    first = sapiens2_filter<OUT=S0, K=1, STRIDE=2>(x=x);
+    second = sapiens2_filter<OUT=S1, K=1, STRIDE=2>(x=first.y);
+    third = sapiens2_filter<OUT=S2, K=1, STRIDE=2>(x=second.y);
+    spatial = flatten<AXIS=2>(x=third.y);
+    rows = flatten<AXIS=1>(x=spatial.y);
+    fc1 = biased_fc<OUTPUT=F0>(x=rows.y);
+    act1 = silu(x=fc1.y);
+    fc2 = biased_fc<OUTPUT=F1>(x=act1.y);
+    act2 = silu(x=fc2.y);
+    score = biased_fc<OUTPUT=1>(x=act2.y, y=y);
+}
+
+// Dense predictions use the patch grid after the class and register rows.
+
+module sapiens2_segment<B, H, W, D, PATCH, R, HEADS, KV, FIRST, LAST, FFN, LAYERS,
+    U0, U1, U2, U3, C0, C1, LABELS>(
+    in pixels[B, 3, H, W], out logits[B, LABELS, exact_div(H, PATCH) * 16, exact_div(W, PATCH) * 16]) {
+    grid = sapiens2_grid<D=D, PATCH=PATCH, R=R, HEADS=HEADS, KV=KV, FIRST=FIRST, LAST=LAST,
+        FFN=FFN, LAYERS=LAYERS>(pixels=pixels);
+    map = sapiens2_map<SHUFFLE=0, U0=U0, U1=U1, U2=U2, U3=U3, C0=C0, C1=C1,
+        C2=C1, LABELS=LABELS>(x=grid.y, y=logits);
+}
+
+module sapiens2_normals<B, H, W, D, PATCH, R, HEADS, KV, FIRST, LAST, FFN, LAYERS,
+    U0, U1, U2, U3, C0, C1, C2, LABELS>(
+    in pixels[B, 3, H, W], out normals[B, LABELS, exact_div(H, PATCH) * 16, exact_div(W, PATCH) * 16]) {
+    grid = sapiens2_grid<D=D, PATCH=PATCH, R=R, HEADS=HEADS, KV=KV, FIRST=FIRST, LAST=LAST,
+        FFN=FFN, LAYERS=LAYERS>(pixels=pixels);
+    map = sapiens2_map<SHUFFLE=1, U0=U0, U1=U1, U2=U2, U3=U3, C0=C0, C1=C1,
+        C2=C2, LABELS=LABELS>(x=grid.y, y=normals);
+}
+
+module sapiens2_pointmap<B, H, W, D, PATCH, R, HEADS, KV, FIRST, LAST, FFN, LAYERS,
+    U0, U1, U2, U3, C0, C1, C2, LABELS, S0, S1, S2, F0, F1>(
+    in pixels[B, 3, H, W], out pointmaps[B, LABELS, exact_div(H, PATCH) * 16, exact_div(W, PATCH) * 16], out scales[B, 1]) {
+    grid = sapiens2_grid<D=D, PATCH=PATCH, R=R, HEADS=HEADS, KV=KV, FIRST=FIRST, LAST=LAST,
+        FFN=FFN, LAYERS=LAYERS>(pixels=pixels);
+    map = sapiens2_map<SHUFFLE=1, U0=U0, U1=U1, U2=U2, U3=U3, C0=C0, C1=C1,
+        C2=C2, LABELS=LABELS>(x=grid.y, y=pointmaps);
+    scale = sapiens2_scale<S0=S0, S1=S1, S2=S2, F0=F0, F1=F1>(x=grid.y, y=scales);
+}
