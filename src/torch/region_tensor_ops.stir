@@ -1,0 +1,28 @@
+// Join an input feature map and six equally wide maps from a dense block.
+primitive module cat_seven_channels<B, C, D, H, W>(in a[B, C, H, W], in b[B, D, H, W],
+    in c[B, D, H, W], in d[B, D, H, W], in e[B, D, H, W], in f[B, D, H, W],
+    in g[B, D, H, W], out y[B, C + 6 * D, H, W]);
+
+// Pack or unpack the last dimension of a batched table of four coordinates.
+primitive module stack_coordinates<B, Q>(
+    in a[B, Q], in b[B, Q], in c[B, Q], in d[B, Q], out y[B, Q, 4]);
+primitive module unbind_coordinates<B, Q>(in x[B, Q, 4],
+    out a[B, Q], out b[B, Q], out c[B, Q], out d[B, Q]);
+
+primitive module unbind_pair<B, Q, D>(in x[B, Q, 2, D], out a[B, Q, D], out b[B, Q, D]);
+primitive module min_with_index<B, Q, N>(in x[B, Q, N], out values[B, Q], out indices[B, Q]);
+primitive module any_spatial<B, C, H, W>(in x[B, C, H, W], out y[B, C]);
+
+primitive module stack_six_masks<B, Q, H, W>(in a[B, Q, H, W], in b[B, Q, H, W],
+    in c[B, Q, H, W], in d[B, Q, H, W], in e[B, Q, H, W], in f[B, Q, H, W],
+    out y[B, 6, Q, H, W]);
+
+
+primitive module meshgrid_ij<H, W>(in rows[H], in columns[W], out y[H, W], out x[H, W]);
+primitive module ones_matrix<H, W>(out y[H, W]);
+
+
+primitive module stack_planes<H, W>(in a[H, W], in b[H, W], out y[2, H, W]);
+primitive module split_sections<B, A, C, D, E>(in x[B, A + C + D + E],
+    out first[B, A], out second[B, C], out third[B, D], out fourth[B, E]);
+primitive module stack_five_columns<B>(in a[B], in b[B], in c[B], in d[B], in e[B], out y[B, 5]);

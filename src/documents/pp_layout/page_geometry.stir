@@ -1,0 +1,73 @@
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, mul, remainder, sub;
+from torch.cnn_primitives import conv2d;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import amax, argmax, sum;
+from torch.region_tensor_ops import meshgrid_ij, stack_planes, split_sections, stack_five_columns;
+from torch.shape_ops import cat, expand, flatten, select, slice, unsqueeze;
+from torch.unary_ops import relu;
+from torch.window_ops import linspace;
+
+module geometry_layer<B, C, H, W, D, RATE>(in x[B, C, H, W], out y[B, D, H, W]) {
+    const weight[D, C, 3, 3];
+    const bias[D];
+    project = conv2d<SH=1, SW=1, PH=RATE, PW=RATE, DH=RATE, DW=RATE, GROUPS=1>(
+        x=x, weight=weight, bias=bias);
+    activated = relu(x=project.y, y=y);
+}
+
+module geometry_estimate<B, BINS>(in logits[B, BINS], in centers[BINS], out y[B]) {
+    probabilities = softmax<AXIS=1>(x=logits);
+    weighted = mul(a=probabilities.y, b=centers);
+    average = sum<AXIS=1, KEEPDIM=0>(x=weighted.y, y=y);
+}
+
+module page_geometry<B, C, H, W, D, BINS>(in features[B, C, H, W], out y[B, 5]) {
+    const weight[7 + 2 * BINS, D, 1, 1];
+    const bias[7 + 2 * BINS];
+    const bin_centers[BINS];
+    const right_angle[];
+    const residual_scale[];
+    const half_turn[];
+    const turn[];
+
+    rows = linspace<N=H>(start=-1, stop=1);
+    columns = linspace<N=W>(start=-1, stop=1);
+    grid = meshgrid_ij(rows=rows.y, columns=columns.y);
+    planes = stack_planes(a=grid.x, b=grid.y);
+    batch = unsqueeze<AXIS=0>(x=planes.y);
+    positions = expand<AXIS=0, SIZE=B>(x=batch.y);
+    input = cat<AXIS=1>(a=features, b=positions.y);
+    first = geometry_layer<D=D, RATE=1>(x=input.y);
+    second = geometry_layer<D=D, RATE=2>(x=first.y);
+    third = geometry_layer<D=D, RATE=4>(x=second.y);
+    output = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(
+        x=third.y, weight=weight, bias=bias);
+
+    // Pool the spatial scores and decode the five geometry values in float32.
+    spatial = flatten<AXIS=2>(x=output.y);
+    scores = to_float(x=spatial.y);
+    weights = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=scores.y);
+    candidates = slice<AXIS=1, START=1, STOP=7 + 2 * BINS, STEP=1>(x=scores.y);
+    attention = softmax<AXIS=2>(x=weights.y);
+    values = mul(a=attention.y, b=candidates.y);
+    pooled = sum<AXIS=2, KEEPDIM=0>(x=values.y);
+    groups = split_sections<A=4, C=2, D=BINS, E=BINS>(x=pooled.y);
+    probabilities = softmax<AXIS=1>(x=groups.first);
+    index = argmax<AXIS=1, KEEPDIM=0>(x=probabilities.y);
+    quadrant = to_float(x=index.y);
+    base = mul(a=right_angle, b=quadrant.y);
+    delta = select<AXIS=1, INDEX=0>(x=groups.second);
+    correction = mul(a=residual_scale, b=delta.y);
+    angle = add(a=base.y, b=correction.y);
+    shifted = add(a=angle.y, b=half_turn);
+    wrapped = remainder(a=shifted.y, b=turn);
+    roll = sub(a=wrapped.y, b=half_turn);
+    confidence = amax<AXIS=1, KEEPDIM=0>(x=probabilities.y);
+    skew = select<AXIS=1, INDEX=1>(x=groups.second);
+    shear = mul(a=residual_scale, b=skew.y);
+    centers = to_float(x=bin_centers);
+    kx = geometry_estimate(logits=groups.third, centers=centers.y);
+    ky = geometry_estimate(logits=groups.fourth, centers=centers.y);
+    result = stack_five_columns(a=roll.y, b=confidence.y, c=shear.y, d=kx.y, e=ky.y, y=y);
+}

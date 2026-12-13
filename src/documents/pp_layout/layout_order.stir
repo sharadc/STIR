@@ -1,0 +1,69 @@
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add, sub, mul, div;
+from torch.linalg_ops import matmul, bmm;
+from torch.masked_selection import masked_fill;
+from torch.reduction_ops import sum;
+from torch.region_tensor_ops import unbind_pair, ones_matrix;
+from torch.tensor_primitives import to_mask;
+from torch.triangular_matrix import tril;
+from torch.shape_ops import swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid, clamp_min;
+
+// V3 scores only the upper triangle of the query pairs.
+module layout_order<B, Q, D, GP>(in x[B, Q, D], out y[B, Q, Q]) {
+    const divisor[];
+    const penalty[];
+    projection = biased_fc<OUTPUT=D>(x=x);
+    dense = biased_fc<OUTPUT=2 * GP>(x=projection.y);
+    pairs = unflatten<AXIS=2, FACTOR=2>(x=dense.y);
+    query_key = unbind_pair(x=pairs.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=query_key.b);
+    raw = matmul(a=query_key.a, b=key.y);
+    scores = div(a=raw.y, b=divisor);
+    ones = ones_matrix<H=Q, W=Q>();
+    triangle = tril<DIAGONAL=0>(x=ones.y);
+    lower = to_mask(x=triangle.y);
+    mask = unsqueeze<AXIS=0>(x=lower.y);
+    masked = masked_fill(x=scores.y, mask=mask.y, value=penalty, y=y);
+}
+
+module layout_pointer<B, Q, D, GP, RELATIVE>(in x[B, Q, D], out y[B, Q, Q]) {
+    const scale[];
+    projection = biased_fc<OUTPUT=D>(x=x);
+    query = biased_fc<OUTPUT=GP>(x=projection.y);
+    key = biased_fc<OUTPUT=GP>(x=projection.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=key.y);
+    raw = matmul(a=query.y, b=transposed.y);
+    scores = mul(a=raw.y, b=scale);
+    IF (RELATIVE) {
+        reverse = swap_axis<AXIS0=1, AXIS1=2>(x=scores.y);
+        difference = sub(a=scores.y, b=reverse.y, y=y);
+    } else {
+        const eye[Q, Q];
+        penalty = mul(a=eye, b=10000);
+        masked = sub(a=scores.y, b=penalty.y, y=y);
+    }
+}
+
+// Fuse pairwise evidence with paths of one, two and three successor steps.
+module layout_graph<B, Q>(in relative[B, Q, Q], in successor[B, Q, Q], out y[B, Q, Q]) {
+    const off_diagonal[Q, Q];
+    const damping[];
+    const weight[1];
+    const relative_weight[];
+    scores = sigmoid(x=successor);
+    directed = mul(a=scores.y, b=off_diagonal);
+    denominators = sum<AXIS=2, KEEPDIM=1>(x=directed.y);
+    bounded = clamp_min(x=denominators.y, minimum=1);
+    adjacency = div(a=directed.y, b=bounded.y);
+    FOR paths[i in 0:2] {
+        walk = bmm(a=adjacency.y, b=i == 0 ? adjacency.y : paths[i - 1].power.y);
+        power = mul(a=damping, b=walk.y);
+        closure = add(a=i == 0 ? adjacency.y : paths[i - 1].closure.y, b=power.y);
+    }
+    reverse = swap_axis<AXIS0=1, AXIS1=2>(x=paths[1].closure.y);
+    difference = sub(a=paths[1].closure.y, b=reverse.y);
+    path_score = mul(a=weight, b=difference.y);
+    direct_score = mul(a=relative_weight, b=relative);
+    fused = add(a=path_score.y, b=direct_score.y, y=y);
+}

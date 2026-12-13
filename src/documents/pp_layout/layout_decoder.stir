@@ -1,0 +1,124 @@
+from vision.rt_detr.rt_hybrid import rt_attention, rt_conv, rt_fusion, rt_level, rt_encoder;
+from vision.rt_detr.rt_sampling import rt_sampling;
+from vision.resnet.resnet_ops import resnet_conv;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.detr.detr import detr_ffn;
+from torch.binary_ops import add, sub, mul, div;
+from torch.codec_primitives import max;
+from torch.quantile_ops import cat_three;
+from torch.reduction_ops import amax, amin;
+from torch.selection_ops import gather, topk;
+from torch.shape_ops import repeat, unsqueeze, slice;
+from torch.unary_ops import clamp, clamp_min, log, relu, sigmoid;
+from torch.vae_primitives import nearest_scale2d;
+
+// Preserve the feature maps for V3 mask prototypes and V4 page geometry.
+module layout_mask_pyramid<B, C1, C2, C3, H, W, E, HEADS, FFN, D>(
+    in fine[B, C1, 4 * H, 4 * W], in middle[B, C2, 2 * H, 2 * W], in coarse[B, C3, H, W],
+    out memory[B, 21 * H * W, D], out p3[B, E, 4 * H, 4 * W],
+    out p4[B, E, 2 * H, 2 * W], out p5[B, E, H, W]) {
+    small = resnet_conv<OUTPUT=E, KERNEL=1, STRIDE=1, ACT=0>(x=coarse);
+    medium = resnet_conv<OUTPUT=E, KERNEL=1, STRIDE=1, ACT=0>(x=middle);
+    large = resnet_conv<OUTPUT=E, KERNEL=1, STRIDE=1, ACT=0>(x=fine);
+    encoder = rt_encoder<HEADS=HEADS, FFN=FFN>(x=small.y);
+
+    // Top down. Retain the projected lateral maps for the bottom-up pass.
+    side0 = rt_conv<OUT=E, K=1, S=1>(x=encoder.y);
+    up0 = nearest_scale2d<FACTOR=2>(x=side0.y);
+    top0 = rt_fusion<INNER=E>(a=up0.y, b=medium.y);
+    side1 = rt_conv<OUT=E, K=1, S=1>(x=top0.y);
+    up1 = nearest_scale2d<FACTOR=2>(x=side1.y);
+    top1 = rt_fusion<INNER=E>(a=up1.y, b=large.y);
+    down0 = rt_conv<OUT=E, K=3, S=2>(x=top1.y);
+    bottom0 = rt_fusion<INNER=E>(a=down0.y, b=side1.y);
+    down1 = rt_conv<OUT=E, K=3, S=2>(x=bottom0.y);
+    bottom1 = rt_fusion<INNER=E>(a=down1.y, b=side0.y);
+
+    p3 = top1.y;
+    p4 = bottom0.y;
+    p5 = bottom1.y;
+    low = rt_level<D=D>(x=top1.y);
+    mid = rt_level<D=D>(x=bottom0.y);
+    high = rt_level<D=D>(x=bottom1.y);
+    all_levels = cat_three<AXIS=1>(a=low.y, b=mid.y, c=high.y, y=memory);
+}
+
+module layout_mlp<B, T, D, OUT>(in x[B, T, D], out y[B, T, OUT]) {
+    first = biased_fc<OUTPUT=D>(x=x);
+    active = relu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=active.y);
+    hidden = relu(x=second.y);
+    last = biased_fc<OUTPUT=OUT>(x=hidden.y, y=y);
+}
+
+module layout_logit<B, Q, C>(in boxes[B, Q, C], out y[B, Q, C]) {
+    const epsilon[];
+    within = clamp(x=boxes, minimum=0, maximum=1);
+    complement = sub(a=1, b=within.y);
+    lower = clamp_min(x=within.y, minimum=epsilon);
+    upper = clamp_min(x=complement.y, minimum=epsilon);
+    odds = div(a=lower.y, b=upper.y);
+    result = log(x=odds.y, y=y);
+}
+
+module layout_queries<B, N, D, Q, LABELS>(in memory[B, N, D],
+    out encoded[B, N, D], out selected[B, Q, 1], out target[B, Q, D]) {
+    const valid[1, N, 1];
+    masked = mul(a=valid, b=memory);
+    projection = biased_fc<OUTPUT=D>(x=masked.y);
+    normalized = vision_norm(x=projection.y, y=encoded);
+    classes = biased_fc<OUTPUT=LABELS>(x=normalized.y);
+    best = max<AXIS=2, KEEPDIM=0>(x=classes.y);
+    chosen = topk<K=Q, SORTED=1, AXIS=1>(x=best.values);
+    row = unsqueeze<AXIS=2>(x=chosen.indices, y=selected);
+    columns = repeat<REPEATS=(1, 1, D)>(x=row.y);
+    tokens = gather<AXIS=1>(x=normalized.y, indices=columns.y, y=target);
+}
+
+module layout_quads<B, N, D, Q>(in encoded[B, N, D], in selected[B, Q, 1], out y[B, Q, 10]) {
+    const anchors[1, N, 10];
+    corners = layout_mlp<OUT=10>(x=encoded);
+    adjusted = add(a=corners.y, b=anchors);
+    columns = repeat<REPEATS=(1, 1, 10)>(x=selected);
+    gathered = gather<AXIS=1>(x=adjusted.y, indices=columns.y);
+    normalized = sigmoid(x=gathered.y, y=y);
+}
+
+module quad_extent<B, Q>(in offsets[B, Q, 4], out span[B, Q, 1]) {
+    const half[];
+    centered = sub(a=offsets, b=half);
+    high = amax<AXIS=2, KEEPDIM=1>(x=centered.y);
+    low = amin<AXIS=2, KEEPDIM=1>(x=centered.y);
+    extent = sub(a=high.y, b=low.y, y=span);
+}
+
+module layout_rect<B, Q>(in quad[B, Q, 10], out y[B, Q, 4]) {
+    center = slice<AXIS=2, START=0, STOP=2, STEP=1>(x=quad);
+    xs = slice<AXIS=2, START=2, STOP=10, STEP=2>(x=quad);
+    ys = slice<AXIS=2, START=3, STOP=10, STEP=2>(x=quad);
+    width = quad_extent(offsets=xs.y);
+    height = quad_extent(offsets=ys.y);
+    box = cat_three<AXIS=2>(a=center.y, b=width.span, c=height.span, y=y);
+}
+
+module layout_refine<B, Q, D, N, H, W, HEADS, P, FFN, C>(
+    in x[B, Q, D], in boxes[B, Q, C], in memory[B, N, D], out hidden[B, Q, D], out refined[B, Q, C]) {
+    IF (C == 10) {
+        extent = layout_rect(quad=boxes, y=rect);
+    } else {
+        rect = boxes;
+    }
+    first = biased_fc<OUTPUT=2 * D>(x=boxes);
+    active = relu(x=first.y);
+    position = biased_fc<OUTPUT=D>(x=active.y);
+    attention = rt_attention<HEADS=HEADS>(x=x, positions=position.y);
+    cross = rt_sampling<H=H, W=W, HEADS=HEADS, P=P, V2=0>(
+        x=attention.y, position=position.y, boxes=rect, memory=memory);
+    combined = add(a=attention.y, b=cross.y);
+    norm = vision_norm(x=combined.y);
+    ffn = detr_ffn<FFN=FFN>(x=norm.y, y=hidden);
+    offsets = layout_mlp<OUT=C>(x=ffn.y);
+    previous = layout_logit(boxes=boxes);
+    adjusted = add(a=offsets.y, b=previous.y);
+    normalized = sigmoid(x=adjusted.y, y=refined);
+}

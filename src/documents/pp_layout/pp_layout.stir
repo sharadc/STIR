@@ -1,0 +1,75 @@
+from vision.hgnet_v2.hgnet_v2 import hgnet_v2;
+from layout_decoder import layout_mask_pyramid, layout_queries, layout_quads, layout_refine;
+from layout_masks import mask_features, layout_masks, mask_boxes;
+from layout_order import layout_order, layout_pointer, layout_graph;
+from page_geometry import page_geometry;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.creation_ops import arange;
+from torch.index_primitives import index2d;
+from torch.deformable_sampling import stack_six;
+from torch.region_tensor_ops import stack_six_masks;
+from torch.shape_ops import select, unsqueeze, squeeze;
+
+module pp_layout_v3<B, H, W, STEM, START, static PLAN, D, EHEADS, EFFN,
+    HEADS, P, FFN, LAYERS, Q, LABELS, GP, M, R>(in pixels[B, 3, H * 32, W * 32],
+    out logits[B, Q, LABELS], out pred_boxes[B, Q, 4],
+    out order_logits[B, Q, Q], out out_masks[B, Q, H * 8, W * 8]) {
+    tower = hgnet_v2<H=H, W=W, STEM=STEM, START=START, STEPS=6, AFFINE=0, PLAN=PLAN>(pixels=pixels);
+    hybrid = layout_mask_pyramid<E=D, HEADS=EHEADS, FFN=EFFN, D=D>(
+        fine=tower.fine, middle=tower.middle, coarse=tower.coarse);
+    proposals = layout_queries<Q=Q, LABELS=LABELS>(memory=hybrid.memory);
+    features = mask_features<M=M, R=R>(detail=tower.detail, p3=hybrid.p3, p4=hybrid.p4, p5=hybrid.p5);
+    batches = arange<N=B>();
+    rows = unsqueeze<AXIS=1>(x=batches.y);
+    columns = squeeze<AXIS=2>(x=proposals.selected);
+    initial = index2d(x=proposals.encoded, rows=rows.y, columns=columns.y);
+    norm = vision_norm(x=initial.y);
+    seed = layout_masks(x=norm.y, features=features.y);
+    boxes = mask_boxes(masks=seed.y);
+    FOR layers[i in 0:LAYERS] {
+        block = layout_refine<H=H, W=W, HEADS=HEADS, P=P, FFN=FFN>(
+            x=i == 0 ? proposals.target : layers[i - 1].block.hidden,
+            boxes=i == 0 ? boxes.boxes : layers[i - 1].block.refined, memory=hybrid.memory);
+        normalized = vision_norm(x=block.hidden);
+        masks = layout_masks(x=normalized.y, features=features.y);
+        classes = biased_fc<OUTPUT=LABELS>(x=normalized.y);
+        order = layout_order<GP=GP>(x=normalized.y);
+    }
+    coordinates = stack_six(a=layers[0].block.refined, b=layers[1].block.refined, c=layers[2].block.refined,
+        d=layers[3].block.refined, e=layers[4].block.refined, f=layers[5].block.refined);
+    final_coordinates = select<AXIS=1, INDEX=LAYERS - 1>(x=coordinates.y, y=pred_boxes);
+    scores = stack_six(a=layers[0].classes.y, b=layers[1].classes.y, c=layers[2].classes.y,
+        d=layers[3].classes.y, e=layers[4].classes.y, f=layers[5].classes.y);
+    final_scores = select<AXIS=1, INDEX=LAYERS - 1>(x=scores.y, y=logits);
+    ordering = stack_six(a=layers[0].order.y, b=layers[1].order.y, c=layers[2].order.y,
+        d=layers[3].order.y, e=layers[4].order.y, f=layers[5].order.y);
+    final_ordering = select<AXIS=1, INDEX=LAYERS - 1>(x=ordering.y, y=order_logits);
+    regions = stack_six_masks(a=layers[0].masks.y, b=layers[1].masks.y, c=layers[2].masks.y,
+        d=layers[3].masks.y, e=layers[4].masks.y, f=layers[5].masks.y);
+    final_regions = select<AXIS=1, INDEX=LAYERS - 1>(x=regions.y, y=out_masks);
+}
+
+module pp_layout_v4<B, H, W, STEM, START, static PLAN, D, EHEADS, EFFN,
+    HEADS, P, FFN, LAYERS, Q, LABELS, GP, GEOM, BINS>(in pixels[B, 3, H * 32, W * 32],
+    out logits[B, Q, LABELS], out pred_boxes[B, Q, 10],
+    out relative_order_logits[B, Q, Q], out successor_order_logits[B, Q, Q], out warp_params[B, 5]) {
+    tower = hgnet_v2<H=H, W=W, STEM=STEM, START=START, STEPS=6, AFFINE=0, PLAN=PLAN>(pixels=pixels);
+    hybrid = layout_mask_pyramid<E=D, HEADS=EHEADS, FFN=EFFN, D=D>(
+        fine=tower.fine, middle=tower.middle, coarse=tower.coarse);
+    proposals = layout_queries<Q=Q, LABELS=LABELS>(memory=hybrid.memory);
+    geometry = page_geometry<D=GEOM, BINS=BINS>(features=hybrid.p4, y=warp_params);
+    boxes = layout_quads(encoded=proposals.encoded, selected=proposals.selected);
+    FOR layers[i in 0:LAYERS] {
+        block = layout_refine<H=H, W=W, HEADS=HEADS, P=P, FFN=FFN>(
+            x=i == 0 ? proposals.target : layers[i - 1].block.hidden,
+            boxes=i == 0 ? boxes.y : layers[i - 1].block.refined, memory=hybrid.memory);
+    }
+    coordinates = stack_six(a=layers[0].block.refined, b=layers[1].block.refined, c=layers[2].block.refined,
+        d=layers[3].block.refined, e=layers[4].block.refined, f=layers[5].block.refined);
+    final_coordinates = select<AXIS=1, INDEX=LAYERS - 1>(x=coordinates.y, y=pred_boxes);
+    hidden = layers[LAYERS - 1].block.hidden;
+    classes = biased_fc<OUTPUT=LABELS>(x=hidden, y=logits);
+    successor = layout_pointer<GP=GP, RELATIVE=0>(x=hidden, y=successor_order_logits);
+    relative = layout_pointer<GP=GP, RELATIVE=1>(x=hidden);
+    fused = layout_graph(relative=relative.y, successor=successor.y, y=relative_order_logits);
+}

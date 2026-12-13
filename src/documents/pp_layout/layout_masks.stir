@@ -1,0 +1,87 @@
+from layout_decoder import layout_mlp, layout_logit;
+from vision.rt_detr.rt_hybrid import rt_conv;
+from torch.binary_ops import add, div, gt, mul, sub;
+from torch.creation_ops import arange;
+from torch.audio_sequence_ops import to_float;
+from torch.cnn_primitives import conv2d;
+from torch.codec_primitives import max;
+from torch.interpolation.vision_primitives import interpolate2d;
+from torch.linalg_ops import bmm;
+from torch.region_tensor_ops import meshgrid_ij, any_spatial, min_with_index, stack_coordinates, unbind_coordinates;
+from torch.scaled_resize_primitives import bilinear2d_scale;
+from torch.selection_ops import where;
+from torch.shape_ops import flatten, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+module mask_features<B, E, C, H, W, M, R>(
+    in detail[B, C, 8 * H, 8 * W], in p3[B, E, 4 * H, 4 * W], in p4[B, E, 2 * H, 2 * W],
+    in p5[B, E, H, W], out y[B, R, 8 * H, 8 * W]) {
+    fine = rt_conv<OUT=M, K=3, S=1>(x=p3);
+    mid = rt_conv<OUT=M, K=3, S=1>(x=p4);
+    mid2 = bilinear2d_scale<H_NUM=2, H_DEN=1, W_NUM=2, W_DEN=1>(x=mid.y);
+    mid_up = interpolate2d<OH=4 * H, OW=4 * W, MODE=1>(x=mid2.y);
+    first = add(a=fine.y, b=mid_up.y);
+    coarse = rt_conv<OUT=M, K=3, S=1>(x=p5);
+    coarse2 = bilinear2d_scale<H_NUM=2, H_DEN=1, W_NUM=2, W_DEN=1>(x=coarse.y);
+    stage = rt_conv<OUT=M, K=3, S=1>(x=coarse2.y);
+    coarse4 = bilinear2d_scale<H_NUM=2, H_DEN=1, W_NUM=2, W_DEN=1>(x=stage.y);
+    coarse_up = interpolate2d<OH=4 * H, OW=4 * W, MODE=1>(x=coarse4.y);
+    summed = add(a=first.y, b=coarse_up.y);
+    output = rt_conv<OUT=M, K=3, S=1>(x=summed.y);
+    up = bilinear2d_scale<H_NUM=2, H_DEN=1, W_NUM=2, W_DEN=1>(x=output.y);
+    lateral = rt_conv<OUT=M, K=3, S=1>(x=detail);
+    combined = add(a=up.y, b=lateral.y);
+    base = rt_conv<OUT=M, K=3, S=1>(x=combined.y);
+    const weight[R, M, 1, 1];
+    const bias[R];
+    masks = conv2d<SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, GROUPS=1>(x=base.y, weight=weight, bias=bias, y=y);
+}
+
+module layout_masks<B, Q, D, R, H, W>(
+    in x[B, Q, D], in features[B, R, H, W], out y[B, Q, H, W]) {
+    query = layout_mlp<OUT=R>(x=x);
+    flat = flatten<AXIS=2>(x=features);
+    scores = bmm(a=query.y, b=flat.y);
+    masks = unflatten<AXIS=2, FACTOR=H>(x=scores.y, y=y);
+}
+
+module mask_limits<B, Q, H, W>(in mask[B, Q, H, W], in grid[H, W], in largest[],
+    out low[B, Q], out high[B, Q]) {
+    selected = mul(a=grid, b=mask);
+    flat = flatten<AXIS=2>(x=selected.y);
+    upper = max<AXIS=2, KEEPDIM=0>(x=flat.y);
+    boundary = add(a=upper.values, b=1, y=high);
+    candidates = where(condition=mask, a=selected.y, b=largest);
+    rows = flatten<AXIS=2>(x=candidates.y);
+    lower = min_with_index(x=rows.y, values=low);
+}
+
+// V3 seeds each query from the bounding rectangle of its positive mask pixels.
+// The upper pixel edges are exclusive. Empty masks start at zero before the logit clamp.
+module mask_boxes<B, Q, H, W>(in masks[B, Q, H, W], out boxes[B, Q, 4]) {
+    const largest[];
+    const scale[4];
+    rows = arange<N=H>();
+    columns = arange<N=W>();
+    grid = meshgrid_ij(rows=rows.y, columns=columns.y);
+    xs = to_float(x=grid.x);
+    ys = to_float(x=grid.y);
+    active = gt(a=masks, b=0);
+    horizontal = mask_limits(mask=active.y, grid=xs.y, largest=largest);
+    vertical = mask_limits(mask=active.y, grid=ys.y, largest=largest);
+    corners = stack_coordinates(a=horizontal.low, b=vertical.low, c=horizontal.high, d=vertical.high);
+    nonempty = any_spatial(x=active.y);
+    valid = unsqueeze<AXIS=2>(x=nonempty.y);
+    present = mul(a=corners.y, b=valid.y);
+    normalized = div(a=present.y, b=scale);
+    edges = unbind_coordinates(x=normalized.y);
+    x_sum = add(a=edges.a, b=edges.c);
+    y_sum = add(a=edges.b, b=edges.d);
+    center_x = div(a=x_sum.y, b=2);
+    center_y = div(a=y_sum.y, b=2);
+    width = sub(a=edges.c, b=edges.a);
+    height = sub(a=edges.d, b=edges.b);
+    regions = stack_coordinates(a=center_x.y, b=center_y.y, c=width.y, d=height.y);
+    logits = layout_logit(boxes=regions.y);
+    initial = sigmoid(x=logits.y, y=boxes);
+}

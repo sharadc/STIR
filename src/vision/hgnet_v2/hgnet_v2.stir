@@ -1,0 +1,97 @@
+from vision.table_transformer.table_backbone import table_frozen_norm;
+from torch.binary_ops import add, mul;
+from torch.join_features import cat_four, cat_five;
+from torch.cnn_primitives import conv2d, max_pool2d;
+from torch.image_statistics import spatial_pad2d;
+from torch.region_tensor_ops import cat_seven_channels;
+from torch.shape_ops import cat;
+from torch.unary_ops import relu;
+
+module hg_conv<B, C, H, W, OUT, K, S, GROUPS, ACTIVE, AFFINE>(in x[B, C, H, W], out y) {
+    static PAD = floor_div(K - 1, 2);
+    const weight[OUT, exact_div(C, GROUPS), K, K];
+    conv = conv2d<SH=S, SW=S, PH=PAD, PW=PAD, DH=1, DW=1, GROUPS=GROUPS>(x=x, weight=weight);
+    norm = table_frozen_norm(x=conv.y);
+    IF (ACTIVE) {
+        activated = relu(x=norm.y);
+        IF (AFFINE) {
+            const scale[1];
+            const bias[1];
+            scaled = mul(a=scale, b=activated.y);
+            shifted = add(a=scaled.y, b=bias, y=y);
+        } else {
+            y = activated.y;
+        }
+    } else {
+        y = norm.y;
+    }
+}
+
+module hg_stem<B, H, W, STEM, START, AFFINE>(in pixels[B, 3, H, W], out y) {
+    first = hg_conv<OUT=STEM, K=3, S=2, GROUPS=1, ACTIVE=1, AFFINE=AFFINE>(x=pixels);
+    padded = spatial_pad2d<LEFT=0, RIGHT=1, TOP=0, BOTTOM=1>(x=first.y);
+    reduced = hg_conv<OUT=exact_div(STEM, 2), K=2, S=1, GROUPS=1, ACTIVE=1, AFFINE=AFFINE>(x=padded.y);
+    extended = spatial_pad2d<LEFT=0, RIGHT=1, TOP=0, BOTTOM=1>(x=reduced.y);
+    expanded = hg_conv<OUT=STEM, K=2, S=1, GROUPS=1, ACTIVE=1, AFFINE=AFFINE>(x=extended.y);
+    pooled = max_pool2d<KH=2, KW=2, SH=1, SW=1, PH=0, PW=0, DH=1, DW=1, CEIL=1>(x=padded.y);
+    joined = cat<AXIS=1>(a=pooled.y, b=expanded.y);
+    down = hg_conv<OUT=STEM, K=3, S=2, GROUPS=1, ACTIVE=1, AFFINE=AFFINE>(x=joined.y);
+    output = hg_conv<OUT=START, K=1, S=1, GROUPS=1, ACTIVE=1, AFFINE=AFFINE>(x=down.y, y=y);
+}
+
+module hg_block<B, C, H, W, MID, OUT, LIGHT, SKIP, STEPS, AFFINE>(in x[B, C, H, W], out y[B, OUT, H, W]) {
+    FOR layers[i in 0:STEPS] {
+        input = i == 0 ? x : layers[i - 1].features;
+        IF (LIGHT) {
+            point = hg_conv<OUT=MID, K=1, S=1, GROUPS=1, ACTIVE=0, AFFINE=0>(x=input);
+            local = hg_conv<OUT=MID, K=5, S=1, GROUPS=MID, ACTIVE=1, AFFINE=AFFINE>(x=point.y);
+            features = local.y;
+        } else {
+            spatial = hg_conv<OUT=MID, K=3, S=1, GROUPS=1, ACTIVE=1, AFFINE=AFFINE>(x=input);
+            features = spatial.y;
+        }
+    }
+    IF (STEPS == 3) {
+        join = cat_four<AXIS=1>(a=x, b=layers[0].features, c=layers[1].features, d=layers[2].features, y=all_maps);
+    } else {
+        IF (STEPS == 4) {
+            join = cat_five<AXIS=1>(a=x, b=layers[0].features, c=layers[1].features,
+                d=layers[2].features, e=layers[3].features, y=all_maps);
+        } else {
+            join = cat_seven_channels(a=x, b=layers[0].features, c=layers[1].features,
+                d=layers[2].features, e=layers[3].features, f=layers[4].features, g=layers[5].features, y=all_maps);
+        }
+    }
+    squeeze = hg_conv<OUT=exact_div(OUT, 2), K=1, S=1, GROUPS=1, ACTIVE=1, AFFINE=AFFINE>(x=all_maps);
+    excite = hg_conv<OUT=OUT, K=1, S=1, GROUPS=1, ACTIVE=1, AFFINE=AFFINE>(x=squeeze.y);
+    IF (SKIP) {
+        residual = add(a=excite.y, b=x, y=y);
+    } else {
+        y = excite.y;
+    }
+}
+
+module hgnet_v2<B, H, W, STEM, START, STEPS, AFFINE, static PLAN>(in pixels[B, 3, 32 * H, 32 * W],
+    out detail[B, PLAN[0].width, 8 * H, 8 * W], out fine[B, PLAN[1].width, 4 * H, 4 * W],
+    out middle[B, PLAN[2].width, 2 * H, 2 * W], out coarse[B, PLAN[3].width, H, W]) {
+    stem = hg_stem<STEM=STEM, START=START, AFFINE=AFFINE>(pixels=pixels);
+    FOR stages[i in 0:4] {
+        IF (i > 0) {
+            down = hg_conv<OUT=PLAN[i - 1].width, K=3, S=2, GROUPS=PLAN[i - 1].width, ACTIVE=0, AFFINE=0>(
+                x=stages[i - 1].output);
+            input = down.y;
+        } else {
+            input = stem.y;
+        }
+        FOR blocks[j in 0:PLAN[i].count] {
+            body = hg_block<MID=PLAN[i].mid, OUT=PLAN[i].width, LIGHT=(i >= 2 ? 1 : 0), SKIP=(j > 0 ? 1 : 0),
+                STEPS=STEPS, AFFINE=AFFINE>(
+                x=j == 0 ? input : blocks[j - 1].body.y);
+        }
+        output = blocks[PLAN[i].count - 1].body.y;
+    }
+    detail = stages[0].output;
+    fine = stages[1].output;
+    middle = stages[2].output;
+    coarse = stages[3].output;
+}

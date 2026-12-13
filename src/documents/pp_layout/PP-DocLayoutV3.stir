@@ -1,0 +1,12 @@
+from pp_layout import pp_layout_v3;
+
+module pp_doclayout_v3<B>(in pixels[B, 3, 800, 800],
+    out logits[B, 300, 25], out pred_boxes[B, 300, 4],
+    out order_logits[B, 300, 300], out out_masks[B, 300, 200, 200]) {
+    model = pp_layout_v3<H=25, W=25, STEM=32, START=48, D=256, EHEADS=8, EFFN=1024,
+        HEADS=8, P=4, FFN=1024, LAYERS=6, Q=300, LABELS=25, GP=64, M=64, R=32,
+        PLAN=[{mid: 48, width: 128, count: 1}, {mid: 96, width: 512, count: 1},
+              {mid: 192, width: 1024, count: 3}, {mid: 384, width: 2048, count: 1}]>(
+        pixels=pixels, logits=logits, pred_boxes=pred_boxes,
+        order_logits=order_logits, out_masks=out_masks);
+}

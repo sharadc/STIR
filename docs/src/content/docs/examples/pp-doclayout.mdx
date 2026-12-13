@@ -1,0 +1,61 @@
+---
+title: PP-DocLayout
+description: Find document regions, recover their reading order and decode V3 masks or V4 quadrilaterals and page geometry.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Prepare a batch of pages
+
+Set `B` to the positive number of pages in the batch. Resize each RGB
+page to 800 × 800 using bicubic interpolation. Divide 8-bit channel
+values by 255, arrange them in channel-first order and pass BF16
+`pixels[B,3,800,800]`. Keep the original width and height of each page.
+Both entries are stateless. Run each batch independently.
+
+Both detectors return BF16 `logits[B,300,25]`. Apply sigmoid to each
+class score. To follow the checkpoint postprocessor, select the top
+300 scores per page across all query and class pairs. Flat index `i`
+corresponds to query `i // 25` and label `i % 25`. Look up the label in
+the checkpoint's `id2label` and apply your score threshold. Keep the
+original query indices to recover the associated boxes and reading order.
+
+## Predict regions and masks
+
+Call `pp_doclayout_v3<B>` for `PaddlePaddle/PP-DocLayoutV3_safetensors`
+with the [page batch](#prepare-a-batch-of-pages). Along with the class
+scores, read these BF16 tensors.
+
+| Port | How to interpret each query |
+| --- | --- |
+| `pred_boxes[B,300,4]` | Normalized center x, center y, width and height. Multiply x and width by the original page width, and y and height by its height. |
+| `out_masks[B,300,200,200]` | Mask logits on a quarter-resolution page grid. Apply sigmoid, threshold and map the selected pixels back to the page. |
+| `order_logits[B,300,300]` | Pairwise order scores. Only the strict upper triangle carries predictions. |
+
+To obtain reading positions, compute the sigmoid of the upper triangle.
+For each pair `i < j` with probability `p`, add `p` to the vote total
+for `j` and `1 - p` to the total for `i`. Rank all 300 queries by
+increasing total and use those ranks for the selected regions.
+
+<EntryInterfaces usage="predict-regions-and-masks" />
+
+## Predict quadrilaterals and reading order
+
+Call `pp_doclayout_v4<B>` for `PaddlePaddle/PP-DocLayoutV4_safetensors`
+with the same [page batch](#prepare-a-batch-of-pages).
+
+| Port | How to interpret the output |
+| --- | --- |
+| `pred_boxes[B,300,10]` | BF16 center `(cx,cy)` followed by four offset pairs `(u,v)`. Each corner is `(cx + u - 0.5, cy + v - 0.5)` in normalized coordinates. |
+| `relative_order_logits[B,300,300]` | A positive BF16 entry at `[b,i,j]` favors reading `i` before `j` on page `b`. |
+| `successor_order_logits[B,300,300]` | A positive BF16 entry at `[b,i,j]` favors `j` immediately following `i`. |
+| `warp_params[B,5]` | One FP32 vector per page with rectifying roll in degrees, quadrant confidence, shear in degrees and canvas-relative perspective coefficients `kx` and `ky`. |
+
+Scale each corner by the original page dimensions. For example, center
+`(0.5, 0.4)` and offset `(0.3, 0.4)` give `(0.3, 0.3)`, or `(360, 480)`
+on a 1,200 × 1,600 page. To match the V4 postprocessor, restrict both
+matrices to the unique retained query IDs before decoding reading order.
+Assign the same rank to all labels from one query. Page rectification,
+if needed, is a caller operation.
+
+<EntryInterfaces usage="predict-quadrilaterals-and-reading-order" />
