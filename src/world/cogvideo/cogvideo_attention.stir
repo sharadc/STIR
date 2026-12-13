@@ -1,0 +1,79 @@
+from torch.binary_ops import add, mul;
+from torch.shape_ops import cat, chunk, flatten, select, slice, slice_scatter, split, swap_axis, unflatten, unsqueeze;
+from torch.stack_pair import stack_pair;
+from torch.unary_ops import neg, silu;
+from torch.vae_primitives import sdpa;
+from torch.nn_ops import layer_norm;
+from vision.common.transformer_ops import biased_fc, normalization_parameters;
+from vision.convnext.convnext_ops import channels_last_norm;
+
+// Text occupies the prefix. Only the video suffix receives spatial and temporal phases.
+module cogvideo_rotary<B, H, S, N, K>(in x[B, H, S + N, K],
+    in cosine[N, K], in sine[N, K], out y[B, H, S + N, K]) {
+    video = slice<AXIS=2, START=S, STOP=S + N, STEP=1>(x=x);
+    c_row = unsqueeze<AXIS=0>(x=cosine);
+    s_row = unsqueeze<AXIS=0>(x=sine);
+    c = unsqueeze<AXIS=0>(x=c_row.y);
+    s = unsqueeze<AXIS=0>(x=s_row.y);
+    pairs = unflatten<AXIS=3, FACTOR=exact_div(K, 2)>(x=video.y);
+    real = select<AXIS=4, INDEX=0>(x=pairs.y);
+    imag = select<AXIS=4, INDEX=1>(x=pairs.y);
+    negative = neg(x=imag.y);
+    swapped = stack_pair(a=negative.y, b=real.y);
+    rotated = flatten<AXIS=3>(x=swapped.y);
+    direct = mul(a=video.y, b=c.y);
+    mixed = mul(a=rotated.y, b=s.y);
+    combined = add(a=direct.y, b=mixed.y);
+    update = slice_scatter<AXIS=2, START=S, STOP=S + N, STEP=1>(x=x, src=combined.y, y=y);
+}
+
+module cogvideo_attention<B, S, N, D, HEADS, K>(in video[B, N, D], in text[B, S, D],
+    in cosine[N, K], in sine[N, K], out frames[B, N, D], out prompt[B, S, D]) {
+    joined = cat<AXIS=1>(a=text, b=video);
+    query = biased_fc<OUTPUT=D>(x=joined.y);
+    key = biased_fc<OUTPUT=D>(x=joined.y);
+    value = biased_fc<OUTPUT=D>(x=joined.y);
+    queries = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    keys = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    values = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q_head = swap_axis<AXIS0=1, AXIS1=2>(x=queries.y);
+    k_head = swap_axis<AXIS0=1, AXIS1=2>(x=keys.y);
+    v_head = swap_axis<AXIS0=1, AXIS1=2>(x=values.y);
+    q_norm = channels_last_norm(x=q_head.y);
+    k_norm = channels_last_norm(x=k_head.y);
+    q = cogvideo_rotary<S=S>(x=q_norm.y, cosine=cosine, sine=sine);
+    k = cogvideo_rotary<S=S>(x=k_norm.y, cosine=cosine, sine=sine);
+    attended = sdpa<CAUSAL=0>(query=q.y, key=k.y, value=v_head.y);
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=sequence.y);
+    projected = biased_fc<OUTPUT=D>(x=merged.y);
+    output = split<AXIS=1, FIRST=S>(x=projected.y, first=prompt, second=frames);
+}
+
+// The streams share normalization weights and have independent shift, scale and gate.
+module cogvideo_norm<B, S, N, D, T>(in video[B, N, D], in text[B, S, D], in time[B, T],
+    out frames[B, N, D], out prompt[B, S, D], out frame_gate[B, 1, D], out text_gate[B, 1, D]) {
+    const parameters: normalization_parameters<D>;
+    const epsilon[];
+    active = silu(x=time);
+    projected = biased_fc<OUTPUT=6 * D>(x=active.y);
+    streams = chunk<AXIS=1>(x=projected.y);
+    v_shift = split<AXIS=1, FIRST=D>(x=streams.left);
+    v_pair = chunk<AXIS=1>(x=v_shift.second);
+    t_shift = split<AXIS=1, FIRST=D>(x=streams.right);
+    t_pair = chunk<AXIS=1>(x=t_shift.second);
+    v_norm = layer_norm(x=video, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon);
+    t_norm = layer_norm(x=text, weight=parameters.weight, bias=parameters.bias, epsilon=epsilon);
+    v_factor = add(a=v_pair.left, b=1);
+    t_factor = add(a=t_pair.left, b=1);
+    vs = unsqueeze<AXIS=1>(x=v_factor.y);
+    ts = unsqueeze<AXIS=1>(x=t_factor.y);
+    vb = unsqueeze<AXIS=1>(x=v_shift.first);
+    tb = unsqueeze<AXIS=1>(x=t_shift.first);
+    v_scale = mul(a=v_norm.y, b=vs.y);
+    t_scale = mul(a=t_norm.y, b=ts.y);
+    v_adjust = add(a=v_scale.y, b=vb.y, y=frames);
+    t_adjust = add(a=t_scale.y, b=tb.y, y=prompt);
+    vg = unsqueeze<AXIS=1>(x=v_pair.right, y=frame_gate);
+    tg = unsqueeze<AXIS=1>(x=t_pair.right, y=text_gate);
+}

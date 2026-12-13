@@ -1,0 +1,9 @@
+from cogvideo import cogvideo_transformer;
+
+module cogvideox_5b_i2v<B>(
+    in latent[B, 13, 32, 60, 90], in timestep[B], in text[B, 226, 4096],
+    in cosine[17550, 64], in sine[17550, 64], out velocity[B, 13, 16, 60, 90]) {
+    model = cogvideo_transformer<F=13, H=30, W=45, C=32, TEXT=4096, D=3072,
+        T=512, HEADS=48, K=64, FFN=12288, LAYERS=42, OUT=16, LEARNED=1>(
+        latent=latent, timestep=timestep, text=text, cosine=cosine, sine=sine, velocity=velocity);
+}

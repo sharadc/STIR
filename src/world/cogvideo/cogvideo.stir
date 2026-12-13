@@ -1,0 +1,111 @@
+from cogvideo_attention import cogvideo_attention, cogvideo_norm;
+from torch.binary_ops import add, div, mul;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import cat, chunk, flatten, permute, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, exp, silu, sin;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+
+module cogvideo_time<B, FREQ, D>(in timestep[B], out time[B, D]) {
+    const negative_log_period[];
+    static HALF = exact_div(FREQ, 2);
+    indices = arange<N=HALF>();
+    scaled = mul(a=indices.y, b=negative_log_period);
+    exponents = div(a=scaled.y, b=HALF);
+    frequencies = exp(x=exponents.y);
+    row = unsqueeze<AXIS=0>(x=frequencies.y);
+    column = unsqueeze<AXIS=1>(x=timestep);
+    phases = mul(a=column.y, b=row.y);
+    angles = mul(a=phases.y, b=1);
+    sines = sin(x=angles.y);
+    cosines = cos(x=angles.y);
+    sinusoid = cat<AXIS=1>(a=sines.y, b=cosines.y);
+    cos_part = slice<AXIS=1, START=HALF, STOP=FREQ, STEP=1>(x=sinusoid.y);
+    sin_part = slice<AXIS=1, START=0, STOP=HALF, STEP=1>(x=sinusoid.y);
+    embedding = cat<AXIS=1>(a=cos_part.y, b=sin_part.y);
+    first = biased_fc<OUTPUT=D>(x=embedding.y);
+    activated = silu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=activated.y, y=time);
+}
+
+module cogvideo_input<B, F, H, W, C, S, TEXT, D, LEARNED>(
+    in latent[B, F, C, 2 * H, 2 * W], in text[B, S, TEXT],
+    out video[B, F * H * W, D], out prompt[B, S, D]) {
+    caption = biased_fc<OUTPUT=D>(x=text);
+    frames = flatten<AXIS=0>(x=latent);
+    projected = spatial_conv<OUTPUT=D, KERNEL=2, STRIDE=2, PADDING=0, GROUPS=1>(x=frames.y);
+    grid = unflatten<AXIS=0, FACTOR=B>(x=projected.y);
+    patches = flatten<AXIS=3>(x=grid.y);
+    channels_last = swap_axis<AXIS0=2, AXIS1=3>(x=patches.y);
+    sequence = flatten<AXIS=1>(x=channels_last.y);
+    tokens = cat<AXIS=1>(a=caption.y, b=sequence.y);
+    ordered = contiguous(x=tokens.y);
+    IF (LEARNED == 1) {
+        const positions[1, S + F * H * W, D];
+        located = add(a=ordered.y, b=positions, y=hidden);
+    }
+    else {
+        hidden = ordered.y;
+    }
+    prefix = slice<AXIS=1, START=0, STOP=S, STEP=1>(x=hidden, y=prompt);
+    suffix = slice<AXIS=1, START=S, STOP=S + F * H * W, STEP=1>(x=hidden, y=video);
+}
+
+module cogvideo_block<B, S, N, D, T, HEADS, K, FFN>(
+    in video[B, N, D], in text[B, S, D], in time[B, T], in cosine[N, K], in sine[N, K],
+    out frames[B, N, D], out prompt[B, S, D]) {
+    first = cogvideo_norm(video=video, text=text, time=time);
+    attention = cogvideo_attention<HEADS=HEADS>(
+        video=first.frames, text=first.prompt, cosine=cosine, sine=sine);
+    attended_v = mul(a=first.frame_gate, b=attention.frames);
+    attended_t = mul(a=first.text_gate, b=attention.prompt);
+    residual_v = add(a=video, b=attended_v.y);
+    residual_t = add(a=text, b=attended_t.y);
+    second = cogvideo_norm(video=residual_v.y, text=residual_t.y, time=time);
+    joined = cat<AXIS=1>(a=second.prompt, b=second.frames);
+    mlp = vision_mlp<FFN=FFN, APPROXIMATE=1>(x=joined.y);
+    suffix = slice<AXIS=1, START=S, STOP=S + N, STEP=1>(x=mlp.y);
+    prefix = slice<AXIS=1, START=0, STOP=S, STEP=1>(x=mlp.y);
+    change_v = mul(a=second.frame_gate, b=suffix.y);
+    change_t = mul(a=second.text_gate, b=prefix.y);
+    output_v = add(a=residual_v.y, b=change_v.y, y=frames);
+    output_t = add(a=residual_t.y, b=change_t.y, y=prompt);
+}
+
+module cogvideo_output<B, F, H, W, D, T, OUT>(
+    in x[B, F * H * W, D], in time[B, T], out velocity[B, F, OUT, 2 * H, 2 * W]) {
+    final = vision_norm(x=x);
+    active = silu(x=time);
+    projected = biased_fc<OUTPUT=2 * D>(x=active.y);
+    parts = chunk<AXIS=1>(x=projected.y);
+    shift = unsqueeze<AXIS=1>(x=parts.left);
+    scale = unsqueeze<AXIS=1>(x=parts.right);
+    offset = add(a=scale.y, b=1);
+    normalized = vision_norm(x=final.y);
+    scaled = mul(a=normalized.y, b=offset.y);
+    features = add(a=scaled.y, b=shift.y);
+    tiles = biased_fc<OUTPUT=4 * OUT>(x=features.y);
+    frames = unflatten<AXIS=1, FACTOR=F>(x=tiles.y);
+    rows = unflatten<AXIS=2, FACTOR=H>(x=frames.y);
+    channels = unflatten<AXIS=4, FACTOR=OUT>(x=rows.y);
+    patches = unflatten<AXIS=5, FACTOR=2>(x=channels.y);
+    raster = permute<ORDER=(0, 1, 4, 2, 5, 3, 6)>(x=patches.y);
+    columns = flatten<AXIS=5>(x=raster.y);
+    output = flatten<AXIS=3>(x=columns.y, y=velocity);
+}
+
+module cogvideo_transformer<B, F, H, W, C, S, TEXT, D, T, HEADS, K, FFN, LAYERS, OUT, LEARNED>(
+    in latent[B, F, C, 2 * H, 2 * W], in timestep[B], in text[B, S, TEXT],
+    in cosine[F * H * W, K], in sine[F * H * W, K], out velocity[B, F, OUT, 2 * H, 2 * W]) {
+    timing = cogvideo_time<FREQ=D, D=T>(timestep=timestep);
+    input = cogvideo_input<H=H, W=W, D=D, LEARNED=LEARNED>(latent=latent, text=text);
+    FOR layers[i in 0:LAYERS] {
+        block = cogvideo_block<HEADS=HEADS, FFN=FFN>(
+            video=i == 0 ? input.video : layers[i - 1].block.frames,
+            text=i == 0 ? input.prompt : layers[i - 1].block.prompt,
+            time=timing.time, cosine=cosine, sine=sine);
+    }
+    output = cogvideo_output<F=F, H=H, W=W, OUT=OUT>(
+        x=layers[LAYERS - 1].block.frames, time=timing.time, velocity=velocity);
+}

@@ -1,0 +1,59 @@
+---
+title: CogVideoX
+description: Run a denoising step for text-to-video or image-to-video generation with CogVideoX 5B.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Both entries run one transformer step. The caller encodes the prompt,
+builds the rotary tables, advances the scheduler and decodes the final
+latent video. Set `B` to the positive number of rows in this call,
+including both prompt branches if you batch classifier-free guidance.
+
+| Shared port | Contents |
+| --- | --- |
+| `timestep[B]` | The current integer scheduler timestep per row, in int64. |
+| `text[B,S,4096]` | BF16 T5 encoder states in prompt order. Keep padding positions. The pipeline pads to `S=226` and supplies no text mask to the transformer. |
+| `cosine[F*H*W,64]` and `sine[F*H*W,64]` | FP32 rotary tables for video patches only. Flatten by frame, row and then column. |
+| `velocity[B,F,16,2*H,2*W]` | BF16 prediction for the scheduler, in frame, channel, row, column order within each batch row. |
+
+Use the CogVideoX 1.0 grid convention. For the standard `H=30`, `W=45`,
+`F=13` grid, Diffusers' `get_3d_rotary_pos_embed` takes head width 64,
+crop `((0, 0), (30, 45))`, grid `(30, 45)` and temporal size 13.
+For a different aspect ratio, compute the crop with
+`get_resize_crop_region_for_grid((H, W), 45, 30)`.
+
+## Start from text
+
+Call `cogvideox_5b` with positive latent frame count `F`,
+patch rows `H`, patch columns `W` and prompt length `S`.
+Each patch covers two by two latent positions. A video with
+`4*(F-1)+1` frames at `16*H` by `16*W` pixels has this layout.
+For 49 frames at 480 by 720, use the standard grid above.
+
+Pass the scheduler-scaled noisy video as BF16 `latent[B,F,16,2*H,2*W]`.
+At step `t₀`, combine any guidance branches of `velocity` in FP32,
+then let the scheduler update the noisy video. At `t₁`, scale that updated
+video for the new timestep and call again. Carry the scheduler history,
+text states and rotary tables between calls. There is no attention cache.
+
+<EntryInterfaces usage="start-from-text" />
+
+## Start from an image
+
+Call `cogvideox_5b_i2v` with `B` only. Learned positions fix the grid at
+`F=13`, `H=30`, `W=45` and `S=226`. Each rotary table has 17,550 rows.
+Supply BF16 `latent[B,13,32,60,90]` by joining two 16-channel tensors on
+the channel axis.
+
+| Channels | Contents |
+| --- | --- |
+| 0–15 | Scheduler-scaled noisy video for the current timestep. |
+| 16–31 | Encode the normalized opening image once with the video VAE. Multiply its sampled latent by [0.7](https://huggingface.co/zai-org/CogVideoX-5b-I2V/blob/a6f0f4858a8395e7429d82493864ce92bf73af11/vae/config.json) for frame zero. Fill the remaining twelve frames with zeros. |
+
+At `t₀` use `velocity[B,13,16,60,90]` to advance the noisy video.
+At `t₁` scale the updated video and append the same image tensor again.
+Reuse the text states, tables and scheduler history. The image channels
+stay fixed across both steps and both guidance branches.
+
+<EntryInterfaces usage="start-from-an-image" />
