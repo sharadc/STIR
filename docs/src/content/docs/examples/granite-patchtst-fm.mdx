@@ -1,0 +1,47 @@
+---
+title: Granite PatchTST-FM
+description: Forecast 64 time steps and 99 quantiles from independent histories using IBM Granite PatchTST-FM R1 or R2.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Forecast 64 steps
+
+<EntryInterfaces usage="forecast-64-steps" />
+
+Use the entry for your checkpoint. Both take the same history and
+observation mask. They share the same output layout.
+
+| Entry | Layers | Width of a patch | Stride | Maximum history |
+| --- | --- | --- | --- | --- |
+| `granite_patchtst_fm_r1` | 20 Transformer | 16 | 16 | 8,064 |
+| `granite_patchtst_fm_r2` | 30 Conformer | 16 | 8 | 8,064 |
+
+Set `B` to the positive number of independent series and `T` to the
+history length, from 1 through 8,064 steps. Choose a uniform sampling
+interval. Put one channel in each row, oldest sample first. If the history
+is longer, keep the most recent 8,064 steps. The entry right-aligns
+the history inside an 8,192-step context, reserves 128 positions for
+prediction and returns the first 64.
+
+| Port | Type and layout | Meaning |
+| --- | --- | --- |
+| `values` | FP32 `[B,T]` | Samples in their original units. Use a finite placeholder such as zero for a missing measurement. |
+| `observed` | Boolean `[B,T]` | True for measured values, including a measured zero. False excludes the value from both normalization and the network input. |
+| `point` | FP32 `[B,64]` | Mean estimate from integrating the quantile curve. Index 0 predicts the next step. |
+| `quantiles` | FP32 `[B,99,64]` | Forecasts in the input units. Row `i` on the middle axis is percentile `i + 1`. Index 49 holds the median. |
+
+For example, call `granite_patchtst_fm_r2<B=2,T=168>` with a week of
+hourly readings for two sensors. `point[0,0]` estimates the first sensor's
+next hourly value. `quantiles[1,9,0]` and `quantiles[1,89,0]` give the
+second sensor's 10th and 90th percentiles for that same hour.
+
+Missing measurements stay on the time grid. Each series uses its own
+mean and standard deviation. A constant history uses unit scale. An
+entirely missing row has no measured baseline, so its predictions use
+zero mean and unit scale.
+
+The call is stateless. When another reading arrives, append it and its
+observation flag, dropping the oldest pair for a fixed-width history.
+R2 combines overlapping predictions with a Hamming window internally.
+Carry only the history and flags into the next call.
