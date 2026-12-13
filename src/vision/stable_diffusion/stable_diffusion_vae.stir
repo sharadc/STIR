@@ -1,0 +1,24 @@
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.flux2.vae_blocks import vae_encoder, vae_decoder;
+from vision.flux2.vae_ops import vae_gaussian;
+
+module sd_latent_encode<B, H, W, LATENT, GROUPS, DEPTH, static STAGES>(
+    in pixels[B, 3, H, W], out mean[B, LATENT, floor_div(H, 8), floor_div(W, 8)],
+    out log_variance[B, LATENT, floor_div(H, 8), floor_div(W, 8)],
+    out deviation[B, LATENT, floor_div(H, 8), floor_div(W, 8)],
+    out variance[B, LATENT, floor_div(H, 8), floor_div(W, 8)]) {
+    encoder = vae_encoder<STAGES=STAGES, LATENT=LATENT, GROUPS=GROUPS, DEPTH=DEPTH, ATTENTION=1>(pixels=pixels);
+    quant = spatial_conv<OUTPUT=2 * LATENT, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=encoder.y);
+    posterior = vae_gaussian<C=LATENT>(moments=quant.y);
+    mean = posterior.statistics.mean;
+    log_variance = posterior.statistics.log_variance;
+    deviation = posterior.statistics.deviation;
+    variance = posterior.statistics.variance;
+}
+
+module sd_latent_decode<B, H, W, LATENT, GROUPS, DEPTH, static STAGES>(
+    in latent[B, LATENT, H, W], out pixels[B, 3, 8 * H, 8 * W]) {
+    post_quant = spatial_conv<OUTPUT=LATENT, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=latent);
+    decoder = vae_decoder<STAGES=STAGES, CHANNELS=3, GROUPS=GROUPS, DEPTH=DEPTH, ATTENTION=1>(
+        latent=post_quant.y, y=pixels);
+}

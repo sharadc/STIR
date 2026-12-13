@@ -1,0 +1,50 @@
+from multimodal.clip.clip_vision import clip_vision;
+from multimodal.clip.clip_text_ops import clip_projection;
+from vision.convnext.convnext_ops import channel_vector_norm;
+from torch.shape_ops import select, swap_axis, unsqueeze, expand;
+from torch.binary_ops import add, sub, mul, div, gt;
+from torch.reduction_ops import norm, any;
+from torch.unary_ops import clamp_min;
+from torch.linalg_ops import matmul;
+from torch.batch_masking import fill_batch;
+
+module sd_unit<B, D>(in x[B, D], out y[B, D]) {
+    const epsilon[];
+    length = norm<AXIS=1, KEEPDIM=1>(x=x);
+    bounded = clamp_min(x=length.y, minimum=epsilon);
+    denominator = expand<AXIS=1, SIZE=D>(x=bounded.y);
+    unit = div(a=x, b=denominator.y, y=y);
+}
+
+module sd_concept_scores<B, D, N>(in image[B, D], out y[B, N]) {
+    const concepts[N, D];
+    const thresholds[N];
+    left = sd_unit(x=image);
+    right = sd_unit(x=concepts);
+    columns = swap_axis<AXIS0=0, AXIS1=1>(x=right.y);
+    cosine = matmul(a=left.y, b=columns.y);
+    margin = sub(a=cosine.y, b=thresholds, y=y);
+}
+
+module sd_image_check<B, H, W, IMAGE, D, FFN, HEADS, LAYERS, PATCH, PROJECTION>(
+    in clip_input[B, 3, IMAGE, IMAGE], in images[B, 3, H, W],
+    out filtered[B, 3, H, W], out flagged[B]) {
+    const zero[];
+    const increment[];
+    vision = clip_vision<D=D, FFN=FFN, HEADS=HEADS, PATCH=PATCH, L=LAYERS, TAP=LAYERS - 1>(pixels=clip_input);
+    image_cls = select<AXIS=1, INDEX=0>(x=vision.y);
+    image_norm = channel_vector_norm(x=image_cls.y);
+    image_projection = clip_projection<OUTPUT=PROJECTION>(x=image_norm.y);
+    special = sd_concept_scores<N=3>(image=image_projection.y);
+    concepts = sd_concept_scores<N=17>(image=image_projection.y);
+    adjusted_special = add(a=special.y, b=zero);
+    positive = gt(a=adjusted_special.y, b=zero);
+    care = any<AXIS=1, KEEPDIM=0>(x=positive.y);
+    delta = mul(a=care.y, b=increment);
+    column = unsqueeze<AXIS=1>(x=delta.y);
+    adjustment = expand<AXIS=1, SIZE=17>(x=column.y);
+    scores = add(a=concepts.y, b=adjustment.y);
+    above = gt(a=scores.y, b=zero);
+    decision = any<AXIS=1, KEEPDIM=0>(x=above.y, y=flagged);
+    masked = fill_batch(x=images, mask=flagged, value=zero, y=filtered);
+}

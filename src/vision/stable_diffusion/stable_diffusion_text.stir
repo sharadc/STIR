@@ -1,0 +1,60 @@
+from multimodal.clip.clip_vision import clip_mlp;
+from multimodal.clip.clip_text_ops import clip_text_pool, clip_projection;
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from torch.nn_ops import embedding;
+from torch.binary_ops import add;
+from torch.shape_ops import unflatten, flatten, swap_axis;
+from torch.vae_primitives import sdpa;
+
+module sd_attention<B, Q, K, D, C, HEADS, CAUSAL>(in x[B, Q, D], in context[B, K, C], out y[B, Q, D]) {
+    query = biased_fc<OUTPUT=D>(x=x);
+    key = biased_fc<OUTPUT=D>(x=context);
+    value = biased_fc<OUTPUT=D>(x=context);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    attended = sdpa<CAUSAL=CAUSAL>(query=q.y, key=k.y, value=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module sd_clip_block<B, Q, D, FFN, HEADS, QUICK, CAUSAL>(in x[B, Q, D], out y[B, Q, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = sd_attention<HEADS=HEADS, CAUSAL=CAUSAL>(x=attention_norm.y, context=attention_norm.y);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=residual.y);
+    IF (QUICK) {
+        mlp = clip_mlp<FFN=FFN>(x=mlp_norm.y, y=update);
+    }
+    else {
+        mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=mlp_norm.y, y=update);
+    }
+    result = add(a=residual.y, b=update, y=y);
+}
+
+module sd_text_prompt<B, POSITIONS, VOCAB, D, FFN, HEADS, LAYERS, PROJECT>(
+    in ids[B, POSITIONS], out penultimate[B, POSITIONS, D], out normalized[B, POSITIONS, D], out pooled[B, D]) {
+    const tokens[VOCAB, D];
+    const position_weight[POSITIONS, D];
+    const positions[1, POSITIONS];
+    words = embedding(indices=ids, weight=tokens);
+    absolute = embedding(indices=positions, weight=position_weight);
+    combined = add(a=words.y, b=absolute.y);
+    FOR layers[i in 0:LAYERS] {
+        block = sd_clip_block<HEADS=HEADS, FFN=FFN, QUICK=(PROJECT == 0), CAUSAL=1>(
+            x=i == 0 ? combined.y : layers[i - 1].block.y);
+    }
+    penultimate = layers[LAYERS - 2].block.y;
+    normalization = vision_norm(x=layers[LAYERS - 1].block.y, y=normalized);
+    pool = clip_text_pool<EOS=2>(x=normalized, ids=ids);
+    IF (PROJECT) {
+        text_projection = clip_projection<OUTPUT=D>(x=pool.y, y=pooled);
+    }
+    else {
+        pooled = pool.y;
+    }
+}

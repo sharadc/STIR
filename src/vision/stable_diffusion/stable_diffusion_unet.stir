@@ -1,0 +1,94 @@
+from stable_diffusion_conditioning import sd_step, sd_xl_step;
+from stable_diffusion_blocks import sd_residual, sd_spatial_transformer;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.flux2.vae_ops import vae_norm;
+from torch.shape_ops import cat;
+from torch.unary_ops import silu;
+from torch.vae_primitives import nearest_scale2d;
+
+module sd_unit_block<B, CI, CO, H, W, K, C, E, GROUPS, HEADS, LAYERS, ATTEND, LINEAR>(
+    in x[B, CI, H, W], in condition[B, E], in context[B, K, C], out y[B, CO, H, W]) {
+    residual = sd_residual<CO=CO, GROUPS=GROUPS>(x=x, condition=condition);
+    IF (ATTEND) {
+        attention = sd_spatial_transformer<HEADS=HEADS, LAYERS=LAYERS, GROUPS=GROUPS, LINEAR=LINEAR>(
+            x=residual.y, context=context, y=y);
+    }
+    else {
+        y = residual.y;
+    }
+}
+
+module sd_down<B, CI, CO, H, W, K, C, E, GROUPS, HEADS, LAYERS, ATTEND, LINEAR, RESIZE>(
+    in x[B, CI, H, W], in condition[B, E], in context[B, K, C],
+    out first[B, CO, H, W], out second[B, CO, H, W], out y) {
+    FOR blocks[j in 0:2] {
+        block = sd_unit_block<CO=CO, GROUPS=GROUPS, HEADS=HEADS, LAYERS=LAYERS, ATTEND=ATTEND, LINEAR=LINEAR>(
+            x=j == 0 ? x : blocks[j - 1].block.y, condition=condition, context=context);
+    }
+    first = blocks[0].block.y;
+    second = blocks[1].block.y;
+    IF (RESIZE) {
+        downsample = spatial_conv<OUTPUT=CO, KERNEL=3, STRIDE=2, PADDING=1, GROUPS=1>(x=second, y=y);
+    }
+    else {
+        y = second;
+    }
+}
+
+module sd_up<B, CI, SKIP, CO, H, W, K, C, E, GROUPS, HEADS, LAYERS, ATTEND, LINEAR, RESIZE>(
+    in x[B, CI, H, W], in condition[B, E], in context[B, K, C],
+    in source[B, SKIP, H, W], in first[B, CO, H, W], in second[B, CO, H, W], out y) {
+    FOR blocks[j in 0:3] {
+        combined = cat<AXIS=1>(a=j == 0 ? x : blocks[j - 1].block.y,
+            b=j == 0 ? second : (j == 1 ? first : source));
+        block = sd_unit_block<CO=CO, GROUPS=GROUPS, HEADS=HEADS, LAYERS=LAYERS, ATTEND=ATTEND, LINEAR=LINEAR>(
+            x=combined.y, condition=condition, context=context);
+    }
+    IF (RESIZE) {
+        enlarged = nearest_scale2d<FACTOR=2>(x=blocks[2].block.y);
+        upsample = spatial_conv<OUTPUT=CO, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=enlarged.y, y=y);
+    }
+    else {
+        y = blocks[2].block.y;
+    }
+}
+
+module sd_denoiser<static STAGES, B, H, W, K, C, E, GROUPS, LINEAR>(
+    in sample[B, 4, H, W], in condition[B, E], in context[B, K, C], out noise[B, 4, H, W]) {
+    input = spatial_conv<OUTPUT=STAGES[0].width, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=sample);
+    FOR downs[i in 0:len(STAGES)] {
+        stage = sd_down<CO=STAGES[i].width, GROUPS=GROUPS, HEADS=STAGES[i].heads, LAYERS=STAGES[i].depth,
+            ATTEND=STAGES[i].attention, LINEAR=LINEAR, RESIZE=(i < len(STAGES) - 1)>(
+            x=i == 0 ? input.y : downs[i - 1].stage.y, condition=condition, context=context);
+    }
+    middle = sd_unit_block<CO=STAGES[len(STAGES) - 1].width, GROUPS=GROUPS,
+        HEADS=STAGES[len(STAGES) - 1].heads, LAYERS=STAGES[len(STAGES) - 1].depth, ATTEND=1, LINEAR=LINEAR>(
+        x=downs[len(STAGES) - 1].stage.y, condition=condition, context=context);
+    bridge = sd_residual<CO=STAGES[len(STAGES) - 1].width, GROUPS=GROUPS>(x=middle.y, condition=condition);
+    FOR ups[i in 0:len(STAGES)] {
+        stage = sd_up<CO=STAGES[len(STAGES) - 1 - i].width, GROUPS=GROUPS,
+            HEADS=STAGES[len(STAGES) - 1 - i].heads, LAYERS=STAGES[len(STAGES) - 1 - i].depth,
+            ATTEND=STAGES[len(STAGES) - 1 - i].attention, LINEAR=LINEAR, RESIZE=(i < len(STAGES) - 1)>(
+            x=i == 0 ? bridge.y : ups[i - 1].stage.y, condition=condition, context=context,
+            source=i == len(STAGES) - 1 ? input.y : downs[len(STAGES) - 2 - i].stage.y,
+            first=downs[len(STAGES) - 1 - i].stage.first, second=downs[len(STAGES) - 1 - i].stage.second);
+    }
+    norm = vae_norm<GROUPS=GROUPS>(x=ups[len(STAGES) - 1].stage.y);
+    activation = silu(x=norm.y);
+    output = spatial_conv<OUTPUT=4, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=activation.y, y=noise);
+}
+
+module sd_predict<static STAGES, B, H, W, Q, CONTEXT, GROUPS>(
+    in sample[B, 4, H, W], in timestep[B], in context[B, Q, CONTEXT], out noise[B, 4, H, W]) {
+    step = sd_step<D=STAGES[0].width>(timestep=timestep);
+    network = sd_denoiser<STAGES=STAGES, GROUPS=GROUPS, LINEAR=0>(
+        sample=sample, condition=step.y, context=context, noise=noise);
+}
+
+module sd_xl_predict<static STAGES, B, H, W, Q, CONTEXT, GROUPS, WIDTH, POOLED>(
+    in sample[B, 4, H, W], in timestep[B], in context[B, Q, CONTEXT],
+    in pooled[B, POOLED], in time_ids[B, 6], out noise[B, 4, H, W]) {
+    step = sd_xl_step<D=STAGES[0].width, WIDTH=WIDTH>(timestep=timestep, pooled=pooled, time_ids=time_ids);
+    network = sd_denoiser<STAGES=STAGES, GROUPS=GROUPS, LINEAR=1>(
+        sample=sample, condition=step.y, context=context, noise=noise);
+}

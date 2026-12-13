@@ -1,0 +1,117 @@
+---
+title: Stable Diffusion
+description: Encode prompts, predict latent noise, and convert between RGB and VAE latents for Stable Diffusion 1.4, 1.5 and XL Base.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the same checkpoint for every stage. Append the suffix in the call
+instructions to the prefix below. For example, `sd_v15_predict` is the
+v1.5 noise predictor. These entries cover the learned stages. The caller
+runs the tokenizer, sampler, guidance and image processing.
+
+| Checkpoint | Module prefix | Usual RGB size | Latent grid | VAE scale |
+| --- | --- | --- | --- | ---: |
+| v1.4 | `sd_v14` | 512 × 512 | 64 × 64 | 0.18215 |
+| v1.5 | `sd_v15` | 512 × 512 | 64 × 64 | 0.18215 |
+| XL Base 1.0 | `sdxl_base_1_0` | 1024 × 1024 | 128 × 128 | 0.13025 |
+
+Use a positive batch size `B`. The shapes use channels first. Use BF16
+for floating tensors except for the FP32 diffusion timestep. No entry
+keeps a hidden cache between calls.
+
+## Encode prompts
+
+Call `_prompt` once per batch of prompts. Tokenize with the checkpoint’s
+first CLIP tokenizer, including the start and end tokens. Pad or truncate
+to 77 positions and pass Int64 `ids[B,77]`. The vocabulary has 49,408
+entries. The encoder applies causal attention and pools the first occurrence
+of the largest token ID, so keep the end token when truncating.
+
+The encoder returns `penultimate[B,77,768]` before the last transformer
+layer, `normalized[B,77,768]` after final normalization and `pooled[B,768]`.
+For v1.4 and v1.5, pass `normalized` as `context` to the noise predictor.
+
+### XL needs a second encoder
+
+Call `sdxl_base_1_0_projection` using the **second** tokenizer’s
+`ids[B,77]` for the same prompts. It returns the same three tensors at
+width 1,280, with a learned projection on `pooled`. Concatenate the two
+`penultimate` tensors along the feature axis, first encoder then second.
+Keep the resulting `context[B,77,2048]` and the **second** `pooled[B,1280]`
+for every denoising step.
+
+<EntryInterfaces usage="encode-prompts" />
+
+## Predict noise
+
+Call `_predict` with a scheduler-scaled noisy `sample[B,4,H,W]`,
+one FP32 `timestep[B]` per row, and `context[B,Q,C]` from the prompt
+encoder. Set `H` and `W` to the latent dimensions and `Q` to the number
+of context rows, normally 77. The denoiser uses all `Q` rows. The output
+`noise[B,4,H,W]` is the predicted noise for this step.
+
+| Module | Latent sizes | Context width C | Additional inputs |
+| --- | --- | ---: | --- |
+| `sd_v14_predict`, `sd_v15_predict` | Positive multiples of 8 | 768 | None |
+| `sdxl_base_1_0_predict` | Positive multiples of 4 | 2,048 | `pooled[B,1280]` and `time_ids[B,6]` |
+
+XL’s `time_ids` hold original height, original width, crop top, crop
+left, target height and target width in pixels. For an uncropped square
+image, one row can be `[1024,1024,0,0,1024,1024]`. The two U-Nets
+use different numbers of downsampling stages. The size constraints keep
+each skip connection aligned when the decoder doubles the grid.
+
+### Two consecutive calls
+
+| Step | What to pass | What to keep |
+| --- | --- | --- |
+| First | Initialize `z0` using the sampler. Call `_predict` with the scaled `z0`, first timestep and conditioning. | Pass `noise0`, the timestep and `z0` to the scheduler. Keep the resulting `z1` and the scheduler’s state. |
+| Next | Scale `z1` for the next timestep and reuse the conditioning. | Give `noise1` and `z1` to the same scheduler and keep `z2`. Repeat until the schedule ends. |
+
+For classifier-free guidance, put the negative prompts first and the
+positive prompts second. Double `B`, duplicate the latent batch and
+timesteps, and align all conditioning rows. Split the result in half
+and combine the predictions before the scheduler update. For one XL
+image at the usual size the guided call has `B=2, H=W=128, Q=77`.
+
+<EntryInterfaces usage="predict-noise" />
+
+## Encode pixels
+
+For an image-conditioned start, call `_encode` with RGB `pixels[B,3,H,W]`
+scaled to [−1, 1]. Here `H` and `W` are **pixel** dimensions. Use positive
+multiples of eight to recover the same size on decode.
+
+The four outputs `mean`, `log_variance`, `deviation` and `variance`
+each have shape `[B,4,H/8,W/8]`. Use `mean` for the posterior mode, or
+sample `mean + deviation * epsilon` with independent standard normal
+noise. Multiply that latent by the checkpoint’s VAE scale and use the
+scheduler to add the appropriate noise before the first denoising call.
+
+<EntryInterfaces usage="encode-pixels" />
+
+## Decode latents
+
+Divide the final denoised latent by the VAE scale. Set `H` and `W`
+to its positive **latent** dimensions and pass `latent[B,4,H,W]` to
+`_decode`. The result is raw RGB `pixels[B,3,8*H,8*W]`. To display it,
+map [−1, 1] to [0, 1], clip out-of-range values and convert the channel
+order as required by your image library.
+
+<EntryInterfaces usage="decode-latents" />
+
+## Check images
+
+For v1.4 and v1.5, call `_image_check` with the decoded RGB
+`images[B,3,H,W]` and a CLIP-preprocessed view of each of the same
+images, `clip_input[B,3,224,224]`. Use the checkpoint’s image processor
+for resizing, cropping and normalization. Here `H` and `W` are positive
+pixel sizes.
+
+The tensor-only `forward_onnx` convention uses unrounded cosine margins.
+A true `flagged[B]` entry sets that entire row of `filtered[B,3,H,W]`
+to zero. Other rows keep their input values. This interface is specific
+to the v1 releases. XL Base does not include this component.
+
+<EntryInterfaces usage="check-images" />

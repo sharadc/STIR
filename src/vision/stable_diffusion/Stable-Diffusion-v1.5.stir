@@ -1,0 +1,45 @@
+from stable_diffusion_unet import sd_predict;
+from stable_diffusion_safety import sd_image_check;
+from stable_diffusion_text import sd_text_prompt;
+from stable_diffusion_vae import sd_latent_encode, sd_latent_decode;
+
+static DOWN = [{width: 128}, {width: 256}, {width: 512}, {width: 512}];
+static UP = [{width: 512}, {width: 512}, {width: 256}, {width: 128}];
+
+module sd_v15_encode<B, H, W>(in pixels[B, 3, H, W],
+    out mean[B, 4, floor_div(H, 8), floor_div(W, 8)], out log_variance[B, 4, floor_div(H, 8), floor_div(W, 8)],
+    out deviation[B, 4, floor_div(H, 8), floor_div(W, 8)], out variance[B, 4, floor_div(H, 8), floor_div(W, 8)]) {
+    model = sd_latent_encode<LATENT=4, GROUPS=32, DEPTH=2, STAGES=DOWN>(pixels=pixels,
+        mean=mean, log_variance=log_variance, deviation=deviation, variance=variance);
+}
+
+module sd_v15_decode<B, H, W>(in latent[B, 4, H, W], out pixels[B, 3, 8 * H, 8 * W]) {
+    model = sd_latent_decode<LATENT=4, GROUPS=32, DEPTH=2, STAGES=UP>(latent=latent, pixels=pixels);
+}
+
+module sd_v15_prompt<B>(in ids[B, 77],
+    out penultimate[B, 77, 768], out normalized[B, 77, 768], out pooled[B, 768]) {
+    model = sd_text_prompt<POSITIONS=77, VOCAB=49408, D=768, FFN=3072,
+        HEADS=12, LAYERS=12, PROJECT=0>(
+        ids=ids, penultimate=penultimate, normalized=normalized, pooled=pooled);
+}
+
+module sd_v15_image_check<B, H, W>(in clip_input[B, 3, 224, 224], in images[B, 3, H, W],
+    out filtered[B, 3, H, W], out flagged[B]) {
+    model = sd_image_check<IMAGE=224, D=1024, FFN=4096, HEADS=16, LAYERS=24, PATCH=14, PROJECTION=768>(
+        clip_input=clip_input, images=images, filtered=filtered, flagged=flagged);
+}
+
+static LEVELS = [
+    {width: 320, heads: 8, depth: 1, attention: 1},
+    {width: 640, heads: 8, depth: 1, attention: 1},
+    {width: 1280, heads: 8, depth: 1, attention: 1},
+    {width: 1280, heads: 8, depth: 1, attention: 0}
+];
+
+module sd_v15_predict<B, H, W, Q>(
+    in sample[B, 4, H, W], in timestep[B], in context[B, Q, 768],
+    out noise[B, 4, H, W]) {
+    model = sd_predict<STAGES=LEVELS, GROUPS=32, CONTEXT=768>(
+        sample=sample, timestep=timestep, context=context, noise=noise);
+}

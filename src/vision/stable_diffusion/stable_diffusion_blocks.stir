@@ -1,0 +1,96 @@
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.flux2.vae_ops import vae_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.binary_ops import add, div, mul;
+from torch.unary_ops import gelu, silu;
+from torch.shape_ops import swap_axis, flatten, unflatten, unsqueeze, chunk;
+from torch.vae_primitives import sdpa;
+from torch.nn_ops import linear;
+
+module sd_residual<B, CI, CO, H, W, E, GROUPS>(
+    in x[B, CI, H, W], in condition[B, E], out y[B, CO, H, W]) {
+    const output_scale[];
+    first_norm = vae_norm<GROUPS=GROUPS>(x=x);
+    first_activation = silu(x=first_norm.y);
+    first = spatial_conv<OUTPUT=CO, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=first_activation.y);
+    time_activation = silu(x=condition);
+    time = biased_fc<OUTPUT=CO>(x=time_activation.y);
+    rows = unsqueeze<AXIS=2>(x=time.y);
+    columns = unsqueeze<AXIS=3>(x=rows.y);
+    conditioned = add(a=first.y, b=columns.y);
+    second_norm = vae_norm<GROUPS=GROUPS>(x=conditioned.y);
+    second_activation = silu(x=second_norm.y);
+    second = spatial_conv<OUTPUT=CO, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=second_activation.y);
+    IF (CI == CO) {
+        residual = x;
+    }
+    else {
+        shortcut = spatial_conv<OUTPUT=CO, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=x, y=residual);
+    }
+    combined = add(a=residual, b=second.y);
+    scaled = div(a=combined.y, b=output_scale, y=y);
+}
+
+module sd_head_projection<B, Q, C, D, HEADS>(in x[B, Q, C], out y[B, HEADS, Q, exact_div(D, HEADS)]) {
+    const weight[D, C];
+    projection = linear(x=x, weight=weight);
+    groups = unflatten<AXIS=2, FACTOR=HEADS>(x=projection.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=groups.y, y=y);
+}
+
+module sd_context_attention<B, Q, K, D, C, HEADS>(in x[B, Q, D], in context[B, K, C], out y[B, Q, D]) {
+    const output_scale[];
+    query = sd_head_projection<D=D, HEADS=HEADS>(x=x);
+    key = sd_head_projection<D=D, HEADS=HEADS>(x=context);
+    value = sd_head_projection<D=D, HEADS=HEADS>(x=context);
+    attended = sdpa<CAUSAL=0>(query=query.y, key=key.y, value=value.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y);
+    scaled = div(a=output.y, b=output_scale, y=y);
+}
+
+module sd_context_block<B, Q, K, D, C, HEADS>(in x[B, Q, D], in context[B, K, C], out y[B, Q, D]) {
+    first_norm = vision_norm(x=x);
+    spatial = sd_context_attention<HEADS=HEADS>(x=first_norm.y, context=first_norm.y);
+    residual = add(a=spatial.y, b=x);
+    second_norm = vision_norm(x=residual.y);
+    text = sd_context_attention<HEADS=HEADS>(x=second_norm.y, context=context);
+    conditioned = add(a=text.y, b=residual.y);
+    third_norm = vision_norm(x=conditioned.y);
+    pair = biased_fc<OUTPUT=8 * D>(x=third_norm.y);
+    split = chunk<AXIS=2>(x=pair.y);
+    gate = gelu<APPROXIMATE=0>(x=split.right);
+    product = mul(a=split.left, b=gate.y);
+    output = biased_fc<OUTPUT=D>(x=product.y);
+    result = add(a=output.y, b=conditioned.y, y=y);
+}
+
+module sd_spatial_transformer<B, D, H, W, K, C, HEADS, LAYERS, GROUPS, LINEAR>(
+    in x[B, D, H, W], in context[B, K, C], out y[B, D, H, W]) {
+    norm = vae_norm<GROUPS=GROUPS>(x=x);
+    IF (LINEAR) {
+        flattened = flatten<AXIS=2>(x=norm.y);
+        rows = swap_axis<AXIS0=1, AXIS1=2>(x=flattened.y);
+        input = biased_fc<OUTPUT=D>(x=rows.y, y=hidden);
+    }
+    else {
+        input = spatial_conv<OUTPUT=D, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=norm.y);
+        flattened = flatten<AXIS=2>(x=input.y);
+        rows = swap_axis<AXIS0=1, AXIS1=2>(x=flattened.y, y=hidden);
+    }
+    FOR layers[i in 0:LAYERS] {
+        block = sd_context_block<HEADS=HEADS>(x=i == 0 ? hidden : layers[i - 1].block.y, context=context);
+    }
+    IF (LINEAR) {
+        output = biased_fc<OUTPUT=D>(x=layers[LAYERS - 1].block.y);
+        columns = swap_axis<AXIS0=1, AXIS1=2>(x=output.y);
+        image = unflatten<AXIS=2, FACTOR=H>(x=columns.y, y=projected);
+    }
+    else {
+        columns = swap_axis<AXIS0=1, AXIS1=2>(x=layers[LAYERS - 1].block.y);
+        image = unflatten<AXIS=2, FACTOR=H>(x=columns.y);
+        output = spatial_conv<OUTPUT=D, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=image.y, y=projected);
+    }
+    combined = add(a=projected, b=x, y=y);
+}

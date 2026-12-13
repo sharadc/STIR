@@ -1,0 +1,48 @@
+from vision.common.transformer_ops import biased_fc;
+from torch.creation_ops import arange;
+from torch.unary_ops import cos, exp, silu, sin;
+from torch.binary_ops import add, div, mul;
+from torch.shape_ops import cat, slice, flatten, unflatten, unsqueeze;
+
+module sd_frequencies<N, D>(in values[N], out y[N, D]) {
+    const log_period[];
+    const denominator[];
+    const scale[];
+    bins = arange<N=exact_div(D, 2)>();
+    power = mul(a=log_period, b=bins.y);
+    exponent = div(a=power.y, b=denominator);
+    frequencies = exp(x=exponent.y);
+    row = unsqueeze<AXIS=0>(x=frequencies.y);
+    column = unsqueeze<AXIS=1>(x=values);
+    phase = mul(a=column.y, b=row.y);
+    scaled = mul(a=scale, b=phase.y);
+    sine = sin(x=scaled.y);
+    cosine = cos(x=scaled.y);
+    pair = cat<AXIS=1>(a=sine.y, b=cosine.y);
+    first = slice<AXIS=1, START=exact_div(D, 2), STOP=D, STEP=1>(x=pair.y);
+    second = slice<AXIS=1, START=0, STOP=exact_div(D, 2), STEP=1>(x=pair.y);
+    flipped = cat<AXIS=1>(a=first.y, b=second.y, y=y);
+}
+
+module sd_time_mlp<B, D, OUTPUT>(in x[B, D], out y[B, OUTPUT]) {
+    first = biased_fc<OUTPUT=OUTPUT>(x=x);
+    activation = silu(x=first.y);
+    second = biased_fc<OUTPUT=OUTPUT>(x=activation.y, y=y);
+}
+
+module sd_step<B, D>(in timestep[B], out y[B, 4 * D]) {
+    encoding = sd_frequencies<D=D>(values=timestep);
+    embedding = sd_time_mlp<OUTPUT=4 * D>(x=encoding.y, y=y);
+}
+
+module sd_xl_step<B, D, WIDTH, POOLED>(
+    in timestep[B], in pooled[B, POOLED], in time_ids[B, 6], out y[B, 4 * D]) {
+    base = sd_step<D=D>(timestep=timestep);
+    ids = flatten<AXIS=0>(x=time_ids);
+    encoding = sd_frequencies<D=WIDTH>(values=ids.y);
+    batch = unflatten<AXIS=0, FACTOR=B>(x=encoding.y);
+    values = flatten<AXIS=1>(x=batch.y);
+    condition = cat<AXIS=1>(a=pooled, b=values.y);
+    embedding = sd_time_mlp<OUTPUT=4 * D>(x=condition.y);
+    combined = add(a=base.y, b=embedding.y, y=y);
+}
