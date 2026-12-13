@@ -1,0 +1,72 @@
+---
+title: Hdatf Decision
+description: Score Korean multiple-choice prompts with text or packed images and recover the probabilities of the supplied options.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+import { Code } from '@astrojs/starlight/components';
+import model from '../../../../../src/multimodal/hdatf/Hdatf-Decision-4B-ko-v1.stir?raw';
+
+`Hdatf/hdatf-Decision-4B-ko-v1` chooses among options in a single forward
+pass. Both entries use the final token of each prompt. They share the
+32-layer decoder, a 255-row readout and the temperature saved with the
+checkpoint.
+
+## Score Korean options
+
+Use `hdatf_decision_4b_ko_text` for a batch of text questions. Format
+the state, question and options with the release's decision messages
+and chat template. Preserve option order, assign codes starting at
+`A`, add the generation prompt and disable thinking. Each row needs
+between 1 and 255 choices.
+
+Set `B` to the number of questions and `Q` to the longest prepared
+sequence in the batch. Both sizes must be positive. The publisher's
+default limit is 8,192 tokens including image placeholders. Left-pad
+`ids[B,Q]` with the tokenizer's pad ID, keeping the last token valid.
+Pass 64-bit integer IDs below 248,320. Give each row its own leading
+pad count in `padding[B]` and its number of options in `option_counts[B]`.
+
+| Batch | `MASK_GDN` | What changes |
+| --- | --- | --- |
+| All rows have `Q` valid tokens | `0` | The recurrent layers process all tokens. |
+| Any row has left padding | `1` | The recurrent layers mask padded inputs. Each pad count must be smaller than `Q`. |
+
+Full-attention layers can see all valid keys in the row. The gated
+DeltaNet layers remain causal. Both entries return FP32 `logits[B,255]`
+and `probabilities[B,255]`. The head masks unused logits to `-1e9`,
+divides by `2.5324435034535404` and applies softmax. Read the first
+`option_counts[b]` probabilities in row `b`. For example, with counts
+`[2, 5]` read columns A–B for the first prompt and A–E for the second.
+The next call starts from a complete new prompt. No state carries over.
+
+<EntryInterfaces usage="score-korean-options" />
+
+## Include images
+
+Call `hdatf_decision_4b_ko_image` when at least one prompt includes an
+image. Use the text settings and outputs above. Place images before the
+question text and keep them in batch and prompt order. The release
+processor converts to RGB, rescales bytes by `1/255` and normalizes
+each channel with mean and standard deviation `0.5`.
+
+Set `N` to the total number of patches before merging. Each image has a
+positive even patch height and width. Repeat a still frame over the
+two temporal samples, pack 16 × 16 patches in 2 × 2 merge order and
+reserve one image token (ID 248056) per four patches in that row.
+
+| Input | What to pass |
+| --- | --- |
+| `segments`, `boundaries` | The image count and its cumulative patch offsets, starting at 0 and ending at `N`. For two grids of 2 × 4 and 4 × 4, pass `2` and `[0,8,24]`. |
+| `pixels[N,1536]` | BF16 patch rows flattened in channel, time, height, width order. |
+| `vision_positions[N,2]` | Integer row and column within the original patch grid, reset per image. |
+| `interp_indices[N,4]`, `interp_weights[N,4]` | Four integer indices into the 48 × 48 learned position grid and matching FP32 bilinear weights per patch. |
+| `positions[3,B,Q]` | The processor's temporal, height and width coordinates. Count text positions together across the three axes. Set left-pad positions to zero. |
+
+For the two grids above `N=24` and the prompt needs six image tokens.
+Include any image delimiters in `Q`. A text-only row in a mixed batch
+uses no image tokens and contributes no segments.
+
+<EntryInterfaces usage="include-images" />
+
+<Code code={model} lang="stir" title="Hdatf-Decision-4B-ko-v1.stir" />
