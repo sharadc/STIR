@@ -1,0 +1,109 @@
+from refalign_attention import refalign_grid, refalign_self, refalign_text;
+from torch.binary_ops import add, div, mul, pow;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import cat, chunk, flatten, permute, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, neg, silu, sin;
+from torch.video_primitives import conv3d;
+from vision.common.transformer_ops import biased_fc, vision_mlp, vision_norm;
+from world.wan.wan_denoiser import wan_adaptive_norm, wan_text_embedding;
+
+module refalign_time<FREQ, D>(
+    in timestep[1], out embedding[1, D], out controls[1, 6, D]) {
+    static HALF = exact_div(FREQ, 2);
+    const base[];
+    index = arange<N=HALF>();
+    fraction = div(a=index.y, b=HALF);
+    exponent = neg(x=fraction.y);
+    frequency = pow(a=base, b=exponent.y);
+    column = unsqueeze<AXIS=1>(x=timestep);
+    phases = mul(a=column.y, b=frequency.y);
+    cosine = cos(x=phases.y);
+    sine = sin(x=phases.y);
+    signal = cat<AXIS=1>(a=cosine.y, b=sine.y);
+    first = biased_fc<OUTPUT=D>(x=signal.y);
+    active = silu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=active.y, y=embedding);
+    gate = silu(x=embedding);
+    projected = biased_fc<OUTPUT=6 * D>(x=gate.y);
+    split = unflatten<AXIS=1, FACTOR=6>(x=projected.y, y=controls);
+}
+
+module refalign_block<N, VIDEO, M, D, HEADS, FFN>(
+    in x[1, N, D], in text[1, M, D], in controls[1, 6, D],
+    in table[N, 1, exact_div(D, 2 * HEADS)], out y[1, N, D]) {
+    const modulation[1, 6, D];
+    updated = add(a=modulation, b=controls);
+    q_shift = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=updated.y);
+    q_scale = slice<AXIS=1, START=1, STOP=2, STEP=1>(x=updated.y);
+    q_gate = slice<AXIS=1, START=2, STOP=3, STEP=1>(x=updated.y);
+    ff_shift = slice<AXIS=1, START=3, STOP=4, STEP=1>(x=updated.y);
+    ff_scale = slice<AXIS=1, START=4, STOP=5, STEP=1>(x=updated.y);
+    ff_gate = slice<AXIS=1, START=5, STOP=6, STEP=1>(x=updated.y);
+    conditioned = wan_adaptive_norm(x=x, shift=q_shift.y, scale=q_scale.y);
+    self_attention = refalign_self<HEADS=HEADS>(x=conditioned.y, table=table);
+    gated = mul(a=q_gate.y, b=self_attention.y);
+    joint = add(a=x, b=gated.y);
+
+    // Only the video queries receive the prompt update. Preserve the reference suffix.
+    video = slice<AXIS=1, START=0, STOP=VIDEO, STEP=1>(x=joint.y);
+    references = slice<AXIS=1, START=VIDEO, STOP=N, STEP=1>(x=joint.y);
+    normalized = vision_norm(x=video.y);
+    cross = refalign_text<HEADS=HEADS>(x=normalized.y, text=text);
+    guided = add(a=video.y, b=cross.y);
+    sequence = cat<AXIS=1>(a=guided.y, b=references.y);
+    prepared = wan_adaptive_norm(x=sequence.y, shift=ff_shift.y, scale=ff_scale.y);
+    feed = vision_mlp<FFN=FFN, APPROXIMATE=1>(x=prepared.y);
+    branch = mul(a=ff_gate.y, b=feed.y);
+    result = add(a=sequence.y, b=branch.y, y=y);
+}
+
+module refalign_patches<F, H, W, CI, D>(
+    in x[1, CI, F, 2 * H, 2 * W], in kernel[D, CI, 1, 2, 2], in bias[D], out y[1, F * H * W, D]) {
+    projection = conv3d(x=x, weight=kernel, bias=bias);
+    spatial = flatten<AXIS=3>(x=projection.y);
+    tokens = flatten<AXIS=2>(x=spatial.y);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=tokens.y);
+    dense = contiguous(x=ordered.y, y=y);
+}
+
+module refalign_predict<F, R, H, W, CI, CO, TEXT, M, FREQ, D, HEADS, FFN, LAYERS, LIMIT>(
+    in latent[1, CI, F, 2 * H, 2 * W], in subjects[1, CI, R, 2 * H, 2 * W],
+    in timestep[1], in text[1, M, TEXT], out velocity[1, CO, F, 2 * H, 2 * W]) {
+    static HALF = exact_div(D, 2 * HEADS);
+    static SPACE = floor_div(HALF, 3);
+    static VIDEO = F * H * W;
+    const kernel[D, CI, 1, 2, 2];
+    const bias[D];
+    const t[LIMIT, HALF - 2 * SPACE];
+    const h[LIMIT, SPACE];
+    const w[LIMIT, SPACE];
+    const modulation[1, 2, D];
+
+    timing = refalign_time<FREQ=FREQ, D=D>(timestep=timestep);
+    language = wan_text_embedding<D=D>(text=text);
+    clip = refalign_patches<H=H, W=W>(x=latent, kernel=kernel, bias=bias);
+    images = refalign_patches<H=H, W=W>(x=subjects, kernel=kernel, bias=bias);
+    joined = cat<AXIS=1>(a=clip.y, b=images.y);
+    frames = refalign_grid<F=F, H=H, W=W, START=0>(time=t, height=h, width=w);
+    stills = refalign_grid<F=R, H=H, W=W, START=F>(time=t, height=h, width=w);
+    positions = cat<AXIS=0>(a=frames.y, b=stills.y);
+
+    FOR layers[i in 0:LAYERS] {
+        block = refalign_block<VIDEO=VIDEO, HEADS=HEADS, FFN=FFN>(
+            x=i == 0 ? joined.y : layers[i - 1].block.y, text=language.y,
+            controls=timing.controls, table=positions.y);
+    }
+    updated = add(a=modulation, b=timing.embedding);
+    controls = chunk<AXIS=1>(x=updated.y);
+    output = wan_adaptive_norm(x=layers[LAYERS - 1].block.y, shift=controls.left, scale=controls.right);
+    projected = biased_fc<OUTPUT=4 * CO>(x=output.y);
+    video = slice<AXIS=1, START=0, STOP=VIDEO, STEP=1>(x=projected.y);
+    frame = unflatten<AXIS=1, FACTOR=F>(x=video.y);
+    grid = unflatten<AXIS=2, FACTOR=H>(x=frame.y);
+    row = unflatten<AXIS=4, FACTOR=2>(x=grid.y);
+    tile = unflatten<AXIS=5, FACTOR=2>(x=row.y);
+    channels = permute<ORDER=(0, 6, 1, 2, 4, 3, 5)>(x=tile.y);
+    width = flatten<AXIS=5>(x=channels.y);
+    height = flatten<AXIS=3>(x=width.y, y=velocity);
+}

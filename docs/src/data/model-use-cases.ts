@@ -50,7 +50,7 @@ const useCases = [
   {
     id: 'generation', label: 'Image, video and motion generation',
     guides: [
-      'cogvideox', 'flux2-vae', 'hy-motion', 'ltx-video', 'minimax-h3-image', 'qwen-image', 'shap-e',
+      'cogvideox', 'flux2-vae', 'hy-motion', 'ltx-video', 'minimax-h3-image', 'qwen-image', 'refalign', 'shap-e',
       'stable-diffusion', 'stable-video-diffusion', 'wan',
     ],
   },

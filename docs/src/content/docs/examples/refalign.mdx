@@ -1,0 +1,58 @@
+---
+title: RefAlign
+description: Denoise a Wan video latent using a prompt and one or more subject images.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Denoise with reference images
+
+Use one call per video, prompt and scheduler timestep. The two
+checkpoints share the same interface. Use the module that matches
+your weights.
+
+| Module | Hidden width | Blocks | Attention heads |
+| --- | ---: | ---: | ---: |
+| `refalign_1_3b` | 1536 | 30 | 12 |
+| `refalign_14b` | 5120 | 40 | 40 |
+
+Set four positive integers at elaboration. `F` counts noisy video
+frames in latent space. `R` counts reference images. `H` and `W`
+are the rows and columns of 2 × 2 latent patches. The rotary position
+tables require `F + R <= 1024`, `H <= 1024` and `W <= 1024`.
+
+Prepare each subject image at the same resolution as the video, apply
+any subject mask, then VAE-encode it as a single frame. Stack these
+frames in a consistent order along the time axis. The denoiser places
+them after the video at time positions `F` through `F + R - 1`.
+Video and reference tokens attend to one another. Only video tokens
+attend to the prompt.
+
+| BF16 tensor | Shape | What to supply or read |
+| --- | --- | --- |
+| `latent` | `[1, 16, F, 2 * H, 2 * W]` | Current noisy video in channel-first order |
+| `subjects` | `[1, 16, R, 2 * H, 2 * W]` | Ordered clean reference latents |
+| `timestep` | `[1]` | Current scheduler time |
+| `text` | `[1, 512, 4096]` | Encoded UMT5 prompt with unused rows zeroed |
+| `velocity` | `[1, 16, F, 2 * H, 2 * W]` | Predicted flow for the video only |
+
+For example, with `F=21, R=2, H=30, W=52`, supply video and
+reference tensors with 21 and 2 frames respectively. Both have spatial
+shape `[60, 104]`. At timestep `t`, a guidance scale of 1 uses just
+the positive prediction. For separate subject and prompt guidance,
+hold `latent` and `timestep` fixed for three calls.
+
+| Prediction | `text` | `subjects` |
+| --- | --- | --- |
+| `vp` | Positive prompt | Reference stack |
+| `vi` | Negative prompt | Same stack |
+| `v0` | Negative prompt | Zeros with the same shape, including `R` |
+
+The example scale of 5 gives `v0 + 5 * (vi - v0) + 7.5 * (vp - vi)`.
+Pass the selected velocity to your scheduler to obtain the next noisy
+latent. At the next timestep, call the same module with that latent
+and the new time. Reuse the reference stack and prompt embeddings.
+There is no cache to carry. The caller handles text encoding, VAE
+encoding and decoding, guidance and scheduling.
+
+<EntryInterfaces usage="denoise-with-reference-images" />

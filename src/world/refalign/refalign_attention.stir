@@ -1,0 +1,77 @@
+from torch.binary_ops import add, mul, pow;
+from torch.quantile_ops import cat_three;
+from torch.reduction_ops import mean;
+from torch.shape_ops import expand, flatten, slice, unflatten, unsqueeze, view_as_complex, view_as_real;
+from torch.unary_ops import rsqrt;
+from vision.common.transformer_ops import biased_fc;
+from world.wan.wan_attention import wan_attention_sum;
+
+// Each reference image has its own time coordinate after the video.
+// Both grids use row-major patch order with the column index changing fastest.
+module refalign_grid<F, H, W, START, LIMIT, TIME, SPACE>(
+    in time[LIMIT, TIME], in height[LIMIT, SPACE], in width[LIMIT, SPACE],
+    out y[F * H * W, 1, TIME + 2 * SPACE]) {
+    t = slice<AXIS=0, START=START, STOP=START + F, STEP=1>(x=time);
+    h = slice<AXIS=0, START=0, STOP=H, STEP=1>(x=height);
+    w = slice<AXIS=0, START=0, STOP=W, STEP=1>(x=width);
+    frames = unsqueeze<AXIS=1>(x=t.y);
+    row = unsqueeze<AXIS=2>(x=frames.y);
+    by_height = expand<AXIS=1, SIZE=H>(x=row.y);
+    temporal = expand<AXIS=2, SIZE=W>(x=by_height.y);
+    rows = unsqueeze<AXIS=0>(x=h.y);
+    column = unsqueeze<AXIS=2>(x=rows.y);
+    bands = expand<AXIS=0, SIZE=F>(x=column.y);
+    vertical = expand<AXIS=2, SIZE=W>(x=bands.y);
+    cols = unsqueeze<AXIS=0>(x=w.y);
+    frame = unsqueeze<AXIS=0>(x=cols.y);
+    planes = expand<AXIS=0, SIZE=F>(x=frame.y);
+    horizontal = expand<AXIS=1, SIZE=H>(x=planes.y);
+    grid = cat_three<AXIS=3>(a=temporal.y, b=vertical.y, c=horizontal.y);
+    spatial = flatten<AXIS=1>(x=grid.y);
+    sequence = flatten<AXIS=0>(x=spatial.y);
+    shared = unsqueeze<AXIS=1>(x=sequence.y, y=y);
+}
+
+module refalign_rotate<B, T, H, K>(
+    in x[B, T, H, K], in table[T, 1, exact_div(K, 2)], out y[B, T, H, K]) {
+    pairs = unflatten<AXIS=3, FACTOR=exact_div(K, 2)>(x=x);
+    coordinates = view_as_complex(x=pairs.y);
+    rotated = mul(a=coordinates.y, b=table);
+    real = view_as_real(x=rotated.y);
+    combined = flatten<AXIS=3>(x=real.y, y=y);
+}
+
+module refalign_projection<B, N, D, HEADS>(in x[B, N, D], out y[B, N, HEADS, exact_div(D, HEADS)]) {
+    const weight[D];
+    const epsilon[];
+    linear = biased_fc<OUTPUT=D>(x=x);
+    square = pow(a=linear.y, b=2);
+    energy = mean<AXIS=2, KEEPDIM=1>(x=square.y);
+    stable = add(a=energy.y, b=epsilon);
+    inverse = rsqrt(x=stable.y);
+    unit = mul(a=linear.y, b=inverse.y);
+    scaled = mul(a=unit.y, b=weight);
+    heads = unflatten<AXIS=2, FACTOR=HEADS>(x=scaled.y, y=y);
+}
+
+module refalign_self<B, N, D, HEADS>(
+    in x[B, N, D], in table[N, 1, exact_div(D, 2 * HEADS)], out y[B, N, D]) {
+    q = refalign_projection<HEADS=HEADS>(x=x);
+    k = refalign_projection<HEADS=HEADS>(x=x);
+    v = biased_fc<OUTPUT=D>(x=x);
+    query = refalign_rotate(x=q.y, table=table);
+    key = refalign_rotate(x=k.y, table=table);
+    value = unflatten<AXIS=2, FACTOR=HEADS>(x=v.y);
+    attention = wan_attention_sum(query=query.y, key=key.y, value=value.y);
+    output = biased_fc<OUTPUT=D>(x=attention.y, y=y);
+}
+
+module refalign_text<B, N, M, D, HEADS>(
+    in x[B, N, D], in text[B, M, D], out y[B, N, D]) {
+    q = refalign_projection<HEADS=HEADS>(x=x);
+    k = refalign_projection<HEADS=HEADS>(x=text);
+    v = biased_fc<OUTPUT=D>(x=text);
+    value = unflatten<AXIS=2, FACTOR=HEADS>(x=v.y);
+    attention = wan_attention_sum(query=q.y, key=k.y, value=value.y);
+    output = biased_fc<OUTPUT=D>(x=attention.y, y=y);
+}

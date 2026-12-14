@@ -1,0 +1,9 @@
+from refalign import refalign_predict;
+
+module refalign_14b<F, R, H, W>(
+    in latent[1, 16, F, 2 * H, 2 * W], in subjects[1, 16, R, 2 * H, 2 * W],
+    in timestep[1], in text[1, 512, 4096], out velocity[1, 16, F, 2 * H, 2 * W]) {
+    model = refalign_predict<F=F, R=R, H=H, W=W, CI=16, CO=16, TEXT=4096, M=512,
+        FREQ=256, D=5120, HEADS=40, FFN=13824, LAYERS=40, LIMIT=1024>(
+        latent=latent, subjects=subjects, timestep=timestep, text=text, velocity=velocity);
+}
