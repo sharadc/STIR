@@ -1,6 +1,6 @@
 ---
 title: BART
-description: Generate text, reuse decoder attention state, score input pairs and retrieve encoder and decoder states.
+description: Generate text, answer questions about tables with TAPEX, reuse decoder caches and score input pairs.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -22,6 +22,9 @@ decoder limit includes any prefix from previous calls.
 | `sshleifer/distilbart-xsum-12-1` | `distilbart_12_1` | 50,264 | 1,024 | 2 | 1 | 16 | 64 |
 | `slauw87/bart_summarisation`, `transformer3/H2-keywordextractor` and `MohamedZaitoon/bart-fine-tune` | `bart_large_generation` | 50,265 | 1,024 | 2 | 12 | 16 | 64 |
 | NYTK Hungarian HI and NOL summarizers | `bart_hungarian` | 30,000 | 1,024 | 2 | 6 | 12 | 64 |
+| Microsoft TAPEX Base, Base WTQ and Base WikiSQL | `bart_base_generation` | 50,265 | 1,024 | 2 | 6 | 12 | 64 |
+| Microsoft TAPEX Large, Large SQL execution, Large WTQ and Large WikiSQL | `bart_large_generation` | 50,265 | 1,024 | 2 | 12 | 16 | 64 |
+| nielsr TAPEX Large SQA, WTQ and WikiSQL | `bart_large_cnn` | 50,264 | 1,024 | 2 | 12 | 16 | 64 |
 
 DistilBART names give encoder depth first and decoder depth second.
 Size both cache bundles by decoder depth. The `12_1` model has a single
@@ -46,6 +49,22 @@ The DistilBART CNN releases and `slauw87/bart_summarisation` request
 ID 0 as the first generated token after decoder start. Apply this
 constraint in your generation loop to follow those defaults. Use the
 checkpoint’s own tokenizer even if another release uses the same module.
+
+### Ask a question about a table
+
+Use the checkpoint's TAPEX tokenizer to serialize the query and table
+together. Pass the resulting source IDs and valid-token mask. There
+are no separate cell, row or column ports. For example, to ask which
+city had the most visitors, encode the question with a table containing
+the city and visitor count columns. Set `E` from the padded token count.
+Use the SQL execution checkpoint with a SQL query as the prompt.
+
+Prefill with `Q=1` and decoder ID 2. The Microsoft generation releases
+except Base WikiSQL request ID 0 for the first generated token.
+Base WikiSQL and the nielsr exports leave that choice to the caller.
+Continue with the matching `_decode` entry and both caches. Decode
+the output IDs as answer text with the same tokenizer. The nielsr
+vocabulary has one fewer entry than Microsoft's.
 
 <EntryInterfaces usage="generate-text" />
 
@@ -93,6 +112,14 @@ and final EOS tokens. Keep all IDs below 50,265.
 Each MNLI entry returns BF16 `logits[B,3]` in contradiction, neutral and
 entailment order. The ranker returns a raw BF16 score in `logits[B,1]` per
 example. Score each pair independently. No state carries over.
+
+### Check a claim against a table
+
+Use `bart_tabfact` for Microsoft TAPEX Large TabFact. Encode the claim
+as the TAPEX query with the table, then use the same shifted decoder
+IDs, causal bias and final EOS index described above. Read BF16
+`logits[B,2]` in the checkpoint's label order, `Refused` then
+`Entailed`. There is no generation step or cache handoff.
 
 <EntryInterfaces usage="score-a-pair" />
 
