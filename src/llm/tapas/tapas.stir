@@ -1,0 +1,213 @@
+from llm.bert.bert_ops import bert_linear, bert_norm, bert_padding, sequence_embedding;
+from llm.bert.bert_text import bert_pooler;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, div, eq, ge, lt, minimum, mul, sub;
+from torch.block_contractions import logical_and;
+from torch.creation_ops import arange;
+from torch.indexed_reductions import contract_features, integer_fmod, scatter_reduce_vector;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.patch_sequence_ops import zeros_like;
+from torch.reduction_ops import argmax;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import expand, flatten, repeat, select, swap_axis, unflatten, unsqueeze;
+from torch.tensor_primitives import to_index;
+from torch.unary_ops import bitwise_not, floor, gelu;
+from torch.zero_vector import zero_vector;
+
+// An index is local to its batch row. Flatten after adding a disjoint row offset.
+module tapas_reduce<B, N, BINS, REDUCTION>(in values[B, N], in indices[B, N], out y[B, BINS]) {
+    rows = arange<N=B>();
+    starts = mul(a=rows.y, b=BINS);
+    offsets = unsqueeze<AXIS=1>(x=starts.y);
+    global = add(a=offsets.y, b=indices);
+    bins = flatten<AXIS=0>(x=global.y);
+    vector = flatten<AXIS=0>(x=values);
+    floats = to_float(x=vector.y);
+    empty = zero_vector<N=B * BINS>();
+    reduced = scatter_reduce_vector<REDUCTION=REDUCTION>(
+        initial=empty.y, indices=bins.y, values=floats.y);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=reduced.y, y=y);
+}
+
+module tapas_positions<B, Q, POSITIONS>(in types[B, Q, 7], out y[B, Q]) {
+    cols = select<AXIS=2, INDEX=1>(x=types);
+    rows = select<AXIS=2, INDEX=2>(x=types);
+    base = mul(a=cols.y, b=256);
+    cells = add(a=rows.y, b=base.y);
+    sequence = arange<N=Q>();
+    indices = unsqueeze<AXIS=0>(x=sequence.y);
+    positions = expand<AXIS=0, SIZE=B>(x=indices.y);
+    first = tapas_reduce<BINS=65536, REDUCTION=2>(values=positions.y, indices=cells.y);
+    starts = to_index(x=first.y);
+    offsets = gather<AXIS=1>(x=starts.y, indices=cells.y);
+    actual = arange<N=Q>();
+    row = unsqueeze<AXIS=0>(x=actual.y);
+    relative = sub(a=row.y, b=offsets.y);
+    capped = minimum(a=POSITIONS - 1, b=relative.y, y=y);
+}
+
+module tapas_embeddings<B, Q, D, VOCAB, POSITIONS>(
+    in ids[B, Q], in types[B, Q, 7], out y[B, Q, D]) {
+    positions = tapas_positions<POSITIONS=POSITIONS>(types=types);
+    words = sequence_embedding<ROWS=VOCAB, D=D>(ids=ids);
+    position = sequence_embedding<ROWS=POSITIONS, D=D>(ids=positions.y);
+    initial = add(a=words.y, b=position.y);
+    FOR fields[i in 0:7] {
+        static ROWS = i == 0 ? 3 : (i == 3 ? 2 : (i == 6 ? 10 : 256));
+        ids_for_field = select<AXIS=2, INDEX=i>(x=types);
+        lookup = sequence_embedding<ROWS=ROWS, D=D>(ids=ids_for_field.y);
+        total = add(a=i == 0 ? initial.y : fields[i - 1].total.y, b=lookup.y);
+    }
+    norm = bert_norm(x=fields[6].total.y, y=y);
+}
+
+module tapas_block<B, Q, D, HEADS, FFN>(in x[B, Q, D], in bias[B, 1, Q, Q], in all_valid[], out y[B, Q, D]) {
+    const divisor[];
+    query = bert_linear<OUTPUT=D>(x=x);
+    key = bert_linear<OUTPUT=D>(x=x);
+    value = bert_linear<OUTPUT=D>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query.y);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key.y);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = div(a=product.y, b=divisor);
+    if (all_valid) {
+        scores = scaled.y;
+    }
+    else {
+        biased = add(a=scaled.y, b=bias, y=scores);
+    }
+    probabilities = softmax<AXIS=3>(x=scores);
+    attended = matmul(a=probabilities.y, b=v.y);
+    swapped = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    ordered = contiguous(x=swapped.y);
+    merged = flatten<AXIS=2>(x=ordered.y);
+    dense = bert_linear<OUTPUT=D>(x=merged.y);
+    residual = add(a=dense.y, b=x);
+    attention_norm = bert_norm(x=residual.y);
+    up = bert_linear<OUTPUT=FFN>(x=attention_norm.y);
+    active = gelu<APPROXIMATE=0>(x=up.y);
+    down = bert_linear<OUTPUT=D>(x=active.y);
+    skip = add(a=down.y, b=attention_norm.y);
+    output_norm = bert_norm(x=skip.y, y=y);
+}
+
+module tapas_encoder<B, Q, D, LAYERS, HEADS, FFN, VOCAB, POSITIONS>(
+    in ids[B, Q], in types[B, Q, 7], in mask[B, Q], out hidden[B, Q, D]) {
+    embeddings = tapas_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, D=D>(ids=ids, types=types);
+    padding = bert_padding(mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = tapas_block<HEADS=HEADS, FFN=FFN>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, bias=padding.bias, all_valid=padding.all_valid);
+    }
+    hidden = layers[LAYERS - 1].block.y;
+}
+
+// The score of each column is the mean across its visible cells. Padding
+// cells contribute neither a score nor a count.
+module tapas_columns<B, D, Q, ALLOW_EMPTY>(in hidden[B, Q, D], in cell_ids[B, Q],
+    in cell_mask[B, 2048], in column_for_cell[B, 2048], out logits[B, 32]) {
+    const weight[D];
+    const bias[];
+    const epsilon[];
+    const threshold[];
+    const penalty[];
+    dot = contract_features(x=hidden, weight=weight);
+    tokens = add(a=dot.y, b=bias);
+    cells = tapas_reduce<BINS=2048, REDUCTION=1>(values=tokens.y, indices=cell_ids);
+    masked = mul(a=cells.y, b=cell_mask);
+    totals = tapas_reduce<BINS=32, REDUCTION=0>(values=masked.y, indices=column_for_cell);
+    counts = tapas_reduce<BINS=32, REDUCTION=0>(values=cell_mask, indices=column_for_cell);
+    adjusted = add(a=counts.y, b=epsilon);
+    mean = div(a=totals.y, b=adjusted.y);
+    indices = arange<N=32>();
+    row = unsqueeze<AXIS=0>(x=indices.y);
+    columns = repeat<REPEATS=(B, 1)>(x=row.y);
+    missing = lt(a=counts.y, b=threshold);
+    first = eq(a=columns.y, b=0);
+    populated = bitwise_not(x=first.y);
+    invalid = logical_and(a=missing.y, b=populated.y);
+    flags = to_float(x=invalid.y);
+    suppression = mul(a=flags.y, b=penalty);
+    scored = add(a=mean.y, b=suppression.y);
+    IF (ALLOW_EMPTY) {
+        logits = scored.y;
+    }
+    else {
+        empty = eq(a=columns.y, b=0);
+        null_column = to_float(x=empty.y);
+        adjustment = mul(a=null_column.y, b=penalty);
+        required = add(a=scored.y, b=adjustment.y, y=logits);
+    }
+}
+
+module tapas_cell_columns<B>(out y[B, 2048]) {
+    cells = arange<N=2048>();
+    row = unsqueeze<AXIS=0>(x=cells.y);
+    ids = repeat<REPEATS=(B, 1)>(x=row.y);
+    columns = integer_fmod<DIVISOR=32>(x=ids.y);
+    floating = to_float(x=columns.y);
+    whole = floor(x=floating.y);
+    result = to_index(x=whole.y, y=y);
+}
+
+// Column zero represents an empty answer. Suppress all of its tokens,
+// even when the checkpoint allows selecting the empty column.
+module tapas_selection<B, Q, D, ALLOW_EMPTY>(in hidden[B, Q, D], in types[B, Q, 7],
+    in mask[B, Q], out logits[B, Q]) {
+    const weight[D];
+    const bias[];
+    const temperature[];
+    const penalty[];
+    rows = select<AXIS=2, INDEX=2>(x=types);
+    cols = select<AXIS=2, INDEX=1>(x=types);
+    capped_rows = minimum(a=rows.y, b=63);
+    capped_cols = minimum(a=cols.y, b=31);
+    offsets = mul(a=capped_rows.y, b=32);
+    cells = add(a=capped_cols.y, b=offsets.y);
+    visible = to_float(x=mask);
+    cell_mask = tapas_reduce<BINS=2048, REDUCTION=1>(values=visible.y, indices=cells.y);
+    dot = contract_features(x=hidden, weight=weight);
+    tokens = add(a=dot.y, b=bias);
+    scores = div(a=tokens.y, b=temperature);
+    cell_scores = tapas_reduce<BINS=2048, REDUCTION=1>(values=scores.y, indices=cells.y);
+    ids = tapas_cell_columns<B=B>();
+    columns = tapas_columns<ALLOW_EMPTY=ALLOW_EMPTY>(
+        hidden=hidden, cell_ids=cells.y, cell_mask=cell_mask.y, column_for_cell=ids.y);
+    best = argmax<AXIS=1, KEEPDIM=0>(x=columns.logits);
+    column = unsqueeze<AXIS=1>(x=best.y);
+    membership = tapas_cell_columns<B=B>();
+    matches = eq(a=membership.y, b=column.y);
+    flags = to_float(x=matches.y);
+    first = eq(a=membership.y, b=0);
+    none = zeros_like(x=flags.y);
+    selected = where(condition=first.y, a=none.y, b=flags.y);
+    active = mul(a=cell_mask.y, b=selected.y);
+    blocked = sub(a=1, b=active.y);
+    suppression = mul(a=blocked.y, b=penalty);
+    adjusted = add(a=cell_scores.y, b=suppression.y);
+    output = gather<AXIS=1>(x=adjusted.y, indices=cells.y, y=logits);
+}
+
+module tapas_lookup<B, Q, D, LAYERS, HEADS, FFN, VOCAB, POSITIONS>(
+    in ids[B, Q], in types[B, Q, 7], in mask[B, Q], out logits[B, Q]) {
+    encoder = tapas_encoder<D=D, LAYERS=LAYERS, HEADS=HEADS, FFN=FFN, VOCAB=VOCAB, POSITIONS=POSITIONS>(
+        ids=ids, types=types, mask=mask);
+    selection = tapas_selection<ALLOW_EMPTY=0>(hidden=encoder.hidden, types=types, mask=mask, logits=logits);
+}
+
+module tapas_aggregate<B, Q, D, LAYERS, HEADS, FFN, VOCAB, POSITIONS, ALLOW_EMPTY>(
+    in ids[B, Q], in types[B, Q, 7], in mask[B, Q], out logits[B, Q], out aggregation[B, 4]) {
+    encoder = tapas_encoder<D=D, LAYERS=LAYERS, HEADS=HEADS, FFN=FFN, VOCAB=VOCAB, POSITIONS=POSITIONS>(
+        ids=ids, types=types, mask=mask);
+    pooled = bert_pooler(hidden=encoder.hidden);
+    selection = tapas_selection<ALLOW_EMPTY=ALLOW_EMPTY>(
+        hidden=encoder.hidden, types=types, mask=mask, logits=logits);
+    head = bert_linear<OUTPUT=4>(x=pooled.pooler_output, y=aggregation);
+}

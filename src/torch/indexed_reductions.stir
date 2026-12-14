@@ -1,0 +1,11 @@
+// Reduce a vector into a fixed set of bins along axis zero. Use 0 for
+// sum, 1 for mean and 2 for minimum. The initial value only survives in
+// untouched bins (torch.scatter_reduce with include_self=false).
+primitive module scatter_reduce_vector<static REDUCTION, N, M>(
+    in initial[M], in indices[N], in values[N], out y[M]);
+
+// torch.fmod with a positive integer scalar divisor. Preserve the dividend's sign.
+generic primitive module integer_fmod<static DIVISOR>(in x&, out y&x.dim);
+
+// torch.einsum("bqd,d->bq") contracts the feature axis with a learned vector.
+primitive module contract_features<B, Q, D>(in x[B, Q, D], in weight[D], out y[B, Q]);
