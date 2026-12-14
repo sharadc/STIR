@@ -27,14 +27,14 @@ module sense_mhc_route<B, Q, D, STREAMS, ITERATIONS>(in x[B, Q, STREAMS, D],
     post_weight = mul(a=2, b=post_probability.y, y=post);
     matrix = unflatten<AXIS=2, FACTOR=STREAMS>(x=post_logits.second);
 
-    FOR sinkhorn[i in 0:ITERATIONS] {
-        current = i == 0 ? matrix.y : sinkhorn[i - 1].balanced.y;
+    for sinkhorn[i in 0:ITERATIONS; carry current=matrix.y] {
         row_sum = logsumexp<AXIS=3, KEEPDIM=1>(x=current);
         row_normalized = sub(a=current, b=row_sum.y);
         column_sum = logsumexp<AXIS=2, KEEPDIM=1>(x=row_normalized.y);
         balanced = sub(a=row_normalized.y, b=column_sum.y);
+        next(current) = balanced.y;
     }
-    residual_mix = exp(x=sinkhorn[ITERATIONS - 1].balanced.y, y=mix);
+    residual_mix = exp(x=current, y=mix);
     pre_row = unsqueeze<AXIS=2>(x=pre.y);
     selected = matmul(a=pre_row.y, b=x);
     branch_rows = squeeze<AXIS=2>(x=selected.y, y=branch);
