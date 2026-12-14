@@ -1,0 +1,142 @@
+from vision.convnext.convnext_ops import pointwise_fc, channels_last_norm, channels_first_norm;
+from sam_common import sam_mlp, sam_feedforward, sam_upscale;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import softmax;
+from torch.unary_ops import gelu;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import flatten, unflatten, swap_axis, unsqueeze, select, slice, cat;
+from torch.shape_ops import repeat, repeat_interleave;
+
+module sam_decoder_attention<B, P, Q, BK, PK, K, D, INNER, HEADS>(in query[B, P, Q, D],
+    in key[BK, PK, K, D], in value[BK, PK, K, D], out y[B, P, Q, D]) {
+    const scale[];
+    query_projection = pointwise_fc<OUTPUT=INNER>(x=query);
+    key_projection = pointwise_fc<OUTPUT=INNER>(x=key);
+    value_projection = pointwise_fc<OUTPUT=INNER>(x=value);
+    query_batches = flatten<AXIS=0>(x=query_projection.y);
+    key_batches = flatten<AXIS=0>(x=key_projection.y);
+    value_batches = flatten<AXIS=0>(x=value_projection.y);
+    query_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=query_batches.y);
+    key_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=key_batches.y);
+    value_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=value_batches.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    kt = swap_axis<AXIS0=2, AXIS1=3>(x=k.y);
+    product = matmul(a=q.y, b=kt.y);
+    scaled = mul(a=product.y, b=scale);
+    probabilities = softmax<AXIS=3>(x=scaled.y);
+    attended = matmul(a=probabilities.y, b=v.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=rows.y);
+    point_groups = unflatten<AXIS=0, FACTOR=B>(x=merged.y);
+    output = pointwise_fc<OUTPUT=D>(x=point_groups.y, y=y);
+}
+
+module sam_two_way_block<B, P, T, IM, D, FFN, HEADS, RATE, static FIRST>(in points[B, P, T, D],
+    in image[B * P, 1, IM, D], in point_positions[B, P, T, D],
+    in image_positions[B * P, 1, IM, D], out sparse[B, P, T, D], out dense[B * P, 1, IM, D]) {
+    IF (FIRST > 0) {
+        self_attention = sam_decoder_attention<INNER=D, HEADS=HEADS>(
+            query=points, key=points, value=points, y=self_attended);
+    }
+    else {
+        positioned_points = add(a=points, b=point_positions);
+        self_attention = sam_decoder_attention<INNER=D, HEADS=HEADS>(
+            query=positioned_points.y, key=positioned_points.y, value=points);
+        self_residual = add(a=points, b=self_attention.y, y=self_attended);
+    }
+    self_norm = channels_last_norm(x=self_attended);
+    query = add(a=self_norm.y, b=point_positions);
+    key = add(a=image, b=image_positions);
+    token_to_image = sam_decoder_attention<INNER=exact_div(D, RATE), HEADS=HEADS>(
+        query=query.y, key=key.y, value=image);
+    token_residual = add(a=self_norm.y, b=token_to_image.y);
+    token_norm = channels_last_norm(x=token_residual.y);
+    mlp = sam_mlp<FFN=FFN, GELU=0>(x=token_norm.y);
+    mlp_residual = add(a=token_norm.y, b=mlp.y);
+    mlp_norm = channels_last_norm(x=mlp_residual.y, y=sparse);
+    token_key = add(a=sparse, b=point_positions);
+    image_to_token = sam_decoder_attention<INNER=exact_div(D, RATE), HEADS=HEADS>(
+        query=key.y, key=token_key.y, value=sparse);
+    image_residual = add(a=image, b=image_to_token.y);
+    image_norm = channels_last_norm(x=image_residual.y, y=dense);
+}
+
+module sam_two_way_transformer<B, P, T, S, D, FFN, HEADS, RATE, LAYERS>(
+    in points[B, P, T, D], in image[B * P, D, S, S], in positions[B * P, D, S, S],
+    out sparse[B, P, T, D], out dense[B * P, 1, S * S, D]) {
+    image_sequence = flatten<AXIS=2>(x=image);
+    image_rows = swap_axis<AXIS0=1, AXIS1=2>(x=image_sequence.y);
+    image_groups = unsqueeze<AXIS=1>(x=image_rows.y);
+    position_sequence = flatten<AXIS=2>(x=positions);
+    position_rows = swap_axis<AXIS0=1, AXIS1=2>(x=position_sequence.y);
+    position_groups = unsqueeze<AXIS=1>(x=position_rows.y);
+    FOR layers[i in 0:LAYERS] {
+        block = sam_two_way_block<FFN=FFN, HEADS=HEADS, RATE=RATE, FIRST=1 - i>(
+            points=i == 0 ? points : layers[i - 1].block.sparse,
+            image=i == 0 ? image_groups.y : layers[i - 1].block.dense, point_positions=points,
+            image_positions=position_groups.y);
+    }
+    query = add(a=layers[LAYERS - 1].block.sparse, b=points);
+    key = add(a=layers[LAYERS - 1].block.dense, b=position_groups.y);
+    final_attention = sam_decoder_attention<INNER=exact_div(D, RATE), HEADS=HEADS>(
+        query=query.y, key=key.y, value=layers[LAYERS - 1].block.dense);
+    residual = add(a=layers[LAYERS - 1].block.sparse, b=final_attention.y);
+    final_norm = channels_last_norm(x=residual.y, y=sparse);
+    dense = layers[LAYERS - 1].block.dense;
+}
+
+module sam_mask_decoder<B, P, N, S, D, FFN, HEADS, RATE, LAYERS, MASKS, IOU_HIDDEN, IOU_DEPTH,
+    static MULTIMASK>(in image[B, D, S, S], in positions[B, D, S, S],
+    in sparse_prompts[B, P, N, D], in dense_prompts[B, D, S, S],
+    out masks[B, P, (MULTIMASK > 0 ? MASKS - 1 : 1), 4 * S, 4 * S],
+    out iou[B, P, (MULTIMASK > 0 ? MASKS - 1 : 1)]) {
+    const iou_token[1, D];
+    const mask_tokens[MASKS, D];
+    output_tokens = cat<AXIS=0>(a=iou_token, b=mask_tokens);
+    token_group = unsqueeze<AXIS=0>(x=output_tokens.y);
+    token_batch = unsqueeze<AXIS=0>(x=token_group.y);
+    repeated_tokens = repeat<REPEATS=(B, P, 1, 1)>(x=token_batch.y);
+    tokens = cat<AXIS=2>(a=repeated_tokens.y, b=sparse_prompts);
+    conditioned_image = add(a=image, b=dense_prompts);
+    images = repeat_interleave<AXIS=0, REPEATS=P>(x=conditioned_image.y);
+    repeated_positions = repeat_interleave<AXIS=0, REPEATS=P>(x=positions);
+    transformer = sam_two_way_transformer<
+        B=B, P=P, S=S, FFN=FFN, HEADS=HEADS, RATE=RATE, LAYERS=LAYERS>(
+        points=tokens.y, image=images.y, positions=repeated_positions.y);
+    iou_token_out = select<AXIS=2, INDEX=0>(x=transformer.sparse);
+    mask_tokens_out = slice<AXIS=2, START=1, STOP=1 + MASKS, STEP=1>(x=transformer.sparse);
+    image_channels = swap_axis<AXIS0=2, AXIS1=3>(x=transformer.dense);
+    image_batches = flatten<AXIS=0>(x=image_channels.y);
+    image_grid = unflatten<AXIS=2, FACTOR=S>(x=image_batches.y);
+    upscale1 = sam_upscale<OUTPUT=exact_div(D, 4)>(x=image_grid.y);
+    upscale_norm = channels_first_norm(x=upscale1.y);
+    activated1 = gelu<APPROXIMATE=0>(x=upscale_norm.y);
+    upscale2 = sam_upscale<OUTPUT=exact_div(D, 8)>(x=activated1.y);
+    activated2 = gelu<APPROXIMATE=0>(x=upscale2.y);
+    FOR hypernetworks[i in 0:MASKS] {
+        token = select<AXIS=2, INDEX=i>(x=mask_tokens_out.y);
+        mlp = sam_feedforward<HIDDEN=D, OUTPUT=exact_div(D, 8), DEPTH=3>(x=token.y);
+        row = unsqueeze<AXIS=2>(x=mlp.y);
+        IF (i == 0) {
+            packed = row.y;
+        }
+        else {
+            appended = cat<AXIS=2>(a=hypernetworks[i - 1].packed, b=row.y, y=packed);
+        }
+    }
+    upscaled_sequence = flatten<AXIS=2>(x=activated2.y);
+    point_images = unflatten<AXIS=0, FACTOR=B>(x=upscaled_sequence.y);
+    mask_product = matmul(a=hypernetworks[MASKS - 1].packed, b=point_images.y);
+    mask_images = unflatten<AXIS=3, FACTOR=4 * S>(x=mask_product.y);
+    quality = sam_feedforward<HIDDEN=IOU_HIDDEN, OUTPUT=MASKS, DEPTH=IOU_DEPTH>(x=iou_token_out.y);
+    IF (MULTIMASK > 0) {
+        selected_masks = slice<AXIS=2, START=1, STOP=MASKS, STEP=1>(x=mask_images.y, y=masks);
+        selected_iou = slice<AXIS=2, START=1, STOP=MASKS, STEP=1>(x=quality.y, y=iou);
+    }
+    else {
+        selected_masks = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=mask_images.y, y=masks);
+        selected_iou = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=quality.y, y=iou);
+    }
+}

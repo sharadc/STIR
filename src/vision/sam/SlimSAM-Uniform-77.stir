@@ -1,0 +1,27 @@
+from sam import sam_points, sam_boxes;
+
+static BLOCKS = [
+    {window: 14}, {window: 14}, {window: 0}, {window: 14}, {window: 14},
+    {window: 0}, {window: 14}, {window: 14}, {window: 0}, {window: 14},
+    {window: 14}, {window: 0}
+];
+
+module slimsam_uniform_77_points<B, P, N>(
+    in pixels[B, 3, 1024, 1024], in points[B, P, N, 2], in labels[B, P, N],
+    out masks[B, P, 3, 256, 256], out iou[B, P, 3]) {
+    model = sam_points<
+        IMAGE=1024, PATCH=16, VD=168, D=256, VFFN=696, VHEADS=12,
+        VPLAN=BLOCKS, FFN=2048, HEADS=8, RATE=2, LAYERS=2, MASKS=4,
+        IOU_HIDDEN=256, IOU_DEPTH=3, MULTIMASK=1>(
+        pixels=pixels, points=points, labels=labels, masks=masks, iou=iou);
+}
+
+module slimsam_uniform_77_boxes<B, P>(
+    in pixels[B, 3, 1024, 1024], in boxes[B, P, 4],
+    out masks[B, P, 1, 256, 256], out iou[B, P, 1]) {
+    model = sam_boxes<
+        IMAGE=1024, PATCH=16, VD=168, D=256, VFFN=696, VHEADS=12,
+        VPLAN=BLOCKS, FFN=2048, HEADS=8, RATE=2, LAYERS=2, MASKS=4,
+        IOU_HIDDEN=256, IOU_DEPTH=3, MULTIMASK=0>(
+        pixels=pixels, boxes=boxes, masks=masks, iou=iou);
+}

@@ -1,0 +1,128 @@
+from torch.prompt_primitives import full;
+from torch.binary_ops import add, sub, mul, div, eq, ne;
+from torch.unary_ops import sin, cos, neg;
+from torch.reduction_ops import cumsum;
+from torch.creation_ops import full_like;
+from torch.selection_ops import where;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import select, select_scatter, unsqueeze, cat, swap_axis, repeat;
+from torch.shape_ops import flatten, unflatten, expand;
+
+module sam_fourier<A0, A1, D>(in coordinates[A0, A1, 2], out y[A0, A1, D]) {
+    const weight[2, exact_div(D, 2)];
+    const two_pi[];
+    centered = mul(a=coordinates, b=2);
+    shifted = sub(a=centered.y, b=1);
+    project = matmul(a=shifted.y, b=weight);
+    phase = mul(a=project.y, b=two_pi);
+    sine = sin(x=phase.y);
+    cosine = cos(x=phase.y);
+    joined = cat<AXIS=2>(a=sine.y, b=cosine.y, y=y);
+}
+
+module sam_fourier<A0, A1, A2, D>(in coordinates[A0, A1, A2, 2], out y[A0, A1, A2, D]) {
+    const weight[2, exact_div(D, 2)];
+    const two_pi[];
+    centered = mul(a=coordinates, b=2);
+    shifted = sub(a=centered.y, b=1);
+    project = matmul(a=shifted.y, b=weight);
+    phase = mul(a=project.y, b=two_pi);
+    sine = sin(x=phase.y);
+    cosine = cos(x=phase.y);
+    joined = cat<AXIS=3>(a=sine.y, b=cosine.y, y=y);
+}
+
+module sam_image_positions<B, S, D>(out y[B, D, S, S]) {
+    const half[];
+    grid = full<A0=S, A1=S>(value=1);
+    cumulative_y = cumsum<AXIS=0>(x=grid.y);
+    cumulative_x = cumsum<AXIS=1>(x=grid.y);
+    centered_y = sub(a=cumulative_y.y, b=half);
+    centered_x = sub(a=cumulative_x.y, b=half);
+    normalized_y = div(a=centered_y.y, b=S);
+    normalized_x = div(a=centered_x.y, b=S);
+    x_column = unsqueeze<AXIS=2>(x=normalized_x.y);
+    y_column = unsqueeze<AXIS=2>(x=normalized_y.y);
+    coordinates = cat<AXIS=2>(a=x_column.y, b=y_column.y);
+    fourier = sam_fourier<D=D>(coordinates=coordinates.y);
+    channels = swap_axis<AXIS0=0, AXIS1=2>(x=fourier.y);
+    spatial = swap_axis<AXIS0=1, AXIS1=2>(x=channels.y);
+    batch = unsqueeze<AXIS=0>(x=spatial.y);
+    repeated = repeat<REPEATS=(B, 1, 1, 1)>(x=batch.y, y=y);
+}
+
+module sam_point_coordinates<B, P, N, IMAGE>(in points[B, P, N, 2], out y[B, P, N, 2]) {
+    x = select<AXIS=3, INDEX=0>(x=points);
+    normalized_x = div(a=x.y, b=IMAGE);
+    replaced_x = select_scatter<AXIS=3, INDEX=0>(x=points, src=normalized_x.y);
+    coordinate_y = select<AXIS=3, INDEX=1>(x=replaced_x.y);
+    normalized_y = div(a=coordinate_y.y, b=IMAGE);
+    replaced_y = select_scatter<AXIS=3, INDEX=1>(x=replaced_x.y, src=normalized_y.y, y=y);
+}
+
+module sam_point_prompts<B, P, N, IMAGE, D>(in points[B, P, N, 2], in labels[B, P, N],
+    out y[B, P, N + 1, D]) {
+    const half[];
+    const not_a_point[1, D];
+    const negative[1, D];
+    const positive[1, D];
+    shifted = add(a=points, b=half);
+    padding_points = full<A0=B * P, A1=2>(value=0);
+    grouped_padding = unflatten<AXIS=0, FACTOR=B>(x=padding_points.y);
+    padding_point = unsqueeze<AXIS=2>(x=grouped_padding.y);
+    padded_points = cat<AXIS=2>(a=shifted.y, b=padding_point.y);
+    padding_labels = full<A0=B, A1=P>(value=1);
+    negative_label = neg(x=padding_labels.y);
+    label_column = unsqueeze<AXIS=2>(x=negative_label.y);
+    padded_labels = cat<AXIS=2>(a=labels, b=label_column.y);
+    coordinates = sam_point_coordinates<IMAGE=IMAGE>(points=padded_points.y);
+    fourier = sam_fourier<D=D>(coordinates=coordinates.y);
+    label_channel = unsqueeze<AXIS=3>(x=padded_labels.y);
+    missing = eq(a=label_channel.y, b=0 - 1);
+    missing_embedding = where(condition=missing.y, a=not_a_point, b=fourier.y);
+    present = ne(a=label_channel.y, b=0 - 10);
+    zero = full_like(x=missing_embedding.y, value=0);
+    visible = where(condition=present.y, a=missing_embedding.y, b=zero.y);
+    negative_row = unsqueeze<AXIS=0>(x=negative);
+    negative_batch = unsqueeze<AXIS=0>(x=negative_row.y);
+    negative_embedding = add(a=visible.y, b=negative_batch.y);
+    is_negative = eq(a=label_channel.y, b=0);
+    with_negative = where(condition=is_negative.y, a=negative_embedding.y, b=visible.y);
+    positive_row = unsqueeze<AXIS=0>(x=positive);
+    positive_batch = unsqueeze<AXIS=0>(x=positive_row.y);
+    positive_embedding = add(a=with_negative.y, b=positive_batch.y);
+    is_positive = eq(a=label_channel.y, b=1);
+    with_positive = where(condition=is_positive.y, a=positive_embedding.y, b=with_negative.y, y=y);
+}
+
+module sam_no_mask<B, S, D>(out y[B, D, S, S]) {
+    const weight[1, D];
+    row = flatten<AXIS=0>(x=weight);
+    batch = unsqueeze<AXIS=0>(x=row.y);
+    height = unsqueeze<AXIS=2>(x=batch.y);
+    width = unsqueeze<AXIS=3>(x=height.y);
+    batches = expand<AXIS=0, SIZE=B>(x=width.y);
+    rows = expand<AXIS=2, SIZE=S>(x=batches.y);
+    columns = expand<AXIS=3, SIZE=S>(x=rows.y, y=y);
+}
+
+module sam_box_prompts<B, P, IMAGE, D>(in boxes[B, P, 4], out y[B, P, 2, D]) {
+    const half[];
+    const start[1, D];
+    const end[1, D];
+    shifted = add(a=boxes, b=half);
+    corners = unflatten<AXIS=2, FACTOR=2>(x=shifted.y);
+    coordinates = sam_point_coordinates<IMAGE=IMAGE>(points=corners.y);
+    fourier = sam_fourier<D=D>(coordinates=coordinates.y);
+    top_left = select<AXIS=2, INDEX=0>(x=fourier.y);
+    first = add(a=top_left.y, b=start);
+    updated = select_scatter<AXIS=2, INDEX=0>(x=fourier.y, src=first.y);
+    // Indexed += writes the updated view back to the box tensor for each corner.
+    first_view = select<AXIS=2, INDEX=0>(x=updated.y);
+    first_store = select_scatter<AXIS=2, INDEX=0>(x=updated.y, src=first_view.y);
+    bottom_right = select<AXIS=2, INDEX=1>(x=first_store.y);
+    second = add(a=bottom_right.y, b=end);
+    changed = select_scatter<AXIS=2, INDEX=1>(x=first_store.y, src=second.y);
+    second_view = select<AXIS=2, INDEX=1>(x=changed.y);
+    second_store = select_scatter<AXIS=2, INDEX=1>(x=changed.y, src=second_view.y, y=y);
+}

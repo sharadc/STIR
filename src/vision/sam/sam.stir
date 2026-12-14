@@ -1,0 +1,41 @@
+from sam_vision import sam_vision_encoder;
+from sam_positions import sam_image_positions, sam_point_prompts, sam_box_prompts, sam_no_mask;
+from sam_decoder import sam_mask_decoder;
+
+module sam_points<B, P, N, IMAGE, PATCH, VD, D, VFFN, VHEADS, static VPLAN, FFN, HEADS, RATE,
+    LAYERS, MASKS, IOU_HIDDEN, IOU_DEPTH, static MULTIMASK>(in pixels[B, 3, IMAGE, IMAGE],
+    in points[B, P, N, 2], in labels[B, P, N],
+    out masks[B, P, (MULTIMASK > 0 ? MASKS - 1 : 1),
+        4 * exact_div(IMAGE, PATCH), 4 * exact_div(IMAGE, PATCH)],
+    out iou[B, P, (MULTIMASK > 0 ? MASKS - 1 : 1)]) {
+    image_positions = sam_image_positions<B=B, S=exact_div(IMAGE, PATCH), D=D>();
+    vision = sam_vision_encoder<
+        IMAGE=IMAGE, PATCH=PATCH, VD=VD, D=D, FFN=VFFN, HEADS=VHEADS, PLAN=VPLAN>(
+        pixels=pixels);
+    prompts = sam_point_prompts<IMAGE=IMAGE, D=D>(points=points, labels=labels);
+    dense_prompts = sam_no_mask<B=B, S=exact_div(IMAGE, PATCH), D=D>();
+    decoder = sam_mask_decoder<
+        FFN=FFN, HEADS=HEADS, RATE=RATE, LAYERS=LAYERS, MASKS=MASKS, IOU_HIDDEN=IOU_HIDDEN,
+        IOU_DEPTH=IOU_DEPTH, MULTIMASK=MULTIMASK>(
+        image=vision.y, positions=image_positions.y, sparse_prompts=prompts.y,
+        dense_prompts=dense_prompts.y, masks=masks, iou=iou);
+}
+
+module sam_boxes<B, P, IMAGE, PATCH, VD, D, VFFN, VHEADS, static VPLAN, FFN, HEADS, RATE,
+    LAYERS, MASKS, IOU_HIDDEN, IOU_DEPTH, static MULTIMASK>(in pixels[B, 3, IMAGE, IMAGE],
+    in boxes[B, P, 4],
+    out masks[B, P, (MULTIMASK > 0 ? MASKS - 1 : 1),
+        4 * exact_div(IMAGE, PATCH), 4 * exact_div(IMAGE, PATCH)],
+    out iou[B, P, (MULTIMASK > 0 ? MASKS - 1 : 1)]) {
+    image_positions = sam_image_positions<B=B, S=exact_div(IMAGE, PATCH), D=D>();
+    vision = sam_vision_encoder<
+        IMAGE=IMAGE, PATCH=PATCH, VD=VD, D=D, FFN=VFFN, HEADS=VHEADS, PLAN=VPLAN>(
+        pixels=pixels);
+    prompts = sam_box_prompts<IMAGE=IMAGE, D=D>(boxes=boxes);
+    dense_prompts = sam_no_mask<B=B, S=exact_div(IMAGE, PATCH), D=D>();
+    decoder = sam_mask_decoder<
+        FFN=FFN, HEADS=HEADS, RATE=RATE, LAYERS=LAYERS, MASKS=MASKS, IOU_HIDDEN=IOU_HIDDEN,
+        IOU_DEPTH=IOU_DEPTH, MULTIMASK=MULTIMASK>(
+        image=vision.y, positions=image_positions.y, sparse_prompts=prompts.y,
+        dense_prompts=dense_prompts.y, masks=masks, iou=iou);
+}

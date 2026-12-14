@@ -1,0 +1,51 @@
+from vision.convnext.convnext_ops import pointwise_fc;
+from vision.common.transformer_ops import biased_fc;
+from torch.cnn_primitives import conv2d;
+from torch.mask_prediction import conv_transpose2d;
+from torch.unary_ops import gelu, relu;
+
+bundle affine_parameters<C, OUTPUT> {
+    weight[C, OUTPUT, 2, 2];
+    bias[OUTPUT];
+}
+
+module sam_mlp<B, P, Q, D, FFN, static GELU>(in x[B, P, Q, D], out y[B, P, Q, D]) {
+    up = pointwise_fc<OUTPUT=FFN>(x=x);
+    IF (GELU > 0) {
+        activation = gelu<APPROXIMATE=0>(x=up.y, y=activated);
+    }
+    else {
+        activation = relu(x=up.y, y=activated);
+    }
+    down = pointwise_fc<OUTPUT=D>(x=activated, y=y);
+}
+
+module sam_feedforward<B, P, D, HIDDEN, OUTPUT, DEPTH>(in x[B, P, D], out y[B, P, OUTPUT]) {
+    input = biased_fc<OUTPUT=HIDDEN>(x=x);
+    activation = relu(x=input.y);
+    IF (DEPTH > 2) {
+        FOR hidden[i in 0:DEPTH - 2] {
+            projection = biased_fc<OUTPUT=HIDDEN>(x=i == 0 ? activation.y : hidden[i - 1].relu.y);
+            relu = relu(x=projection.y);
+        }
+        final_input = hidden[DEPTH - 3].relu.y;
+    }
+    else {
+        final_input = activation.y;
+    }
+    output = biased_fc<OUTPUT=OUTPUT>(x=final_input, y=y);
+}
+
+module sam_neck_conv<B, C, H, W, OUTPUT, KERNEL, PADDING>(in x[B, C, H, W],
+    out y[B, OUTPUT, H + 2 * PADDING - KERNEL + 1, W + 2 * PADDING - KERNEL + 1]) {
+    const weight[OUTPUT, C, KERNEL, KERNEL];
+    project = conv2d<SH=1, SW=1, PH=PADDING, PW=PADDING, DH=1, DW=1, GROUPS=1>(
+        x=x, weight=weight, y=y);
+}
+
+module sam_upscale<B, C, H, W, OUTPUT>(in x[B, C, H, W], out y[B, OUTPUT, 2 * H, 2 * W]) {
+    const parameters: affine_parameters<C, OUTPUT>;
+
+    project = conv_transpose2d<STRIDE=2>(
+        x=x, weight=parameters.weight, bias=parameters.bias, y=y);
+}

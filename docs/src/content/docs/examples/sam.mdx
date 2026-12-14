@@ -1,0 +1,84 @@
+---
+title: SAM and SlimSAM
+description: Supply point sets or bounding boxes to segment objects with SAM ViT and SlimSAM Uniform.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Prepare the image
+
+Choose a checkpoint and one of the two modules in its row. Each call
+includes the image encoder, prompt encoder and mask decoder. The entries
+take one prompt type at a time. There is no previous mask or cache input.
+
+| Checkpoint | Point sets | Boxes | Image encoder width | Blocks |
+| --- | --- | --- | ---: | ---: |
+| SAM ViT Base | `sam_vit_base_points` | `sam_vit_base_boxes` | 768 | 12 |
+| SAM ViT Large | `sam_vit_large_points` | `sam_vit_large_boxes` | 1024 | 24 |
+| SAM ViT Huge | `sam_vit_huge_points` | `sam_vit_huge_boxes` | 1280 | 32 |
+| SlimSAM Uniform 50 | `slimsam_uniform_50_points` | `slimsam_uniform_50_boxes` | 384 | 12 |
+| SlimSAM Uniform 77 | `slimsam_uniform_77_points` | `slimsam_uniform_77_boxes` | 168 | 12 |
+
+For both calls, set `B` to the batch size and `P` to the number of
+independent prompts per image. Both are positive integers. A prompt
+can be one group of clicks or one box. Pass BF16
+`pixels[B, 3, 1024, 1024]` in RGB channel order.
+
+1. Resize the image with bilinear sampling to a longest side of 1024,
+   preserving aspect ratio. Round the shorter side to the nearest
+   integer. Keep the resized and original heights and widths.
+2. Scale the RGB values to `[0, 1]`, subtract `[0.485, 0.456, 0.406]`
+   and divide by `[0.229, 0.224, 0.225]` channel by channel.
+3. Pad the normalized image with zeros on the right and bottom.
+   Scale every x coordinate by resized width divided by original width
+   and every y coordinate by resized height divided by original height.
+   Use pixel coordinates. The model adds the half-pixel center offset.
+
+## Segment from points
+
+Set `N` to the positive number of clicks per group, including any
+padding. Send the prepared `pixels`, FP32 `points[B, P, N, 2]` in
+`(x, y)` order and int64 `labels[B, P, N]`. Groups are independent.
+Use multiple clicks in a single group to refine the same object.
+
+| Label | Meaning |
+| ---: | --- |
+| `1` | Click inside the target |
+| `0` | Click on background to exclude |
+| `-10` | Padding slot with a zero prompt embedding |
+| `-1` | Learned missing-point embedding. The encoder also appends one automatically. |
+
+For two objects in one image, set `B=1, P=2, N=2`. Use labels
+`[[[1, 0], [1, -10]]]` for a foreground and background click on
+the first object and a single foreground click on the second.
+The module returns three candidates per group, with BF16 logits
+`masks[B, P, 3, 256, 256]` and predicted quality `iou[B, P, 3]`.
+Select a candidate along axis 2, for example the one with the highest
+predicted IoU. To refine a choice, call again with the original
+pixels and all retained clicks plus the new click.
+
+<EntryInterfaces usage="segment-from-points" />
+
+## Segment from boxes
+
+Supply `pixels` and FP32 `boxes[B, P, 4]` in
+`(left, top, right, bottom)` order. Each box describes two opposite
+corners on the resized image. For example, with `B=1, P=2`, the
+two boxes in `[[[40, 20, 300, 400], [500, 60, 800, 360]]]` select
+two regions of the same image.
+
+The box entry selects the decoder's dedicated single-mask output.
+It returns BF16 logits `masks[B, P, 1, 256, 256]` and predicted
+quality `iou[B, P, 1]`. To change a region, update the box and call
+again with the pixels.
+
+<EntryInterfaces usage="segment-from-boxes" />
+
+## Restore a mask
+
+For either entry, bilinearly upsample the chosen logits to the
+1024 × 1024 grid, remove bottom and right padding, then bilinearly
+resize to the original image dimensions. Use `align_corners=false`
+for both steps. Select pixels with logits greater than zero to form
+the foreground mask. The IoU prediction is a score for the whole
+candidate, separate from these pixel logits.
