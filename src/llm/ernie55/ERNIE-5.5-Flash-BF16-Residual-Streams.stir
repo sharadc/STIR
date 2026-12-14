@@ -61,16 +61,16 @@ module ernie_55_mhc_prepare<B, Q, HC, D, ITERATIONS>(in streams[B, Q, HC, D],
     first_column_sum = sum<AXIS=2, KEEPDIM=1>(x=positive.y);
     first_denominator = add(a=first_column_sum.y, b=mixer_epsilon);
     first = div(a=positive.y, b=first_denominator.y);
-    FOR sinkhorn[i in 0:ITERATIONS - 1] {
-        current = i == 0 ? first.y : sinkhorn[i - 1].columns.y;
+    for sinkhorn[i in 0:ITERATIONS - 1; carry current=first.y] {
         row_sum = sum<AXIS=3, KEEPDIM=1>(x=current);
         row_denominator = add(a=row_sum.y, b=mixer_epsilon);
         rows = div(a=current, b=row_denominator.y);
         column_sum = sum<AXIS=2, KEEPDIM=1>(x=rows.y);
         column_denominator = add(a=column_sum.y, b=mixer_epsilon);
         columns = div(a=rows.y, b=column_denominator.y);
+        next(current) = columns.y;
     }
-    mix = sinkhorn[ITERATIONS - 2].columns.y;
+    mix = current;
 
     pre_columns = unsqueeze<AXIS=3>(x=pre.y);
     weighted = mul(a=pre_columns.y, b=streams);
