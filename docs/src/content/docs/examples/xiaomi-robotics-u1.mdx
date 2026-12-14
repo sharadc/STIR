@@ -1,0 +1,49 @@
+---
+title: Xiaomi Robotics U1
+description: Generate the next text or visual code with the autoregressive Xiaomi Robotics U1 decoder.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Decode text and image tokens
+
+Use `xiaomi_robotics_u1` for the autoregressive checkpoint. It reads a
+sequence of text and visual IDs and scores the next token at every position.
+Image encoding, prompt formatting, code selection and decoding visual
+codes back to pixels belong to the caller. The ScanAR checkpoint requires a
+different attention mask and row prediction order.
+
+Set positive `B` and `Q` at elaboration for the batch size and the number of
+new tokens per sequence. Flatten the new int64 `token_ids[B * Q]` in batch
+order. Supply the cached length of each sequence as `past[B]`.
+Keep `past[b] + Q` at or below 16,384 for every sequence.
+
+| Token | ID or range |
+| --- | ---: |
+| Start and end of sequence | 151849 and 151850 |
+| Start of image, image marker and end of image | 151852, 151851 and 151853 |
+| End of line and end of frame | 151846 and 151847 |
+| Visual vocabulary | 151854–282925 |
+
+Use the U1 processor's placement of markers and visual codes. A visual
+codebook index `k` in 0–131071 maps to token ID `151854 + k`. For example,
+code 42 maps to 151896. Distinguish these codes from the formatting IDs.
+
+| Call | Settings and tokens | Result |
+| --- | --- | --- |
+| Start a prompt | Set every `past[b]=0` and supply `Q` new IDs per sequence. | Initialize the per-layer keys and values and return all prompt logits. |
+| Append a prompt chunk | Set `past` to the saved lengths and pass the next `Q` IDs. | Append `Q` keys and values per layer and sequence. |
+| Generate one token | Set `Q=1` and pass the selected ID for each sequence. | Extend each cache by one and return one logit row per sequence. |
+
+Read BF16 `logits[B * Q, 282926]`. The last new position for zero-based
+sequence `b` is row `(b + 1) * Q - 1`. Constrain sampling to the valid
+tokens for the next position in the prompt format.
+
+For example, start with `B=1`, `Q=32` and `past=[0]`. Save the resulting
+`cache.keys` and `cache.values` for each of the 64 layers. Each tensor
+has eight key/value heads of width 128 at each retained position. Use row
+31 to select the next ID. Call again with the saved state, `past=[32]`,
+`Q=1` and that ID. The new cache now contains 33 positions. Keep each
+sequence with its own state when batching requests.
+
+<EntryInterfaces usage="decode-text-and-image-tokens" />
