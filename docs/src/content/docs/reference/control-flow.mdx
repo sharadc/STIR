@@ -11,6 +11,12 @@ import chooseVector from '../../../../../example/choose_vector_value.stir?raw';
 | `IF`, `FOR`, and `condition ? yes : no` | During elaboration, using compile-time conditions and bounds. |
 | `if`, `for`, and `condition ?? yes : no` | During invocation, using runtime values in checked regions. |
 
+## Choosing a loop
+
+Use `FOR` when the index determines which weights, ports, or module definitions exist. A stack of layers with separate weights needs a distinct instance for each layer.
+
+Use `for` when the same body processes a sequence of tokens, frames, or chunks. A length can be known at elaboration and still serve as a runtime bound. If unrolling would add thousands of primitives, carry the state and write each result at its own index. Small fixed loops can stay structural.
+
 ## Structural generation
 
 A named `FOR` creates instances in indexed scopes over a half-open range. This example requires a positive `LAYERS` and connects the output of each layer to the input of the next.
@@ -97,6 +103,12 @@ module repeat_add(in extent count[], in increment[], in seed[], out result[])
 Each carry has one `next()` definition on every path, with matching rank, shape, and datatype. An extent-qualified seed needs extent-qualified updates. With zero iterations, the final carry is its seed. Carries belong to the invocation, and a body value leaves the loop through an explicit carry. Declare persistent state outside the loop and update it from the final carry.
 
 Use an address such as `steps[*].step` for a uniform connection, replacement, or binding selection. The wildcard addresses the checked body across all iterations. Numbered paths such as `steps[0].step` are reserved for statically generated families. Select uniform replacements outside runtime regions. A child module can declare its own fixed replacements, which apply on each iteration.
+
+### Count the work at each index
+
+A compact graph stores the body once. The amount of work can still change from one iteration to the next.
+
+In the [KDA triangular inverse](https://github.com/sharadc/STIR/blob/main/src/llm/glm/flash/kda_ops.stir), `inverse_rows` passes `i` to the `index` extent port of `kda_inverse_row`. Row `i` uses an `i × i` submatrix. With `CHUNK=64`, the `products` operation performs `1² + 2² + … + 63² = 85,344` multiplications per matrix. Counting every iteration at row 63 would give `250,047`. With `CHUNK=1`, the loop takes zero steps and returns its seed.
 
 ### Follow a loop carry
 
