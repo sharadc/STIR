@@ -3,7 +3,7 @@ from torch.binary_ops import add, div, eq, ge, lt, mul, pow, sub;
 from torch.patch_sequence_ops import zero_matrix, zeros_like;
 from torch.reduction_ops import sum;
 from torch.selection_ops import where;
-from torch.shape_ops import cat, select, unsqueeze;
+from torch.shape_ops import cat, select, select_scatter, unsqueeze;
 from torch.unary_ops import bitwise_not, clamp_min, ones_like, sqrt;
 
 // Pool population statistics after every patch. Fully padded prefixes contribute zero samples.
@@ -68,26 +68,25 @@ module timesfm25_context<B, N, P>(
     ends = select<AXIS=2, INDEX=P - 1>(x=flags.y, y=empty);
     init = zero_matrix<R=B, C=1>();
     initial = select<AXIS=1, INDEX=0>(x=init.y);
-    FOR patches[i in 0:N] {
+    blank = zero_matrix<R=B, C=N>();
+    for patches[i in 0:N; carry prior_count=initial.y, prior_mean=initial.y,
+        prior_deviation=initial.y, centers=blank.y, spreads=blank.y] {
         data = select<AXIS=1, INDEX=i>(x=values);
         missing = select<AXIS=1, INDEX=i>(x=flags.y);
         step = timesfm25_update(values=data.y, masks=missing.y,
-            count=i == 0 ? initial.y : patches[i - 1].step.next_count,
-            mean=i == 0 ? initial.y : patches[i - 1].step.next_mean,
-            deviation=i == 0 ? initial.y : patches[i - 1].step.next_deviation);
-        mu = unsqueeze<AXIS=1>(x=step.next_mean);
-        sigma = unsqueeze<AXIS=1>(x=step.next_deviation);
-        IF (i == 0) {
-            centers = mu.y;
-            spreads = sigma.y;
-        }
-        else {
-            append_mean = cat<AXIS=1>(a=patches[i - 1].centers, b=mu.y, y=centers);
-            append_std = cat<AXIS=1>(a=patches[i - 1].spreads, b=sigma.y, y=spreads);
-        }
+            count=prior_count,
+            mean=prior_mean,
+            deviation=prior_deviation);
+        write_mean = select_scatter<AXIS=1, INDEX=i>(x=centers, src=step.next_mean);
+        write_std = select_scatter<AXIS=1, INDEX=i>(x=spreads, src=step.next_deviation);
+        next(prior_count) = step.next_count;
+        next(prior_mean) = step.next_mean;
+        next(prior_deviation) = step.next_deviation;
+        next(centers) = write_mean.y;
+        next(spreads) = write_std.y;
     }
-    location = unsqueeze<AXIS=2>(x=patches[N - 1].centers, y=means);
-    scale = unsqueeze<AXIS=2>(x=patches[N - 1].spreads, y=scales);
+    location = unsqueeze<AXIS=2>(x=centers, y=means);
+    scale = unsqueeze<AXIS=2>(x=spreads, y=scales);
     small = lt(a=scale.y, b=tolerance);
     units = ones_like(x=scale.y);
     safe = where(condition=small.y, a=units.y, b=scale.y);

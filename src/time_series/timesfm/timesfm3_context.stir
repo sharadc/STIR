@@ -66,29 +66,29 @@ module timesfm3_prefixes<B, V, N, P>(
     initial = zero_matrix<R=B, C=V>();
     // One segment per row. The native running-statistics scan never resets mid-row.
     starts = zero_matrix<R=B, C=N>();
-    FOR patches[i in 0:N] {
+    prototype = select<AXIS=3, INDEX=0>(x=values);
+    blank = zeros_like(x=prototype.y);
+    for patches[i in 0:N; carry prior_count=initial.y, prior_mean=initial.y,
+        prior_deviation=initial.y, centers=blank.y, scales=blank.y] {
         boundary = select<AXIS=1, INDEX=i>(x=starts.y);
         reset = unsqueeze<AXIS=1>(x=boundary.y);
-        count = where(condition=reset.y, a=initial.y, b=i == 0 ? initial.y : patches[i - 1].stats.next_count);
-        mean = where(condition=reset.y, a=initial.y, b=i == 0 ? initial.y : patches[i - 1].stats.next_mean);
-        deviation = where(condition=reset.y, a=initial.y, b=i == 0 ? initial.y : patches[i - 1].stats.next_deviation);
+        count = where(condition=reset.y, a=initial.y, b=prior_count);
+        mean = where(condition=reset.y, a=initial.y, b=prior_mean);
+        deviation = where(condition=reset.y, a=initial.y, b=prior_deviation);
         data = select<AXIS=2, INDEX=i>(x=values);
         missing = select<AXIS=2, INDEX=i>(x=masks);
         stats = timesfm3_update(values=data.y, masks=missing.y,
             count=count.y, mean=mean.y, deviation=deviation.y);
-        mu = unsqueeze<AXIS=2>(x=stats.next_mean);
-        sigma = unsqueeze<AXIS=2>(x=stats.next_deviation);
-        IF (i == 0) {
-            centers = mu.y;
-            scales = sigma.y;
-        }
-        else {
-            append_mean = cat<AXIS=2>(a=patches[i - 1].centers, b=mu.y, y=centers);
-            append_deviation = cat<AXIS=2>(a=patches[i - 1].scales, b=sigma.y, y=scales);
-        }
+        write_mean = select_scatter<AXIS=2, INDEX=i>(x=centers, src=stats.next_mean);
+        write_std = select_scatter<AXIS=2, INDEX=i>(x=scales, src=stats.next_deviation);
+        next(prior_count) = stats.next_count;
+        next(prior_mean) = stats.next_mean;
+        next(prior_deviation) = stats.next_deviation;
+        next(centers) = write_mean.y;
+        next(scales) = write_std.y;
     }
-    means = patches[N - 1].centers;
-    deviations = patches[N - 1].scales;
+    means = centers;
+    deviations = scales;
 }
 
 // Functional form of a three-slot rolling buffer, preserving the native write order.
