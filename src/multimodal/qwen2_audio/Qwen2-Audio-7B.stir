@@ -1,0 +1,13 @@
+from qwen2_audio import qwen2_audio_encoder, qwen2_audio_text;
+
+module qwen2_audio_7b_encoder<B>(in features[B, 128, 3000], in frames[B],
+    out audio[B, 750, 4096], out lengths[B]) {
+    model = qwen2_audio_encoder<MEL=128, T=1500, D=1280, F=5120, H=20, L=32, WIDTH=4096>(
+        features=features, frames=frames, audio=audio, lengths=lengths);
+}
+
+module qwen2_audio_7b_text<Q, A>(in extent past[1], in ids[Q], in audio[A, 4096],
+    out logits[Q, 156032]) {
+    model = qwen2_audio_text<D=4096, F=11008, H=32, KV=32, HD=128, L=32, V=156032, MAX_T=8192>(
+        past=past, ids=ids, audio=audio, logits=logits);
+}

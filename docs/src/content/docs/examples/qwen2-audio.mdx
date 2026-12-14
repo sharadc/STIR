@@ -1,0 +1,64 @@
+---
+title: Qwen2-Audio
+description: Encode one or more audio clips, replace expanded audio tokens, and continue a response with a cached Qwen2 decoder.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Encode clips
+
+Call `qwen2_audio_7b_encoder` once for a batch of `B ≥ 1` clips in prompt
+order. Qwen2-Audio-7B, its Instruct checkpoint and mispeech/r1-aqa share
+both calls on this page. Use the tokenizer and chat template of the
+checkpoint you loaded.
+
+| Port | Shape and type | Meaning |
+| --- | --- | --- |
+| `features` | BF16 `[B, 128, 3000]` | The release processor’s log-Mel values, channels first. Use 16 kHz mono audio, a 160-sample hop and a 30-second right-padded window per clip. |
+| `frames` | int64 `[B]` | Per-clip sum of the processor’s feature attention mask, where one means real. Each count is in Mel frames. |
+| `audio` | BF16 `[B, 750, 4096]` | Projected embeddings in temporal order, including padded rows. |
+| `lengths` | int64 `[B]` | Number of usable rows from the start of each clip. |
+
+Use 3 through 3,000 valid frames per clip to produce at least one row.
+A clip with `F` frames has `ceil(F / 2)` valid attention keys. The encoder
+pools adjacent pairs, so keep `floor(ceil(F / 2) / 2)` rows. The encoder
+has no persistent state. To build one prompt, concatenate the slices
+`audio[i, :lengths[i], :]` in clip order. Keep this packed matrix for
+the [text call](#read-an-audio-prompt).
+
+<EntryInterfaces usage="encode-clips" />
+
+## Read an audio prompt
+
+Call `qwen2_audio_7b_text` with one unpadded sequence. Set `Q` to the
+number of new tokens, including all expanded audio positions. Set `A` to
+the total number of audio rows in this call. Use `1 ≤ Q ≤ 8192`,
+`0 ≤ A ≤ Q` and `past[0] + Q ≤ 8192`.
+
+Pass int64 `ids[Q]` in the range 0 through 156,031. For each clip, repeat
+the audio marker ID `151646` exactly once per retained row, between the
+audio delimiters supplied by the processor. Preserve the order of clips.
+The total marker count must equal `A`. Pass BF16 `audio[A, 4096]` from
+the [encoder](#encode-clips). The decoder replaces markers from left to
+right. Read BF16 `logits[Q, 156032]` and use its last row to select the
+next token.
+
+| Call | Sizes | Caller inputs | Updated state |
+| --- | --- | --- | --- |
+| First prompt | `Q` expanded tokens, `A` packed rows | `past=[0]`, expanded IDs and audio, empty cache | `Q` positions |
+| Decode | `Q=1, A=0` | `past=[P]`, one text token, empty `[0, 4096]` audio | `P+1` positions |
+| Continue a turn | `Q` new tokens, `A` new audio rows or zero | `past=[P]`, only the new IDs and rows | `P+Q` positions |
+
+Carry both BF16 tensors `model.layers[i].block.attention.cache.keys` and
+`model.layers[i].block.attention.cache.values` from every layer, 0 through
+31. Each tensor has layout `[1, P, 32, 128]` in batch, position, head and
+channel order. The int64 extent `past[1]` gives the previous length.
+
+For example, clips of 11 and 14 frames produce three rows each. If the
+prompt also contains eight ordinary tokens including delimiters, call
+`Q=14, A=6` with `past=[0]`. Retain the 32 pairs of next tensors, each
+with 14 positions. For the next token call `Q=1, A=0` with `past=[14]`
+and those tensors. Keep the 15-position result for the following call.
+Reset both the cache and prefix length for a new conversation.
+
+<EntryInterfaces usage="read-an-audio-prompt" />

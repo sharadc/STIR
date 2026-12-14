@@ -1,0 +1,80 @@
+from audio.whisper.whisper_ops import mel_convolution, whisper_attention, whisper_mlp;
+from llm.llama.ops import default_rope_frequencies, embedding, fc, rms_norm, rope_tables;
+from llm.qwen2.qwen2_decoder import qwen2_block;
+from torch.binary_ops import add, eq, floor_divide, lt;
+from torch.creation_ops import arange;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.pooling_primitives import avg_pool2d;
+from torch.selection_ops import where;
+from torch.shape_ops import expand, squeeze, swap_axis, unsqueeze;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module audio_block<B, T, D, F, H>(in x[B, T, D], in bias[B, 1, T, T], out y[B, T, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = whisper_attention<H=H>(x=attention_norm.y, source=attention_norm.y, bias=bias);
+    attention_residual = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=attention_residual.y);
+    mlp = whisper_mlp<FFN=F>(x=mlp_norm.y);
+    mlp_residual = add(a=attention_residual.y, b=mlp.y, y=y);
+}
+
+module qwen2_audio_encoder<B, MEL, T, D, F, H, L, WIDTH>(
+    in features[B, MEL, 2 * T], in frames[B],
+    out audio[B, exact_div(T, 2), WIDTH], out lengths[B]) {
+    const positions[T, D];
+    const zero[];
+    const minimum[];
+    const one[];
+    const two[];
+    // Right padding masks keys after the strided convolution. Only full pairs
+    // from each clip's valid prefix are retained for audio-token replacement.
+    adjusted = add(a=frames, b=one);
+    valid = floor_divide(a=adjusted.y, b=two);
+    counts = floor_divide(a=valid.y, b=two, y=lengths);
+    limit = unsqueeze<AXIS=1>(x=valid.y);
+    indices = arange<N=T>();
+    live = lt(a=indices.y, b=limit.y);
+    bias = where(condition=live.y, a=zero, b=minimum);
+    columns = unsqueeze<AXIS=1>(x=bias.y);
+    queries = expand<AXIS=1, SIZE=T>(x=columns.y);
+    mask = unsqueeze<AXIS=1>(x=queries.y);
+
+    conv1 = mel_convolution<OUTPUT=D, STRIDE=1>(x=features);
+    gelu1 = gelu<APPROXIMATE=0>(x=conv1.y);
+    conv2 = mel_convolution<OUTPUT=D, STRIDE=2>(x=gelu1.y);
+    gelu2 = gelu<APPROXIMATE=0>(x=conv2.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=gelu2.y);
+    embedded = add(a=rows.y, b=positions);
+    FOR layers[i in 0:L] {
+        block = audio_block<F=F, H=H>(x=i == 0 ? embedded.y : layers[i - 1].block.y, bias=mask.y);
+    }
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=layers[L - 1].block.y);
+    line = unsqueeze<AXIS=2>(x=channels.y);
+    pool = avg_pool2d<KH=1, KW=2, SH=1, SW=2, PH=0, PW=0, CEIL=0, COUNT_PAD=1>(x=line.y);
+    pooled = squeeze<AXIS=2>(x=pool.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=pooled.y);
+    final_norm = vision_norm(x=tokens.y);
+    projector = biased_fc<OUTPUT=WIDTH>(x=final_norm.y, y=audio);
+}
+
+// The same decoder handles expanded audio prompts and subsequent text. The
+// empty audio matrix on a text-only step leaves every token embedding intact.
+module qwen2_audio_text<Q, A, D, F, H, KV, HD, L, V, MAX_T>(
+    in extent past[1], in ids[Q], in audio[A, D], out logits[Q, V]) {
+    const marker[];
+    words = embedding<ROWS=V, D=D>(indices=ids);
+    matches = eq(a=ids, b=marker);
+    rows = unsqueeze<AXIS=1>(x=matches.y);
+    mask = expand<AXIS=1, SIZE=D>(x=rows.y);
+    merged = masked_scatter(x=words.y, mask=mask.y, source=audio);
+    frequencies = default_rope_frequencies<D=HD>();
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:L] {
+        block = qwen2_block<FFN_DIM=F, QUERY_HEADS=H, KV_HEADS=KV, HEAD_DIM=HD,
+            MAX_T=MAX_T>(past=past, rope=tables.rope,
+            x=i == 0 ? merged.y : layers[i - 1].block.y);
+    }
+    final = rms_norm(x=layers[L - 1].block.y);
+    scores = fc<OUTPUT_DIM=V>(x=final.y, y=logits);
+}
