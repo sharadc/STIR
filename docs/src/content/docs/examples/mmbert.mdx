@@ -244,6 +244,11 @@ support 8,192 slots and use mask ID 4.
 
 ## Bare token encoders
 
+`lightonai/GTE-ModernColBERT-v1` and `lightonai/Reason-ModernColBERT`
+use the ColBERT-Zero entry for the 768-channel token states. For
+retrieval, apply the checkpoint’s separate `1_Dense` projection to
+128 channels before computing late interaction scores.
+
 Set `B` to the positive batch size and `Q` to the padded width within the checkpoint limit below. Use the [ModernBERT input convention](#usage). Pass INT64 `ids[B,Q]` from the checkpoint tokenizer with the pad ID shown below, INT64 `valid[B,Q]` with 1 for visible keys and 0 for padding, and INT64 `positions[B,Q]` from zero through the checkpoint’s last rotary position.
 
 Read BF16 `tokens[B,Q,D]` in batch, token, feature order. Select valid tokens with the validity mask. Call the encoder for each complete batch and apply any sentence pooling after reading the token states.
