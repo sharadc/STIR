@@ -1,0 +1,57 @@
+---
+title: ViTPose and SynthPose keypoint detection
+description: Estimate body landmarks from person crops, select a ViTPose+ expert for each crop and map heatmaps back to the image.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Predict keypoint heatmaps
+
+Set `B` to the positive number of person crops. If one image has three
+people, use `B=3` and keep the three crop transforms in batch order.
+
+| Checkpoint | STIR module | Heatmap channels | Upsampling |
+| --- | --- | ---: | --- |
+| ViTPose Base Simple | `vitpose_base_simple` | 17 | Bilinear |
+| ViTPose Base | `vitpose_base` | 17 | Two learned stages |
+| SynthPose ViTPose Base | `synthpose_vitpose_base` | 52 | Two learned stages |
+| SynthPose ViTPose Huge | `synthpose_vitpose_huge` | 52 | Two learned stages |
+
+Use the checkpoint’s image processor to apply the affine crop for each
+bounding box. Pass BF16 `pixels[B, 3, 256, 192]` in RGB order, with
+height before width. For byte-valued pixels, divide by 255, subtract
+`[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]` channel by
+channel. Apply normalization once.
+
+The result is BF16 `heatmaps[B, K, 64, 48]`. Channel `k` scores locations
+for landmark `k` in the checkpoint’s `id2label` order. SynthPose adds 35
+landmarks after the 17 body landmarks. Use the processor’s pose
+postprocessing with the original boxes to recover image coordinates.
+The caller handles person detection and any flip augmentation. Each batch
+is independent and there is no state to carry.
+
+<EntryInterfaces usage="predict-keypoint-heatmaps" />
+
+## Route crops by dataset
+
+The ViTPose+ entries use the [same crop preparation](#predict-keypoint-heatmaps)
+and return BF16 `heatmaps[B, 17, 64, 48]`. Set `B` to the positive crop
+count and pass both `pixels[B, 3, 256, 192]` and INT64 `dataset_index[B]`.
+Each value from 0 through 5 selects the corresponding learned expert for
+one crop across all transformer layers. The entry always uses the shared
+channels as well.
+
+| Checkpoint | STIR module | Shared channels | Expert channels |
+| --- | --- | ---: | ---: |
+| ViTPose+ Small | `vitpose_plus_small` | 288 | 96 |
+| ViTPose+ Base | `vitpose_plus_base` | 576 | 192 |
+| ViTPose+ Large | `vitpose_plus_large` | 768 | 256 |
+| ViTPose+ Huge | `vitpose_plus_huge` | 960 | 320 |
+
+For example, pass `dataset_index=[0, 0]` for two crops using the
+[release’s COCO example](https://huggingface.co/usyd-community/vitpose-plus-base).
+Keep the indices aligned with the crops if you reorder the batch.
+The next call takes a fresh batch of crops and indices. It reads no
+state from the previous call.
+
+<EntryInterfaces usage="route-crops-by-dataset" />

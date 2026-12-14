@@ -1,0 +1,100 @@
+from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.dinov2.dino_ops import dino_attention;
+from vision.resnet.resnet_ops import inference_batch_norm;
+from torch.binary_ops import add, eq, mul;
+from torch.layout_primitives import contiguous;
+from torch.patch_sequence_ops import zeros_like;
+from torch.scaled_resize_primitives import bilinear2d_scale;
+from torch.shape_ops import cat, flatten, slice, swap_axis, unflatten, unsqueeze;
+from torch.spatial_instance_ops import transpose_conv2d;
+from torch.unary_ops import gelu, relu;
+
+// Row zero offsets every patch. It never becomes a separate attention token.
+module vitpose_stem<B, D>(in pixels[B, 3, 256, 192], out y[B, 192, D]) {
+    const positions[1, 193, D];
+    patches = spatial_conv<OUTPUT=D, KERNEL=16, STRIDE=16, PADDING=2, GROUPS=1>(x=pixels);
+    flat = flatten<AXIS=2>(x=patches.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=flat.y);
+    patch_offsets = slice<AXIS=1, START=1, STOP=193, STEP=1>(x=positions);
+    located = add(a=tokens.y, b=patch_offsets.y);
+    common = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=positions);
+    embedded = add(a=located.y, b=common.y, y=y);
+}
+
+module vitpose_attention<B, T, D, HEADS>(in x[B, T, D], out residual[B, T, D], out normalized[B, T, D]) {
+    first = vision_norm(x=x);
+    attention = dino_attention<HEADS=HEADS>(x=first.y);
+    skip = add(a=attention.y, b=x, y=residual);
+    second = vision_norm(x=residual, y=normalized);
+}
+
+// Each crop selects one expert for the final PART channels of every patch.
+module vitpose_mixture<B, T, D, FFN, PART, EXPERTS>(
+    in x[B, T, D], in dataset_index[B], out y[B, T, D]) {
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    active = gelu<APPROXIMATE=0>(x=up.y);
+    shared = biased_fc<OUTPUT=D - PART>(x=active.y);
+    rows = unsqueeze<AXIS=1>(x=dataset_index);
+    route = unsqueeze<AXIS=2>(x=rows.y);
+    tail = slice<AXIS=2, START=FFN - PART, STOP=FFN, STEP=1>(x=active.y);
+    initial = zeros_like(x=tail.y);
+    FOR experts[j in 0:EXPERTS] {
+        selected = eq(a=route.y, b=j);
+        projection = biased_fc<OUTPUT=PART>(x=active.y);
+        contribution = mul(a=projection.y, b=selected.y);
+        sum = add(a=j == 0 ? initial.y : experts[j - 1].sum.y, b=contribution.y);
+    }
+    combined = cat<AXIS=2>(a=shared.y, b=experts[EXPERTS - 1].sum.y, y=y);
+}
+
+module vitpose_expand<B, C, H, W>(in x[B, C, H, W], out y[B, 256, 2 * H, 2 * W]) {
+    const weight[C, 256, 4, 4];
+    expanded = transpose_conv2d<STRIDE=2, PAD=1>(x=x, weight=weight);
+    norm = inference_batch_norm(x=expanded.y);
+    positive = relu(x=norm.y, y=y);
+}
+
+module vitpose_head<B, D, KEYPOINTS, SIMPLE>(in tokens[B, 192, D], out heatmaps[B, KEYPOINTS, 64, 48]) {
+    norm = vision_norm(x=tokens);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=norm.y);
+    spatial = unflatten<AXIS=2, FACTOR=16>(x=channels.y);
+    grid = contiguous(x=spatial.y);
+    IF (SIMPLE) {
+        positive = relu(x=grid.y);
+        resize = bilinear2d_scale<H_NUM=4, H_DEN=1, W_NUM=4, W_DEN=1>(x=positive.y);
+        output = spatial_conv<OUTPUT=KEYPOINTS, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(
+            x=resize.y, y=heatmaps);
+    }
+    else {
+        first = vitpose_expand(x=grid.y);
+        second = vitpose_expand(x=first.y);
+        output = spatial_conv<OUTPUT=KEYPOINTS, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(
+            x=second.y, y=heatmaps);
+    }
+}
+
+module vitpose<B, D, LAYERS, HEADS, FFN, KEYPOINTS, SIMPLE>(
+    in pixels[B, 3, 256, 192], out heatmaps[B, KEYPOINTS, 64, 48]) {
+    stem = vitpose_stem<D=D>(pixels=pixels);
+    FOR layers[i in 0:LAYERS] {
+        block = vitpose_attention<HEADS=HEADS>(x=i == 0 ? stem.y : layers[i - 1].output.y);
+        mlp = vision_mlp<FFN=FFN, APPROXIMATE=0>(x=block.normalized);
+        output = add(a=mlp.y, b=block.residual);
+    }
+    head = vitpose_head<KEYPOINTS=KEYPOINTS, SIMPLE=SIMPLE>(
+        tokens=layers[LAYERS - 1].output.y, heatmaps=heatmaps);
+}
+
+module vitpose_plus<B, D, LAYERS, HEADS, FFN, KEYPOINTS, PART, EXPERTS>(
+    in pixels[B, 3, 256, 192], in dataset_index[B], out heatmaps[B, KEYPOINTS, 64, 48]) {
+    stem = vitpose_stem<D=D>(pixels=pixels);
+    FOR layers[i in 0:LAYERS] {
+        block = vitpose_attention<HEADS=HEADS>(x=i == 0 ? stem.y : layers[i - 1].output.y);
+        mlp = vitpose_mixture<FFN=FFN, PART=PART, EXPERTS=EXPERTS>(
+            x=block.normalized, dataset_index=dataset_index);
+        output = add(a=mlp.y, b=block.residual);
+    }
+    head = vitpose_head<KEYPOINTS=KEYPOINTS, SIMPLE=0>(
+        tokens=layers[LAYERS - 1].output.y, heatmaps=heatmaps);
+}
