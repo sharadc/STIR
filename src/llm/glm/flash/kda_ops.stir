@@ -16,18 +16,18 @@ module l2_norm<B, H, Q, D>(in x[B, H, Q, D], out y[B, H, Q, D]) {
     normalized = div(a=x, b=root.y, y=y);
 }
 
-module kda_inverse_row<B, H, N, CHUNK, I>(in triangle[B, H, N, CHUNK, CHUNK],
+module kda_inverse_row<B, H, N, CHUNK>(in extent index[], in triangle[B, H, N, CHUNK, CHUNK],
     out y[B, H, N, CHUNK, CHUNK]) {
-    row = select<AXIS=3, INDEX=I>(x=triangle);
-    prefix = slice<AXIS=3, START=0, STOP=I, STEP=1>(x=row.y);
-    top = slice<AXIS=3, START=0, STOP=I, STEP=1>(x=triangle);
-    submatrix = slice<AXIS=4, START=0, STOP=I, STEP=1>(x=top.y);
+    row = select<AXIS=3, INDEX=index>(x=triangle);
+    prefix = slice<AXIS=3, START=0, STOP=index, STEP=1>(x=row.y);
+    top = slice<AXIS=3, START=0, STOP=index, STEP=1>(x=triangle);
+    submatrix = slice<AXIS=4, START=0, STOP=index, STEP=1>(x=top.y);
     column = unsqueeze<AXIS=4>(x=prefix.y);
     products = mul(a=column.y, b=submatrix.y);
     correction = sum<AXIS=3, KEEPDIM=0>(x=products.y);
     corrected = add(a=prefix.y, b=correction.y);
-    updated = slice_scatter<AXIS=3, START=0, STOP=I, STEP=1>(x=row.y, src=corrected.y);
-    write = select_scatter<AXIS=3, INDEX=I>(x=triangle, src=updated.y, y=y);
+    updated = slice_scatter<AXIS=3, START=0, STOP=index, STEP=1>(x=row.y, src=corrected.y);
+    write = select_scatter<AXIS=3, INDEX=index>(x=triangle, src=updated.y, y=y);
 }
 
 module chunk_kda<B, Q, H, D, CHUNK, CACHED>(in query[B, Q, H, D], in key[B, Q, H, D],
@@ -76,12 +76,13 @@ module chunk_kda<B, Q, H, D, CHUNK, CACHED>(in query[B, Q, H, D], in key[B, Q, H
     inner = sum<AXIS=5, KEEPDIM=0>(x=decayed_product.y);
     masked_system = where(condition=diagonal_upper.y, a=zero, b=inner.y);
     system = neg(x=masked_system.y);
-    FOR inverse_rows[i in 1:CHUNK] {
-        write = kda_inverse_row<I=i>(triangle=i == 1 ? system.y : inverse_rows[i - 1].write.y);
+    for inverse_rows[i in 1:CHUNK; carry triangle=system.y] {
+        write = kda_inverse_row(index=i, triangle=triangle);
+        next(triangle) = write.y;
     }
     diagonal = eq(a=positions.y, b=rows.y);
     identity = where(condition=diagonal.y, a=one, b=zero);
-    inverse = add(a=CHUNK > 1 ? inverse_rows[CHUNK - 1].write.y : system.y, b=identity.y);
+    inverse = add(a=triangle, b=identity.y);
     new_values = matmul(a=inverse.y, b=v_chunks.y);
     cumulative_exp = exp(x=cumulative.y);
     decayed_keys = mul(a=kb_chunks.y, b=cumulative_exp.y);
