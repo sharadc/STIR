@@ -81,6 +81,13 @@ and vocabulary size `V`.
 | ProstT5 | `prostt5` | 24 | 32 | 128 | 1,024 | 150 |
 | Google MADLAD-400 3B MT | `madlad_400_3b_mt` | 32 | 16 | 128 | 1,024 | 256,000 |
 | Google MADLAD-400 10B MT | `madlad_400_10b_mt` | 32 | 32 | 128 | 2,048 | 256,000 |
+| efederici text2tags | `text2tags` | 8 | 6 | 64 | 512 | 32,103 |
+| utrobinmv English, Russian and Chinese summaries | `t5_summary_en_ru_zh_base` | 12 | 12 | 64 | 768 | 65,100 |
+| eenzeenee Korean summaries | `t5_base_korean_summarization` | 12 | 12 | 64 | 768 | 50,358 |
+| yatharth97 T5 Base 10K | `t5_base` | 12 | 12 | 64 | 768 | 32,128 |
+| cointegrated RuT5 Base Absum | `rut5_base` | 12 | 12 | 64 | 768 | 30,000 |
+| utrobinmv English, Russian and Chinese translation | `t5_translate_en_ru_zh_large` | 24 | 16 | 64 | 1,024 | 65,100 |
+| NAMAA Saudi Arabic to English | `namaa_saudi_to_english` | 12 | 12 | 64 | 768 | 110,208 |
 
 Use the checkpoint tokenizer. For Google T5, start the input with the task
 instruction, such as `translate English to German: `. Use `summarize: ` for
@@ -89,6 +96,14 @@ as `<2de>` for German. Titler v1.5 takes a plain prompt of up to 512
 tokens. This entry targets the T5 `model.safetensors` release. Titler v2
 uses a different Llama architecture. For d0rj's ruT5 model, pass the
 Russian text or dialogue directly and continue with `t5_base_decode`.
+
+| Task | Text to tokenize |
+| --- | --- |
+| text2tags or eenzeenee Korean summaries | Prepend `summarize: ` to the source text. For text2tags, decode the generated sequence as tags. |
+| utrobinmv summaries | Use `summary: ` for a summary or `summary brief: ` for a shorter one. |
+| utrobinmv translation | Choose a target with `translate to en: `, `translate to ru: ` or `translate to zh: `. |
+| cointegrated RuT5 Base Absum | Supply Russian text directly. Start the decoder with ID 0. |
+| NAMAA Saudi Arabic to English | Supply Saudi Arabic text directly. Decode the generated tokens as English. |
 
 | Checkpoint | Padding | Decoder start | EOS |
 | --- | ---: | ---: | ---: |
@@ -114,8 +129,9 @@ last logit row. Keep both BF16 key/value pairs for the
 [continuation](#t5-continuation). The `self_cache` tensors each have shape
 `[L,B,H,Q,K]` and the `cross_cache` tensors each have shape `[L,B,H,E,K]`.
 The projection already includes the output scaling for original T5.
-IT5, RuT5, the Flan-T5 XL summarizer, ProtT5 Base and MADLAD-400 use
-an independent output weight.
+IT5, RuT5, the Flan-T5 XL summarizer, ProtT5 Base, MADLAD-400, text2tags,
+the two utrobinmv models, the Korean summarizer and NAMAA use an
+independent output weight.
 
 <EntryInterfaces usage="t5-prefill" />
 
