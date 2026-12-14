@@ -1,0 +1,59 @@
+---
+title: Grounding DINO
+description: Turn joint vision and text encoder outputs into open-vocabulary detection scores and normalized boxes.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Detect from encoder memory
+
+Use `grounding_dino_from_memory` for Tiny or Base. The entry selects
+900 proposals, refines their boxes through six decoder layers and scores
+each box against the prompt tokens. It starts at the **outputs of the
+joint vision and text encoder**. Use the processor, encoder and detector
+weights of the same release, including for fine-tuned checkpoints.
+
+| Size | What to set |
+| --- | --- |
+| `B` | Number of image and prompt pairs, at least one. Batch pairs with the same map sizes and prompt length. |
+| `H`, `W` | Height and width of the coarsest feature map. Both are positive. Require `85 * H * W ≥ 900` so there are enough proposals. |
+| `T` | Number of live prompt tokens per example, including any special tokens, from 1 to 256. |
+
+Pass both inputs as BF16 tensors. Every spatial cell and prompt position
+must be live. This call has no padding mask. Run examples with different
+extents separately.
+
+- `memory[B, 85 * H * W, 256]` is `encoder_last_hidden_state_vision`.
+  Use the four grids in the order below, flattening each in row-major
+  order with channels last. Each cell contains the joint encoder output
+  for that location.
+- `text[B, T, 256]` is `encoder_last_hidden_state_text`. Preserve the
+  prompt order and the mapping from each phrase to its token positions.
+
+| Grid | Height × width | First row in memory |
+| --- | --- | --- |
+| Finest | `8H × 8W` | 0 |
+| Second | `4H × 4W` | `64 * H * W` |
+| Third | `2H × 2W` | `80 * H * W` |
+| Coarsest | `H × W` | `84 * H * W` |
+
+The grid sizes determine the anchor tables. Rebuild those tables when
+either dimension changes. Within each grid the centers are the cell
+centers divided by the grid width and height. The normalized side lengths
+are 0.05, 0.1, 0.2 and 0.4 from finest to coarsest. The binding stores
+their log-odds and masks anchors with any coordinate outside the open
+interval `(0.01, 0.99)`.
+
+Read BF16 `scores[B, 900, T]` and `boxes[B, 900, 4]`. For a given query
+index, the box and its token scores belong together. The scores are raw
+logits over the live prompt positions. Apply sigmoid before thresholding
+and map selected tokens back to the prompt. Box coordinates are normalized
+`(center_x, center_y, width, height)`. Scale horizontal coordinates by
+the image width and vertical coordinates by the image height.
+
+For example, `B=1, H=12, W=12, T=16` takes `memory[1, 12240, 256]` and
+`text[1, 16, 256]`. It returns `scores[1, 900, 16]` and
+`boxes[1, 900, 4]`. Calls are independent. To change a prompt, recompute
+both encoder outputs because the prompt also affects the visual memory.
+
+<EntryInterfaces usage="detect-from-encoder-memory" />

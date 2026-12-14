@@ -1,0 +1,128 @@
+from gd_sampling import gd_sampling;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.detr.detr import detr_heads, detr_ffn, detr_mix;
+from vision.rt_detr.rt_detr import rt_box_head;
+from torch.binary_ops import add, div, mul, sub;
+from torch.deformable_sampling import stack_six;
+from torch.codec_primitives import max;
+from torch.join_features import cat_four;
+from torch.linalg_ops import matmul;
+from torch.packed_video_ops import stack_components;
+from torch.selection_ops import gather, topk, where;
+from torch.shape_ops import flatten, repeat, select, slice, swap_axis, unsqueeze;
+from torch.unary_ops import clamp, cos, log, relu, sigmoid, sin;
+
+// Anchors are the log-odds of the four regular grids for this resolution.
+// Every spatial query competes on its highest score over the live text.
+module gd_proposals<B, N, D, T, Q>(
+    in memory[B, N, D], in text[B, T, D], out boxes[B, Q, 4]) {
+    const anchors[1, N, 4];
+    const valid[1, N, 1];
+    const zero[];
+    masked = where(condition=valid, a=memory, b=zero);
+    projection = biased_fc<OUTPUT=D>(x=masked.y);
+    normalized = vision_norm(x=projection.y);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=text);
+    classes = matmul(a=normalized.y, b=columns.y);
+    offsets = rt_box_head(x=normalized.y);
+    adjusted = add(a=offsets.y, b=anchors);
+    best = max<AXIS=2, KEEPDIM=0>(x=classes.y);
+    chosen = topk<K=Q, SORTED=1, AXIS=1>(x=best.values);
+    row = unsqueeze<AXIS=2>(x=chosen.indices);
+    four = repeat<REPEATS=(1, 1, 4)>(x=row.y);
+    gathered = gather<AXIS=1>(x=adjusted.y, indices=four.y);
+    normalized_boxes = sigmoid(x=gathered.y, y=boxes);
+}
+
+module gd_position<B, Q, D>(in boxes[B, Q, 4], out y[B, Q, D]) {
+    static F = exact_div(D, 2);
+    const wavelengths[F];
+    const scale[];
+    FOR axis[i in 0:4] {
+        coordinate = select<AXIS=2, INDEX=i>(x=boxes);
+        column = unsqueeze<AXIS=2>(x=coordinate.y);
+        angle = mul(a=column.y, b=scale);
+        phases = div(a=angle.y, b=wavelengths);
+        even = slice<AXIS=2, START=0, STOP=F, STEP=2>(x=phases.y);
+        odd = slice<AXIS=2, START=1, STOP=F, STEP=2>(x=phases.y);
+        sine = sin(x=even.y);
+        cosine = cos(x=odd.y);
+        pairs = stack_components(a=sine.y, b=cosine.y);
+        encoded = flatten<AXIS=2>(x=pairs.y);
+    }
+    // DETR interleaves sines and cosines in y, x, width, height order.
+    located = cat_four<AXIS=2>(a=axis[1].encoded.y, b=axis[0].encoded.y,
+        c=axis[2].encoded.y, d=axis[3].encoded.y);
+    first = biased_fc<OUTPUT=D>(x=located.y);
+    gate = relu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=gate.y, y=y);
+}
+
+module gd_attention<B, Q, N, D, HEADS>(
+    in queries[B, Q, D], in keys[B, N, D], in values[B, N, D], out y[B, Q, D]) {
+    const divisor[];
+    query = detr_heads<HEADS=HEADS>(x=queries);
+    key = detr_heads<HEADS=HEADS>(x=keys);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=key.y);
+    dots = matmul(a=query.y, b=columns.y);
+    scores = div(a=dots.y, b=divisor);
+    mix = detr_mix<HEADS=HEADS>(scores=scores.y, values=values, y=y);
+}
+
+module gd_decoder_layer<B, Q, T, D, H, W, HEADS, P, FFN>(
+    in x[B, Q, D], in boxes[B, Q, 4], in memory[B, 85 * H * W, D],
+    in text[B, T, D], out y[B, Q, D]) {
+    position = gd_position<D=D>(boxes=boxes);
+    located = add(a=x, b=position.y);
+    queries = gd_attention<HEADS=HEADS>(queries=located.y, keys=located.y, values=x);
+    combined = add(a=x, b=queries.y);
+    query_norm = vision_norm(x=combined.y);
+    located_text = add(a=query_norm.y, b=position.y);
+    semantic = gd_attention<HEADS=HEADS>(queries=located_text.y, keys=text, values=text);
+    prompted = add(a=query_norm.y, b=semantic.y);
+    text_norm = vision_norm(x=prompted.y);
+    visual = gd_sampling<H=H, W=W, HEADS=HEADS, P=P>(
+        x=text_norm.y, position=position.y, boxes=boxes, memory=memory);
+    residual = add(a=text_norm.y, b=visual.y);
+    image_norm = vision_norm(x=residual.y);
+    ffn = detr_ffn<FFN=FFN>(x=image_norm.y, y=y);
+}
+
+module gd_refine<B, Q, D>(in x[B, Q, D], in boxes[B, Q, 4], out y[B, Q, 4]) {
+    const lower[];
+    const upper[];
+    offsets = rt_box_head(x=x);
+    bounded = clamp(x=boxes, minimum=lower, maximum=upper);
+    gap = sub(a=1, b=bounded.y);
+    odds = div(a=bounded.y, b=gap.y);
+    prior = log(x=odds.y);
+    updated = add(a=offsets.y, b=prior.y);
+    coordinates = sigmoid(x=updated.y, y=y);
+}
+
+// Decode the joint encoder's unpadded vision and text outputs. The last
+// prediction uses normalized queries and the preceding reference boxes.
+module grounding_dino_detector<B, H, W, T, D, HEADS, P, FFN, L, Q>(
+    in memory[B, 85 * H * W, D], in text[B, T, D],
+    out scores[B, Q, T], out boxes[B, Q, 4]) {
+    const learned[Q, D];
+    proposals = gd_proposals<Q=Q>(memory=memory, text=text);
+    query_row = unsqueeze<AXIS=0>(x=learned);
+    initial = repeat<REPEATS=(B, 1, 1)>(x=query_row.y);
+    FOR layers[i in 0:L] {
+        block = gd_decoder_layer<H=H, W=W, HEADS=HEADS, P=P, FFN=FFN>(
+            x=i == 0 ? initial.y : layers[i - 1].block.y,
+            boxes=i == 0 ? proposals.boxes : layers[i - 1].refine.y, memory=memory, text=text);
+        normalized = vision_norm(x=block.y);
+        IF (i < L - 1) {
+            refine = gd_refine(x=block.y, boxes=i == 0 ? proposals.boxes : layers[i - 1].refine.y);
+        }
+    }
+    // Preserve the native strided view for the final batched projection.
+    stages = stack_six(a=layers[0].normalized.y, b=layers[1].normalized.y, c=layers[2].normalized.y,
+        d=layers[3].normalized.y, e=layers[4].normalized.y, f=layers[5].normalized.y);
+    last = select<AXIS=1, INDEX=L - 1>(x=stages.y);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=text);
+    logits = matmul(a=last.y, b=columns.y, y=scores);
+    output = gd_refine(x=last.y, boxes=layers[L - 2].refine.y, y=boxes);
+}

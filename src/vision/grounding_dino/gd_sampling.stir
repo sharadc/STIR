@@ -1,0 +1,70 @@
+from torch.binary_ops import add, div, mul, sub;
+from torch.deformable_sampling import grid_sample_bilinear_zero;
+from torch.detection_ops import stack_four_levels;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import softmax;
+from torch.reduction_ops import sum;
+from torch.shape_ops import flatten, select, slice, split, swap_axis, unflatten, unsqueeze;
+from vision.common.transformer_ops import biased_fc;
+
+// H and W describe the coarsest map. Each memory row belongs to one
+// spatial cell and carries the values for every attention head.
+module gd_sampling<B, Q, D, H, W, HEADS, P>(
+    in x[B, Q, D], in position[B, Q, D], in boxes[B, Q, 4],
+    in memory[B, 85 * H * W, D], out y[B, Q, D]) {
+    const half[];
+    input = add(a=x, b=position);
+    values = biased_fc<OUTPUT=D>(x=memory);
+    per_head = unflatten<AXIS=2, FACTOR=HEADS>(x=values.y);
+    offsets = biased_fc<OUTPUT=HEADS * 4 * P * 2>(x=input.y);
+    heads = unflatten<AXIS=2, FACTOR=HEADS>(x=offsets.y);
+    pairs = unflatten<AXIS=3, FACTOR=4 * P>(x=heads.y);
+    levels = unflatten<AXIS=3, FACTOR=4>(x=pairs.y);
+    scores = biased_fc<OUTPUT=HEADS * 4 * P>(x=input.y);
+    scores_by_head = unflatten<AXIS=2, FACTOR=HEADS>(x=scores.y);
+    weights = softmax<AXIS=3>(x=scores_by_head.y);
+    head_weights = swap_axis<AXIS0=1, AXIS1=2>(x=weights.y);
+    batch_weights = flatten<AXIS=0>(x=head_weights.y);
+    weighted_row = unsqueeze<AXIS=1>(x=batch_weights.y);
+
+    center_size = split<AXIS=2, FIRST=2>(x=boxes);
+    centers = unsqueeze<AXIS=2>(x=center_size.first);
+    sizes = unsqueeze<AXIS=2>(x=center_size.second);
+    center_row = unsqueeze<AXIS=3>(x=centers.y);
+    size_row = unsqueeze<AXIS=3>(x=sizes.y);
+    center_level = unsqueeze<AXIS=4>(x=center_row.y);
+    size_level = unsqueeze<AXIS=4>(x=size_row.y);
+    relative = div(a=levels.y, b=P);
+    scaled = mul(a=relative.y, b=size_level.y);
+    delta = mul(a=scaled.y, b=half);
+    points = add(a=center_level.y, b=delta.y);
+    twice = mul(a=points.y, b=2);
+    grids = sub(a=twice.y, b=1);
+
+    static MAPS = [{size: 8, start: 0}, {size: 4, start: 64}, {size: 2, start: 80}, {size: 1, start: 84}];
+    FOR maps[i in 0:4] {
+        static HEIGHT = MAPS[i].size * H;
+        static START = MAPS[i].start * H * W;
+        static STOP = START + HEIGHT * MAPS[i].size * W;
+        level = slice<AXIS=1, START=START, STOP=STOP, STEP=1>(x=per_head.y);
+        features = flatten<AXIS=2>(x=level.y);
+        columns = swap_axis<AXIS0=1, AXIS1=2>(x=features.y);
+        head_rows = unflatten<AXIS=1, FACTOR=HEADS>(x=columns.y);
+        stacked = flatten<AXIS=0>(x=head_rows.y);
+        sampling = select<AXIS=3, INDEX=i>(x=grids.y);
+        ordered = swap_axis<AXIS0=1, AXIS1=2>(x=sampling.y);
+        grid = flatten<AXIS=0>(x=ordered.y);
+        image = unflatten<AXIS=2, FACTOR=HEIGHT>(x=stacked.y);
+        sampled = grid_sample_bilinear_zero(x=image.y, grid=grid.y);
+    }
+    sampled = stack_four_levels(a=maps[0].sampled.y, b=maps[1].sampled.y,
+        c=maps[2].sampled.y, d=maps[3].sampled.y);
+    combined = flatten<AXIS=3>(x=sampled.y);
+    weighted = mul(a=combined.y, b=weighted_row.y);
+    summed = sum<AXIS=3, KEEPDIM=0>(x=weighted.y);
+    grouped = unflatten<AXIS=0, FACTOR=B>(x=summed.y);
+    merged = flatten<AXIS=1>(x=grouped.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=merged.y);
+    aligned = contiguous(x=tokens.y);
+    output = biased_fc<OUTPUT=D>(x=aligned.y, y=y);
+}

@@ -1,0 +1,9 @@
+from grounding_dino import grounding_dino_detector;
+
+// Both Tiny and Base expose the same joint encoder width and decoder geometry.
+module grounding_dino_from_memory<B, H, W, T>(
+    in memory[B, 85 * H * W, 256], in text[B, T, 256],
+    out scores[B, 900, T], out boxes[B, 900, 4]) {
+    model = grounding_dino_detector<H=H, W=W, D=256, HEADS=8, P=4, FFN=2048, L=6, Q=900>(
+        memory=memory, text=text, scores=scores, boxes=boxes);
+}
