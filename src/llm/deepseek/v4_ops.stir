@@ -177,15 +177,16 @@ module hyper_connection<B, Q, D, HC, ITERATIONS>(in x[B, Q, HC, D], out post, ou
     column_sum = sum<AXIS=2, KEEPDIM=1>(x=floored.y);
     column_floor = add(a=column_sum.y, b=epsilon);
     first = div(a=floored.y, b=column_floor.y);
-    FOR sinkhorn[i in 0:ITERATIONS - 1] {
-        row_sum = sum<AXIS=3, KEEPDIM=1>(x=i == 0 ? first.y : sinkhorn[i - 1].columns.y);
+    for sinkhorn[i in 0:ITERATIONS - 1; carry transport=first.y] {
+        row_sum = sum<AXIS=3, KEEPDIM=1>(x=transport);
         row_floor = add(a=row_sum.y, b=epsilon);
-        rows = div(a=i == 0 ? first.y : sinkhorn[i - 1].columns.y, b=row_floor.y);
+        rows = div(a=transport, b=row_floor.y);
         col_sum = sum<AXIS=2, KEEPDIM=1>(x=rows.y);
         col_floor = add(a=col_sum.y, b=epsilon);
         columns = div(a=rows.y, b=col_floor.y);
+        next(transport) = columns.y;
     }
-    comb = sinkhorn[ITERATIONS - 2].columns.y;
+    comb = transport;
     pre_column = unsqueeze<AXIS=3>(x=pre.y);
     weighted = mul(a=pre_column.y, b=x);
     collapse = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=collapsed);
@@ -673,15 +674,16 @@ module hyper_connection<B, D, HC, ITERATIONS>(in extent size[], in x[B, size, HC
     column_sum = sum<AXIS=2, KEEPDIM=1>(x=floored.y);
     column_floor = add(a=column_sum.y, b=epsilon);
     first = div(a=floored.y, b=column_floor.y);
-    FOR sinkhorn[i in 0:(ITERATIONS - 1)] {
-        row_sum = sum<AXIS=3, KEEPDIM=1>(x=((i == 0) ? first.y : sinkhorn[(i - 1)].columns.y));
+    for sinkhorn[i in 0:ITERATIONS - 1; carry transport=first.y] {
+        row_sum = sum<AXIS=3, KEEPDIM=1>(x=transport);
         row_floor = add(a=row_sum.y, b=epsilon);
-        rows = div(a=((i == 0) ? first.y : sinkhorn[(i - 1)].columns.y), b=row_floor.y);
+        rows = div(a=transport, b=row_floor.y);
         col_sum = sum<AXIS=2, KEEPDIM=1>(x=rows.y);
         col_floor = add(a=col_sum.y, b=epsilon);
         columns = div(a=rows.y, b=col_floor.y);
+        next(transport) = columns.y;
     }
-    comb = sinkhorn[(ITERATIONS - 2)].columns.y;
+    comb = transport;
     pre_column = unsqueeze<AXIS=3>(x=pre.y);
     weighted = mul(a=pre_column.y, b=x);
     collapse = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=collapsed);

@@ -41,16 +41,16 @@ module deepseek_v41_hyper_connections<B, Q, HC, D, ITERATIONS>(
     initial_sum = sum<AXIS=2, KEEPDIM=1>(x=floored.y);
     initial_total = add(a=initial_sum.y, b=mix_epsilon);
     columns = div(a=floored.y, b=initial_total.y);
-    FOR steps[i in 0:ITERATIONS - 1] {
-        prior = (i == 0) ? columns.y : steps[i - 1].column_normalized.y;
+    for steps[i in 0:ITERATIONS - 1; carry prior=columns.y] {
         row_sum = sum<AXIS=3, KEEPDIM=1>(x=prior);
         row_total = add(a=row_sum.y, b=mix_epsilon);
         row_normalized = div(a=prior, b=row_total.y);
         column_sum = sum<AXIS=2, KEEPDIM=1>(x=row_normalized.y);
         column_total = add(a=column_sum.y, b=mix_epsilon);
         column_normalized = div(a=row_normalized.y, b=column_total.y);
+        next(prior) = column_normalized.y;
     }
-    comb = (ITERATIONS == 1) ? columns.y : steps[ITERATIONS - 2].column_normalized.y;
+    comb = prior;
 }
 
 module deepseek_v41_collapse<B, Q, HC, D>(
