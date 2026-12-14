@@ -1,0 +1,108 @@
+from vision.stable_diffusion.stable_diffusion_conditioning import sd_time_mlp;
+from vision.stable_diffusion.stable_diffusion_blocks import sd_residual;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.flux2.vae_ops import vae_norm, vae_attention, vae_downsample, vae_upsample;
+from torch.creation_ops import arange;
+from torch.unary_ops import cos, exp, silu, sin, ones_like;
+from torch.binary_ops import div, mul;
+from torch.shape_ops import cat, unsqueeze;
+
+module ddpm_frequencies<N, D>(in values[N], out y[N, D]) {
+    const log_period[];
+    const denominator[];
+    const scale[];
+    bins = arange<N=exact_div(D, 2)>();
+    power = mul(a=log_period, b=bins.y);
+    exponent = div(a=power.y, b=denominator);
+    frequencies = exp(x=exponent.y);
+    row = unsqueeze<AXIS=0>(x=frequencies.y);
+    column = unsqueeze<AXIS=1>(x=values);
+    phase = mul(a=column.y, b=row.y);
+    scaled = mul(a=scale, b=phase.y);
+    sine = sin(x=scaled.y);
+    cosine = cos(x=scaled.y);
+    pair = cat<AXIS=1>(a=sine.y, b=cosine.y, y=y);
+}
+
+module ddpm_step<B, D>(in timestep[B], out y[B, 4 * D]) {
+    batch = ones_like(x=timestep);
+    index = mul(a=timestep, b=batch.y);
+    encoding = ddpm_frequencies<D=D>(values=index.y);
+    embedding = sd_time_mlp<OUTPUT=4 * D>(x=encoding.y, y=y);
+}
+
+module ddpm_block<B, CI, CO, H, W, E, GROUPS, ATTEND>(
+    in x[B, CI, H, W], in condition[B, E], out y[B, CO, H, W]) {
+    residual = sd_residual<CO=CO, GROUPS=GROUPS>(x=x, condition=condition);
+    IF (ATTEND) {
+        attention = vae_attention<GROUPS=GROUPS>(x=residual.y, y=y);
+    }
+    else {
+        y = residual.y;
+    }
+}
+
+module ddpm_down<B, CI, CO, H, W, E, GROUPS, ATTEND, RESIZE>(
+    in x[B, CI, H, W], in condition[B, E],
+    out first[B, CO, H, W], out second[B, CO, H, W], out y) {
+    FOR blocks[j in 0:2] {
+        block = ddpm_block<CO=CO, GROUPS=GROUPS, ATTEND=ATTEND>(
+            x=j == 0 ? x : blocks[j - 1].block.y, condition=condition);
+    }
+    first = blocks[0].block.y;
+    second = blocks[1].block.y;
+    IF (RESIZE) {
+        downsample = vae_downsample(x=second, y=y);
+    }
+    else {
+        y = second;
+    }
+}
+
+module ddpm_up<B, CI, SKIP, CO, H, W, E, GROUPS, ATTEND, RESIZE>(
+    in x[B, CI, H, W], in condition[B, E],
+    in source[B, SKIP, H, W], in first[B, CO, H, W], in second[B, CO, H, W], out y) {
+    FOR blocks[j in 0:3] {
+        combined = cat<AXIS=1>(a=j == 0 ? x : blocks[j - 1].block.y,
+            b=j == 0 ? second : (j == 1 ? first : source));
+        block = ddpm_block<CO=CO, GROUPS=GROUPS, ATTEND=ATTEND>(
+            x=combined.y, condition=condition);
+    }
+    IF (RESIZE) {
+        upsample = vae_upsample(x=blocks[2].block.y, y=y);
+    }
+    else {
+        y = blocks[2].block.y;
+    }
+}
+
+module ddpm_denoiser<static STAGES, B, H, W, E, GROUPS>(
+    in sample[B, 3, H, W], in condition[B, E], out noise[B, 3, H, W]) {
+    input = spatial_conv<OUTPUT=STAGES[0].width, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=sample);
+    FOR downs[i in 0:len(STAGES)] {
+        stage = ddpm_down<CO=STAGES[i].width, GROUPS=GROUPS,
+            ATTEND=STAGES[i].attention, RESIZE=(i < len(STAGES) - 1)>(
+            x=i == 0 ? input.y : downs[i - 1].stage.y, condition=condition);
+    }
+    middle = ddpm_block<CO=STAGES[len(STAGES) - 1].width, GROUPS=GROUPS,
+        ATTEND=1>(
+        x=downs[len(STAGES) - 1].stage.y, condition=condition);
+    bridge = sd_residual<CO=STAGES[len(STAGES) - 1].width, GROUPS=GROUPS>(x=middle.y, condition=condition);
+    FOR ups[i in 0:len(STAGES)] {
+        stage = ddpm_up<CO=STAGES[len(STAGES) - 1 - i].width, GROUPS=GROUPS,
+            ATTEND=STAGES[len(STAGES) - 1 - i].attention, RESIZE=(i < len(STAGES) - 1)>(
+            x=i == 0 ? bridge.y : ups[i - 1].stage.y, condition=condition,
+            source=i == len(STAGES) - 1 ? input.y : downs[len(STAGES) - 2 - i].stage.y,
+            first=downs[len(STAGES) - 1 - i].stage.first, second=downs[len(STAGES) - 1 - i].stage.second);
+    }
+    norm = vae_norm<GROUPS=GROUPS>(x=ups[len(STAGES) - 1].stage.y);
+    activation = silu(x=norm.y);
+    output = spatial_conv<OUTPUT=3, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=activation.y, y=noise);
+}
+
+module ddpm_predict<static STAGES, B, H, W, GROUPS>(
+    in sample[B, 3, H, W], in timestep[B], out noise[B, 3, H, W]) {
+    step = ddpm_step<D=STAGES[0].width>(timestep=timestep);
+    network = ddpm_denoiser<STAGES=STAGES, GROUPS=GROUPS>(
+        sample=sample, condition=step.y, noise=noise);
+}

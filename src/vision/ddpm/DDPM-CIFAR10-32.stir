@@ -1,0 +1,14 @@
+from ddpm import ddpm_predict;
+
+static LEVELS = [
+    {width: 128, attention: 0},
+    {width: 256, attention: 1},
+    {width: 256, attention: 0},
+    {width: 256, attention: 0}
+];
+
+module ddpm_cifar10_32<B>(
+    in sample[B, 3, 32, 32], in timestep[B], out noise[B, 3, 32, 32]) {
+    model = ddpm_predict<STAGES=LEVELS, GROUPS=32>(
+        sample=sample, timestep=timestep, noise=noise);
+}

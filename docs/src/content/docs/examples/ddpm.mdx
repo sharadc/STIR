@@ -1,0 +1,38 @@
+---
+title: Google DDPM
+description: Predict image noise at a chosen diffusion timestep with the unconditional DDPM U-Nets.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Predict image noise
+
+Choose a predictor by image size and bind the parameters for the release
+you want. The 256-pixel releases share a graph. The training set and EMA
+variant determine which parameters to use.
+
+| Entry | Releases | Side `S` | Downsampling stages including the bottom |
+| --- | --- | ---: | ---: |
+| `ddpm_cifar10_32` | CIFAR-10 | 32 | 4 |
+| `ddpm_256` | Cat, Bedroom, Church and CelebA-HQ, including their EMA variants | 256 | 6 |
+
+Set `B` to a positive image count. Use the same `B` for both inputs.
+The network accepts no text, class label or guidance input.
+
+- Pass the current noisy RGB sample as `sample[B, 3, S, S]` in BF16, channels
+  first. Start generation with standard Gaussian noise. For a forward-noised
+  image, use the diffusion process's image scale of −1 to 1 before adding noise.
+  Keep intermediate samples on the scheduler's scale.
+- Pass `timestep[B]` in FP32. Each element holds the current training step
+  index from 0 through 999 for that image. Repeat the index for a synchronized
+  batch. For a shorter sampling schedule use the scheduler's indices.
+- Read `noise[B, 3, S, S]` in BF16. It estimates the noise in the input.
+  The scheduler computes the next sample and any random contribution.
+
+For example, on a full descending schedule with one image, call the predictor
+with `sample=x999` and `timestep=[999]`. Pass `x999`, that index and the
+returned noise to the release's scheduler to obtain `x998`. Call the same
+predictor with `sample=x998` and `timestep=[998]`. Carry the updated sample
+and scheduler state between steps. The predictor has no internal cache.
+
+<EntryInterfaces usage="predict-image-noise" />
