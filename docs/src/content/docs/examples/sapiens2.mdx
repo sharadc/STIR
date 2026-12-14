@@ -1,6 +1,6 @@
 ---
 title: Sapiens2
-description: Encode people in an image, segment body parts, or predict a surface normal or 3D point per pixel.
+description: Encode people in an image, locate keypoints, segment body parts, or predict a surface normal or 3D point per pixel.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -13,6 +13,7 @@ There is no cross-call state.
 | --- | --- | --- |
 | Features | 0.1B, 0.4B, 0.8B | Resize directly to 1024 high by 768 wide. |
 | Body parts | 0.4B, 0.8B | Resize directly to 1024 by 768. |
+| Pose | 0.4B, 0.8B, 1B, 5B | Use one 1024 by 768 crop per person. |
 | Surface normals | 0.4B, 0.8B, 1B, 5B | Fit inside 1024 by 768, preserve aspect ratio and center on black padding. |
 | Point map | 0.4B | Fit and pad as for surface normals. |
 
@@ -45,6 +46,28 @@ Use BF16 `logits[B,29,1024,768]` as per-pixel scores. For an original-size
 mask, bilinearly resize the scores with `align_corners=false`, then take
 the maximum-scoring channel at each pixel. Look up class IDs in the
 checkpoint's `id2label` table.
+
+## Locate body keypoints
+
+Select a Sapiens2 Pose entry and set `B` to the total number of people
+across the images. For example, if an image contains three people, supply
+three person boxes to its processor and call once with `B=3`.
+
+Use boxes in original image pixels, in top-left x, top-left y, width,
+height order. The pose processor expands each box around its center by
+1.25, corrects the aspect ratio to 3:4, and samples a 1024 by 768 crop.
+Keep the original boxes in crop order. Apply the RGB normalization above
+and pass BF16 `pixels[B,3,1024,768]`. The STIR entry receives the crops
+directly.
+
+Read BF16 `heatmaps[B,308,256,192]`. Each channel is the score grid for
+one keypoint in the checkpoint’s label order. To recover coordinates in
+the original images, use the pose processor’s postprocessing with the same
+boxes. If you use horizontal flip augmentation, reverse the heatmap width
+and swap left and right channels according to `flip_pairs` before combining
+the two predictions. Each call is independent.
+
+<EntryInterfaces usage="locate-body-keypoints" />
 
 ## Predict surface normals
 

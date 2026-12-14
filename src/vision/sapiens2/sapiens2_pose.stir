@@ -1,0 +1,22 @@
+from sapiens2 import sapiens2_grid;
+from sapiens2_maps import sapiens2_expand, sapiens2_filter;
+from vision.convnext.convnext_ops import spatial_conv;
+
+module sapiens2_heatmaps<B, D, H, W, U0, U1, C0, C1, C2, LABELS>(
+    in x[B, D, H, W], out y[B, LABELS, H * 4, W * 4]) {
+    stage0 = sapiens2_expand<OUT=U0, SHUFFLE=0>(x=x);
+    stage1 = sapiens2_expand<OUT=U1, SHUFFLE=0>(x=stage0.y);
+    filter0 = sapiens2_filter<OUT=C0, K=1, STRIDE=1>(x=stage1.y);
+    filter1 = sapiens2_filter<OUT=C1, K=1, STRIDE=1>(x=filter0.y);
+    filter2 = sapiens2_filter<OUT=C2, K=1, STRIDE=1>(x=filter1.y);
+    predictor = spatial_conv<OUTPUT=LABELS, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=filter2.y, y=y);
+}
+
+module sapiens2_pose<B, H, W, D, PATCH, R, HEADS, KV, FIRST, LAST, FFN, LAYERS,
+    U0, U1, C0, C1, C2, LABELS>(
+    in pixels[B, 3, H, W], out heatmaps[B, LABELS, exact_div(H, PATCH) * 4, exact_div(W, PATCH) * 4]) {
+    grid = sapiens2_grid<D=D, PATCH=PATCH, R=R, HEADS=HEADS, KV=KV, FIRST=FIRST, LAST=LAST,
+        FFN=FFN, LAYERS=LAYERS>(pixels=pixels);
+    map = sapiens2_heatmaps<U0=U0, U1=U1, C0=C0, C1=C1, C2=C2, LABELS=LABELS>(
+        x=grid.y, y=heatmaps);
+}
