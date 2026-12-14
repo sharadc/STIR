@@ -1,0 +1,176 @@
+from llm.bert.bert_ops import bert_linear, bert_norm;
+from torch.audio_sequence_ops import to_float;
+from torch.binary_ops import add, div, eq, gt, mul, sub;
+from torch.graph_features import embedding_5d;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import bmm;
+from torch.masked_selection import masked_fill;
+from torch.masked_spectrum_ops import index_put_mask;
+from torch.nn_ops import embedding, linear, softmax;
+from torch.patch_sequence_ops import zero_matrix;
+from torch.reduction_ops import mean, sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, permute, repeat, select, select_scatter, slice,
+    slice_scatter, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import clamp, gelu;
+
+// Encode each atom and prepend one graph token per graph.
+module graphormer_nodes<B, N, D>(
+    in nodes[B, N, 9], in incoming[B, N], in outgoing[B, N],
+    out hidden[B, (1 + N), D], out padding[B, (1 + N)]) {
+    const atoms[4609, D];
+    const in_degree[512, D];
+    const out_degree[512, D];
+    const graph_token[1, D];
+    ids = select<AXIS=2, INDEX=0>(x=nodes);
+    missing = eq(a=ids.y, b=0);
+    valid_graph = zero_matrix<R=B, C=1>();
+    mask = cat<AXIS=1>(a=valid_graph.y, b=missing.y, y=padding);
+    features = embedding(indices=nodes, weight=atoms);
+    merged = sum<AXIS=2, KEEPDIM=0>(x=features.y);
+    left = embedding(indices=incoming, weight=in_degree);
+    right = embedding(indices=outgoing, weight=out_degree);
+    interm = add(a=merged.y, b=left.y);
+    combined = add(a=interm.y, b=right.y);
+    token = unsqueeze<AXIS=0>(x=graph_token);
+    tokens = repeat<REPEATS=(B, 1, 1)>(x=token.y);
+    packed = cat<AXIS=1>(a=tokens.y, b=combined.y, y=hidden);
+}
+
+// For each hop, mix the per-edge features across attention heads. Divide
+// the summed contributions by the clipped path length in FP32.
+module graphormer_paths<B, N, HOPS, HEADS>(
+    in edges[B, N, N, HOPS, 3], in spatial[B, N, N], out y[B, HEADS, N, N]) {
+    const features[1537, HEADS];
+    const distances[128 * HEADS * HEADS, 1];
+    static USED = HOPS > 5 ? 5 : HOPS;
+    absent = eq(a=spatial, b=0);
+    nonzero = index_put_mask(x=spatial, mask=absent.y, value=1);
+    longer = gt(a=nonzero.y, b=1);
+    offset = sub(a=nonzero.y, b=1);
+    lengths = where(condition=longer.y, a=offset.y, b=nonzero.y);
+    capped = clamp(x=lengths.y, minimum=0, maximum=5);
+    hops = slice<AXIS=3, START=0, STOP=USED, STEP=1>(x=edges);
+    lookup = embedding_5d(indices=hops.y, weight=features);
+    averages = mean<AXIS=4, KEEPDIM=0>(x=lookup.y);
+    first = permute<ORDER=(3, 0, 1, 2, 4)>(x=averages.y);
+    rows = flatten<AXIS=1>(x=first.y);
+    pairs = flatten<AXIS=1>(x=rows.y);
+    vector = flatten<AXIS=0>(x=distances);
+    depth = unflatten<AXIS=0, FACTOR=128>(x=vector.y);
+    matrices = unflatten<AXIS=1, FACTOR=HEADS>(x=depth.y);
+    weights = slice<AXIS=0, START=0, STOP=USED, STEP=1>(x=matrices.y);
+    mixed = bmm(a=pairs.y, b=weights.y);
+    batches = unflatten<AXIS=1, FACTOR=B>(x=mixed.y);
+    cells = unflatten<AXIS=2, FACTOR=N>(x=batches.y);
+    aligned = permute<ORDER=(1, 2, 3, 0, 4)>(x=cells.y);
+    totals = sum<AXIS=3, KEEPDIM=0>(x=aligned.y);
+    divisor = to_float(x=capped.y);
+    broadcast = unsqueeze<AXIS=3>(x=divisor.y);
+    scores = div(a=totals.y, b=broadcast.y);
+    result = permute<ORDER=(0, 3, 1, 2)>(x=scores.y, y=y);
+}
+
+// Update the node-node square. Preserve the dedicated graph row and column.
+module graphormer_square<B, H, N>(
+    in x[B, H, (N + 1), (N + 1)], in contribution[B, H, N, N],
+    out y[B, H, (N + 1), (N + 1)]) {
+    rows = slice<AXIS=2, START=1, STOP=N + 1, STEP=1>(x=x);
+    block = slice<AXIS=3, START=1, STOP=N + 1, STEP=1>(x=rows.y);
+    total = add(a=block.y, b=contribution);
+    columns = slice_scatter<AXIS=3, START=1, STOP=N + 1, STEP=1>(x=rows.y, src=total.y);
+    result = slice_scatter<AXIS=2, START=1, STOP=N + 1, STEP=1>(x=x, src=columns.y, y=y);
+}
+
+module graphormer_bias<B, N, HOPS, HEADS>(
+    in edges[B, N, N, HOPS, 3], in spatial[B, N, N], in bias[B, (N + 1), (N + 1)],
+    out y[B, HEADS, (N + 1), (N + 1)]) {
+    const distance[512, HEADS];
+    const virtual[1, HEADS];
+    singleton = unsqueeze<AXIS=1>(x=bias);
+    base = repeat<REPEATS=(1, HEADS, 1, 1)>(x=singleton.y);
+    lookup = embedding(indices=spatial, weight=distance);
+    heads = permute<ORDER=(0, 3, 1, 2)>(x=lookup.y);
+    positioned = graphormer_square(x=base.y, contribution=heads.y);
+    offset = unsqueeze<AXIS=2>(x=virtual);
+    rows = slice<AXIS=2, START=1, STOP=N + 1, STEP=1>(x=positioned.y);
+    col = select<AXIS=3, INDEX=0>(x=rows.y);
+    to_token = add(a=col.y, b=offset.y);
+    inserted = select_scatter<AXIS=3, INDEX=0>(x=rows.y, src=to_token.y);
+    merged = slice_scatter<AXIS=2, START=1, STOP=N + 1, STEP=1>(x=positioned.y, src=inserted.y);
+    token = select<AXIS=2, INDEX=0>(x=merged.y);
+    from_token = add(a=token.y, b=offset.y);
+    adjusted = select_scatter<AXIS=2, INDEX=0>(x=merged.y, src=from_token.y);
+    paths = graphormer_paths<HEADS=HEADS>(edges=edges, spatial=spatial);
+    combined = graphormer_square(x=adjusted.y, contribution=paths.y);
+    original = unsqueeze<AXIS=1>(x=bias);
+    result = add(a=combined.y, b=original.y, y=y);
+}
+
+module graphormer_heads<T, B, D, HEADS>(
+    in x[T, B, D], out y[B * HEADS, T, floor_div(D, HEADS)]) {
+    packed = contiguous(x=x);
+    per_head = unflatten<AXIS=2, FACTOR=HEADS>(x=packed.y);
+    combined = flatten<AXIS=1>(x=per_head.y);
+    transposed = swap_axis<AXIS0=0, AXIS1=1>(x=combined.y, y=y);
+}
+
+module graphormer_block<B, T, HEADS, D, FFN>(
+    in x[T, B, D], in bias[B, HEADS, T, T], in padding[B, T], out y[T, B, D]) {
+    const scale[];
+    const negative[];
+    query = bert_linear<OUTPUT=D>(x=x);
+    key = bert_linear<OUTPUT=D>(x=x);
+    value = bert_linear<OUTPUT=D>(x=x);
+    scaled = mul(a=query.y, b=scale);
+    q = graphormer_heads<HEADS=HEADS>(x=scaled.y);
+    k = graphormer_heads<HEADS=HEADS>(x=key.y);
+    v = graphormer_heads<HEADS=HEADS>(x=value.y);
+    kt = swap_axis<AXIS0=1, AXIS1=2>(x=k.y);
+    scores = bmm(a=q.y, b=kt.y);
+    offsets = flatten<AXIS=0>(x=bias);
+    biased = add(a=scores.y, b=offsets.y);
+    lanes = unflatten<AXIS=0, FACTOR=B>(x=biased.y);
+    rows = unsqueeze<AXIS=1>(x=padding);
+    mask = unsqueeze<AXIS=2>(x=rows.y);
+    hidden = masked_fill(x=lanes.y, mask=mask.y, value=negative);
+    flat = flatten<AXIS=0>(x=hidden.y);
+    weights = softmax<AXIS=2>(x=flat.y);
+    attention = bmm(a=weights.y, b=v.y);
+    ordered = swap_axis<AXIS0=0, AXIS1=1>(x=attention.y);
+    packed = contiguous(x=ordered.y);
+    batches = unflatten<AXIS=1, FACTOR=B>(x=packed.y);
+    joined = flatten<AXIS=2>(x=batches.y);
+    project = bert_linear<OUTPUT=D>(x=joined.y);
+    first = add(a=x, b=project.y);
+    norm = bert_norm(x=first.y);
+    expand = bert_linear<OUTPUT=FFN>(x=norm.y);
+    act = gelu<APPROXIMATE=0>(x=expand.y);
+    down = bert_linear<OUTPUT=D>(x=act.y);
+    second = add(a=norm.y, b=down.y);
+    output = bert_norm(x=second.y, y=y);
+}
+
+module graphormer<B, N, HOPS, D, HEADS, LAYERS, FFN>(
+    in nodes[B, N, 9], in edges[B, N, N, HOPS, 3],
+    in incoming[B, N], in outgoing[B, N], in spatial[B, N, N],
+    in bias[B, (N + 1), (N + 1)], out logits[B, 1]) {
+    const weight[1, D];
+    const offset[1];
+    input = graphormer_nodes<D=D>(nodes=nodes, incoming=incoming, outgoing=outgoing);
+    scores = graphormer_bias<HEADS=HEADS>(edges=edges, spatial=spatial, bias=bias);
+    normalized = bert_norm(x=input.hidden);
+    transposed = swap_axis<AXIS0=0, AXIS1=1>(x=normalized.y);
+    FOR layers[i in 0:LAYERS] {
+        block = graphormer_block<FFN=FFN>(x=i == 0 ? transposed.y : layers[i - 1].block.y,
+            bias=scores.y, padding=input.padding);
+    }
+    tokens = swap_axis<AXIS0=0, AXIS1=1>(x=layers[LAYERS - 1].block.y);
+    project = bert_linear<OUTPUT=D>(x=tokens.y);
+    act = gelu<APPROXIMATE=0>(x=project.y);
+    final = bert_norm(x=act.y);
+    head = linear(x=final.y, weight=weight);
+    shifted = add(a=head.y, b=offset);
+    first = select<AXIS=1, INDEX=0>(x=shifted.y);
+    result = contiguous(x=first.y, y=logits);
+}

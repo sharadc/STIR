@@ -60,6 +60,7 @@ const useCases = [
   },
   { id: 'world', label: 'World models', root: 'world' },
   { id: 'forecasting', label: 'Time series and forecasting', root: 'time_series' },
+  { id: 'graphs', label: 'Graph prediction', root: 'graph' },
 ];
 
 const guides = new Map<string, Set<string>>();

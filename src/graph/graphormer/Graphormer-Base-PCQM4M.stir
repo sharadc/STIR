@@ -1,0 +1,10 @@
+from graphormer import graphormer;
+
+module graphormer_base_pcqm4m<B, N, HOPS>(
+    in nodes[B, N, 9], in edges[B, N, N, HOPS, 3],
+    in incoming[B, N], in outgoing[B, N], in spatial[B, N, N],
+    in bias[B, (N + 1), (N + 1)], out logits[B, 1]) {
+    model = graphormer<D=768, FFN=768, HEADS=32, LAYERS=12>(
+        nodes=nodes, edges=edges, incoming=incoming, outgoing=outgoing,
+        spatial=spatial, bias=bias, logits=logits);
+}

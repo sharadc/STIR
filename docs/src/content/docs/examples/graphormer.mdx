@@ -1,0 +1,41 @@
+---
+title: Graphormer molecular graphs
+description: Prepare PCQM4M atom and bond features and predict one scalar per molecule.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Predict one score per graph
+
+Call `graphormer_base_pcqm4m` for either PCQM4Mv1 or PCQM4Mv2. Choose
+the parameters from the matching release. Each call returns one continuous
+prediction per graph.
+
+| Size | What to set |
+| --- | --- |
+| `B` | Number of graphs in this batch, at least 1. |
+| `N` | Padded node count, from 1 through 512. Exclude the graph token. |
+| `HOPS` | Number of supplied steps along each shortest path, at least 1. Supply up to five steps to cover the path features the model reads. It ignores steps after the fifth. |
+
+Use the PCQM4M atom and bond feature order. Each categorical field has
+its own offset. For zero-based field number `f` and raw category `c`, the
+prepared ID is `c + 512 * f + 3`. If you already have the Graphormer
+collator's tensors, pass their IDs directly. Reserve zero for padding.
+
+| Port | Type and layout | Values |
+| --- | --- | --- |
+| `nodes` | int64 `[B, N, 9]` | Nine atom features per node, IDs 0–4,608. A zero in field 0 marks a padded node. |
+| `edges` | int64 `[B, N, N, HOPS, 3]` | For each ordered pair of nodes, give the three bond features at each step of the shortest path. Use IDs 0–1,536. Zero-fill unused steps. |
+| `incoming`, `outgoing` | int64 `[B, N]` each | Degree plus 1 for each real node, up to 511. Use the same vector for both ports on undirected molecules. |
+| `spatial` | int64 `[B, N, N]` | Shortest-path distance plus 1, in the range 1–511. The diagonal of a real node is 1. Keep padded pairs at zero. |
+| `bias` | BF16 `[B, N + 1, N + 1]` | Additive attention bias. Row and column 0 belong to the graph token. Use zero for allowed pairs and negative infinity for blocked pairs. Keep the graph token visible. |
+
+For example, a molecule with two connected atoms uses
+`B=1, N=2, HOPS=1`. Both degree inputs are `[[2, 2]]`, the spatial
+matrix is `[[[1, 2], [2, 1]]]`, and the bias can be an all-zero
+`[1, 3, 3]` tensor. Put the bond features in both off-diagonal edge slots.
+
+Read BF16 `logits[B, 1]` in input order. Use the scalar directly for
+regression. Each call starts from a fresh graph batch without a cache.
+
+<EntryInterfaces usage="predict-one-score-per-graph" />
