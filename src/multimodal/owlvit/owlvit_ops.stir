@@ -1,0 +1,76 @@
+from multimodal.clip.clip_text_ops import clip_causal_bias, clip_text_block, clip_text_pool;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from torch.codec_primitives import elu;
+from torch.nn_ops import embedding;
+from torch.binary_ops import add, mul, div, eq;
+from torch.unary_ops import gelu, sigmoid;
+from torch.reduction_ops import norm;
+from torch.shape_ops import unsqueeze, swap_axis, slice;
+from torch.linalg_ops import matmul;
+from torch.selection_ops import where;
+
+module owl_text_embeddings<B, Q, VOCAB, POSITIONS, D>(in ids[B, Q], out y[B, Q, D]) {
+    const tokens[VOCAB, D];
+    const position_weight[POSITIONS, D];
+    const position_ids[1, POSITIONS];
+    token = embedding(indices=ids, weight=tokens);
+    positions = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=position_ids);
+    position = embedding(indices=positions.y, weight=position_weight);
+    combined = add(a=token.y, b=position.y, y=y);
+}
+
+module owl_text<B, Q, VOCAB, POSITIONS, D, FFN, HEADS, LAYERS>(in ids[B, Q],
+    in mask[B, Q], out y[B, D], out encoded[B, Q, D]) {
+    embeddings = owl_text_embeddings<VOCAB=VOCAB, POSITIONS=POSITIONS, D=D>(ids=ids);
+    bias = clip_causal_bias(mask=mask);
+    FOR layers[i in 0:LAYERS] {
+        block = clip_text_block<FFN=FFN, HEADS=HEADS>(
+            x=i == 0 ? embeddings.y : layers[i - 1].block.y, bias=bias.y);
+    }
+    normalization = vision_norm(x=layers[LAYERS - 1].block.y, y=encoded);
+    pool = clip_text_pool<EOS=2>(x=encoded, ids=ids, y=y);
+}
+
+module owl_unit<B, D>(in x[B, D], out y[B, D]) {
+    length = norm<AXIS=1, KEEPDIM=1>(x=x);
+    normalized = div(a=x, b=length.y, y=y);
+}
+
+module owl_safe_unit<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const epsilon[];
+    length = norm<AXIS=2, KEEPDIM=1>(x=x);
+    denominator = add(a=length.y, b=epsilon);
+    normalized = div(a=x, b=denominator.y, y=y);
+}
+
+module owl_class_head<B, PATCHES, QUERIES, VD, D>(in image[B, PATCHES, VD],
+    in text[B, QUERIES, D], in mask[B, QUERIES], out logits[B, PATCHES, QUERIES],
+    out features[B, PATCHES, D]) {
+    const one[];
+    const minimum[];
+    projected = biased_fc<OUTPUT=D>(x=image);
+    image_unit = owl_safe_unit(x=projected.y, y=features);
+    text_unit = owl_safe_unit(x=text);
+    query_rows = swap_axis<AXIS0=1, AXIS1=2>(x=text_unit.y);
+    similarities = matmul(a=features, b=query_rows.y);
+    shift = biased_fc<OUTPUT=1>(x=image);
+    raw_scale = biased_fc<OUTPUT=1>(x=image);
+    positive = elu(x=raw_scale.y);
+    scale = add(a=positive.y, b=one);
+    shifted = add(a=similarities.y, b=shift.y);
+    scaled = mul(a=shifted.y, b=scale.y);
+    query_mask = unsqueeze<AXIS=1>(x=mask);
+    missing = eq(a=query_mask.y, b=0);
+    masked = where(condition=missing.y, a=minimum, b=scaled.y, y=logits);
+}
+
+module owl_box_head<B, T, D>(in x[B, T, D], out y[B, T, 4]) {
+    const position_bias[T, 4];
+    dense0 = biased_fc<OUTPUT=D>(x=x);
+    gelu0 = gelu<APPROXIMATE=0>(x=dense0.y);
+    dense1 = biased_fc<OUTPUT=D>(x=gelu0.y);
+    gelu1 = gelu<APPROXIMATE=0>(x=dense1.y);
+    dense2 = biased_fc<OUTPUT=4>(x=gelu1.y);
+    biased = add(a=dense2.y, b=position_bias);
+    boxes = sigmoid(x=biased.y, y=y);
+}

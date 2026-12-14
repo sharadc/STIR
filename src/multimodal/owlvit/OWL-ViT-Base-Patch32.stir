@@ -1,0 +1,16 @@
+from owlvit import owlvit_detection;
+
+module owlvit_base_patch32<B, QUERIES, Q>(
+    in pixels[B, 3, 768, 768], in ids[B * QUERIES, Q], in mask[B * QUERIES, Q],
+    out logits[B, 576, QUERIES], out boxes[B, 576, 4],
+    out image_features[B, 24, 24, 768], out text_features[B, QUERIES, 512],
+    out class_features[B, 576, 512], out image_hidden[B, 577, 768],
+    out text_hidden[B * QUERIES, Q, 512], out text_pool[B * QUERIES, 512]) {
+    model = owlvit_detection<
+        PATCH=32, VD=768, VFFN=3072, VH=12, VL=12,
+        VOCAB=49408, POSITIONS=16, D=512, FFN=2048,
+        HEADS=8, LAYERS=12>(
+        pixels=pixels, ids=ids, mask=mask, logits=logits, boxes=boxes,
+        image_features=image_features, text_features=text_features, class_features=class_features,
+        image_hidden=image_hidden, text_hidden=text_hidden, text_pool=text_pool);
+}

@@ -1,0 +1,34 @@
+from owlvit import owlvit_detection;
+from vision.common.transformer_ops import biased_fc;
+from torch.shape_ops import flatten, select;
+from torch.unary_ops import gelu;
+
+module owl_objectness<B, T, D>(in x[B, T, D], out y[B, T]) {
+    dense0 = biased_fc<OUTPUT=D>(x=x);
+    gelu0 = gelu<APPROXIMATE=0>(x=dense0.y);
+    dense1 = biased_fc<OUTPUT=D>(x=gelu0.y);
+    gelu1 = gelu<APPROXIMATE=0>(x=dense1.y);
+    dense2 = biased_fc<OUTPUT=1>(x=gelu1.y);
+    score = select<AXIS=2, INDEX=0>(x=dense2.y, y=y);
+}
+
+module owlv2_detection<B, QUERIES, Q, C, IMAGE, PATCH, VD, VFFN, VH, VL,
+    VOCAB, POSITIONS, D, FFN, HEADS, LAYERS>(in pixels[B, C, IMAGE, IMAGE],
+    in ids[B * QUERIES, Q], in mask[B * QUERIES, Q],
+    out logits[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH), QUERIES],
+    out boxes[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH), 4],
+    out objectness[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH)],
+    out image_features[B, exact_div(IMAGE, PATCH), exact_div(IMAGE, PATCH), VD],
+    out text_features[B, QUERIES, D],
+    out class_features[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH), D],
+    out image_hidden[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH) + 1, VD],
+    out text_hidden[B * QUERIES, Q, D], out text_pool[B * QUERIES, D]) {
+    base = owlvit_detection<
+        PATCH=PATCH, VD=VD, VFFN=VFFN, VH=VH, VL=VL, VOCAB=VOCAB, POSITIONS=POSITIONS,
+        D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        pixels=pixels, ids=ids, mask=mask, logits=logits, boxes=boxes, image_features=image_features,
+        text_features=text_features, class_features=class_features, image_hidden=image_hidden,
+        text_hidden=text_hidden, text_pool=text_pool);
+    patches = flatten<AXIS=1>(x=image_features);
+    confidence = owl_objectness(x=patches.y, y=objectness);
+}

@@ -1,0 +1,77 @@
+---
+title: OWL-ViT and OWLv2 object detection
+description: Locate objects by text description in a batch of images and decode patch-level scores and boxes.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Detect objects from text
+
+Call an OWL-ViT module with one fixed-size image tensor and a list of text
+queries for each image. Both families use these inputs. [OWLv2](#detect-and-score-objectness)
+also returns a query-independent objectness score.
+
+Set the positive sizes `B` (images), `QUERIES` (query slots per image) and
+`Q` (tokens per query including special tokens, from 1 through 16).
+The table gives image side `S`, patch grid side `G`, number of predictions
+`P = G × G`, image width `V` in features and text width `D`.
+
+| Module | S | G | P | V | D |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `owlvit_base_patch32` | 768 | 24 | 576 | 768 | 512 |
+| `owlvit_base_patch16` | 768 | 48 | 2,304 | 768 | 512 |
+| `owlvit_large_patch14` | 840 | 60 | 3,600 | 1,024 | 768 |
+
+Pass BF16 `pixels[B, 3, S, S]` in RGB order. For OWL-ViT, resize the image
+to the listed square. Rescale byte values to [0, 1], subtract
+`[0.48145466, 0.4578275, 0.40821073]` and divide by
+`[0.26862954, 0.26130258, 0.27577711]` per channel. If the checkpoint
+processor already supplied normalized values, use them directly.
+
+For `ids[B * QUERIES, Q]`, pass int64 token IDs in the range 0–49,407.
+Use the checkpoint tokenizer and keep the end token, which has the
+largest ID in the query. In the Boolean `mask` of the same shape, true
+keeps a token as an attention key. Set false for right padding.
+A zero first token disables a whole query slot. Use all-zero IDs and
+an all-true mask for an unused slot.
+
+For two images with two queries each, pack the four rows as
+`[image 0 query 0, image 0 query 1, image 1 query 0, image 1 query 1]`.
+For `owlvit_base_patch32<B=2, QUERIES=2, Q=16>`, the result includes
+`logits[2, 576, 2]` and `boxes[2, 576, 4]`.
+
+| Output | Type and shape | How to use it |
+| --- | --- | --- |
+| `logits` | FP32 `[B, P, QUERIES]` | One score per query at each patch. Apply sigmoid and ignore disabled slots. |
+| `boxes` | BF16 `[B, P, 4]` | Normalized center x, center y, width and height. Convert to corners and use the checkpoint postprocessor to return to original image coordinates. |
+| `image_features` | BF16 `[B, G, G, V]` | Detector features in grid order. |
+| `text_features` | BF16 `[B, QUERIES, D]` | Projected, normalized text vectors grouped by image. |
+| `class_features` | BF16 `[B, P, D]` | Patch vectors compared to the text queries. |
+| `image_hidden` | BF16 `[B, P + 1, V]` | Final vision encoder states, with the class token first. |
+| `text_hidden` | BF16 `[B * QUERIES, Q, D]` | Per-token states in the original query row order. |
+| `text_pool` | BF16 `[B * QUERIES, D]` | Pooled text states before projection. |
+
+The caller chooses the score threshold. No hidden state carries across images.
+
+<EntryInterfaces usage="detect-objects-from-text" />
+
+## Detect and score objectness
+
+Use the same [query packing and output conventions](#detect-objects-from-text).
+Set `B`, `QUERIES` and `Q` as above. Use the OWLv2 processor for
+`pixels[B, 3, S, S]`. It pads the shorter image axis to a square on the
+bottom or right before resizing. Preserve the original image size for
+box postprocessing.
+
+| Module | S | G | P | V | D |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `owlv2_base_patch16` | 960 | 60 | 3,600 | 768 | 512 |
+| `owlv2_large_patch14` | 1,008 | 72 | 5,184 | 1,024 | 768 |
+
+In addition to the eight outputs above, read BF16 `objectness[B, P]`.
+Each logit scores the presence of an object at one patch, independently
+of the text queries. Keep each score aligned with the box at the same
+patch index. The ensemble and fine-tuned releases of each size use the
+same call. Start each batch with fresh inputs.
+
+<EntryInterfaces usage="detect-and-score-objectness" />

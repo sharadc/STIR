@@ -1,0 +1,43 @@
+from owlvit_ops import owl_text, owl_unit, owl_class_head, owl_box_head;
+from multimodal.clip.clip_text_ops import clip_projection;
+from multimodal.clip.clip_vision import clip_vision;
+from vision.common.transformer_ops import vision_norm;
+from torch.binary_ops import mul, gt;
+from torch.shape_ops import select, unsqueeze, unflatten, slice, expand;
+
+module owlvit_detection<B, QUERIES, Q, C, IMAGE, PATCH, VD, VFFN, VH, VL,
+    VOCAB, POSITIONS, D, FFN, HEADS, LAYERS>(in pixels[B, C, IMAGE, IMAGE],
+    in ids[B * QUERIES, Q], in mask[B * QUERIES, Q],
+    out logits[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH), QUERIES],
+    out boxes[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH), 4],
+    out image_features[B, exact_div(IMAGE, PATCH), exact_div(IMAGE, PATCH), VD],
+    out text_features[B, QUERIES, D],
+    out class_features[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH), D],
+    out image_hidden[B, exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH) + 1, VD],
+    out text_hidden[B * QUERIES, Q, D], out text_pool[B * QUERIES, D]) {
+    vision = clip_vision<D=VD, FFN=VFFN, HEADS=VH, PATCH=PATCH, L=VL, TAP=VL - 1>(pixels=pixels);
+    image_hidden = vision.y;
+    post_norm = vision_norm(x=image_hidden);
+    class_row = select<AXIS=1, INDEX=0>(x=post_norm.y);
+    class_token = unsqueeze<AXIS=1>(x=class_row.y);
+    class_patches = expand<AXIS=1, SIZE=exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH)>(
+        x=class_token.y);
+    patches = slice<
+        AXIS=1, START=1, STOP=exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH) + 1, STEP=1>(
+        x=post_norm.y);
+    merged = mul(a=patches.y, b=class_patches.y);
+    patch_norm = vision_norm(x=merged.y);
+    grid = unflatten<AXIS=1, FACTOR=exact_div(IMAGE, PATCH)>(x=patch_norm.y, y=image_features);
+    text = owl_text<VOCAB=VOCAB, POSITIONS=POSITIONS, D=D, FFN=FFN, HEADS=HEADS, LAYERS=LAYERS>(
+        ids=ids, mask=mask, encoded=text_hidden, y=text_pool);
+    text_projection = clip_projection<OUTPUT=D>(x=text.y);
+    text_unit = owl_unit(x=text_projection.y);
+    queries = unflatten<AXIS=0, FACTOR=B>(x=text_unit.y, y=text_features);
+    grouped_ids = unflatten<AXIS=0, FACTOR=B>(x=ids);
+    first_token = select<AXIS=2, INDEX=0>(x=grouped_ids.y);
+    valid = gt(a=first_token.y, b=0);
+    classes = owl_class_head(
+        image=patch_norm.y, text=text_features, mask=valid.y, logits=logits,
+        features=class_features);
+    prediction = owl_box_head(x=patch_norm.y, y=boxes);
+}

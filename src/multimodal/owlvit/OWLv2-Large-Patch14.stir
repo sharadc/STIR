@@ -1,0 +1,17 @@
+from owlv2 import owlv2_detection;
+
+module owlv2_large_patch14<B, QUERIES, Q>(
+    in pixels[B, 3, 1008, 1008], in ids[B * QUERIES, Q], in mask[B * QUERIES, Q],
+    out logits[B, 5184, QUERIES], out boxes[B, 5184, 4],
+    out objectness[B, 5184],
+    out image_features[B, 72, 72, 1024], out text_features[B, QUERIES, 768],
+    out class_features[B, 5184, 768], out image_hidden[B, 5185, 1024],
+    out text_hidden[B * QUERIES, Q, 768], out text_pool[B * QUERIES, 768]) {
+    model = owlv2_detection<
+        PATCH=14, VD=1024, VFFN=4096, VH=16, VL=24,
+        VOCAB=49408, POSITIONS=16, D=768, FFN=3072,
+        HEADS=12, LAYERS=12>(
+        pixels=pixels, ids=ids, mask=mask, logits=logits, boxes=boxes, objectness=objectness,
+        image_features=image_features, text_features=text_features, class_features=class_features,
+        image_hidden=image_hidden, text_hidden=text_hidden, text_pool=text_pool);
+}
