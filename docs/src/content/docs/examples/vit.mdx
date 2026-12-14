@@ -52,6 +52,24 @@ in checkpoint label order. For example, for two 224 × 224 images and a
 | `nateraw/vit-age-classifier` | 224 | 16 | 9 |
 | `patcdaniel/UCSCPhytoViT83` | 224 | 16 | 83 |
 | `amunchet/rorshark-vit-base` | 224 | 16 | 2 |
+| `buildborderless/CommunityForensics-DeepfakeDet-ViT` | 384 | 16 | 1 |
+| `dima806/deepfake_vs_real_image_detection`, `ufdatastudio/vit-pose`, `rizvandwiki/gender-classification` | 224 | 16 | 2 |
+| `dima806/facial_emotions_image_detection`, `trpakov/vit-face-expression` | 224 | 16 | 7 |
+| `dima806/fairface_age_image_detection` | 224 | 16 | 9 |
+| `ISxOdin/vit-base-oxford-iiit-pets` | 224 | 16 | 37 |
+
+For the 224-pixel classifiers in the last four rows, resize to 224 × 224,
+rescale RGB bytes to [0, 1], then subtract 0.5 and divide by 0.5 per
+channel. Use the checkpoint’s `id2label` for every output column.
+The two expression classifiers use different label orders.
+The posture classifier returns two scores for the image.
+
+For CommunityForensics, resize the shorter edge to 440 pixels with
+bicubic interpolation, then take a 384 × 384 center crop. Scale RGB
+bytes to [0, 1], subtract `[0.48145466, 0.4578275, 0.40821073]` and
+divide by `[0.26862954, 0.26130258, 0.27577711]`. Read one raw score
+per image from `logits[B, 1]`. A softmax across this single column
+would always give 1.
 
 For `vit_age_classifier`, use the nine labels in the checkpoint's
 `id2label` order. The output is a score per age range, with no
