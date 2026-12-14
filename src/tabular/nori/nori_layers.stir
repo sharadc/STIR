@@ -1,0 +1,97 @@
+from nori_attention import nori_attention;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import linear, rms_norm;
+from torch.shape_ops import cat, flatten, slice, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import silu;
+
+module nori_ffn<B, T, E, F>(in x[B, T, E], out y[B, T, E]) {
+    const gate[F, E];
+    const up[F, E];
+    const down[E, F];
+    gates = linear(x=x, weight=gate);
+    active = silu(x=gates.y);
+    features = linear(x=x, weight=up);
+    combined = mul(a=active.y, b=features.y);
+    projection = linear(x=combined.y, weight=down, y=y);
+}
+
+module nori_ffn<B, T, C, E, F>(in x[B, T, C, E], out y[B, T, C, E]) {
+    rows = flatten<AXIS=0>(x=x);
+    output = nori_ffn<F=F>(x=rows.y);
+    grouped = unflatten<AXIS=0, FACTOR=B>(x=output.y, y=y);
+}
+
+module nori_row_context<B, T, N, W, H, REFERENCE>(
+    in rows[B, T, W], in alpha[], out y[B, T, W]) {
+    const epsilon[];
+    norm = rms_norm(x=rows, epsilon=epsilon);
+    expanded = unsqueeze<AXIS=1>(x=norm.y);
+    context = slice<AXIS=2, START=0, STOP=N, STEP=1>(x=expanded.y);
+    attention = nori_attention<H=H, REFERENCE=REFERENCE>(x=expanded.y, source=context.y);
+    update = squeeze<AXIS=1>(x=attention.y);
+    scaled = mul(a=alpha, b=update.y);
+    residual = add(a=rows, b=scaled.y, y=y);
+}
+
+module nori_cell_layer<B, T, N, C, E, H, F, TOKENS, RH, RF, REFERENCE>(
+    in cells[B, T, C, E], in targets[B, T, TOKENS, E],
+    out features[B, T, C, E], out labels[B, T, TOKENS, E]) {
+    const alpha[];
+    const column_eps[];
+    const cell_eps[];
+    const row_eps[];
+    const feature_eps[];
+    const target_eps[];
+    const mixing[TOKENS * E, TOKENS * E];
+
+    column_norm = rms_norm(x=cells, epsilon=column_eps);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=column_norm.y);
+    prefix = slice<AXIS=2, START=0, STOP=N, STEP=1>(x=columns.y);
+    column_attention = nori_attention<H=H, REFERENCE=0>(x=columns.y, source=prefix.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=column_attention.y);
+    column_scale = mul(a=alpha, b=transposed.y);
+    updated = add(a=cells, b=column_scale.y);
+
+    flat = flatten<AXIS=2>(x=targets);
+    context = nori_row_context<N=N, H=RH, REFERENCE=REFERENCE>(rows=flat.y, alpha=alpha);
+    cell_norm = rms_norm(x=updated.y, epsilon=cell_eps);
+    cell_ffn = nori_ffn<F=F>(x=cell_norm.y);
+    cell_scale = mul(a=alpha, b=cell_ffn.y);
+    hidden = add(a=updated.y, b=cell_scale.y);
+    row_norm = rms_norm(x=context.y, epsilon=row_eps);
+    row_ffn = nori_ffn<F=RF>(x=row_norm.y);
+    row_scale = mul(a=alpha, b=row_ffn.y);
+    rows = add(a=context.y, b=row_scale.y);
+    tokens = unflatten<AXIS=2, FACTOR=TOKENS>(x=rows.y);
+
+    feature_norm = rms_norm(x=hidden.y, epsilon=feature_eps);
+    target_norm = rms_norm(x=tokens.y, epsilon=target_eps);
+    keys = cat<AXIS=2>(a=feature_norm.y, b=target_norm.y);
+    feature_attention = nori_attention<H=H, REFERENCE=0>(x=feature_norm.y, source=keys.y);
+    readout = nori_attention<H=H, REFERENCE=0>(x=target_norm.y, source=feature_norm.y);
+    merged = flatten<AXIS=2>(x=readout.y);
+    mixed = linear(x=merged.y, weight=mixing);
+    target_update = unflatten<AXIS=2, FACTOR=TOKENS>(x=mixed.y);
+    feature_scale = mul(a=alpha, b=feature_attention.y);
+    next_features = add(a=hidden.y, b=feature_scale.y, y=features);
+    label_scale = mul(a=alpha, b=target_update.y);
+    next_labels = add(a=tokens.y, b=label_scale.y, y=labels);
+}
+
+module nori_row_layer<B, T, N, C, W, RH, RF>(
+    in rows[B, T, W], in memory[B, T, C, W], out y[B, T, W]) {
+    const alpha[];
+    const read_eps[];
+    const mlp_eps[];
+    context = nori_row_context<N=N, H=RH, REFERENCE=0>(rows=rows, alpha=alpha);
+    read_norm = rms_norm(x=context.y, epsilon=read_eps);
+    query = unsqueeze<AXIS=2>(x=read_norm.y);
+    attention = nori_attention<H=RH, REFERENCE=0>(x=query.y, source=memory);
+    detail = squeeze<AXIS=2>(x=attention.y);
+    read_scale = mul(a=alpha, b=detail.y);
+    combined = add(a=context.y, b=read_scale.y);
+    norm = rms_norm(x=combined.y, epsilon=mlp_eps);
+    mlp = nori_ffn<F=RF>(x=norm.y);
+    update = mul(a=alpha, b=mlp.y);
+    residual = add(a=combined.y, b=update.y, y=y);
+}

@@ -1,0 +1,9 @@
+from nori import nori_regression;
+
+module nori_1_5<B, T, C, N>(
+    in radial[B, T, C, 64], in bins[B, T, C, 64], in codes[B, T, C, 3],
+    in missing[B, T, C], in labels[B, N], out quantiles[B, T - N, 999]) {
+    model = nori_regression<E=128, S=16, TOKENS=2, H=4, F=256, RH=8, RF=512,
+        CELLS=9, ROWS=12, REFERENCE=512, HIDDEN=384, OUTPUT=999>(
+        radial=radial, bins=bins, codes=codes, missing=missing, labels=labels, quantiles=quantiles);
+}

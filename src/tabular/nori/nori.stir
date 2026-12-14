@@ -1,0 +1,49 @@
+from nori_inputs import nori_tokenize, nori_condition, nori_targets;
+from nori_layers import nori_cell_layer, nori_row_layer;
+from torch.binary_ops import add;
+from torch.nn_ops import linear, rms_norm;
+from torch.shape_ops import cat, flatten, slice, unsqueeze;
+from torch.unary_ops import gelu, nan_to_num;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+
+module nori_regression<B, T, C, N, E, K, P, S, TOKENS, H, F, RH, RF, CELLS, ROWS, REFERENCE, HIDDEN, OUTPUT>(
+    in radial[B, T, C, K], in bins[B, T, C, P], in codes[B, T, C, 3],
+    in missing[B, T, C], in labels[B, N], out quantiles[B, T - N, OUTPUT]) {
+    const cell_eps[];
+    const row_eps[];
+    const projection[TOKENS * E, E];
+
+    inputs = nori_tokenize<E=E, S=S>(radial=radial, bins=bins, codes=codes, missing=missing);
+    conditioned = nori_condition(tokens=inputs.y, labels=labels);
+    targets = nori_targets<T=T, TOKENS=TOKENS, E=E>(labels=labels);
+
+    // Cell layers update each feature and the two target tokens in parallel.
+    FOR cell[i in 0:CELLS] {
+        layer = nori_cell_layer<N=N, H=H, F=F, RH=RH, RF=RF, REFERENCE=(i == 0 ? REFERENCE : 0)>(
+            cells=i == 0 ? conditioned.y : cell[i - 1].layer.features,
+            targets=i == 0 ? targets.y : cell[i - 1].layer.labels);
+    }
+    values = flatten<AXIS=2>(x=cell[CELLS - 1].layer.labels);
+    context = slice<AXIS=1, START=0, STOP=N, STEP=1>(x=values.y);
+    queries = slice<AXIS=1, START=N, STOP=T, STEP=1>(x=values.y);
+    clean = nan_to_num(x=labels);
+    scalar = unsqueeze<AXIS=2>(x=clean.y);
+    embedding = biased_fc<OUTPUT=(TOKENS * E)>(x=scalar.y);
+    bias = vision_norm(x=embedding.y);
+    labeled = add(a=context.y, b=bias.y);
+    rows = cat<AXIS=1>(a=labeled.y, b=queries.y);
+
+    // Freeze the final feature memory. Each row reads its own columns.
+    features = rms_norm(x=cell[CELLS - 1].layer.features, epsilon=cell_eps);
+    memory = linear(x=features.y, weight=projection);
+    FOR row[i in CELLS:(CELLS + ROWS)] {
+        layer = nori_row_layer<N=N, RH=RH, RF=RF>(
+            rows=i == CELLS ? rows.y : row[i - 1].layer.y, memory=memory.y);
+    }
+    normalized = rms_norm(x=row[CELLS + ROWS - 1].layer.y, epsilon=row_eps);
+    test = slice<AXIS=1, START=N, STOP=T, STEP=1>(x=normalized.y);
+    hidden = biased_fc<OUTPUT=HIDDEN>(x=test.y);
+    norm = vision_norm(x=hidden.y);
+    activation = gelu<APPROXIMATE=0>(x=norm.y);
+    prediction = biased_fc<OUTPUT=OUTPUT>(x=activation.y, y=quantiles);
+}

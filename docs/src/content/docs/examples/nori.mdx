@@ -1,0 +1,47 @@
+---
+title: Synthefy Nori
+description: Predict 999 regression quantiles per query row with the two-phase Nori 1.5 network.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Predict regression quantiles
+
+Call `nori_1_5` once per prepared ensemble member. The entry includes
+the cell tokenizer's learned projections, nine cell layers, twelve row
+layers and the regression head. Feature selection, transformations, target
+scaling and combining the four ensemble members belong to the caller.
+
+Set `B` to the number of independent tables, `T` to the total rows per
+table and `C` to the number of feature columns. Put the `N` labeled
+context rows first, followed by `T - N` query rows. All four sizes must be
+positive and `N < T`. Batch tables with matching sizes and split points.
+
+For each member, use the Nori 1.5 feature preparation and context statistics.
+The model uses one column per feature group. Remove that singleton group
+axis before passing the following tensors. Keep the same table, row and
+column order throughout.
+
+| Input | Shape and dtype | Contents |
+| --- | --- | --- |
+| `radial` | `[B,T,C,64]` BF16 | Gaussian responses of the absolute scientific mantissa on the 64 kernel centers from 0 to 10, with width 0.5. |
+| `bins` | `[B,T,C,64]` BF16 | Piecewise linear features from the member's context quantile edges, with ramp encoding for repeated edges. |
+| `codes` | `[B,T,C,3]` int64 | Value sign, exponent sign and absolute exponent, in that order. A sign is 1 for negative and 0 otherwise. |
+| `missing` | `[B,T,C]` bool | True selects the trained missing-cell embedding. Use finite placeholders and valid codes even at missing cells. |
+| `labels` | `[B,N]` BF16 | Finite regression targets on the member's transformed scale. Supply only the context labels. |
+
+For a nonzero prepared value `x`, take `floor(log10(abs(x)))` and
+clip the exponent to −9 through 9. Divide the magnitude by the corresponding
+power of ten. For example, −0.025 gives mantissa 2.5 and codes `[1,1,2]`.
+Use a zero mantissa and `[0,0,0]` for zero.
+
+Read `quantiles[B,T-N,999]` in BF16. Channel `j` predicts the quantile
+at probability `(j + 1) / 1000` on the transformed scale. For example,
+`B=1,T=11,N=6,C=4` returns five query rows in order, with each median at
+channel 499. Apply the member's inverse target transform and combine the
+member predictions outside the graph.
+
+The call is stateless. To score another group of queries, prepare those
+rows against the same labeled context and include the context again.
+
+<EntryInterfaces usage="predict-regression-quantiles" />
