@@ -12,8 +12,12 @@ token. Pick the tokenizer and vocabulary for the selected entry.
 
 | Module | Release | Valid IDs |
 | --- | --- | --- |
-| `layoutlm_document_qa` | Impira LayoutLM Document QA and SantiagoPG DOC_QA | 0–50,264 |
+| `layoutlm_document_qa` | Impira LayoutLM Document QA, SantiagoPG DOC_QA and Itpace lmlayout-enesfr-invoices | 0–50,264 |
 | `civqa_dvqa_impira_qa` | Sharka CIVQA DVQA Impira QA | 0–250,001 |
+
+For `Itpace/lmlayout-enesfr-invoices`, use this span call. The checkpoint
+provides start and end scores only. Use the separate invoice entry below
+when working with Impira’s additional token classifier.
 
 Set `B` to the positive batch size.
 Set `Q` to the padded number of tokens per example, including the question
@@ -64,7 +68,8 @@ page windows.
 
 ## Score paired token segments
 
-Call `layoutlm_finetuned_docvqa` with a positive batch size `B` and
+Call `layoutlm_finetuned_docvqa` for TusharGoel or `layoutlm_large_vqa`
+for pardeepSF. Use a positive batch size `B` and
 a padded token width `Q` of at most 512. Use the normalized OCR boxes
 and validity convention from [Score answer spans](#score-answer-spans).
 All four inputs use int64.
@@ -121,15 +126,21 @@ between calls.
 
 ## Score answer spans with page pixels
 
-Call `layoutlmv3_document_qa<B, Q>` for the LayoutLMv3 document QA
-checkpoints. Use a positive batch size `B` and a padded length
+Set the token IDs using the tokenizer for the selected vocabulary.
+
+| Module | Token IDs |
+| --- | --- |
+| `layoutlmv3_document_qa` | 0–50,264 |
+| `civqa_dvqa_layoutlmv3` for Sharka | 0–250,001 |
+
+Use a positive batch size `B` and a padded length
 `Q` from 1 through 512, including question tokens and separators.
 Pair the question with OCR words in reading order and keep a mapping
 from each document subword to its word and character offsets.
 
 | Port | Type and shape | Values |
 | --- | --- | --- |
-| `ids` | int64 `[B,Q]` | Token IDs from 0 through 50,264. Pad on the right with 1. |
+| `ids` | int64 `[B,Q]` | Use the range above. Pad on the right with 1. |
 | `boxes` | int64 `[B,Q,4]` | Left, top, right and bottom scaled to 0–1,000 against the full page. Repeat each word’s box across its subwords. Use four zeros for question, special and padding tokens. |
 | `mask` | Boolean `[B,Q]` | True for text and special tokens, false for padding. The model adds the image positions internally. |
 | `pixels` | BF16 `[B,3,224,224]` | RGB image of the same page. Resize to 224 × 224. For standard LayoutLMv3 preprocessing, divide by 255, subtract 0.5 and divide by 0.5 in each channel. |

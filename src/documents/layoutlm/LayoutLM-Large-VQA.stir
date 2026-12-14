@@ -1,0 +1,9 @@
+from layoutlm_pages import layoutlm_segments;
+
+module layoutlm_large_vqa<B, Q>(
+    in ids[B, Q], in boxes[B, Q, 4], in valid[B, Q], in segments[B, Q],
+    out start_logits[B, Q], out end_logits[B, Q]) {
+    model = layoutlm_segments<VOCAB=30522, POSITIONS=512, GRID=1024, D=1024, HEADS=16, FFN=4096, LAYERS=24>(
+        ids=ids, boxes=boxes, valid=valid, segments=segments,
+        start_logits=start_logits, end_logits=end_logits);
+}
