@@ -374,6 +374,34 @@ or normalize competing classes after the call as appropriate for the task.
 
 </details>
 
+## Score text pairs
+
+Set `B` to the positive number of pairs and `Q` to the padded width
+including special tokens. Tokenize both strings together with the chosen
+checkpoint’s tokenizer. For retrieval, put the query first and the
+candidate passage second. Keep the classification token at slot zero.
+
+| Checkpoints | STIR module | Maximum `Q` | Vocabulary |
+| --- | --- | ---: | ---: |
+| STS-B DistilRoBERTa, Quora DistilRoBERTa, QNLI DistilRoBERTa | `roberta_score_6l_v50265_p514` | 512 | 50,265 |
+| STS-B RoBERTa Base, Quora RoBERTa Base | `roberta_score_12l_v50265_p514` | 512 | 50,265 |
+| STS-B RoBERTa Large, Quora RoBERTa Large | `roberta_score_24l_v50265_p514` | 512 | 50,265 |
+| `radlab/polish-cross-encoder` | `roberta_score_24l_v128001_p514` | 512 | 128,001 |
+| `sdadas/polish-reranker-roberta-v3` | `roberta_score_24l_v128064_p8194` | 8,192 | 128,064 |
+
+Pass INT64 `ids[B,Q]` and `positions[B,Q]`, plus Boolean `mask[B,Q]`.
+Use position 1 at padding ID 1. Number non-padding positions from 2.
+Set the mask to true for visible keys and false for padding.
+
+Read one BF16 logit per pair in `logits[B,1]`. For example, repeat one
+query across three rows, pair it with a different candidate in each row
+and sort the three scores in descending order. No state crosses calls.
+Choose weights for the intended task even when the module is shared.
+STS-B measures semantic similarity, Quora scores duplicate questions,
+and QNLI scores a question with a candidate answer sentence.
+
+<EntryInterfaces usage="score-text-pairs" />
+
 ## Masked language modeling
 
 RoBERTa, XLM-RoBERTa and CamemBERT use the same [pad-offset position and key-mask convention](#usage). Set positive `B` and `Q` from 1 to 512. Supply INT64 `ids[B,Q]` and `positions[B,Q]` and Boolean `mask[B,Q]`. The pad ID is 1, the native learned non-pad positions range from 2 to 513, and the entry uses token type zero. Replace tokens to predict with the checkpoint tokenizer’s mask ID and keep those slots visible. Use at least one visible key per row.

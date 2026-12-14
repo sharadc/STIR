@@ -89,12 +89,19 @@ after the call.
 ## Label each token
 
 Use the [shared inputs](#usage) for the tokenized sentence.
-Read `logits[B,Q,31]` in the checkpoint’s label order. Discard
+Read BF16 `logits[B,Q,C]` in the checkpoint’s label order. Discard
 special positions and padding, then align the subword scores to
 words using the tokenizer’s word indices.
 
-| Checkpoint | Entry | Vocabulary rows |
-| --- | --- | ---: |
-| `Leo97/KoELECTRA-small-v3-modu-ner` | `electra_small_token_35000` | 35,000 |
+| Checkpoint | Entry | Vocabulary rows | Labels (`C`) |
+| --- | --- | ---: | ---: |
+| `Leo97/KoELECTRA-small-v3-modu-ner` | `electra_small_token_35000` | 35,000 | 31 |
+| `ekremcet/tiny-pii-tr` | `electra_small_token_32000` | 32,000 | 25 |
+
+For Turkish PII detection, preserve case when tokenizing. Use the
+checkpoint’s `id2label` map to decode the 25 scores at each token.
+Label 0 is `O`. A `B-` label begins a span and an `I-` label continues
+it. Use the original character offsets to locate the span in the text.
+Each call scores its batch independently.
 
 <EntryInterfaces usage="label-each-token" />
