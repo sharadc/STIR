@@ -1,0 +1,84 @@
+from torch.binary_ops import add, div, mul;
+from torch.cnn_primitives import conv2d;
+from torch.codec_primitives import leaky_relu;
+from torch.linalg_ops import matmul;
+from torch.matrix_factors import reduced_qr, diag_embed;
+from torch.nn_ops import linear;
+from torch.reduction_ops import sum;
+from torch.shape_ops import expand, squeeze, swap_axis, unsqueeze;
+
+module wan_motion_activation<B, C, H, W>(in x[B, C, H, W], out y[B, C, H, W]) {
+    const bias[C];
+    const slope[];
+    const gain[];
+    channels = unsqueeze<AXIS=0>(x=bias);
+    row = unsqueeze<AXIS=2>(x=channels.y);
+    plane = unsqueeze<AXIS=3>(x=row.y);
+    shifted = add(a=x, b=plane.y);
+    response = leaky_relu(x=shifted.y, slope=slope);
+    amplified = mul(a=response.y, b=gain, y=y);
+}
+
+module wan_motion_conv<B, CI, H, W, CO, K, PAD, STRIDE>(
+    in x[B, CI, H, W], out y) {
+    const weight[CO, CI, K, K];
+    const scale[];
+    scaled = mul(a=weight, b=scale);
+    convolved = conv2d<SH=STRIDE, SW=STRIDE, PH=PAD, PW=PAD, DH=1, DW=1, GROUPS=1>(
+        x=x, weight=scaled.y, y=y);
+}
+
+// Blur each channel before decimation. The skip branch uses a smaller border.
+module wan_motion_down<B, CI, H, W, CO, K, PAD>(in x[B, CI, H, W], out y) {
+    const filter[4, 4];
+    first = unsqueeze<AXIS=0>(x=filter);
+    second = unsqueeze<AXIS=0>(x=first.y);
+    bank = expand<AXIS=0, SIZE=CI>(x=second.y);
+    blur = conv2d<SH=1, SW=1, PH=PAD, PW=PAD, DH=1, DW=1, GROUPS=CI>(x=x, weight=bank.y);
+    down = wan_motion_conv<CO=CO, K=K, PAD=0, STRIDE=2>(x=blur.y, y=y);
+}
+
+module wan_motion_block<B, CI, H, W, CO>(in x[B, CI, H, W], out y) {
+    const divisor[];
+    local = wan_motion_conv<CO=CI, K=3, PAD=1, STRIDE=1>(x=x);
+    first = wan_motion_activation(x=local.y);
+    coarse = wan_motion_down<CO=CO, K=3, PAD=2>(x=first.y);
+    second = wan_motion_activation(x=coarse.y);
+    skip = wan_motion_down<CO=CO, K=1, PAD=1>(x=x);
+    combined = add(a=second.y, b=skip.y);
+    scaled = div(a=combined.y, b=divisor, y=y);
+}
+
+module wan_motion_linear<B, CI, CO>(in x[B, CI], out y[B, CO]) {
+    const weight[CO, CI];
+    const bias[CO];
+    const scale[];
+    scaled = mul(a=weight, b=scale);
+    projected = linear(x=x, weight=scaled.y, bias=bias, y=y);
+}
+
+module wan_motion_encode<N, SIDE, FIRST, static STAGES, STYLE, CODES, MOTION>(
+    in crops[N, 3, SIDE, SIDE], out motion[N, MOTION]) {
+    const directions[MOTION, CODES];
+    const epsilon[];
+    stem = wan_motion_conv<CO=FIRST, K=1, PAD=0, STRIDE=1>(x=crops);
+    features = wan_motion_activation(x=stem.y);
+    FOR levels[i in 0:len(STAGES)] {
+        block = wan_motion_block<CO=STAGES[i].width>(x=i == 0 ? features.y : levels[i - 1].block.y);
+    }
+    final = wan_motion_conv<CO=STYLE, K=4, PAD=0, STRIDE=1>(x=levels[len(STAGES) - 1].block.y);
+    row = squeeze<AXIS=3>(x=final.y);
+    vector = squeeze<AXIS=2>(x=row.y);
+    FOR layers[i in 0:5] {
+        project = wan_motion_linear<CO=(i == 4 ? CODES : STYLE)>(
+            x=i == 0 ? vector.y : layers[i - 1].project.y);
+    }
+
+    // Only the learned directions determine the basis. Every frame uses the same Q factor.
+    shifted = add(a=directions, b=epsilon);
+    basis = reduced_qr(x=shifted.y);
+    transposed = swap_axis<AXIS0=0, AXIS1=1>(x=basis.q);
+    coefficients = diag_embed(x=layers[4].project.y);
+    weighted = matmul(a=coefficients.y, b=transposed.y);
+    combined = sum<AXIS=1, KEEPDIM=0>(x=weighted.y, y=motion);
+}

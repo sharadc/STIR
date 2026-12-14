@@ -1,0 +1,80 @@
+from wan_denoiser import wan_time_embedding, wan_text_embedding, wan_image_embedding, wan_block, wan_adaptive_norm;
+from wan_attention import wan_rotary_grid;
+from wan_face import wan_face_encoder, wan_face_adapter;
+from vision.common.transformer_ops import biased_fc;
+from torch.binary_ops import add;
+from torch.layout_primitives import contiguous;
+from torch.shape_ops import cat, flatten, permute, select, slice, slice_scatter, swap_axis, unflatten, unsqueeze;
+from torch.video_primitives import conv3d;
+
+module wan_animated_video<B, F, H, W, CI, CO, TEXT, M, FREQ, D, HEADS, FFN, LAYERS, LIMIT,
+    TOKENS, VISUAL, MOTION, HIDDEN, GROUPS, INTERVAL>(
+    in latent[B, CI, F + 1, 2 * H, 2 * W], in pose[B, CO, F, 2 * H, 2 * W],
+    in motion[B, 4 * F - 3, MOTION], in timestep[B], in text[B, M, TEXT], in images[B, TOKENS, VISUAL],
+    out velocity[B, CO, F + 1, 2 * H, 2 * W]) {
+    language = wan_text_embedding<D=D>(text=text);
+    vision = wan_image_embedding<B=B, VIEWS=1, D=D>(images=images);
+    condition = cat<AXIS=1>(a=vision.y, b=language.y);
+    time = unsqueeze<AXIS=1>(x=timestep);
+    face = wan_face_encoder<F=F, HIDDEN=HIDDEN, GROUPS=GROUPS, D=D>(motion=motion);
+    core = wan_animate_core<F=F + 1, H=H, W=W, CO=CO, FREQ=FREQ, HEADS=HEADS,
+        FFN=FFN, LAYERS=LAYERS, IMAGE=TOKENS, LIMIT=LIMIT, INTERVAL=INTERVAL>(
+        latent=latent, pose=pose, face=face.y, timestep=time.y, context=condition.y, velocity=velocity);
+}
+
+module wan_animate_core<B, CI, F, H, W, N, M, D, CO, FREQ, HEADS, FFN, LAYERS, IMAGE, LIMIT, INTERVAL>(
+    in latent[B, CI, F, 2 * H, 2 * W], in pose[B, CO, F - 1, 2 * H, 2 * W],
+    in face[B, F, N, D], in timestep[B, 1], in context[B, M, D],
+    out velocity[B, CO, F, 2 * H, 2 * W]) {
+    const kernel[D, CI, 1, 2, 2];
+    const bias[D];
+    const pose_kernel[D, CO, 1, 2, 2];
+    const pose_bias[D];
+    const cos_table[LIMIT, exact_div(D, HEADS)];
+    const sin_table[LIMIT, exact_div(D, HEADS)];
+    const modulation[1, 2, D];
+
+    // The reference image occupies time zero and has no matching pose.
+    video = conv3d(x=latent, weight=kernel, bias=bias);
+    guide = conv3d(x=pose, weight=pose_kernel, bias=pose_bias);
+    frames = slice<AXIS=2, START=1, STOP=F, STEP=1>(x=video.y);
+    aligned = add(a=frames.y, b=guide.y);
+    convolved = slice_scatter<AXIS=2, START=1, STOP=F, STEP=1>(x=video.y, src=aligned.y);
+    spatial = flatten<AXIS=3>(x=convolved.y);
+    tokens = flatten<AXIS=2>(x=spatial.y);
+    ordered = swap_axis<AXIS0=1, AXIS1=2>(x=tokens.y);
+    patches = contiguous(x=ordered.y);
+    timing = wan_time_embedding<FREQ=FREQ, D=D>(timestep=timestep);
+    cosine = wan_rotary_grid<F=F, H=H, W=W>(table=cos_table);
+    sine = wan_rotary_grid<F=F, H=H, W=W>(table=sin_table);
+    FOR layers[i in 0:LAYERS] {
+        block = wan_block<HEADS=HEADS, FFN=FFN, IMAGE=IMAGE>(
+            x=i == 0 ? patches.y : layers[i - 1].result, context=context,
+            controls=timing.controls, cosine=cosine.grid, sine=sine.grid);
+        IF (i % INTERVAL == 0) {
+            updated = add(a=injections[exact_div(i, INTERVAL)].adapter.y, b=block.y, y=result);
+        }
+        else {
+            result = block.y;
+        }
+    }
+    FOR injections[j in 0:exact_div(LAYERS, INTERVAL)] {
+        adapter = wan_face_adapter<HEADS=HEADS, P=H * W>(x=layers[j * INTERVAL].block.y, face=face);
+    }
+
+    base = unsqueeze<AXIS=0>(x=modulation);
+    time = unsqueeze<AXIS=2>(x=timing.time);
+    updated = add(a=base.y, b=time.y);
+    shift = select<AXIS=2, INDEX=0>(x=updated.y);
+    scale = select<AXIS=2, INDEX=1>(x=updated.y);
+    output = wan_adaptive_norm(x=layers[LAYERS - 1].result, shift=shift.y, scale=scale.y);
+    projected = biased_fc<OUTPUT=4 * CO>(x=output.y);
+
+    frame = unflatten<AXIS=1, FACTOR=F>(x=projected.y);
+    grid = unflatten<AXIS=2, FACTOR=H>(x=frame.y);
+    row = unflatten<AXIS=4, FACTOR=2>(x=grid.y);
+    tile = unflatten<AXIS=5, FACTOR=2>(x=row.y);
+    channels = permute<ORDER=(0, 6, 1, 2, 4, 3, 5)>(x=tile.y);
+    width = flatten<AXIS=5>(x=channels.y);
+    height = flatten<AXIS=3>(x=width.y, y=velocity);
+}

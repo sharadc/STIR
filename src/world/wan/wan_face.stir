@@ -1,0 +1,78 @@
+from wan_attention import wan_attention_sum;
+from vision.common.transformer_ops import biased_fc;
+from torch.nn_ops import conv1d, layer_norm, rms_norm;
+from torch.patch_sequence_ops import zeros_like;
+from torch.replicate_pad1d import replicate_pad1d;
+from torch.shape_ops import cat, flatten, permute, repeat, slice, swap_axis, unflatten;
+from torch.unary_ops import silu;
+
+module wan_face_temporal<B, T, CI, CO, STRIDE>(in x[B, T, CI],
+    out y[B, CO, 1 + floor_div(T - 1, STRIDE)]) {
+    const weight[CO, CI, 3];
+    const bias[CO];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    padded = replicate_pad1d<LEFT=2, RIGHT=0>(x=channels.y);
+    convolved = conv1d<STRIDE=STRIDE, PADDING=0, DILATION=1, GROUPS=1>(
+        x=padded.y, weight=weight, bias=bias, y=y);
+}
+
+module wan_face_activation<B, C, T>(in x[B, C, T], out y[B, T, C]) {
+    const epsilon[];
+    sequence = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    normalized = layer_norm(x=sequence.y, epsilon=epsilon);
+    activation = silu(x=normalized.y, y=y);
+}
+
+// Face features follow the pose frames. Prepend one empty set for the reference image.
+module wan_face_encoder<B, F, C, HIDDEN, GROUPS, D>(
+    in motion[B, 4 * F - 3, C], out y[B, F + 1, GROUPS + 1, D]) {
+    const padding[1, 1, 1, D];
+    local = wan_face_temporal<CO=GROUPS * HIDDEN, STRIDE=1>(x=motion);
+    heads = unflatten<AXIS=1, FACTOR=GROUPS>(x=local.y);
+    independent = flatten<AXIS=0>(x=heads.y);
+    first = wan_face_activation(x=independent.y);
+    down1 = wan_face_temporal<CO=HIDDEN, STRIDE=2>(x=first.y);
+    second = wan_face_activation(x=down1.y);
+    down2 = wan_face_temporal<CO=HIDDEN, STRIDE=2>(x=second.y);
+    third = wan_face_activation(x=down2.y);
+    projected = biased_fc<OUTPUT=D>(x=third.y);
+    batches = unflatten<AXIS=0, FACTOR=B>(x=projected.y);
+    frames = permute<ORDER=(0, 2, 1, 3)>(x=batches.y);
+    extra = repeat<REPEATS=(B, F, 1, 1)>(x=padding);
+    tokens = cat<AXIS=2>(a=frames.y, b=extra.y);
+    sample = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=tokens.y);
+    reference = zeros_like(x=sample.y);
+    ordered = cat<AXIS=1>(a=reference.y, b=tokens.y, y=y);
+}
+
+// Fold time into the batch for frame-local attention. Each patch sees only its own face tokens.
+module wan_face_adapter<B, T, P, N, D, HEADS>(
+    in x[B, T * P, D], in face[B, T, N, D], out y[B, T * P, D]) {
+    const query_epsilon[];
+    const context_epsilon[];
+    const q_scale[exact_div(D, HEADS)];
+    const k_scale[exact_div(D, HEADS)];
+    const q_epsilon[];
+    const k_epsilon[];
+    query = layer_norm(x=x, epsilon=query_epsilon);
+    condition = layer_norm(x=face, epsilon=context_epsilon);
+    context = flatten<AXIS=1>(x=condition.y);
+    q = biased_fc<OUTPUT=D>(x=query.y);
+    k = biased_fc<OUTPUT=D>(x=context.y);
+    v = biased_fc<OUTPUT=D>(x=context.y);
+    q_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=q.y);
+    k_frames = unflatten<AXIS=1, FACTOR=T>(x=k.y);
+    v_frames = unflatten<AXIS=1, FACTOR=T>(x=v.y);
+    k_batch = flatten<AXIS=0>(x=k_frames.y);
+    v_batch = flatten<AXIS=0>(x=v_frames.y);
+    k_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=k_batch.y);
+    v_heads = unflatten<AXIS=2, FACTOR=HEADS>(x=v_batch.y);
+    q_norm = rms_norm(x=q_heads.y, weight=q_scale, epsilon=q_epsilon);
+    k_norm = rms_norm(x=k_heads.y, weight=k_scale, epsilon=k_epsilon);
+    q_frames = unflatten<AXIS=1, FACTOR=T>(x=q_norm.y);
+    q_batch = flatten<AXIS=0>(x=q_frames.y);
+    attention = wan_attention_sum(query=q_batch.y, key=k_norm.y, value=v_heads.y);
+    batch = unflatten<AXIS=0, FACTOR=B>(x=attention.y);
+    sequence = flatten<AXIS=1>(x=batch.y);
+    output = biased_fc<OUTPUT=D>(x=sequence.y, y=y);
+}

@@ -1,0 +1,23 @@
+from wan_animate import wan_animated_video;
+from wan_motion import wan_motion_encode;
+
+static CHANNELS = [
+    {width: 64}, {width: 128}, {width: 256}, {width: 512},
+    {width: 512}, {width: 512}, {width: 512}
+];
+
+module wan2_2_animate_motion<N>(in crops[N, 3, 512, 512], out motion[N, 512]) {
+    model = wan_motion_encode<SIDE=512, FIRST=32, STAGES=CHANNELS, STYLE=512,
+        CODES=20, MOTION=512>(crops=crops, motion=motion);
+}
+
+module wan2_2_animate_14b<B, F, H, W>(
+    in latent[B, 36, F + 1, 2 * H, 2 * W], in pose[B, 16, F, 2 * H, 2 * W],
+    in motion[B, 4 * F - 3, 512], in timestep[B], in text[B, 512, 4096],
+    in images[B, 257, 1280], out velocity[B, 16, F + 1, 2 * H, 2 * W]) {
+    model = wan_animated_video<B=B, F=F, H=H, W=W,
+        CI=36, CO=16, TEXT=4096, M=512, FREQ=256, D=5120, HEADS=40, FFN=13824,
+        LAYERS=40, LIMIT=1024, TOKENS=257, VISUAL=1280, MOTION=512, HIDDEN=1024,
+        GROUPS=4, INTERVAL=5>(latent=latent, pose=pose, motion=motion,
+        timestep=timestep, text=text, images=images, velocity=velocity);
+}

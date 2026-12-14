@@ -5,13 +5,14 @@ description: Run one Wan 2.1 or 2.2 transformer step on a video latent with a te
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
-These entries predict the velocity of a video latent at one diffusion
-step. The caller runs the text encoder, image encoder when needed, video
+The denoisers predict video latent velocity at one diffusion step.
+Wan Animate also has a separate [face encoder](#encode-face-motion). The caller runs the text encoder, image encoder when needed, video
 autoencoder and scheduler. Use the same checkpoint's scaling, prompt
 format and timestep schedule throughout a generation.
 
-All modules use the following positive sizes. `F`, `H` and `W`
-each index a rotary table with 1,024 rows, so keep each at most 1,024.
+The denoisers use the following positive sizes. Each rotary table has
+1,024 rows. Keep `F`, `H` and `W` at most 1,024 and reserve an extra
+frame slot when the entry includes a reference frame.
 
 | Size | Meaning |
 | --- | --- |
@@ -188,3 +189,60 @@ tensor, prompts, scales and scheduler state when crossing that
 boundary. Only the expert weights change at the switch.
 
 <EntryInterfaces usage="guide-a-video-with-vace" />
+
+## Encode face motion
+
+Wan 2.2 Animate has two calls. Run `wan2_2_animate_motion` once for
+the face crops of a clip, then reuse its output at each denoising step.
+
+Set `N` to a positive number of face crops. Pass `crops[N,3,512,512]`
+as BF16 RGB frames scaled to `[-1,1]`. Detect and align the face before
+the call. The output `motion[N,512]` contains one BF16 vector per crop,
+in input order. The encoder is frame independent. You can split a long
+clip into smaller calls and concatenate their results without overlap.
+There is no state between calls.
+
+For example, encode the 77 frames of one clip as `N=77` and reshape
+the result to `[1,77,512]`. If you batch several clips, keep the time
+order within each video. For the unconditional face input used in
+classifier-free guidance, encode crops filled with `-1` separately.
+
+<EntryInterfaces usage="encode-face-motion" />
+
+## Animate a video
+
+Call `wan2_2_animate_14b` once per scheduler step. Set `B`, `H` and
+`W` as for the other denoisers. Here `F` counts the pose latents.
+Use `1 ≤ F ≤ 1023`. The noisy video and output have one additional
+time slot at the front for the reference image. The input clip contains
+`4 * F - 3` frames, so the 77-frame example uses `F=20`.
+
+| Input | What to supply |
+| --- | --- |
+| `latent[B,36,F+1,2*H,2*W]` | 16 noisy channels, four conditioning-mask channels and 16 conditioning-latent channels, in that order |
+| `pose[B,16,F,2*H,2*W]` | Pose video encoded by the Wan VAE with its latent mean and standard deviation applied. Pose slot zero guides video slot one. |
+| `motion[B,4*F-3,512]` | Vectors from [Encode face motion](#encode-face-motion), grouped by video |
+| `images[B,257,1280]` | CLIP features of the reference character, including the leading token |
+| `text[B,512,4096]` | Padded UMT5 embeddings |
+| `timestep[B]` | One FP32 scheduler time per video |
+
+All other inputs use BF16. Supply the reference image latent at time
+zero with four mask values of one. Prepare the remaining conditioning
+channels according to the task. A mask value of one marks known content.
+Pack four successive frame masks into the channel axis, repeating the
+first mask four times before grouping.
+
+| Task | Conditioning after the reference slot |
+| --- | --- |
+| Animation | Encode the segment with zero-filled unknown frames. Mark any reused frames from the previous segment as known. |
+| Character replacement | Encode the prepared background and supply the keep mask. Invert a mask that marks the replacement region, and mark any reused frames as known. |
+
+The graph returns `velocity[B,16,F+1,2*H,2*W]`. At time `t₀`, pass
+that velocity and the current noisy channels to the scheduler. At `t₁`,
+replace the first 16 channels with its update and keep the remaining 20
+channels, pose, motion and prompt conditioning fixed. The model keeps no
+state between these calls. After the last update, drop the leading
+reference slot before decoding the video. Carry segment overlap outside
+the model.
+
+<EntryInterfaces usage="animate-a-video" />
