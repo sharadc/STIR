@@ -1,0 +1,43 @@
+from audio.whisper.whisper_ops import mel_convolution, whisper_encoder_block;
+from llm.llama.ops import fc;
+from multimodal.qwen2_audio.qwen2_audio import qwen2_audio_text;
+from torch.binary_ops import add;
+from torch.shape_ops import flatten, swap_axis, unflatten;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import vision_norm;
+
+// The complete padded window participates in attention. Each consecutive
+// group of four frames becomes one audio token in clip-major order.
+module voxtral_encoder<B, MEL, T, D, F, H, L, WIDTH>(
+    in features[B, MEL, 2 * T], out audio[B * exact_div(T, 4), WIDTH]) {
+    const positions[T, D];
+    conv1 = mel_convolution<OUTPUT=D, STRIDE=1>(x=features);
+    gelu1 = gelu<APPROXIMATE=0>(x=conv1.y);
+    conv2 = mel_convolution<OUTPUT=D, STRIDE=2>(x=gelu1.y);
+    gelu2 = gelu<APPROXIMATE=0>(x=conv2.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=gelu2.y);
+    embedded = add(a=rows.y, b=positions);
+    FOR layers[i in 0:L] {
+        block = whisper_encoder_block<FFN=F, H=H>(x=i == 0 ? embedded.y : layers[i - 1].block.y);
+    }
+    final_norm = vision_norm(x=layers[L - 1].block.y);
+    frames = flatten<AXIS=0>(x=final_norm.y);
+    groups = unflatten<AXIS=0, FACTOR=B * exact_div(T, 4)>(x=frames.y);
+    packed = flatten<AXIS=1>(x=groups.y);
+    first = fc<OUTPUT_DIM=WIDTH>(x=packed.y);
+    activated = gelu<APPROXIMATE=0>(x=first.y);
+    second = fc<OUTPUT_DIM=WIDTH>(x=activated.y, y=audio);
+}
+
+// Voxtral shares the expanded-prompt merge and cached decoder but uses
+// bias-free attention projections with an independent head dimension.
+module voxtral_text<Q, A, D, F, H, KV, HD, L, V, MAX_T>(
+    in extent past[1], in ids[Q], in audio[A, D], out logits[Q, V]) {
+    decoder = qwen2_audio_text<D=D, F=F, H=H, KV=KV, HD=HD, L=L, V=V, MAX_T=MAX_T>(
+        past=past, ids=ids, audio=audio, logits=logits);
+    FOR (i in 0:L) {
+        replace decoder.layers[i].block.attention.q_projection with fc<OUTPUT_DIM=H * HD>;
+        replace decoder.layers[i].block.attention.k_projection with fc<OUTPUT_DIM=KV * HD>;
+        replace decoder.layers[i].block.attention.v_projection with fc<OUTPUT_DIM=KV * HD>;
+    }
+}

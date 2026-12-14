@@ -1,0 +1,69 @@
+---
+title: Voxtral
+description: Encode 30-second audio windows, place their projections in a Voxtral prompt and continue generation with cached attention.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+Use the encoder and text entry from the same checkpoint. The width `D`
+is the number of channels in a projected audio token. `L` counts decoder
+layers. Both sizes are fixed by the checkpoint.
+
+| Checkpoint | Audio entry | Text entry | D | L |
+| --- | --- | --- | ---: | ---: |
+| Mini 3B 2507 | `voxtral_mini_3b_encoder` | `voxtral_mini_3b_text` | 3072 | 30 |
+| Small 24B 2507 | `voxtral_small_24b_encoder` | `voxtral_small_24b_text` | 5120 | 40 |
+
+For aligned streaming with a transcription delay, use the
+[Voxtral Realtime entries](../voxtral-realtime-arabic/#usage).
+
+## Encode audio windows
+
+Use the checkpoint processor on 16 kHz mono audio. Right-pad each
+recording to a multiple of 480,000 samples before computing its log-Mel
+features with a 160-sample hop. Split those features every 3,000 frames.
+Set `B ≥ 1` to the total number of windows across the recordings in prompt
+order. For example, a 35-second recording needs two windows.
+
+Pass BF16 `features[B, 128, 3000]` in window, Mel channel and time order.
+Keep the padded frames. Every window uses full attention without a frame
+mask. Four consecutive encoder rows produce one output row.
+Read BF16 `audio[B * 375, D]` in window order and then time order.
+Pass all 375 rows per window to the [text entry](#read-the-prompt),
+including the last padded window. The encoder has no state to carry.
+
+<EntryInterfaces usage="encode-audio-windows" />
+
+## Read the prompt
+
+Set `Q` to the number of new tokens after expanding the audio markers
+and `A` to the number of new audio rows. Use one unpadded sequence per
+call with `1 ≤ Q`, `0 ≤ A ≤ Q` and `P + Q ≤ 131072`. Here `P` counts
+previous positions including previously consumed audio markers.
+
+- Pass int64 `ids[Q]` from the checkpoint processor, in the range 0 to
+  131071. The processor expands each window into 375 copies of ID `24`.
+  Check that the total count of this ID equals `A`.
+- Pass BF16 `audio[A, D]`. The decoder consumes one row for each marker,
+  from left to right. Supply an empty matrix with the same width on a
+  text-only step.
+- Set the int64 extent `past[1]` to `[P]`. Read BF16 `logits[Q, 131072]`
+  for all new positions and use the last row to select the next token.
+
+| Call | Sizes | Inputs | Resulting cache length |
+| --- | --- | --- | --- |
+| Initial prompt | `Q` expanded tokens, `A=375 * B` for audio or zero for text | `past=[0]`, new IDs, audio matrix, empty state | `Q` |
+| Single token | `Q=1, A=0` | `past=[P]`, one text ID, empty audio, saved state | `P+1` |
+| Continue a turn | `Q` new tokens, `A` new rows | `past=[P]`, only the additional IDs and rows, saved state | `P+Q` |
+
+For every layer `i` from 0 through `L-1`, carry both `keys` and `values`
+under `model.decoder.layers[i].block.attention.cache`. Each is a BF16
+tensor shaped `[1, P, 8, 128]` in batch, position, KV head and channel order.
+
+For example, one window and eight other tokens give `Q=383, A=375`.
+Start with `past=[0]` and zero-length caches. Keep the returned 383-position
+tensors. For the first generated ID, set `Q=1, A=0`, pass `past=[383]`
+and those tensors, and keep the resulting 384-position caches. Start an
+unrelated prompt with empty caches and `past=[0]`.
+
+<EntryInterfaces usage="read-the-prompt" />

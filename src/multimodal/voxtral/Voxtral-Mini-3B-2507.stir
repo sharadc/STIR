@@ -1,0 +1,12 @@
+from voxtral import voxtral_encoder, voxtral_text;
+
+module voxtral_mini_3b_encoder<B>(in features[B, 128, 3000], out audio[B * 375, 3072]) {
+    model = voxtral_encoder<MEL=128, T=1500, D=1280, F=5120, H=20, L=32, WIDTH=3072>(
+        features=features, audio=audio);
+}
+
+module voxtral_mini_3b_text<Q, A>(in extent past[1], in ids[Q], in audio[A, 3072],
+    out logits[Q, 131072]) {
+    model = voxtral_text<D=3072, F=8192, H=32, KV=8, HD=128, L=30, V=131072, MAX_T=131072>(
+        past=past, ids=ids, audio=audio, logits=logits);
+}
