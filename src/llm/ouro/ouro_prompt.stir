@@ -105,13 +105,13 @@ module ouro_prompt<B, Q, D, H, KV, HD, F, LAYERS, STEPS, VOCAB>(
         const weights: ouro_weights<D, H, KV, HD, F>;
     }
     embedded = embedding(indices=ids, weight=token_weight);
-    FOR passes[p in 0:STEPS] {
+    for passes[p in 0:STEPS; carry hidden=embedded.y] {
         FOR layers[i in 0:LAYERS] {
-            block = ouro_block(x=(i > 0 ? layers[i - 1].block.y
-                : (p > 0 ? passes[p - 1].normalised.y : embedded.y)),
+            block = ouro_block(x=i > 0 ? layers[i - 1].block.y : hidden,
                 weights=physical[i].weights, cos=cos, sin=sin, bias=bias, epsilon=epsilon, scale=scale);
         }
         normalised = ouro_norm(x=layers[LAYERS - 1].block.y, weight=final_norm_weight, epsilon=epsilon);
+        next(hidden) = normalised.y;
     }
-    projected = linear(x=passes[STEPS - 1].normalised.y, weight=output_weight, y=logits);
+    projected = linear(x=hidden, weight=output_weight, y=logits);
 }
