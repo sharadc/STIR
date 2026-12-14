@@ -1,6 +1,7 @@
 from torch.binary_ops import add;
+from torch.creation_ops import full_like;
 from torch.nn_ops import embedding;
-from torch.shape_ops import cat, expand, flatten, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.shape_ops import cat, expand, flatten, select, slice, slice_scatter, swap_axis, unflatten, unsqueeze;
 from vision.common.transformer_ops import biased_fc, vision_norm;
 from vision.convnext.convnext_ops import spatial_conv;
 from vision.dinov2.dino_ops import dino_block;
@@ -37,15 +38,36 @@ module videomt_clip<B, F, R, PATCH, D, HEADS, FFN, REGISTERS, Q, C, EARLY, LATE>
     }
     frame_rows = unflatten<AXIS=0, FACTOR=B>(x=trunk[EARLY - 1].block.y);
     learned = unsqueeze<AXIS=0>(x=learned_queries);
-    FOR frames[frame in 0:F] {
+
+    // Readouts are frame-major even though the encoder batches the clip by video.
+    static SIDE = 4 * exact_div(R, PATCH);
+    static TOKENS = Q + 1 + REGISTERS + exact_div(R, PATCH) * exact_div(R, PATCH);
+    initial = expand<AXIS=0, SIZE=B>(x=learned.y);
+    rows = expand<AXIS=0, SIZE=F * B>(x=learned.y);
+    column = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=rows.y);
+    class_shape = expand<AXIS=2, SIZE=C>(x=column.y);
+    mask_column = unsqueeze<AXIS=3>(x=column.y);
+    mask_rows = expand<AXIS=2, SIZE=SIDE>(x=mask_column.y);
+    mask_shape = expand<AXIS=3, SIZE=SIDE>(x=mask_rows.y);
+    token = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=rows.y);
+    hidden_shape = expand<AXIS=1, SIZE=TOKENS>(x=token.y);
+    empty_classes = full_like(x=class_shape.y, value=0);
+    empty_masks = full_like(x=mask_shape.y, value=0);
+    empty_hidden = full_like(x=hidden_shape.y, value=0);
+    for frames[frame in 0:F; carry previous=initial.y, clip_classes=empty_classes.y,
+        clip_masks=empty_masks.y, clip_hidden=empty_hidden.y] {
         input = select<AXIS=1, INDEX=frame>(x=frame_rows.y);
-        IF (frame == 0) {
-            initial = expand<AXIS=0, SIZE=B>(x=learned.y);
-            queries = initial.y;
+        IF (F > 1) {
+            if (frame == 0) {
+                queries = previous;
+            }
+            else {
+                propagated = biased_fc<OUTPUT=D>(x=previous);
+                fused = add(a=propagated.y, b=learned.y, y=queries);
+            }
         }
         else {
-            propagated = biased_fc<OUTPUT=D>(x=frames[frame - 1].next_queries.y);
-            fused = add(a=propagated.y, b=learned.y, y=queries);
+            queries = previous;
         }
         joined = cat<AXIS=1>(a=queries, b=input.y);
         FOR tail[layer in 0:LATE] {
@@ -54,18 +76,18 @@ module videomt_clip<B, F, R, PATCH, D, HEADS, FFN, REGISTERS, Q, C, EARLY, LATE>
         next_queries = slice<AXIS=1, START=0, STOP=Q, STEP=1>(x=tail[LATE - 1].block.y);
         norm = vision_norm(x=tail[LATE - 1].block.y);
         readout = videomt_readout<Q=Q, G=exact_div(R, PATCH), REGISTERS=REGISTERS, C=C>(x=norm.y);
-        IF (frame == 0) {
-            clip_classes = readout.classes;
-            clip_masks = readout.masks;
-            clip_hidden = norm.y;
-        }
-        else {
-            append_classes = cat<AXIS=0>(a=frames[frame - 1].clip_classes, b=readout.classes, y=clip_classes);
-            append_masks = cat<AXIS=0>(a=frames[frame - 1].clip_masks, b=readout.masks, y=clip_masks);
-            append_hidden = cat<AXIS=0>(a=frames[frame - 1].clip_hidden, b=norm.y, y=clip_hidden);
-        }
+        write_classes = slice_scatter<AXIS=0, START=frame * B, STOP=(frame + 1) * B, STEP=1>(
+            x=clip_classes, src=readout.classes);
+        write_masks = slice_scatter<AXIS=0, START=frame * B, STOP=(frame + 1) * B, STEP=1>(
+            x=clip_masks, src=readout.masks);
+        write_hidden = slice_scatter<AXIS=0, START=frame * B, STOP=(frame + 1) * B, STEP=1>(
+            x=clip_hidden, src=norm.y);
+        next(previous) = next_queries.y;
+        next(clip_classes) = write_classes.y;
+        next(clip_masks) = write_masks.y;
+        next(clip_hidden) = write_hidden.y;
     }
-    classes = frames[F - 1].clip_classes;
-    masks = frames[F - 1].clip_masks;
-    hidden = frames[F - 1].clip_hidden;
+    classes = clip_classes;
+    masks = clip_masks;
+    hidden = clip_hidden;
 }

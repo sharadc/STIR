@@ -2,12 +2,13 @@ from vision.common.transformer_ops import biased_fc, vision_norm, vision_mlp,
     normalization_parameters;
 from torch.binary_ops import add, mul;
 from torch.cnn_primitives import conv2d;
+from torch.creation_ops import full_like;
 from torch.layout_primitives import contiguous;
 from torch.linalg_ops import matmul;
 from torch.nn_ops import embedding, layer_norm, softmax;
 from torch.reduction_ops import mean;
 from torch.selection_ops import index_select;
-from torch.shape_ops import cat, flatten, permute, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.shape_ops import cat, flatten, permute, select, slice, slice_scatter, swap_axis, unflatten, unsqueeze;
 from torch.unary_ops import gelu;
 
 // The caller supplies nearest patch positions and, in 16x mode, the stock row permutation.
@@ -76,7 +77,8 @@ module minicpm_v47_window_attention<T, D, HEADS>(in x[1, T, D], out y[1, T, D]) 
     key = swap_axis<AXIS0=1, AXIS1=2>(x=k_rows.y);
     value = swap_axis<AXIS0=1, AXIS1=2>(x=v_rows.y);
     static WINDOWS = exact_div(T, 4);
-    FOR windows[i in 0:WINDOWS] {
+    blank = full_like(x=v_rows.y, value=0);
+    for windows[i in 0:WINDOWS; carry tokens=blank.y] {
         q = slice<AXIS=2, START=i * 4, STOP=(i + 1) * 4, STEP=1>(x=query.y);
         k = slice<AXIS=2, START=i * 4, STOP=(i + 1) * 4, STEP=1>(x=key.y);
         v = slice<AXIS=2, START=i * 4, STOP=(i + 1) * 4, STEP=1>(x=value.y);
@@ -87,14 +89,11 @@ module minicpm_v47_window_attention<T, D, HEADS>(in x[1, T, D], out y[1, T, D]) 
         mixed = matmul(a=weights.y, b=v.y);
         token_order = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
         packed = contiguous(x=token_order.y);
-        IF (i == 0) {
-            tokens = packed.y;
-        }
-        else {
-            merged = cat<AXIS=1>(a=windows[i - 1].tokens, b=packed.y, y=tokens);
-        }
+        write = slice_scatter<AXIS=1, START=i * 4, STOP=(i + 1) * 4, STEP=1>(
+            x=tokens, src=packed.y);
+        next(tokens) = write.y;
     }
-    flattened = flatten<AXIS=2>(x=windows[WINDOWS - 1].tokens);
+    flattened = flatten<AXIS=2>(x=tokens);
     output = biased_fc<OUTPUT=D>(x=flattened.y, y=y);
 }
 
