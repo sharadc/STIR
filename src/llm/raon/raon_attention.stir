@@ -8,7 +8,7 @@ from torch.layout_primitives import contiguous;
 from torch.nn_ops import conv1d, safe_softmax;
 from torch.reduction_ops import norm as vector_norm;
 from torch.shape_ops import unsqueeze, squeeze, expand, flatten, unflatten, swap_axis;
-from torch.shape_ops import cat, slice, split, select;
+from torch.shape_ops import cat, slice, split, select, select_scatter;
 from torch.unary_ops import silu, sigmoid, exp, neg, abs, log1p, clamp_min;
 
 module raon_short_conv<B, Q, C, KERNEL, CACHED>(in x[B, Q, C], out y[B, Q, C]) {
@@ -82,25 +82,25 @@ module raon_rda_scan<B, Q, H, K, V, CACHED>(
     else {
         empty = full_like(x=memory, value=zero, y=initial);
     }
-    FOR steps[i in 0:Q] {
+    // The readout uses the accumulator's element type, even when v has lower precision.
+    column = select<AXIS=3, INDEX=0>(x=initial);
+    row = unsqueeze<AXIS=1>(x=column.y);
+    prototype = expand<AXIS=1, SIZE=Q>(x=row.y);
+    blank = full_like(x=prototype.y, value=zero);
+    for steps[i in 0:Q; carry recurrent=initial, readouts=blank.y] {
         query = select<AXIS=1, INDEX=i>(x=q);
         key = select<AXIS=1, INDEX=i>(x=k);
         value = select<AXIS=1, INDEX=i>(x=v);
         decay = select<AXIS=1, INDEX=i>(x=alpha);
         erase = select<AXIS=1, INDEX=i>(x=beta);
         step = raon_rda_step(
-            memory=(i == 0 ? initial : steps[i - 1].step.next_memory),
-            q=query.y, k=key.y, v=value.y, alpha=decay.y, beta=erase.y);
-        row = unsqueeze<AXIS=1>(x=step.output);
-        IF (i == 0) {
-            rows = row.y;
-        }
-        else {
-            assembled = cat<AXIS=1>(a=steps[i - 1].rows, b=row.y, y=rows);
-        }
+            memory=recurrent, q=query.y, k=key.y, v=value.y, alpha=decay.y, beta=erase.y);
+        write = select_scatter<AXIS=1, INDEX=i>(x=readouts, src=step.output);
+        next(recurrent) = step.next_memory;
+        next(readouts) = write.y;
     }
-    next(memory) = steps[Q - 1].step.next_memory;
-    y = steps[Q - 1].rows;
+    next(memory) = recurrent;
+    y = readouts;
 }
 
 module raon_rda<B, Q, D, H, HD, DECAY_RANK, KERNEL, CACHED>(

@@ -5,7 +5,7 @@ from torch.binary_ops import add, mul;
 from torch.creation_ops import full_like;
 from torch.layout_primitives import contiguous;
 from torch.linalg_ops import matmul;
-from torch.shape_ops import cat, chunk, select, split, squeeze, swap_axis, unsqueeze;
+from torch.shape_ops import chunk, select, slice_scatter, split, squeeze, swap_axis, unsqueeze;
 from torch.unary_ops import exp, neg, silu, softplus;
 
 module jamba_scan<B, Q, C, S>(
@@ -25,27 +25,24 @@ module jamba_scan<B, Q, C, S>(
     initial_shape = select<AXIS=2, INDEX=0>(x=updates.y);
     initial = full_like(x=initial_shape.y, value=zero);
 
-    FOR time[t in 0:Q] {
+    blank = full_like(x=x, value=zero);
+    for time[t in 0:Q; carry recurrent=initial.y, scanned=blank.y] {
         retain = select<AXIS=2, INDEX=t>(x=propagation.y);
         update = select<AXIS=2, INDEX=t>(x=updates.y);
-        previous = (t == 0) ? initial.y : time[t - 1].advance.y;
-        retained = mul(a=retain.y, b=previous);
+        retained = mul(a=retain.y, b=recurrent);
         advance = add(a=retained.y, b=update.y);
         read_values = select<AXIS=1, INDEX=t>(x=read_vector);
         read_column = unsqueeze<AXIS=2>(x=read_values.y);
         current = matmul(a=advance.y, b=read_column.y);
-        IF (t == 0) {
-            scanned = current.y;
-        }
-        else {
-            appended = cat<AXIS=2>(a=time[t - 1].scanned, b=current.y, y=scanned);
-        }
+        write = slice_scatter<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=scanned, src=current.y);
+        next(recurrent) = advance.y;
+        next(scanned) = write.y;
     }
-    final_state = time[Q - 1].advance.y;
+    final_state = recurrent;
     skip_batch = unsqueeze<AXIS=0>(x=skip);
     skip_time = unsqueeze<AXIS=2>(x=skip_batch.y);
     direct = mul(a=x, b=skip_time.y);
-    signal = add(a=time[Q - 1].scanned, b=direct.y);
+    signal = add(a=scanned, b=direct.y);
     activated = silu(x=gate);
     output = mul(a=signal.y, b=activated.y, y=y);
 }
