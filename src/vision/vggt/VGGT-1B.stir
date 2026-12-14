@@ -1,0 +1,14 @@
+from vggt import vggt_reconstruct;
+
+static LAYERS = {low: 4, mid: 11, high: 17, last: 23};
+static CHANNELS = {low: 256, mid: 512, high: 1024, last: 1024};
+
+module vggt_1b<B, V>(
+    in images[B, V, 3, 518, 518], out pose[B, V, 9],
+    out depth[B, V, 518, 518, 1], out depth_conf[B, V, 518, 518],
+    out world_points[B, V, 518, 518, 3], out world_points_conf[B, V, 518, 518]) {
+    model = vggt_reconstruct<G=37, K=14, D=1024, HEADS=16, DEPTH=24,
+        CAMERA_DEPTH=4, F=256, TAPS=LAYERS, WIDTHS=CHANNELS>(
+        images=images, pose=pose, depth=depth, depth_conf=depth_conf,
+        world_points=world_points, world_points_conf=world_points_conf);
+}

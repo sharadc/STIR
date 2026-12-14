@@ -1,0 +1,54 @@
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vggt_blocks import vggt_block;
+from torch.attention_tables import split_qkv;
+from torch.binary_ops import add, mul;
+from torch.nn_ops import layer_norm;
+from torch.shape_ops import cat, expand, select, slice;
+from torch.unary_ops import gelu, silu, relu;
+
+module vggt_refine<B, V, D, HEADS, DEPTH>(in tokens[B, V, D], in prior[B, V, 9], out delta[B, V, 9]) {
+    const epsilon[];
+    const one[];
+    embed = biased_fc<OUTPUT=D>(x=prior);
+    activated = silu(x=embed.y);
+    projection = biased_fc<OUTPUT=3 * D>(x=activated.y);
+    controls = split_qkv<D=D>(x=projection.y);
+    normalized = layer_norm(x=tokens, epsilon=epsilon);
+    gain = add(a=controls.k, b=one);
+    scaled = mul(a=normalized.y, b=gain.y);
+    shifted = add(a=scaled.y, b=controls.q);
+    gated = mul(a=controls.v, b=shifted.y);
+    initial = add(a=gated.y, b=tokens);
+    FOR layers[i in 0:DEPTH] {
+        block = vggt_block<HEADS=HEADS>(x=i == 0 ? initial.y : layers[i - 1].block.y);
+    }
+    norm = vision_norm(x=layers[DEPTH - 1].block.y);
+    hidden = biased_fc<OUTPUT=exact_div(D, 2)>(x=norm.y);
+    response = gelu<APPROXIMATE=0>(x=hidden.y);
+    out_pose = biased_fc<OUTPUT=9>(x=response.y, y=delta);
+}
+
+// Refine the raw nine values with one shared regressor, then activate just the fields of view.
+module vggt_camera<B, V, P, D, HEADS, DEPTH>(in x[B, V, P, D], out pose[B, V, 9]) {
+    const empty[1, 1, 9];
+    token = select<AXIS=2, INDEX=0>(x=x);
+    norm = vision_norm(x=token.y);
+    scenes = expand<AXIS=0, SIZE=B>(x=empty);
+    initial = expand<AXIS=1, SIZE=V>(x=scenes.y);
+    FOR steps[t in 0:4] {
+        regressor = vggt_refine<HEADS=HEADS, DEPTH=DEPTH>(
+            tokens=norm.y, prior=t == 0 ? initial.y : steps[t - 1].estimate);
+        IF (t == 0) {
+            estimate = regressor.delta;
+        }
+        else {
+            update = add(a=steps[t - 1].estimate, b=regressor.delta, y=estimate);
+        }
+    }
+    translation = slice<AXIS=2, START=0, STOP=3, STEP=1>(x=steps[3].estimate);
+    quaternion = slice<AXIS=2, START=3, STOP=7, STEP=1>(x=steps[3].estimate);
+    field = slice<AXIS=2, START=7, STOP=9, STEP=1>(x=steps[3].estimate);
+    fov = relu(x=field.y);
+    extrinsics = cat<AXIS=2>(a=translation.y, b=quaternion.y);
+    result = cat<AXIS=2>(a=extrinsics.y, b=fov.y, y=pose);
+}

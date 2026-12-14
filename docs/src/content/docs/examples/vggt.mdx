@@ -1,0 +1,48 @@
+---
+title: Meta VGGT
+description: Recover camera poses, depth and dense 3D coordinates from square RGB views with VGGT-1B.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Reconstruct a scene
+
+Call `vggt_1b` once with all views of each scene. At elaboration, set
+`B` to the number of independent scenes and `V` to the number of views
+per scene. Both are positive integers. A single image works with
+`B=1, V=1`. Group scenes with the same view count since there is no
+padding mask. The first view anchors the coordinate system.
+
+Pass `images[B, V, 3, 518, 518]` in RGB channel order with BF16 values
+in `[0, 1]`. Resize and pad or crop to the square grid before the call.
+Keep that transform if you need to map results back to the original
+pixels. The encoder subtracts the channel means and divides by the
+standard deviations internally.
+
+The prediction heads return FP32 tensors in input view order. Let
+`H=W=518`. The coordinate or depth channel comes last.
+
+| Output | Shape | Interpretation |
+| --- | --- | --- |
+| `pose` | `[B, V, 9]` | World-to-camera translation, quaternion in XYZW order, then vertical and horizontal fields of view in radians |
+| `depth` | `[B, V, H, W, 1]` | Positive depth in each camera view |
+| `depth_conf` | `[B, V, H, W]` | Confidence for the corresponding depth pixel |
+| `world_points` | `[B, V, H, W, 3]` | XYZ coordinates in the shared scene frame |
+| `world_points_conf` | `[B, V, H, W]` | Confidence for each XYZ prediction |
+
+Each confidence head returns `1 + exp(score)`. Higher values indicate
+more confidence. Use the map paired with the prediction you are filtering.
+The predictions share the model's scene scale. Calibrate that scale
+externally if you need physical units.
+
+For example, set `B=1, V=3` for three photographs of a room. Use
+`world_points[0, 2, y, x]` for the point seen at row `y`, column `x`
+of the third prepared photograph. Look up its confidence at
+`world_points_conf[0, 2, y, x]`.
+
+The call includes four camera refinements and both dense heads. It has
+no persistent state. To add a fourth photograph, elaborate with `V=4`
+and pass all four views again with the same first view. The optional
+query-point tracker is outside this entry.
+
+<EntryInterfaces usage="reconstruct-a-scene" />

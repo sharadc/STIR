@@ -1,0 +1,83 @@
+from vggt_blocks import vggt_block, vggt_view_block;
+from vision.convnext.convnext_ops import spatial_conv;
+from vision.common.transformer_ops import vision_norm;
+from torch.binary_ops import add, sub, div;
+from torch.quantile_ops import cat_three;
+from torch.shape_ops import cat, expand, flatten, unflatten, swap_axis, slice;
+
+module vggt_patches<M, G, K, D, HEADS, DEPTH>(
+    in images[M, 3, G * K, G * K], out y[M, G * G, D]) {
+    const cls[1, 1, D];
+    const positions[1, 1 + G * G, D];
+    const registers[1, 4, D];
+    embed = spatial_conv<OUTPUT=D, KERNEL=K, STRIDE=K, PADDING=0, GROUPS=1>(x=images);
+    flat = flatten<AXIS=2>(x=embed.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=flat.y);
+    class_token = expand<AXIS=0, SIZE=M>(x=cls);
+    sequence = cat<AXIS=1>(a=class_token.y, b=tokens.y);
+    located = add(a=sequence.y, b=positions);
+    first = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=located.y);
+    patches = slice<AXIS=1, START=1, STOP=1 + G * G, STEP=1>(x=located.y);
+    extra = expand<AXIS=0, SIZE=M>(x=registers);
+    initial = cat_three<AXIS=1>(a=first.y, b=extra.y, c=patches.y);
+    FOR layers[i in 0:DEPTH] {
+        block = vggt_block<HEADS=HEADS>(x=i == 0 ? initial.y : layers[i - 1].block.y);
+    }
+    norm = vision_norm(x=layers[DEPTH - 1].block.y);
+    grid = slice<AXIS=1, START=5, STOP=5 + G * G, STEP=1>(x=norm.y, y=y);
+}
+
+// The first image anchors the scene. Every later image uses the second learned prefix.
+module vggt_prefix<B, V, N, D>(out y[B * V, N, D]) {
+    const tokens[1, 2, N, D];
+    first = slice<AXIS=1, START=0, STOP=1, STEP=1>(x=tokens);
+    anchor = expand<AXIS=0, SIZE=B>(x=first.y);
+    next = slice<AXIS=1, START=1, STOP=2, STEP=1>(x=tokens);
+    scenes = expand<AXIS=0, SIZE=B>(x=next.y);
+    rest = expand<AXIS=1, SIZE=V - 1>(x=scenes.y);
+    combined = cat<AXIS=1>(a=anchor.y, b=rest.y);
+    batch = flatten<AXIS=0>(x=combined.y, y=y);
+}
+
+module vggt_pair<B, V, P, D, HEADS, N>(
+    in x[B * V, P, D], in positions[B * V, P, 2], in scene_positions[B, V * P, 2],
+    in cosines[N, exact_div(D, 2 * HEADS)], in sines[N, exact_div(D, 2 * HEADS)],
+    out frame[B, V, P, D], out scene[B, V, P, D], out y[B * V, P, D]) {
+    local = vggt_view_block<HEADS=HEADS>(x=x, positions=positions, cosines=cosines, sines=sines);
+    frames = unflatten<AXIS=0, FACTOR=B>(x=local.y, y=frame);
+    joined = flatten<AXIS=1>(x=frame);
+    global = vggt_view_block<HEADS=HEADS>(x=joined.y, positions=scene_positions,
+        cosines=cosines, sines=sines);
+    views = unflatten<AXIS=1, FACTOR=V>(x=global.y, y=scene);
+    separate = flatten<AXIS=0>(x=scene, y=y);
+}
+
+module vggt_encoder<B, V, G, K, D, HEADS, DEPTH, static TAPS>(
+    in images[B, V, 3, G * K, G * K],
+    out low[B, V, 5 + G * G, 2 * D], out mid[B, V, 5 + G * G, 2 * D],
+    out high[B, V, 5 + G * G, 2 * D], out final[B, V, 5 + G * G, 2 * D]) {
+    const mean[1, 1, 3, 1, 1];
+    const std[1, 1, 3, 1, 1];
+    const indices[1, 5 + G * G, 2];
+    const cosines[1 + G, exact_div(D, 2 * HEADS)];
+    const sines[1 + G, exact_div(D, 2 * HEADS)];
+    centered = sub(a=images, b=mean);
+    normalized = div(a=centered.y, b=std);
+    batch = flatten<AXIS=0>(x=normalized.y);
+    visual = vggt_patches<G=G, K=K, D=D, HEADS=HEADS, DEPTH=DEPTH>(images=batch.y);
+    camera = vggt_prefix<B=B, V=V, N=1, D=D>();
+    registers = vggt_prefix<B=B, V=V, N=4, D=D>();
+    initial = cat_three<AXIS=1>(a=camera.y, b=registers.y, c=visual.y);
+    positions = expand<AXIS=0, SIZE=B * V>(x=indices);
+    views = unflatten<AXIS=0, FACTOR=B>(x=positions.y);
+    all_positions = flatten<AXIS=1>(x=views.y);
+    FOR layers[i in 0:TAPS.last + 1] {
+        pair = vggt_pair<B=B, V=V, HEADS=HEADS>(
+            x=i == 0 ? initial.y : layers[i - 1].pair.y,
+            positions=positions.y, scene_positions=all_positions.y, cosines=cosines, sines=sines);
+    }
+    tap0 = cat<AXIS=3>(a=layers[TAPS.low].pair.frame, b=layers[TAPS.low].pair.scene, y=low);
+    tap1 = cat<AXIS=3>(a=layers[TAPS.mid].pair.frame, b=layers[TAPS.mid].pair.scene, y=mid);
+    tap2 = cat<AXIS=3>(a=layers[TAPS.high].pair.frame, b=layers[TAPS.high].pair.scene, y=high);
+    tap3 = cat<AXIS=3>(a=layers[TAPS.last].pair.frame, b=layers[TAPS.last].pair.scene, y=final);
+}

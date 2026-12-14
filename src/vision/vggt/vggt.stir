@@ -1,0 +1,21 @@
+from vggt_encoder import vggt_encoder;
+from vggt_camera import vggt_camera;
+from vggt_dense import vggt_dense;
+from torch.audio_sequence_ops import to_float;
+
+module vggt_reconstruct<B, V, G, K, D, HEADS, DEPTH, CAMERA_DEPTH, F, static TAPS, static WIDTHS>(
+    in images[B, V, 3, G * K, G * K], out pose[B, V, 9],
+    out depth[B, V, G * K, G * K, 1], out depth_conf[B, V, G * K, G * K],
+    out world_points[B, V, G * K, G * K, 3], out world_points_conf[B, V, G * K, G * K]) {
+    encoder = vggt_encoder<G=G, K=K, D=D, HEADS=HEADS, DEPTH=DEPTH, TAPS=TAPS>(images=images);
+    low = to_float(x=encoder.low);
+    mid = to_float(x=encoder.mid);
+    high = to_float(x=encoder.high);
+    final = to_float(x=encoder.final);
+    camera = vggt_camera<HEADS=HEADS, DEPTH=CAMERA_DEPTH>(x=final.y, pose=pose);
+    depth_head = vggt_dense<G=G, K=K, F=F, N=1, WIDTHS=WIDTHS>(
+        low=low.y, mid=mid.y, high=high.y, final=final.y, values=depth, confidence=depth_conf);
+    point_head = vggt_dense<G=G, K=K, F=F, N=3, WIDTHS=WIDTHS>(
+        low=low.y, mid=mid.y, high=high.y, final=final.y,
+        values=world_points, confidence=world_points_conf);
+}

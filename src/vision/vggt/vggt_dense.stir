@@ -1,0 +1,105 @@
+from vision.common.transformer_ops import vision_norm;
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.binary_ops import add, mul;
+from torch.cnn_primitives import conv2d;
+from torch.depth_primitives import bilinear2d;
+from torch.mask_prediction import conv_transpose2d;
+from torch.shape_ops import expand, flatten, permute, select, slice, swap_axis, unflatten;
+from torch.unary_ops import abs, exp, expm1, relu, sign;
+
+module vggt_grid<B, C, G>(in x[B, C, G, G], out y[B, C, G, G]) {
+    const uv[1, C, G, G];
+    batch = expand<AXIS=0, SIZE=B>(x=uv);
+    placed = add(a=x, b=batch.y, y=y);
+}
+
+module vggt_stage<B, V, G, D, C, F, SCALE>(
+    in tokens[B, V, 5 + G * G, D], out y) {
+    patches = slice<AXIS=2, START=5, STOP=5 + G * G, STEP=1>(x=tokens);
+    batch = flatten<AXIS=0>(x=patches.y);
+    norm = vision_norm(x=batch.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=norm.y);
+    grid = unflatten<AXIS=2, FACTOR=G>(x=channels.y);
+    project = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=grid.y);
+    pos = vggt_grid(x=project.y);
+    IF (SCALE > 1) {
+        const up_weight[C, C, SCALE, SCALE];
+        const up_bias[C];
+        up = conv_transpose2d<STRIDE=SCALE>(x=pos.y, weight=up_weight, bias=up_bias, y=level);
+    }
+    else {
+        IF (SCALE == 1) {
+            level = pos.y;
+        }
+        else {
+            down = spatial_conv<OUTPUT=C, KERNEL=3, STRIDE=2, PADDING=1, GROUPS=1>(x=pos.y, y=level);
+        }
+    }
+    const weight[F, C, 3, 3];
+    unify = conv2d<SH=1, SW=1, PH=1, PW=1, DH=1, DW=1, GROUPS=1>(x=level, weight=weight, y=y);
+}
+
+module vggt_residual<B, C, G>(in x[B, C, G, G], out y[B, C, G, G]) {
+    // The first activation also updates the residual branch in the source model.
+    first = relu(x=x);
+    conv1 = spatial_conv<OUTPUT=C, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=first.y);
+    second = relu(x=conv1.y);
+    conv2 = spatial_conv<OUTPUT=C, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=second.y);
+    residual = add(a=conv2.y, b=first.y, y=y);
+}
+
+module vggt_resize<B, C, G, SIDE>(in x[B, C, G, G], out y[B, C, SIDE, SIDE]) {
+    skip = vggt_residual(x=x);
+    enlarged = bilinear2d<OH=SIDE, OW=SIDE, ALIGN_CORNERS=1>(x=skip.y);
+    project = spatial_conv<OUTPUT=C, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=enlarged.y, y=y);
+}
+
+module vggt_fuse<B, C, G, SIDE>(in x[B, C, G, G], in level[B, C, G, G], out y[B, C, SIDE, SIDE]) {
+    detail = vggt_residual(x=level);
+    joined = add(a=x, b=detail.y);
+    refine = vggt_resize<SIDE=SIDE>(x=joined.y, y=y);
+}
+
+module vggt_pyramid<B, V, G, D, F, static WIDTHS>(
+    in low[B, V, 5 + G * G, D], in mid[B, V, 5 + G * G, D],
+    in high[B, V, 5 + G * G, D], in final[B, V, 5 + G * G, D], out y[B * V, F, 8 * G, 8 * G]) {
+    a = vggt_stage<G=G, C=WIDTHS.low, F=F, SCALE=4>(tokens=low);
+    b = vggt_stage<G=G, C=WIDTHS.mid, F=F, SCALE=2>(tokens=mid);
+    c = vggt_stage<G=G, C=WIDTHS.high, F=F, SCALE=1>(tokens=high);
+    d = vggt_stage<G=G, C=WIDTHS.last, F=F, SCALE=0>(tokens=final);
+    fourth = vggt_resize<SIDE=G>(x=d.y);
+    third = vggt_fuse<SIDE=2 * G>(x=fourth.y, level=c.y);
+    second = vggt_fuse<SIDE=4 * G>(x=third.y, level=b.y);
+    first = vggt_fuse<SIDE=8 * G>(x=second.y, level=a.y, y=y);
+}
+
+// One channel for depth or three signed world coordinates, with a separate confidence channel.
+module vggt_dense<B, V, G, D, F, K, N, static WIDTHS>(
+    in low[B, V, 5 + G * G, D], in mid[B, V, 5 + G * G, D],
+    in high[B, V, 5 + G * G, D], in final[B, V, 5 + G * G, D],
+    out values[B, V, G * K, G * K, N], out confidence[B, V, G * K, G * K]) {
+    const one[];
+    pyramid = vggt_pyramid<G=G, F=F, WIDTHS=WIDTHS>(low=low, mid=mid, high=high, final=final);
+    reduce = spatial_conv<OUTPUT=exact_div(F, 2), KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=pyramid.y);
+    full = bilinear2d<OH=G * K, OW=G * K, ALIGN_CORNERS=1>(x=reduce.y);
+    pos = vggt_grid(x=full.y);
+    hidden = spatial_conv<OUTPUT=32, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=pos.y);
+    activation = relu(x=hidden.y);
+    readout = spatial_conv<OUTPUT=N + 1, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=activation.y);
+    rows = permute<ORDER=(0, 2, 3, 1)>(x=readout.y);
+    raw = slice<AXIS=3, START=0, STOP=N, STEP=1>(x=rows.y);
+    IF (N == 1) {
+        depth = exp(x=raw.y, y=predicted);
+    }
+    else {
+        direction = sign(x=raw.y);
+        magnitude = abs(x=raw.y);
+        length = expm1(x=magnitude.y);
+        point = mul(a=direction.y, b=length.y, y=predicted);
+    }
+    score = select<AXIS=3, INDEX=N>(x=rows.y);
+    positive = exp(x=score.y);
+    offset = add(a=positive.y, b=one);
+    separate = unflatten<AXIS=0, FACTOR=B>(x=predicted, y=values);
+    scores = unflatten<AXIS=0, FACTOR=B>(x=offset.y, y=confidence);
+}
