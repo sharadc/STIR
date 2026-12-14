@@ -67,8 +67,8 @@ module recurloop_prompt_forward<B, Q, D, H, S, T, V, MAX_T>(
         noise_lane = unsqueeze<AXIS=2>(x=pass_noise.y);
         initial = cat<AXIS=2>(a=noise_lane.y, b=noise_lane.y);
 
-        FOR core[r in 0:T] {
-            injection = recurloop_injection(x=r == 0 ? initial.y : core[r - 1].hidden,
+        for core[r in 0:T; carry recurrent=initial.y] {
+            injection = recurloop_injection(x=recurrent,
                 prelude=prelude_state.y, dt_bias=adapter_dt, A_log=adapter_A, weights=adapter_weight);
             FOR layers[i in 0:S] {
                 block = recurloop_block<Q=Q, P=0, D=D, H=H>(
@@ -77,9 +77,9 @@ module recurloop_prompt_forward<B, Q, D, H, S, T, V, MAX_T>(
                     router_epsilon=router_epsilon, mlp_scale=mlp_scale,
                     prefix_k=empty_prefix.y, prefix_v=empty_prefix.y);
             }
-            hidden = layers[S - 1].block.y;
+            next(recurrent) = layers[S - 1].block.y;
         }
-        coda_input = linear(x=core[T - 1].hidden, weight=coda_weight);
+        coda_input = linear(x=recurrent, weight=coda_weight);
         FOR coda[i in 0:S] {
             block = recurloop_block<Q=Q, P=0, D=D, H=H>(
                 x=i == 0 ? coda_input.y : coda[i - 1].block.y,
