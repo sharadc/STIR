@@ -93,7 +93,7 @@ module chunk_kda<B, Q, H, D, CHUNK, CACHED>(in query[B, Q, H, D], in key[B, Q, H
         empty = full_like(x=previous, value=zero, y=initial);
     }
     blank = full_like(x=new_values.y, value=zero);
-    FOR chunks[i in 0:floor_div(Q + CHUNK - 1, CHUNK)] {
+    for chunks[i in 0:floor_div(Q + CHUNK - 1, CHUNK); carry memory=initial, output=blank.y] {
         q = select<AXIS=2, INDEX=i>(x=q_chunks.y);
         k = select<AXIS=2, INDEX=i>(x=k_chunks.y);
         v = select<AXIS=2, INDEX=i>(x=new_values.y);
@@ -101,13 +101,14 @@ module chunk_kda<B, Q, H, D, CHUNK, CACHED>(in query[B, Q, H, D], in key[B, Q, H
         decay = select<AXIS=2, INDEX=i>(x=pairwise.y);
         k_cum = select<AXIS=2, INDEX=i>(x=k_cumulative.y);
         step = kda_chunk<CHUNK=CHUNK>(
-            state=i == 0 ? initial : chunks[i - 1].step.new_state, query=q.y, key=k.y, values=v.y,
+            state=memory, query=q.y, key=k.y, values=v.y,
             g=chunk_g.y, decay=decay.y, k_cumulative=k_cum.y, upper=upper.y);
-        write = select_scatter<AXIS=2, INDEX=i>(
-            x=i == 0 ? blank.y : chunks[i - 1].write.y, src=step.y);
+        write = select_scatter<AXIS=2, INDEX=i>(x=output, src=step.y);
+        next(memory) = step.new_state;
+        next(output) = write.y;
     }
-    new_state = chunks[floor_div(Q + CHUNK - 1, CHUNK) - 1].step.new_state;
-    merged = flatten<AXIS=2>(x=chunks[floor_div(Q + CHUNK - 1, CHUNK) - 1].write.y);
+    new_state = memory;
+    merged = flatten<AXIS=2>(x=output);
     trimmed = slice<AXIS=2, START=0, STOP=Q, STEP=1>(x=merged.y);
     tokens = swap_axis<AXIS0=1, AXIS1=2>(x=trimmed.y, y=y);
 }

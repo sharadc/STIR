@@ -161,19 +161,20 @@ module solar_open2_kda_recurrence<B, Q, H, HD, CACHED>(
         empty = full_like(x=previous, value=0, y=initial);
     }
     blank = full_like(x=v_rows.y, value=0);
-    FOR tokens[i in 0:Q] {
+    for tokens[i in 0:Q; carry memory=initial, readouts=blank.y] {
         q = select<AXIS=2, INDEX=i>(x=scaled.y);
         k = select<AXIS=2, INDEX=i>(x=k_rows.y);
         v = select<AXIS=2, INDEX=i>(x=v_rows.y);
         g = select<AXIS=2, INDEX=i>(x=g_rows.y);
         b = select<AXIS=2, INDEX=i>(x=beta_rows.y);
         step = solar_open2_kda_row(query=q.y, key=k.y, value=v.y, decay=g.y, beta=b.y,
-            previous=(i == 0 ? initial : tokens[i - 1].step.next_state));
-        write = select_scatter<AXIS=2, INDEX=i>(
-            x=(i == 0 ? blank.y : tokens[i - 1].write.y), src=step.y);
+            previous=memory);
+        write = select_scatter<AXIS=2, INDEX=i>(x=readouts, src=step.y);
+        next(memory) = step.next_state;
+        next(readouts) = write.y;
     }
-    next_state = tokens[Q - 1].step.next_state;
-    rows = swap_axis<AXIS0=1, AXIS1=2>(x=tokens[Q - 1].write.y);
+    next_state = memory;
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=readouts);
     output = contiguous(x=rows.y, y=y);
 }
 
