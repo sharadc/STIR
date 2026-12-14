@@ -1,0 +1,12 @@
+from llava_next_video import llava_next_video_encoder, llava_next_video_text;
+
+module llava_next_video_7b_encoder<T>(in pixels[T, 3, 336, 336], out video[T * 144, 4096]) {
+    model = llava_next_video_encoder<IMAGE=336, PATCH=14, D=1024, F=4096, H=16, L=24, WIDTH=4096>(
+        pixels=pixels, video=video);
+}
+
+module llava_next_video_7b_text<Q, N>(in extent past[1], in ids[Q], in video[N, 4096],
+    out logits[Q, 32064]) {
+    model = llava_next_video_text<D=4096, F=11008, H=32, KV=32, L=32,
+        V=32064, MAX_T=4096, LINEAR=1>(past=past, ids=ids, video=video, logits=logits);
+}

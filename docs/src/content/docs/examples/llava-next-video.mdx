@@ -1,0 +1,71 @@
+---
+title: LLaVA-NeXT-Video
+description: Project sampled video frames, expand a video prompt and keep the decoder cache for a follow-up turn.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+These entries cover video and text prompts. Use the same size and weights
+for both calls. Each DPO release uses the entries of its base size.
+The separate still-image tiling path is outside these calls.
+
+| Size | Frame entry | Text entry | Width D | Video ID | Vocabulary V | Layers L | KV heads K |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 7B | `llava_next_video_7b_encoder` | `llava_next_video_7b_text` | 4096 | 32000 | 32064 | 32 | 32 |
+| 34B | `llava_next_video_34b_encoder` | `llava_next_video_34b_text` | 7168 | 64003 | 64064 | 60 | 8 |
+
+## Project video frames
+
+Choose the frames in playback order. Set `T ≥ 1` to the number selected.
+Pass the checkpoint processor’s BF16 `pixels[T, 3, 336, 336]` with RGB
+channels first. For 8-bit RGB frames, resize the short side to 336 with
+bicubic interpolation and center crop to 336 by 336. Divide by 255, then
+subtract each channel mean and divide by its standard deviation.
+
+| Channel | Mean | Standard deviation |
+| --- | ---: | ---: |
+| Red | 0.48145466 | 0.26862954 |
+| Green | 0.4578275 | 0.26130258 |
+| Blue | 0.40821073 | 0.27577711 |
+
+Each frame contributes a 24 by 24 grid of patches from the penultimate
+CLIP layer. The encoder drops the class token and averages each 2 by 2
+region. Read BF16 `video[T * 144, D]` with frames first and the 12 by 12
+locations in row-major order. Pass this matrix to the
+[text entry](#read-a-video-prompt). Frame projection has no persistent state.
+
+<EntryInterfaces usage="project-video-frames" />
+
+## Read a video prompt
+
+Use one unpadded sequence. Set `Q ≥ 1` to the number of **new** token IDs
+after expanding video markers. Set `N` to the number of new visual rows.
+Use `0 ≤ N ≤ Q` and keep `P + Q ≤ 4096`, where `P` is the previous number
+of positions including all earlier video markers.
+
+Pass int64 `ids[Q]` with IDs from 0 through `V-1` and int64 `past[1]=[P]`.
+Use the tokenizer and prompt template of your release. One video expands
+to `144 * T` copies of the checkpoint's video ID. Check that the total
+marker count equals `N`. The decoder replaces these positions left to
+right with BF16 `video[N, D]`. For multiple clips, concatenate their rows
+in prompt order. Use the last row of BF16 `logits[Q, V]` to choose a token.
+
+| Call | Sizes | Inputs | Cache after the call |
+| --- | --- | --- | --- |
+| First video prompt | `Q` expanded tokens, `N=144 * T` for one clip | `past=[0]`, IDs, projected video and empty caches | `Q` positions |
+| Single token | `Q=1, N=0` | `past=[P]`, one ID, empty `[0, D]` video and saved caches | `P+1` positions |
+| Follow-up | `Q` additional tokens, `N` new rows or zero | `past=[P]`, new IDs and rows, saved caches | `P+Q` positions |
+
+Keep both BF16 `keys` and `values` from each
+`model.layers[i].block.attention.cache`, for `i` from 0 through `L-1`.
+The tensors have layout `[1, P, K, 128]` in batch, position, KV head and
+channel order. Return them unchanged to the corresponding layer on the
+next call.
+
+For example, three frames with eight other tokens require `N=432, Q=440`.
+Start with `past=[0]` and empty caches. On the next call, pass one sampled
+ID with `Q=1, N=0`, the empty video matrix, `past=[440]` and the returned
+440-position caches. Keep the resulting 441-position caches.
+Start a new conversation with empty caches and a zero prefix length.
+
+<EntryInterfaces usage="read-a-video-prompt" />

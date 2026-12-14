@@ -1,0 +1,53 @@
+from llm.llama.llama_decoder import llama_block, llama_gqa_attention;
+from llm.llama.ops import default_rope_frequencies, embedding, fc, rms_norm, rope_tables;
+from llm.llama.rope_variants import linear_rope_frequencies;
+from multimodal.clip.clip_vision import clip_vision;
+from torch.binary_ops import eq;
+from torch.masked_tensor_primitives import masked_scatter;
+from torch.pooling_primitives import avg_pool2d;
+from torch.shape_ops import expand, flatten, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import gelu;
+from vision.common.transformer_ops import biased_fc;
+
+// Use the penultimate CLIP layer. Discard the class token and pool each
+// frame independently before the two learned projections.
+module llava_next_video_encoder<T, IMAGE, PATCH, D, F, H, L, WIDTH>(
+    in pixels[T, 3, IMAGE, IMAGE],
+    out video[T * exact_div(IMAGE, 2 * PATCH) * exact_div(IMAGE, 2 * PATCH), WIDTH]) {
+    encoder = clip_vision<D=D, FFN=F, HEADS=H, PATCH=PATCH, L=L - 1, TAP=L - 2>(pixels=pixels);
+    patches = slice<AXIS=1, START=1, STOP=1 + exact_div(IMAGE, PATCH) * exact_div(IMAGE, PATCH),
+        STEP=1>(x=encoder.y);
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=patches.y);
+    grid = unflatten<AXIS=2, FACTOR=exact_div(IMAGE, PATCH)>(x=channels.y);
+    pooled = avg_pool2d<KH=2, KW=2, SH=2, SW=2, PH=0, PW=0, CEIL=0, COUNT_PAD=1>(x=grid.y);
+    spatial = flatten<AXIS=2>(x=pooled.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=spatial.y);
+    first = biased_fc<OUTPUT=WIDTH>(x=rows.y);
+    activated = gelu<APPROXIMATE=0>(x=first.y);
+    second = biased_fc<OUTPUT=WIDTH>(x=activated.y);
+    packed = flatten<AXIS=0>(x=second.y, y=video);
+}
+
+module llava_next_video_text<Q, N, D, F, H, KV, L, V, MAX_T, LINEAR>(
+    in extent past[1], in ids[Q], in video[N, D], out logits[Q, V]) {
+    const marker[];
+    words = embedding<ROWS=V, D=D>(indices=ids);
+    matches = eq(a=ids, b=marker);
+    rows = unsqueeze<AXIS=1>(x=matches.y);
+    mask = expand<AXIS=1, SIZE=D>(x=rows.y);
+    merged = masked_scatter(x=words.y, mask=mask.y, source=video);
+    frequencies = default_rope_frequencies<D=exact_div(D, H)>();
+    IF (LINEAR) {
+        replace frequencies with linear_rope_frequencies<D=exact_div(D, H)>;
+    }
+    tables = rope_tables<Q=Q, D=exact_div(D, H)>(past=past, inv_freq=frequencies.inv_freq);
+    FOR layers[i in 0:L] {
+        block = llama_block<FFN_DIM=F, QUERY_HEADS=H, MAX_T=MAX_T>(
+            past=past, rope=tables.rope, x=i == 0 ? merged.y : layers[i - 1].block.y);
+        IF (KV != H) {
+            replace block.attention with llama_gqa_attention<QUERY_HEADS=H, KV_HEADS=KV, MAX_T=MAX_T>;
+        }
+    }
+    final = rms_norm(x=layers[L - 1].block.y);
+    scores = fc<OUTPUT_DIM=V>(x=final.y, y=logits);
+}
