@@ -1,0 +1,17 @@
+from tabfm import tabfm;
+
+module tabfm_1_classify<B, T, C>(
+    in features[B, T, C], in categories[B, C], in targets[B, T], in train_size[B],
+    out prediction[B, T, 10]) {
+    model = tabfm<E=256, FREQ=32, FACTOR=4, CLASSES=10, CLASSIFY=1, SUMMARIES=8, INDUCING=256,
+        COL_HEADS=4, ROW_HEADS=8, ICL_HEADS=8, COL_DEPTH=3, ROW_DEPTH=3, ICL_DEPTH=24, HIDDEN=4096>(
+        features=features, categories=categories, targets=targets, train_size=train_size, prediction=prediction);
+}
+
+module tabfm_1_regress<B, T, C>(
+    in features[B, T, C], in categories[B, C], in targets[B, T], in train_size[B],
+    out prediction[B, T, 1]) {
+    model = tabfm<E=256, FREQ=32, FACTOR=4, CLASSES=10, CLASSIFY=0, SUMMARIES=8, INDUCING=256,
+        COL_HEADS=4, ROW_HEADS=8, ICL_HEADS=8, COL_DEPTH=3, ROW_DEPTH=3, ICL_DEPTH=24, HIDDEN=4096>(
+        features=features, categories=categories, targets=targets, train_size=train_size, prediction=prediction);
+}

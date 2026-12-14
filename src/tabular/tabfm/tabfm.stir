@@ -1,0 +1,96 @@
+from tabfm_attention import context_keys, tabfm_context_block, tabfm_broadcast, tabfm_interact;
+from tabfm_cells import tabfm_cells, tabfm_class_targets, tabfm_mlp;
+from llm.t5.t5 import t5_norm;
+from torch.binary_ops import add, mul;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, slice, squeeze, swap_axis,
+    unflatten, unsqueeze;
+from vision.common.transformer_ops import biased_fc;
+
+module tabfm_induced<B, T, E, H, F, I>(
+    in x[B, T, E], in visible[B, 1, 1, T], out y[B, T, E]) {
+    const inducing[I, E];
+    row = unsqueeze<AXIS=0>(x=inducing);
+    queries = expand<AXIS=0, SIZE=B>(x=row.y);
+    gather = tabfm_context_block<H=H, F=F>(x=queries.y, source=x, visible=visible);
+    distribute = tabfm_broadcast<H=H, F=F>(x=x, source=gather.y, y=y);
+}
+
+module tabfm_columns<B, T, C, E, H, F, I, L>(
+    in x[B, T, C, E], in train_size[B], out y[B, T, C, E]) {
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    groups = flatten<AXIS=0>(x=columns.y);
+    counts = repeat_interleave<REPEATS=C>(x=train_size);
+    mask = context_keys<T=T>(train_size=counts.y);
+    FOR layers[i in 0:L] {
+        block = tabfm_induced<H=H, F=F, I=I>(
+            x=i == 0 ? groups.y : layers[i - 1].block.y, visible=mask.visible);
+    }
+    projection = biased_fc<OUTPUT=E>(x=layers[L - 1].block.y);
+    norm = t5_norm(x=projection.y);
+    separated = unflatten<AXIS=0, FACTOR=B>(x=norm.y);
+    restored = swap_axis<AXIS0=1, AXIS1=2>(x=separated.y, y=y);
+}
+
+// The second row stage retains only the leading learned summary tokens.
+module tabfm_rows<B, T, C, E, H, F, L, KEEP>(
+    in x[B, T, C, E], out y[B, T, KEEP, E]) {
+    const frequencies[exact_div(E, 2 * H)];
+    rows = flatten<AXIS=0>(x=x);
+    FOR layers[i in 0:L] {
+        hidden = i == 0 ? rows.y : layers[i - 1].block.y;
+        block = tabfm_interact<H=H, D=exact_div(E, H), F=F>(
+            x=hidden, source=hidden, frequencies=frequencies);
+    }
+    selected = slice<AXIS=1, START=0, STOP=KEEP, STEP=1>(x=layers[L - 1].block.y);
+    norm = t5_norm(x=selected.y);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=norm.y, y=y);
+}
+
+module tabfm_predict<B, T, D, H, L, F, HIDDEN, CLASSES, CLASSIFY>(
+    in x[B, T, D], in targets[B, T], in train_size[B], out y[B, T, CLASSIFY ? CLASSES : 1]) {
+    mask = context_keys<T=T>(train_size=train_size);
+    IF (CLASSIFY) {
+        labels = tabfm_class_targets<CLASSES=CLASSES, D=D>(targets=targets, y=encoded);
+    }
+    else {
+        values = unsqueeze<AXIS=2>(x=targets);
+        labels = tabfm_mlp<HIDDEN=HIDDEN, OUT=D>(x=values.y, y=encoded);
+    }
+    batch = squeeze<AXIS=1>(x=mask.visible);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=batch.y);
+    context = mul(a=encoded, b=rows.y);
+    labeled = add(a=x, b=context.y);
+    FOR layers[i in 0:L] {
+        hidden = i == 0 ? labeled.y : layers[i - 1].block.y;
+        block = tabfm_context_block<H=H, F=F>(x=hidden, source=hidden, visible=mask.visible);
+    }
+    norm = t5_norm(x=layers[L - 1].block.y);
+    static OUT = CLASSIFY ? CLASSES : 1;
+    prediction = tabfm_mlp<HIDDEN=HIDDEN, OUT=OUT>(x=norm.y, y=y);
+}
+
+// All tables in a batch use the same number of feature columns. The count
+// of labeled rows is independent for each table.
+module tabfm<B, T, C, E, FREQ, FACTOR, CLASSES, CLASSIFY, SUMMARIES, INDUCING,
+    COL_HEADS, ROW_HEADS, ICL_HEADS, COL_DEPTH, ROW_DEPTH, ICL_DEPTH, HIDDEN>(
+    in features[B, T, C], in categories[B, C], in targets[B, T], in train_size[B],
+    out prediction[B, T, CLASSIFY ? CLASSES : 1]) {
+    const summaries[SUMMARIES, E];
+    cells = tabfm_cells<F=FREQ, E=E, CLASSES=CLASSES, CLASSIFY=CLASSIFY>(
+        x=features, categories=categories, targets=targets, train_size=train_size);
+    columns = tabfm_columns<H=COL_HEADS, F=E * FACTOR, I=INDUCING, L=COL_DEPTH>(
+        x=cells.y, train_size=train_size);
+    batch = unsqueeze<AXIS=0>(x=summaries);
+    tokens = unsqueeze<AXIS=1>(x=batch.y);
+    tables = expand<AXIS=0, SIZE=B>(x=tokens.y);
+    prefix = expand<AXIS=1, SIZE=T>(x=tables.y);
+    joined = cat<AXIS=2>(a=prefix.y, b=columns.y);
+    rows = tabfm_rows<H=ROW_HEADS, F=E * FACTOR, L=ROW_DEPTH, KEEP=C + SUMMARIES>(x=joined.y);
+    cross = tabfm_columns<H=COL_HEADS, F=E * FACTOR, I=INDUCING, L=COL_DEPTH>(
+        x=rows.y, train_size=train_size);
+    selected = tabfm_rows<H=ROW_HEADS, F=E * FACTOR, L=ROW_DEPTH, KEEP=SUMMARIES>(x=cross.y);
+    summary = flatten<AXIS=2>(x=selected.y);
+    readout = tabfm_predict<H=ICL_HEADS, L=ICL_DEPTH, F=E * SUMMARIES * FACTOR,
+        HIDDEN=HIDDEN, CLASSES=CLASSES, CLASSIFY=CLASSIFY>(
+        x=summary.y, targets=targets, train_size=train_size, y=prediction);
+}

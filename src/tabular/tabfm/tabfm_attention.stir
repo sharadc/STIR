@@ -1,0 +1,121 @@
+from llm.lfm2.ops import head_norm;
+from llm.llama.ops import rms_norm;
+from llm.t5.t5 import t5_norm;
+from torch.attention_bias import scaled_sdpa;
+from torch.binary_ops import add, lt, mul;
+from torch.creation_ops import arange;
+from torch.prefix_attention import prefix_sdpa;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import cos, neg, silu, sin, softplus;
+from vision.common.transformer_ops import biased_fc;
+
+// Each feature group has its own set of row tokens. A true key is a context row.
+module context_keys<B, T>(in train_size[B], out visible[B, 1, 1, T]) {
+    rows = arange<N=T>();
+    start = unsqueeze<AXIS=1>(x=train_size);
+    context = lt(a=rows.y, b=start.y);
+    head = unsqueeze<AXIS=1>(x=context.y);
+    mask = unsqueeze<AXIS=2>(x=head.y, y=visible);
+}
+
+module tabfm_projections<B, Q, K, E, H>(
+    in x[B, Q, E], in source[B, K, E],
+    out q[B, Q, H, exact_div(E, H)], out k[B, K, H, exact_div(E, H)],
+    out v[B, H, K, exact_div(E, H)]) {
+    q_norm = t5_norm(x=x);
+    k_norm = t5_norm(x=source);
+    v_norm = t5_norm(x=source);
+    query = biased_fc<OUTPUT=E>(x=q_norm.y);
+    key = biased_fc<OUTPUT=E>(x=k_norm.y);
+    value = biased_fc<OUTPUT=E>(x=v_norm.y);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query.y, y=q);
+    key_heads = unflatten<AXIS=2, FACTOR=H>(x=key.y, y=k);
+    value_heads = unflatten<AXIS=2, FACTOR=H>(x=value.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y, y=v);
+}
+
+// The row transformer uses adjacent rotary pairs, with frequencies stored
+// in the checkpoint. Column and in-context attention omit this operation.
+module tabfm_rotate<B, T, H, D>(in x[B, T, H, D], in frequencies[exact_div(D, 2)],
+    out y[B, T, H, D]) {
+    steps = arange<N=T>();
+    column = unsqueeze<AXIS=1>(x=steps.y);
+    angles = mul(a=column.y, b=frequencies);
+    c = cos(x=angles.y);
+    s = sin(x=angles.y);
+    c_pair = repeat_interleave<AXIS=1, REPEATS=2>(x=c.y);
+    s_pair = repeat_interleave<AXIS=1, REPEATS=2>(x=s.y);
+    cosine = unsqueeze<AXIS=1>(x=c_pair.y);
+    sine = unsqueeze<AXIS=1>(x=s_pair.y);
+    even = slice<AXIS=3, START=0, STOP=D, STEP=2>(x=x);
+    odd = slice<AXIS=3, START=1, STOP=D, STEP=2>(x=x);
+    inverted = neg(x=odd.y);
+    first = unsqueeze<AXIS=4>(x=inverted.y);
+    second = unsqueeze<AXIS=4>(x=even.y);
+    pair = cat<AXIS=4>(a=first.y, b=second.y);
+    rotated = flatten<AXIS=3>(x=pair.y);
+    along = mul(a=x, b=cosine.y);
+    across = mul(a=rotated.y, b=sine.y);
+    merged = add(a=along.y, b=across.y, y=y);
+}
+
+module tabfm_scaled_heads<B, Q, K, H, D>(in q[B, Q, H, D], in k[B, K, H, D],
+    out query[B, H, Q, D], out key[B, H, K, D]) {
+    const per_dim_scale[D];
+    const multiplier[];
+    query_ln = head_norm(x=q);
+    key_ln = head_norm(x=k);
+    positive = softplus(x=per_dim_scale);
+    scale = mul(a=positive.y, b=multiplier);
+    scaled = mul(a=query_ln.y, b=scale.y);
+    q_first = swap_axis<AXIS0=1, AXIS1=2>(x=scaled.y, y=query);
+    k_first = swap_axis<AXIS0=1, AXIS1=2>(x=key_ln.y, y=key);
+}
+
+module tabfm_output<B, T, H, D, F>(in x[B, T, H * D], in context[B, H, T, D],
+    out y[B, T, H * D]) {
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context);
+    width = flatten<AXIS=2>(x=tokens.y);
+    project = biased_fc<OUTPUT=H * D>(x=width.y);
+    post_attn = t5_norm(x=project.y);
+    skip = add(a=x, b=post_attn.y);
+    packed = flatten<AXIS=0>(x=skip.y);
+    pre_ff = rms_norm(x=packed.y);
+    gate = biased_fc<OUTPUT=F>(x=pre_ff.y);
+    activated = silu(x=gate.y);
+    up = biased_fc<OUTPUT=F>(x=pre_ff.y);
+    product = mul(a=activated.y, b=up.y);
+    down = biased_fc<OUTPUT=H * D>(x=product.y);
+    post_ff = rms_norm(x=down.y);
+    restored = unflatten<AXIS=0, FACTOR=B>(x=post_ff.y);
+    residual = add(a=skip.y, b=restored.y, y=y);
+}
+
+// Inducing queries and the final predictor can read context rows only.
+module tabfm_context_block<B, Q, K, E, H, F>(in x[B, Q, E], in source[B, K, E],
+    in visible[B, 1, 1, K], out y[B, Q, E]) {
+    heads = tabfm_projections<H=H>(x=x, source=source);
+    scores = tabfm_scaled_heads(q=heads.q, k=heads.k);
+    mask = expand<AXIS=2, SIZE=Q>(x=visible);
+    context = prefix_sdpa(query=scores.query, key=scores.key, value=heads.v, visible=mask.y);
+    output = tabfm_output<F=F>(x=x, context=context.y, y=y);
+}
+
+module tabfm_interact<B, Q, K, E, H, D, F>(in x[B, Q, E], in source[B, K, E],
+    in frequencies[exact_div(D, 2)], out y[B, Q, E]) {
+    const unit[];
+    heads = tabfm_projections<H=H>(x=x, source=source);
+    q = tabfm_rotate(x=heads.q, frequencies=frequencies);
+    k = tabfm_rotate(x=heads.k, frequencies=frequencies);
+    scores = tabfm_scaled_heads(q=q.y, k=k.y);
+    context = scaled_sdpa(query=scores.query, key=scores.key, value=heads.v, scale=unit);
+    output = tabfm_output<F=F>(x=x, context=context.y, y=y);
+}
+
+module tabfm_broadcast<B, Q, K, E, H, F>(in x[B, Q, E], in source[B, K, E], out y[B, Q, E]) {
+    const unit[];
+    heads = tabfm_projections<H=H>(x=x, source=source);
+    scores = tabfm_scaled_heads(q=heads.q, k=heads.k);
+    context = scaled_sdpa(query=scores.query, key=scores.key, value=heads.v, scale=unit);
+    output = tabfm_output<F=F>(x=x, context=context.y, y=y);
+}

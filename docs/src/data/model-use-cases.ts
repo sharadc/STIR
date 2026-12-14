@@ -60,6 +60,7 @@ const useCases = [
   },
   { id: 'world', label: 'World models', root: 'world' },
   { id: 'forecasting', label: 'Time series and forecasting', root: 'time_series' },
+  { id: 'tabular', label: 'Tabular prediction', root: 'tabular' },
   { id: 'graphs', label: 'Graph prediction', root: 'graph' },
 ];
 

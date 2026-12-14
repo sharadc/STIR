@@ -1,0 +1,55 @@
+---
+title: TabFM
+description: Use labeled context rows to classify records or predict continuous values in a prepared table.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Classify rows
+
+Use `tabfm_1_classify` with the classification parameters from TabFM 1.0.
+For [regression](#predict-continuous-values), keep the same column order
+and context convention and switch to the regression parameters and target type.
+
+Set `B` to the number of tables, `T` to the total rows per table and
+`C` to the number of feature columns. Use positive sizes with at least two
+rows for a prediction. The inputs are rectangular. Group tables by shape
+so every column and row is real. Each table can have a different number
+of labeled rows.
+
+| Port | Type and layout | What to pass |
+| --- | --- | --- |
+| `features` | BF16 `[B,T,C]` | Prepared values in row order. Fit the feature transformations on context rows and apply them to the queries. Use numeric encodings for categories. NaN maps to the missing-value sentinel `-100`. |
+| `categories` | Boolean `[B,C]` | True for categorical columns and false for numeric columns. Use all false for an all-numeric table. |
+| `train_size` | int64 `[B]` | Number of labeled context rows at the start of each table. Use 1 through `T - 1` for prediction. |
+| `targets` | int64 `[B,T]` | Map the classes to consecutive IDs starting at zero. Use at most ten classes. Put zero in query positions. |
+
+Read BF16 `prediction[B,T,10]` as logits. For table `b`, take the rows
+starting at `train_size[b]`. Select the active class columns before
+taking the maximum or applying softmax. Map class IDs back to the original
+labels. The caller handles feature transformation, class mapping and any
+ensemble of reordered tables.
+
+For example, for two six-row tables with three features each, set
+`B=2, T=6, C=3`. With `train_size=[4,2]`, read rows 4 and 5 in the
+first table and rows 2 through 5 in the second, using zero-based indices.
+Query targets are ignored. Each call is independent. To add a labeled
+example, include its row and target in the next context and update the count.
+
+<EntryInterfaces usage="classify-rows" />
+
+## Predict continuous values
+
+Use `tabfm_1_regress` with TabFM’s regression parameters. Set `B`, `T` and
+`C` and supply `features`, `categories` and `train_size` as in
+[classification](#classify-rows). Pass BF16 `targets[B,T]` containing
+the transformed numeric targets for the context rows, with zeros in the
+query positions.
+
+Read BF16 `prediction[B,T,1]`. For each table take the suffix beginning at
+its own context length and undo the target transformation used to prepare
+that table. For example, with seven rows and five labels, read the scalar
+at each of rows 5 and 6. Pass the context again on the next call. Neither
+entry keeps a cache or fits the preprocessing pipeline.
+
+<EntryInterfaces usage="predict-continuous-values" />

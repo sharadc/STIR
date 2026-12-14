@@ -1,0 +1,86 @@
+from torch.advanced_index_3d import index_axis;
+from torch.binary_ops import add, bitwise_and, ge, lt, mul, remainder;
+from torch.block_contractions import one_hot;
+from torch.creation_ops import arange;
+from torch.nn_ops import embedding;
+from torch.quantile_ops import cat_three;
+from torch.reduction_ops import sum;
+from torch.selection_ops import where;
+from torch.shape_ops import cat, flatten, slice, unflatten, unsqueeze;
+from torch.time_series_ops import replace_nan;
+from torch.unary_ops import clamp, cos, gelu, sin;
+from vision.common.transformer_ops import biased_fc;
+
+// Feature groups wrap around the actual column count. Each group contains
+// columns i, i+1 and i+3. The same permutation applies to the feature types.
+module tabfm_groups<B, T, C>(in x[B, T, C], out y[B, T, C, 3]) {
+    columns = arange<N=C>();
+    FOR slots[i in 0:3] {
+        offset = add(a=columns.y, b=i == 2 ? 3 : i);
+        wrapped = remainder(a=offset.y, b=C);
+        read = index_axis<AXIS=2>(x=x, indices=wrapped.y);
+        column = unsqueeze<AXIS=3>(x=read.y);
+    }
+    group = cat_three<AXIS=3>(a=slots[0].column.y, b=slots[1].column.y, c=slots[2].column.y, y=y);
+}
+
+module tabfm_fourier<B, T, C, F, E>(in groups[B, T, C, 3], out y[B, T, C, 3, E]) {
+    const frequencies[3, F];
+    values = unsqueeze<AXIS=4>(x=groups);
+    angles = mul(a=values.y, b=frequencies);
+    sine = sin(x=angles.y);
+    cosine = cos(x=angles.y);
+    basis = cat<AXIS=4>(a=sine.y, b=cosine.y);
+    tables = flatten<AXIS=0>(x=basis.y);
+    rows = flatten<AXIS=1>(x=tables.y);
+    projection = biased_fc<OUTPUT=E>(x=rows.y);
+    groups_out = unflatten<AXIS=1, FACTOR=C>(x=projection.y);
+    projected = unflatten<AXIS=0, FACTOR=B>(x=groups_out.y, y=y);
+}
+
+module tabfm_mlp<B, T, E, HIDDEN, OUT>(in x[B, T, E], out y[B, T, OUT]) {
+    hidden = biased_fc<OUTPUT=HIDDEN>(x=x);
+    activated = gelu<APPROXIMATE=1>(x=hidden.y);
+    output = biased_fc<OUTPUT=OUT>(x=activated.y, y=y);
+}
+
+module tabfm_cells<B, T, C, F, E, CLASSES, CLASSIFY>(
+    in x[B, T, C], in categories[B, C], in targets[B, T], in train_size[B], out y[B, T, C, E]) {
+    features = replace_nan(x=x, value=-100);
+    groups = tabfm_groups(x=features.y);
+    numeric = tabfm_fourier<F=F, E=E>(groups=groups.y);
+    categorical = tabfm_fourier<F=F, E=E>(groups=groups.y);
+    flags = unsqueeze<AXIS=1>(x=categories);
+    types = tabfm_groups(x=flags.y);
+    select_type = unsqueeze<AXIS=4>(x=types.y);
+    projected = where(condition=select_type.y, a=categorical.y, b=numeric.y);
+    cells = sum<AXIS=3, KEEPDIM=0>(x=projected.y);
+
+    IF (CLASSIFY) {
+        const labels[CLASSES, E];
+        bounded = clamp(x=targets, minimum=0, maximum=CLASSES - 1);
+        lookup = embedding(indices=bounded.y, weight=labels, y=embedded);
+    }
+    else {
+        values = unsqueeze<AXIS=2>(x=targets);
+        lookup = tabfm_mlp<HIDDEN=6, OUT=E>(x=values.y, y=embedded);
+    }
+    label = unsqueeze<AXIS=2>(x=embedded);
+    labeled = add(a=cells.y, b=label.y);
+    steps = arange<N=T>();
+    count = unsqueeze<AXIS=1>(x=train_size);
+    prefix = lt(a=steps.y, b=count.y);
+    keep = unsqueeze<AXIS=2>(x=prefix.y);
+    valid = unsqueeze<AXIS=3>(x=keep.y);
+    output = where(condition=valid.y, a=labeled.y, b=cells.y, y=y);
+}
+
+module tabfm_class_targets<B, T, CLASSES, D>(in targets[B, T], out y[B, T, D]) {
+    positive = ge(a=targets, b=0);
+    known = lt(a=targets, b=CLASSES);
+    valid = bitwise_and(a=positive.y, b=known.y);
+    mapped = where(condition=valid.y, a=targets, b=CLASSES);
+    hot = one_hot<CLASSES=CLASSES + 1>(ids=mapped.y);
+    codes = slice<AXIS=2, START=0, STOP=CLASSES, STEP=1>(x=hot.y);
+    projection = biased_fc<OUTPUT=D>(x=codes.y, y=y);
+}
