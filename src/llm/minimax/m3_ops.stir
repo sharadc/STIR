@@ -3,14 +3,16 @@ from llm.qwen3_5.ops import fc as batched_fc, partial_rope;
 from ops import norm;
 from ops import sigmoid_router;
 from llm.deepseek.ops import expert_fc;
-from torch.binary_ops import add, sub, mul, gt, lt, eq, le, floor_divide, maximum, minimum;
+from torch.binary_ops import add, sub, mul, gt, ge, eq, le, floor_divide, maximum, minimum;
 from torch.binary_ops import bitwise_and;
-from torch.unary_ops import neg, clamp, sigmoid, bitwise_not;
+from torch.unary_ops import neg, clamp, sigmoid;
 from torch.reduction_ops import amax, sum;
 from torch.creation_ops import arange, full_like;
-from torch.selection_ops import topk, scatter, where;
+from torch.selection_ops import topk, scatter, gather, where;
+from torch.nn_ops import softmax;
+from torch.order_ops import sort;
 from torch.shape_ops import unsqueeze, expand, swap_axis, unflatten, flatten, chunk;
-from torch.shape_ops import pad, cat, slice, repeat_interleave, reshape;
+from torch.shape_ops import pad, cat, slice, slice_scatter, select, repeat_interleave, reshape;
 from torch.linalg_ops import matmul;
 
 bundle rope_tensors<B, Q, ROTARY> {
@@ -111,36 +113,65 @@ module block_indexer<B, Q, D, ROTARY, IH, ID, BLOCK, INDEX_TOPK, LOCAL_BLOCKS, M
     valid = where(condition=empty.y, a=negative_one, b=selected.indices, y=indices);
 }
 
-module block_mask<B, H, IH, Q, BLOCK, INDEX_TOPK>(in extent total[],
-    in indices[B, IH, Q, minimum(INDEX_TOPK, floor_div(total + BLOCK - 1, BLOCK))],
-    in bias[B, 1, Q, total], out y[B, H, Q, total]) {
-    const negative_infinity[];
+// A query's own block is compulsory. Every earlier selected block is
+// complete. Only the causal prefix of the last block contributes.
+paramfn m3_visible_blocks(position, block, top) = minimum(floor_div(position, block) + 1, top);
+paramfn m3_selected_width(position, block, top) =
+    (m3_visible_blocks(position, block, top) - 1) * block + position - floor_div(position, block) * block + 1;
+
+module m3_sparse_context<B, H, Q, KV, HD, BLOCK, INDEX_TOPK>(
+    in extent past[], in extent total[], in q[B, H, Q, HD],
+    in k[B, KV, total, HD], in v[B, KV, total, HD],
+    in indices[B, KV, Q, minimum(INDEX_TOPK, floor_div(total + BLOCK - 1, BLOCK))],
+    in bias[B, 1, Q, total], out y[B, H, Q, HD]) {
+    const scale[];
     const minimum[];
-    const zero[];
-    const integer_zero[];
-    extent block_slots = arange<N=floor_div(total + BLOCK - 1, BLOCK) + 1>();
-    extent discarded = amax<AXIS=0, KEEPDIM=0>(x=block_slots.y);
-    invalid = lt(a=indices, b=integer_zero);
-    safe = where(condition=invalid.y, a=discarded.y, b=indices);
-    prototype = full_like(x=block_slots.y, value=negative_infinity);
-    row = unsqueeze<AXIS=0>(x=prototype.y);
-    head = unsqueeze<AXIS=0>(x=row.y);
-    batch = unsqueeze<AXIS=0>(x=head.y);
-    batches = expand<AXIS=0, SIZE=B>(x=batch.y);
-    heads = expand<AXIS=1, SIZE=IH>(x=batches.y);
-    queries = expand<AXIS=2, SIZE=Q>(x=heads.y);
-    selected_values = full_like(x=safe.y, value=zero);
-    selected = scatter<AXIS=3>(x=queries.y, indices=safe.y, values=selected_values.y);
-    trimmed = slice<AXIS=3, START=0, STOP=floor_div(total + BLOCK - 1, BLOCK), STEP=1>(
-        x=selected.y);
-    keep = eq(a=trimmed.y, b=zero);
-    tokens = repeat_interleave<AXIS=3, REPEATS=BLOCK>(x=keep.y);
-    prefix = slice<AXIS=3, START=0, STOP=total, STEP=1>(x=tokens.y);
-    query_heads = repeat_interleave<AXIS=1, REPEATS=exact_div(H, IH)>(x=prefix.y);
-    causal = eq(a=bias, b=zero);
-    allowed = bitwise_and(a=query_heads.y, b=causal.y);
-    blocked = bitwise_not(x=allowed.y);
-    masked = where(condition=blocked.y, a=minimum, b=zero, y=y);
+    offsets = arange<N=BLOCK>();
+    blank = full_like(x=q, value=0);
+    for queries[t in 0:Q; carry context=blank.y] {
+        // TopK ranks visible blocks first. Discard the unused suffix before
+        // sorting, so the newest block and its partial tail come last.
+        row = select<AXIS=2, INDEX=t>(x=indices);
+        kept = slice<AXIS=2, START=0, STOP=m3_visible_blocks(past + t, BLOCK, INDEX_TOPK), STEP=1>(x=row.y);
+        ordered = sort<AXIS=2, DESCENDING=0>(x=kept.y);
+        starts = mul(a=ordered.values, b=BLOCK);
+        start_ids = unsqueeze<AXIS=3>(x=starts.y);
+        expanded = add(a=start_ids.y, b=offsets.y);
+        flat = flatten<AXIS=2>(x=expanded.y);
+        slots = slice<AXIS=2, START=0, STOP=m3_selected_width(past + t, BLOCK, INDEX_TOPK), STEP=1>(x=flat.y);
+        extent last = add(a=past, b=t);
+        defined = ge(a=slots.y, b=0);
+        causal = le(a=slots.y, b=last.y);
+        valid = bitwise_and(a=defined.y, b=causal.y);
+        safe = where(condition=valid.y, a=slots.y, b=0);
+        columns = unsqueeze<AXIS=3>(x=safe.y);
+        rows = expand<AXIS=3, SIZE=HD>(x=columns.y);
+        keys = gather<AXIS=2>(x=k, indices=rows.y);
+        values = gather<AXIS=2>(x=v, indices=rows.y);
+
+        // Each index head serves one KV head. Its grouped query heads
+        // share the gathered KV rows and the same absolute-position mask.
+        row_bias = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=bias);
+        by_group = expand<AXIS=1, SIZE=KV>(x=row_bias.y);
+        addresses = unsqueeze<AXIS=2>(x=safe.y);
+        picked_bias = gather<AXIS=3>(x=by_group.y, indices=addresses.y);
+        unmasked = eq(a=picked_bias.y, b=0);
+        valid_rows = unsqueeze<AXIS=2>(x=valid.y);
+        allowed = bitwise_and(a=valid_rows.y, b=unmasked.y);
+        query = select<AXIS=2, INDEX=t>(x=q);
+        heads = unflatten<AXIS=1, FACTOR=KV>(x=query.y);
+        transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+        product = matmul(a=heads.y, b=transposed.y);
+        scaled = mul(a=product.y, b=scale);
+        masked = where(condition=allowed.y, a=scaled.y, b=minimum);
+        probabilities = softmax<AXIS=3>(x=masked.y);
+        attended = matmul(a=probabilities.y, b=values.y);
+        merged = flatten<AXIS=1>(x=attended.y);
+        token = unsqueeze<AXIS=2>(x=merged.y);
+        write = slice_scatter<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=context, src=token.y);
+        next(context) = write.y;
+    }
+    y = context;
 }
 
 module oai_gate<N, FFN_DIM>(in x[N, 2 * FFN_DIM], out y[N, FFN_DIM]) {

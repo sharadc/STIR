@@ -1,7 +1,7 @@
 from llm.llama.ops import embedding, default_rope_frequencies, rope_tables;
 from llm.qwen3_5.ops import fc, partial_rope;
 from ops import norm;
-from m3_ops import dense_ffn, sparse_moe, causal_bias, attention_scores, block_indexer, block_mask;
+from m3_ops import dense_ffn, sparse_moe, causal_bias, attention_scores, block_indexer, m3_sparse_context;
 from m3_ops import apply_bias;
 from torch.binary_ops import add, mul;
 from torch.unary_ops import ones_like;
@@ -100,24 +100,26 @@ module m3_attention<B, Q, D, H, KV, HD, ROTARY, IH, ID, BLOCK, INDEX_TOPK, LOCAL
     k_rotary = partial_rope(x=k.y, rope=rope);
     append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y, y=next(cache.keys));
     append_v = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
-    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.keys));
-    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.values));
-    scores = attention_scores(total=total, x=q_rotary.y, k=keys.y);
     IF (SPARSE > 0) {
         indexer = block_indexer<
             IH=IH, ID=ID, BLOCK=BLOCK, INDEX_TOPK=INDEX_TOPK, LOCAL_BLOCKS=LOCAL_BLOCKS,
             MAX_T=MAX_T>(
             past=past, total=total, x=x, rope=rope);
-        selected = block_mask<H=H, BLOCK=BLOCK, INDEX_TOPK=INDEX_TOPK>(
-            total=total, indices=indexer.indices, bias=bias);
-        masked = apply_bias(total=total, x=scores.y, bias=selected.y);
+        scores = m3_sparse_context<BLOCK=BLOCK, INDEX_TOPK=INDEX_TOPK>(
+            past=past, total=total, q=q_rotary.y, k=next(cache.keys), v=next(cache.values),
+            indices=indexer.indices, bias=bias);
+        result = scores.y;
     }
     else {
+        keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.keys));
+        values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=next(cache.values));
+        scores = attention_scores(total=total, x=q_rotary.y, k=keys.y);
         masked = apply_bias(total=total, x=scores.y, bias=bias);
+        probabilities = softmax<AXIS=3>(x=masked.y);
+        context = matmul(a=probabilities.y, b=values.y);
+        result = context.y;
     }
-    probabilities = softmax<AXIS=3>(x=masked.y);
-    context = matmul(a=probabilities.y, b=values.y);
-    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=result);
     merged = flatten<AXIS=2>(x=tokens.y);
     output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
 }
