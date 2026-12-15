@@ -1,0 +1,32 @@
+// AMD HyLo. Each layer uses either multi-head latent attention or Gated DeltaNet.
+from llm.phi.phi4_mini_decoder import phi4_mini_causal_bias as causal_bias, phi4_mini_norm as norm;
+from llm.qwen3_5.ops import fc, ffn;
+from hylo_attention import hylo_attention, hylo_tables;
+from hylo_delta import hylo_delta;
+from torch.binary_ops import add;
+from torch.nn_ops import embedding;
+
+module hylo_decoder<B, Q, D, FF, VOCAB, MAX_T, H, KV, HQ, HKV, HD, GH, GD, static PLAN>(
+    in extent past[], in token_ids[B, Q], out logits[B, Q, VOCAB]) {
+    const token_weight[VOCAB, D];
+    embedded = embedding(indices=token_ids, weight=token_weight);
+    rotary = hylo_tables<B=B, Q=Q, R=exact_div(HD, 2)>(past=past);
+    mask = causal_bias<B=B, Q=Q>(past=past);
+    FOR layers[i in 0:len(PLAN)] {
+        input_norm = norm(x=(i == 0) ? embedded.y : layers[i - 1].result.y);
+        static TYPE = PLAN[i];
+        IF (TYPE.mla == 1) {
+            mla = hylo_attention<H=H, KV=KV, HQ=HQ, HKV=HKV, HD=HD, MAX_T=MAX_T>(
+                x=input_norm.y, past=past, rope=rotary.rope, bias=mask.bias, y=mixed);
+        }
+        else {
+            gdn = hylo_delta<H=GH, K=GD>(x=input_norm.y, y=mixed);
+        }
+        residual = add(a=((i == 0) ? embedded.y : layers[i - 1].result.y), b=mixed);
+        post_norm = norm(x=residual.y);
+        mlp = ffn<FFN_DIM=FF>(x=post_norm.y);
+        result = add(a=residual.y, b=mlp.y);
+    }
+    final_norm = norm(x=layers[len(PLAN) - 1].result.y);
+    output = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y, y=logits);
+}

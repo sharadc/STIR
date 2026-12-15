@@ -1,0 +1,66 @@
+// YaRN frequencies and attention amplitude are bound per checkpoint.
+// The eager cache stores projected keys after rotation and projected values.
+from llm.deepseek.ops import r1_rotary, rope_tensors;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import cat, expand, flatten, repeat_interleave, split, swap_axis, unflatten,
+    unsqueeze;
+from torch.unary_ops import cos, sin;
+
+module hylo_tables<B, Q, R>(in extent past[], out rope: rope_tensors<B, Q, R>) {
+    const inverse_frequency[exact_div(R, 2)];
+    const amplitude[];
+    offsets = arange<N=Q>();
+    positions = add(a=offsets.y, b=past);
+    columns = unsqueeze<AXIS=1>(x=positions.y);
+    angles = mul(a=columns.y, b=inverse_frequency);
+    pair = cat<AXIS=1>(a=angles.y, b=angles.y);
+    cosine = cos(x=pair.y);
+    sine = sin(x=pair.y);
+    scaled_cosine = mul(a=cosine.y, b=amplitude);
+    scaled_sine = mul(a=sine.y, b=amplitude);
+    cos_row = unsqueeze<AXIS=0>(x=scaled_cosine.y);
+    sin_row = unsqueeze<AXIS=0>(x=scaled_sine.y);
+    cos_batch = expand<AXIS=0, SIZE=B>(x=cos_row.y, y=rope.cosine);
+    sin_batch = expand<AXIS=0, SIZE=B>(x=sin_row.y, y=rope.sine);
+}
+
+module hylo_attention<B, Q, D, H, KV, HQ, HKV, HD, MAX_T>(
+    in x[B, Q, D], in extent past[], in rope: rope_tensors<B, Q, exact_div(HD, 2)>,
+    in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const scale[];
+    state keys[B, H, (past:MAX_T), HD];
+    state values[B, H, (past:MAX_T), HD];
+    q_low = fc<OUTPUT_DIM=HQ>(x=x);
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=q_low.y);
+    q_groups = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    q_heads = swap_axis<AXIS0=1, AXIS1=2>(x=q_groups.y);
+    q_parts = split<AXIS=3, FIRST=exact_div(HD, 2)>(x=q_heads.y);
+    kv_low = fc<OUTPUT_DIM=HKV + exact_div(HD, 2)>(x=x);
+    latent = split<AXIS=2, FIRST=HKV>(x=kv_low.y);
+    k_position = unsqueeze<AXIS=1>(x=latent.second);
+    kv_projection = fc<OUTPUT_DIM=KV *(HD + exact_div(HD, 2))>(x=latent.first);
+    kv_groups = unflatten<AXIS=2, FACTOR=KV>(x=kv_projection.y);
+    kv_heads = swap_axis<AXIS0=1, AXIS1=2>(x=kv_groups.y);
+    kv_repeated = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=kv_heads.y);
+    kv_parts = split<AXIS=3, FIRST=exact_div(HD, 2)>(x=kv_repeated.y);
+    q_rotary = r1_rotary(x=q_parts.second, rope=rope);
+    k_rotary = r1_rotary(x=k_position.y, rope=rope);
+    k_broadcast = expand<AXIS=1, SIZE=H>(x=k_rotary.y);
+    query = cat<AXIS=3>(a=q_parts.first, b=q_rotary.y);
+    key = cat<AXIS=3>(a=kv_parts.first, b=k_broadcast.y);
+    append_k = cat<AXIS=2>(a=keys, b=key.y, y=next(keys));
+    append_v = cat<AXIS=2>(a=values, b=kv_parts.second, y=next(values));
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=append_k.y);
+    scores = matmul(a=query.y, b=transposed.y);
+    scaled = mul(a=scores.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=append_v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    projected = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

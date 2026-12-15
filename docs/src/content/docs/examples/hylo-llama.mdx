@@ -1,0 +1,68 @@
+---
+title: AMD HyLo Llama
+description: Run HyLo Llama SFT decoders and carry the expanded attention cache and Gated DeltaNet state between calls.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+Each HyLo Llama entry combines multi-head latent attention (MLA) with
+Gated DeltaNet (GDN). Choose the entry for the checkpoint and context length.
+The [AMD implementation](https://github.com/AMD-AGI/AMD-Hybrid-Models/tree/84871ccd3b7b55a7c157859c7c933e95c0c6b92b/HyLo)
+reads the layer schedule and YaRN settings from `hybrid_config.json`.
+The Llama tokenizer and base configuration alone do not identify the decoder.
+
+| Layer mix | 8,192 tokens | 65,536 tokens | MLA heads × width | GDN heads |
+| --- | --- | --- | --- | ---: |
+| 4 MLA, 12 GDN | `hylo_llama_4mla12gdn_8k` | `hylo_llama_4mla12gdn_64k` | 32 × 64 | 6 |
+| 8 MLA, 8 GDN | `hylo_llama_8mla8gdn_8k` | `hylo_llama_8mla8gdn_64k` | 32 × 64 | 6 |
+| 6 MLA, 22 GDN | `hylo_llama_6mla22gdn_8k` | `hylo_llama_6mla22gdn_64k` | 24 × 128 | 9 |
+| 14 MLA, 14 GDN | `hylo_llama_14mla14gdn_8k` | `hylo_llama_14mla14gdn_64k` | 24 × 128 | 9 |
+
+Set `B` to the positive batch size and `Q` to the positive number of new
+tokens per sequence. The scalar extent `past[]` counts committed tokens
+and applies to every sequence in the batch. Keep `past + Q` within the
+entry's context limit. The 8K and 64K entries use YaRN factors 4 and 32
+respectively. Keep the same entry and weights throughout a continuation.
+
+Pass unpadded `int64` token IDs in `token_ids[B, Q]`, each between 0 and
+128,255 inclusive. The decoder applies a causal mask internally. The BF16
+binding returns FP32 `logits[B, Q, 128256]` for every new position. For
+next-token sampling, read the last position of each sequence.
+
+| Call | Set at elaboration | Supply at runtime | Result |
+| --- | --- | --- | --- |
+| Prefill | `Q >= 1` | `past=0`, prompt IDs and initial state | Prompt logits and a snapshot after `Q` tokens |
+| Decode | `Q=1` | `past > 0`, one ID per sequence and saved state | One logit row per sequence and a snapshot after `past + 1` tokens |
+| Cached chunk | `Q > 1` | `past > 0`, the next chunk of IDs and saved state | Chunk logits and a snapshot after `past + Q` tokens |
+
+The same module handles all three calls. There is no phase selector.
+
+### Carry both kinds of state
+
+Use the entry's `PLAN` to choose the state for each zero-based layer `i`.
+For MLA, use `H` and `D` from the heads × width column. For GDN, use
+`G` from the last column.
+
+| State beneath `decoder.layers[i]` | Input shape | Initialization |
+| --- | --- | --- |
+| `mla.keys` and `mla.values` | Each `[B, H, past, D]` | Empty BF16 history |
+| `gdn.q_conv.history` and `gdn.k_conv.history` | Each `[B, G * 256, 4]` | BF16 zeros |
+| `gdn.v_conv.history` | `[B, G * 512, 4]` | BF16 zeros |
+| `gdn.scan.memory` | `[B, G, 256, 512]` | FP32 zeros |
+
+The eager MLA cache stores expanded keys after rotation and expanded values.
+Its third axis grows by `Q` per call. GDN keeps a fixed-size recurrent matrix
+and the four most recent projection samples for each convolution channel,
+ordered from oldest to newest.
+
+For example, start `hylo_llama_4mla12gdn_8k<B=1, Q=5>` with `past=0`,
+five prompt IDs, empty MLA histories and zeroed GDN state. Save the four
+MLA layers' key and value tensors, each now `[1, 32, 5, 64]`, and all four
+state tensors from each of the twelve GDN layers. Call the same entry with
+`B=1, Q=1, past=5` and the sampled ID. Bind every saved tensor back to the
+same layer and field. The MLA length becomes six. Replace every GDN
+snapshot with its new value and use `past=6` on the next call.
+
+<EntryInterfaces />

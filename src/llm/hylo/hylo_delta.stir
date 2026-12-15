@@ -1,0 +1,113 @@
+// One fixed recurrent matrix per head. Carry four convolution samples for
+// each channel of the three separate projections, including the newest sample.
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, div, mul, sub;
+from torch.creation_ops import full_like;
+from torch.nn_ops import conv1d, rms_norm;
+from torch.reduction_ops import sum;
+from torch.shape_ops import cat, flatten, select, select_scatter, slice, swap_axis, unflatten,
+    unsqueeze;
+from torch.unary_ops import exp, neg, sigmoid, silu, softplus, sqrt;
+
+module hylo_unit<B, Q, H, K>(in x[B, Q, H, K], out y[B, Q, H, K]) {
+    const epsilon[];
+    squared = mul(a=x, b=x);
+    magnitude = sum<AXIS=3, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=magnitude.y, b=epsilon);
+    length = sqrt(x=shifted.y);
+    normalized = div(a=x, b=length.y, y=y);
+}
+
+module hylo_gate<B, Q, H, V>(in x[B, Q, H, V], in gate[B, Q, H, V], out y[B, Q, H, V]) {
+    const weight[V];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon);
+    gated = mul(a=normalized.y, b=gate);
+    activation = sigmoid(x=gate);
+    result = mul(a=gated.y, b=activation.y, y=y);
+}
+
+module hylo_conv<B, Q, C>(in x[B, Q, C], out y[B, Q, C]) {
+    const weight[C, 1, 4];
+    state history[B, C, 4];
+    channels = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    signal = cat<AXIS=2>(a=history, b=channels.y);
+    active = slice<AXIS=2, START=1, STOP=Q + 4, STEP=1>(x=signal.y);
+    filtered = conv1d<STRIDE=1, PADDING=0, DILATION=1, GROUPS=C>(x=active.y, weight=weight);
+    activated = silu(x=filtered.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=activated.y, y=y);
+    saved = slice<AXIS=2, START=Q, STOP=Q + 4, STEP=1>(x=signal.y, y=next(history));
+}
+
+module hylo_step<B, H, K, V>(in x[B, H, K, V], in q[B, H, K], in k[B, H, K], in v[B, H, V],
+    in beta[B, H], in decay[B, H], out memory[B, H, K, V], out row[B, H, V]) {
+    factor = exp(x=decay);
+    axis = unsqueeze<AXIS=2>(x=factor.y);
+    dims = unsqueeze<AXIS=3>(x=axis.y);
+    decayed = mul(a=x, b=dims.y);
+    k_column = unsqueeze<AXIS=3>(x=k);
+    product = mul(a=decayed.y, b=k_column.y);
+    prediction = sum<AXIS=2, KEEPDIM=0>(x=product.y);
+    error = sub(a=v, b=prediction.y);
+    rate = unsqueeze<AXIS=2>(x=beta);
+    delta = mul(a=error.y, b=rate.y);
+    delta_row = unsqueeze<AXIS=2>(x=delta.y);
+    correction = mul(a=k_column.y, b=delta_row.y);
+    updated = add(a=decayed.y, b=correction.y, y=memory);
+    q_column = unsqueeze<AXIS=3>(x=q);
+    weighted = mul(a=updated.y, b=q_column.y);
+    readout = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=row);
+}
+
+module hylo_scan<B, Q, H, K, V>(in q[B, Q, H, K], in k[B, Q, H, K], in v[B, Q, H, V],
+    in beta[B, Q, H], in decay[B, Q, H], out y[B, Q, H, V]) {
+    const scale[];
+    const zero[];
+    state memory[B, H, K, V];
+    q_unit = hylo_unit(x=q);
+    k_unit = hylo_unit(x=k);
+    queries = mul(a=q_unit.y, b=scale);
+    blank = full_like(x=v, value=zero);
+    for rows[i in 0:Q; carry matrix=memory, results=blank.y] {
+        query = select<AXIS=1, INDEX=i>(x=queries.y);
+        key = select<AXIS=1, INDEX=i>(x=k_unit.y);
+        value = select<AXIS=1, INDEX=i>(x=v);
+        learning_rate = select<AXIS=1, INDEX=i>(x=beta);
+        forget = select<AXIS=1, INDEX=i>(x=decay);
+        step = hylo_step(
+            x=matrix, q=query.y, k=key.y, v=value.y, beta=learning_rate.y, decay=forget.y);
+        write = select_scatter<AXIS=1, INDEX=i>(x=results, src=step.row);
+        next(matrix) = step.memory;
+        next(results) = write.y;
+    }
+    next(memory) = matrix;
+    y = results;
+}
+
+module hylo_delta<B, Q, D, H, K>(in x[B, Q, D], out y[B, Q, D]) {
+    const A_log[H];
+    const dt_bias[H];
+    q_proj = fc<OUTPUT_DIM=H * K>(x=x);
+    k_proj = fc<OUTPUT_DIM=H * K>(x=x);
+    v_proj = fc<OUTPUT_DIM=H * 2 * K>(x=x);
+    q_conv = hylo_conv(x=q_proj.y);
+    k_conv = hylo_conv(x=k_proj.y);
+    v_conv = hylo_conv(x=v_proj.y);
+    q = unflatten<AXIS=2, FACTOR=H>(x=q_conv.y);
+    k = unflatten<AXIS=2, FACTOR=H>(x=k_conv.y);
+    v = unflatten<AXIS=2, FACTOR=H>(x=v_conv.y);
+    a_proj = fc<OUTPUT_DIM=H>(x=x);
+    b_proj = fc<OUTPUT_DIM=H>(x=x);
+    beta = sigmoid(x=b_proj.y);
+    exponent = exp(x=A_log);
+    negative = neg(x=exponent.y);
+    shifted = add(a=a_proj.y, b=dt_bias);
+    step_size = softplus(x=shifted.y);
+    decay = mul(a=negative.y, b=step_size.y);
+    scan = hylo_scan(q=q.y, k=k.y, v=v.y, beta=beta.y, decay=decay.y);
+    gate = fc<OUTPUT_DIM=H * 2 * K>(x=x);
+    gate_heads = unflatten<AXIS=2, FACTOR=H>(x=gate.y);
+    normalized = hylo_gate(x=scan.y, gate=gate_heads.y);
+    merged = flatten<AXIS=2>(x=normalized.y);
+    projected = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

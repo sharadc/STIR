@@ -1,0 +1,39 @@
+from hylo_decoder import hylo_decoder;
+
+module hylo_llama_14mla14gdn_64k<B, Q>(
+    in extent past[], in token_ids[B, Q], out logits[B, Q, 128256]) {
+    static PLAN = [
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0},
+        {mla: 1},
+        {mla: 0}
+    ];
+    decoder = hylo_decoder<
+        D=3072, FF=8192, VOCAB=128256, MAX_T=65536, H=24, KV=8, HQ=1536, HKV=128, HD=128, GH=9,
+        GD=256, PLAN=PLAN>(
+        past=past, token_ids=token_ids, logits=logits);
+}
