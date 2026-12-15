@@ -2,7 +2,7 @@ from llama_decoder import llama_ffn;
 from ops import llama4_router;
 from torch.binary_ops import add, mul;
 from torch.linalg_ops import bmm;
-from torch.selection_ops import gather, index_select;
+from torch.selection_ops import index_select;
 from torch.shape_ops import chunk, flatten, squeeze, unsqueeze;
 from torch.unary_ops import silu;
 
@@ -32,9 +32,8 @@ module llama4_selected_experts<N, D, EXPERTS, FFN_DIM>(
 // nonlinear product. The shared expert always receives the original input.
 module llama4_selected_moe<N, D, FFN_DIM, EXPERTS>(in x[N, D], out y[N, D]) {
     router = llama4_router<EXPERTS=EXPERTS, TOP_K=1>(x=x);
-    chosen = gather<AXIS=1>(x=router.scores, indices=router.chosen.indices);
-    indices = flatten<AXIS=0>(x=router.chosen.indices);
-    routed_input = mul(a=x, b=chosen.y);
+    indices = flatten<AXIS=0>(x=router.indices);
+    routed_input = mul(a=x, b=router.scores);
     experts = llama4_selected_experts<EXPERTS=EXPERTS, FFN_DIM=FFN_DIM>(
         x=routed_input.y, indices=indices.y);
     shared_expert = llama_ffn<FFN_DIM=FFN_DIM>(x=x);

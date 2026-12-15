@@ -1,11 +1,7 @@
-from dozero_selected import dozero_selected_experts;
 from dozero import dozero_search;
 
 module dozero_embed_pt_1_5m<B, Q>(
     in ids[B, Q], in valid[B, Q], out hidden[B, Q, 128], out vectors[B, Q, 128]) {
     model = dozero_search<VOCAB=16002, WIDTH=32, D=128, H=2, HD=64, LIMIT=512, LAYERS=2,
         E=8, F=128, K=2, OUT=128>(ids=ids, valid=valid, hidden=hidden, vectors=vectors);
-    FOR (i in 0:2) {
-        replace model.layers[i].experts with dozero_selected_experts<E=8, F=128, K=2>;
-    }
 }

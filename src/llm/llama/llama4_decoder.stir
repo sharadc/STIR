@@ -1,12 +1,13 @@
 // Llama 4 Scout text decoder: complex RoPE, hybrid attention, and MoE.
 
 from llama_decoder import llama_ffn;
+from llama4_selected import llama4_selected_experts;
 from ops import embedding, fc, rms_norm, llama3_rope_frequencies, llama4_rope_tables;
 from ops import apply_rope4, qk_norm, temperature_scale, chunked_causal_mask;
-from ops import qk_scores, causal_mask, llama4_router, llama4_experts;
+from ops import qk_scores, causal_mask, llama4_router;
 from torch.binary_ops import add, mul;
 from torch.shape_ops import cat, repeat_interleave, flatten, swap_axis;
-from torch.shape_ops import repeat, unflatten, unsqueeze;
+from torch.shape_ops import unflatten, unsqueeze;
 from torch.nn_ops import softmax;
 from torch.linalg_ops import matmul;
 from torch.reduction_ops import sum;
@@ -125,18 +126,17 @@ module llama4_attention<B, Q, D, QUERY_HEADS, KV_HEADS, MAX_T, ROPE, CHUNK_SIZE>
     output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
 }
 
-// HF eager evaluates fixed expert batches, so every tensor rank stays static.
-module llama4_moe<N, D, FFN_DIM, EXPERTS, TOP_K>(in x[N, D], out y)
-{
+// Dispatch each token to its selected experts and weight each input before SiLU.
+module llama4_moe<N, D, FFN_DIM, EXPERTS, TOP_K>(in x[N, D], out y[N, D]) {
     router = llama4_router<EXPERTS=EXPERTS, TOP_K=TOP_K>(x=x);
-    repeated = repeat<REPEATS=(EXPERTS, 1)>(x=x);
-    expert_scores = swap_axis<AXIS0=0, AXIS1=1>(x=router.scores);
-    flat_scores = flatten<AXIS=0>(x=expert_scores.y);
-    score_column = unsqueeze<AXIS=1>(x=flat_scores.y);
-    routed_input = mul(a=repeated.y, b=score_column.y);
-    experts = llama4_experts<EXPERTS=EXPERTS, FFN_DIM=FFN_DIM>(x=routed_input.y);
-    batched_output = unflatten<AXIS=0, FACTOR=EXPERTS>(x=experts.y);
-    routed_output = sum<AXIS=0, KEEPDIM=0>(x=batched_output.y);
+    tokens = unsqueeze<AXIS=1>(x=x);
+    weights = unsqueeze<AXIS=2>(x=router.scores);
+    pairs = mul(a=tokens.y, b=weights.y);
+    rows = flatten<AXIS=0>(x=pairs.y);
+    ids = flatten<AXIS=0>(x=router.indices);
+    experts = llama4_selected_experts<EXPERTS=EXPERTS, FFN_DIM=FFN_DIM>(x=rows.y, indices=ids.y);
+    outputs = unflatten<AXIS=0, FACTOR=N>(x=experts.y);
+    routed_output = sum<AXIS=1, KEEPDIM=0>(x=outputs.y);
     shared_expert = llama_ffn<FFN_DIM=FFN_DIM>(x=x);
     combined = add(a=shared_expert.y, b=routed_output.y, y=y);
 }

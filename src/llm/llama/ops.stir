@@ -1,13 +1,12 @@
 from torch.binary_ops import add, sub, div, mul, pow, lt, le, gt, polar;
 from torch.binary_ops import floor_divide, eq, bitwise_and;
 from torch.unary_ops import cos, sin, neg, bitwise_not, floor, log1p, ones_like, sigmoid;
-from torch.unary_ops import silu as torch_silu;
 from torch.nn_ops import embedding as torch_embedding, linear, rms_norm as torch_rms_norm;
 from torch.shape_ops import unsqueeze, chunk, cat;
 from torch.shape_ops import unflatten, flatten, view_as_complex, view_as_real, swap_axis;
-from torch.creation_ops import arange, full_like;
-from torch.selection_ops import where, topk, scatter;
-from torch.linalg_ops import matmul, bmm;
+from torch.creation_ops import arange;
+from torch.selection_ops import where, topk;
+from torch.linalg_ops import matmul;
 
 bundle rope_tensors<B, Q, D> {
     cosine[B, Q, D];
@@ -210,40 +209,14 @@ module qk_norm<B, Q, HEADS, D>(in x[B, Q, HEADS, D], out y[B, Q, HEADS, D])
     normalized = torch_rms_norm(x=x, epsilon=epsilon, y=y);
 }
 
-module expert_fc<EXPERTS, N, INPUT_DIM, OUTPUT_DIM>
-(
-    in x[EXPERTS, N, INPUT_DIM], out y[EXPERTS, N, OUTPUT_DIM]
-)
-{
-    const weight[EXPERTS, INPUT_DIM, OUTPUT_DIM];
-    projection = bmm(a=x, b=weight, y=y);
-}
-
-module llama4_experts<N, D, FFN_DIM, EXPERTS>
-(
-    in x[EXPERTS * N, D], out y[EXPERTS * N, D]
-)
-{
-    batched = unflatten<AXIS=0, FACTOR=EXPERTS>(x=x);
-    gate_up_projection = expert_fc<OUTPUT_DIM=2 * FFN_DIM>(x=batched.y);
-    halves = chunk<AXIS=2>(x=gate_up_projection.y);
-    activated = torch_silu(x=halves.left);
-    gated = mul(a=halves.right, b=activated.y);
-    down_projection = expert_fc<OUTPUT_DIM=D>(x=gated.y);
-    merged = flatten<AXIS=0>(x=down_projection.y, y=y);
-}
-
 module llama4_router<N, D, EXPERTS, TOP_K>
 (
-    in x[N, D], out scores[N, EXPERTS], out logits[N, EXPERTS]
+    in x[N, D], out scores[N, TOP_K], out indices[N, TOP_K], out logits[N, EXPERTS]
 )
 {
-    const minimum[];
     projection = fc<OUTPUT_DIM=EXPERTS>(x=x, y=logits);
-    chosen = topk<K=TOP_K, SORTED=1, AXIS=1>(x=projection.y);
-    empty = full_like(x=projection.y, value=minimum);
-    selected = scatter<AXIS=1>(x=empty.y, indices=chosen.indices, values=chosen.values);
-    probabilities = sigmoid(x=selected.y, y=scores);
+    chosen = topk<K=TOP_K, SORTED=1, AXIS=1>(x=projection.y, indices=indices);
+    probabilities = sigmoid(x=chosen.values, y=scores);
 }
 
 module chunked_causal_mask<B, Q, HEADS, CHUNK_SIZE>

@@ -1,16 +1,12 @@
+from dozero_selected import dozero_selected_experts;
 from llm.granite.ops import norm;
 from llm.qwen3_5.ops import fc;
 from multimodal.qwen3_vl.qwen3_vl import token_embeddings;
-from torch.binary_ops import add, div, mul;
-from torch.expert_contractions import expert_expand, expert_reduce;
+from torch.binary_ops import add, mul;
 from torch.forecast_mask_ops import visible_sdpa;
 from torch.layout_primitives import contiguous;
-from torch.nn_ops import softmax;
-from torch.patch_sequence_ops import zeros_like;
-from torch.reduction_ops import sum;
-from torch.selection_ops import scatter, topk;
 from torch.shape_ops import cat, chunk, expand, flatten, slice, swap_axis, unflatten, unsqueeze;
-from torch.unary_ops import gelu, neg;
+from torch.unary_ops import neg;
 from vision.common.transformer_ops import vision_norm;
 
 module dozero_rotary<B, H, Q, HD>(
@@ -52,36 +48,6 @@ module dozero_attention<B, Q, D, H, HD, LIMIT>(in x[B, Q, D], in visible[B, 1, Q
     residual = add(a=out_proj.y, b=x, y=y);
 }
 
-// Renormalize the two winning probabilities. Only those experts contribute
-// to the routed sum. The shared expert contributes to every token.
-module dozero_experts<N, D, E, F, K>(in x[N, D], out y[N, D]) {
-    const up[E, D, F];
-    const gate[E, D, F];
-    const down[E, F, D];
-    const epsilon[];
-    logits = fc<OUTPUT_DIM=E>(x=x);
-    probabilities = softmax<AXIS=1>(x=logits.y);
-    chosen = topk<AXIS=1, K=K, SORTED=1>(x=probabilities.y);
-    total = sum<AXIS=1, KEEPDIM=1>(x=chosen.values);
-    safe = add(a=total.y, b=epsilon);
-    weights = div(a=chosen.values, b=safe.y);
-    zero = zeros_like(x=probabilities.y);
-    selected = scatter<AXIS=1>(x=zero.y, indices=chosen.indices, values=weights.y);
-    scale = unsqueeze<AXIS=2>(x=selected.y);
-    branches = expert_expand(x=x, weight=up);
-    gates = expert_expand(x=x, weight=gate);
-    active = gelu<APPROXIMATE=0>(x=gates.y);
-    features = mul(a=active.y, b=branches.y);
-    weighted = mul(a=features.y, b=scale.y);
-    routed = expert_reduce(x=weighted.y, weight=down);
-    shared_gate = fc<OUTPUT_DIM=F>(x=x);
-    shared_active = gelu<APPROXIMATE=0>(x=shared_gate.y);
-    shared_up = fc<OUTPUT_DIM=F>(x=x);
-    shared_features = mul(a=shared_active.y, b=shared_up.y);
-    shared_down = fc<OUTPUT_DIM=D>(x=shared_features.y);
-    combined = add(a=routed.y, b=shared_down.y, y=y);
-}
-
 module dozero_search<B, Q, VOCAB, WIDTH, D, H, HD, LIMIT, LAYERS, E, F, K, OUT>(
     in ids[B, Q], in valid[B, Q], out hidden[B, Q, D], out vectors[B, Q, OUT]) {
     lookup = token_embeddings<VOCAB=VOCAB, D=WIDTH>(ids=ids);
@@ -96,7 +62,7 @@ module dozero_search<B, Q, VOCAB, WIDTH, D, H, HD, LIMIT, LAYERS, E, F, K, OUT>(
             x=i == 0 ? initial.y : layers[i - 1].residual.y, visible=mask.y);
         normalized = norm(x=attention.y);
         tokens = flatten<AXIS=0>(x=normalized.y);
-        experts = dozero_experts<E=E, F=F, K=K>(x=tokens.y);
+        experts = dozero_selected_experts<E=E, F=F, K=K>(x=tokens.y);
         restored = unflatten<AXIS=0, FACTOR=B>(x=experts.y);
         residual = add(a=attention.y, b=restored.y);
     }
