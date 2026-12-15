@@ -7,7 +7,7 @@ interface Props {
 }
 
 const mappings = Astro.props.mappings.toSorted((a, b) => a.id.localeCompare(b.id));
-
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const encodePath = (path: string) => path.split('/').map(encodeURIComponent).join('/');
 ---
 
@@ -26,10 +26,9 @@ const encodePath = (path: string) => path.split('/').map(encodeURIComponent).joi
           <th scope="row"><a href={`https://huggingface.co/${repoType === 'dataset' ? 'datasets/' : ''}${encodePath(id)}`}><code>{id}</code></a></th>
           <td>
             <ModelEntryLinks model={mapping} />
-            {mapping.catalogueNote && <details>
-              <summary>Release limitation</summary>
-              <p>{mapping.catalogueNote}</p>
-            </details>}
+            {mapping.catalogueNote && (
+              <a class="release-link" href={`${base}/${mapping.guide}/#release-limitations`}>Release limitations</a>
+            )}
           </td>
           <td><a href={`https://github.com/sharadc/STIR/blob/main/src/${encodePath(source)}`}><code>src/{source}</code></a></td>
           <td>{quantization ? (

@@ -1,12 +1,10 @@
 ---
 import { getCollection } from 'astro:content';
 import { modelUseCases } from '../data/model-use-cases';
-import { models } from '../data/public-model-groups';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const titles = new Map((await getCollection('docs')).map(({ id, data }) => [id, data.title]));
 const order = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
-const limitations = Object.groupBy(models.filter(m => m.catalogueNote), m => m.guide);
 const sections = modelUseCases.map(({ id, label, paths }) => ({
   id, label,
   guides: paths.map((path) => {
@@ -32,18 +30,9 @@ const total = sections.reduce((count, section) => count + section.guides.length,
     <section>
       <h2 id={id}>{label}</h2>
       <ul role="list">
-        {guides.map(({ path, title }) => {
-          const notes = limitations[path];
-          return (
-            <li>
-              <a class="family-guide" href={`${base}/${path}/`}>{title}</a>
-              {notes && <details>
-                <summary>Release limitations ({notes.length})</summary>
-                {notes.map(m => <p><code>{m.id}</code><br />{m.catalogueNote}</p>)}
-              </details>}
-            </li>
-          );
-        })}
+        {guides.map(({ path, title }) => (
+          <li><a class="family-guide" href={`${base}/${path}/`}>{title}</a></li>
+        ))}
       </ul>
     </section>
   ))}
@@ -124,10 +113,5 @@ const total = sections.reduce((count, section) => count + section.guides.length,
     margin: 0;
     padding-block: 0.25rem;
     line-height: 1.45;
-  }
-  #family-guides details {
-    margin: 0.25rem 0;
-    font-size: var(--sl-text-sm);
-    overflow-wrap: anywhere;
   }
 </style>
