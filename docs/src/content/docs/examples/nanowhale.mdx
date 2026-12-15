@@ -7,7 +7,7 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-Call `nanowhale_100m_selected<B, Q>` for the base or tuned release. Set
+Call `nanowhale_100m<B, Q>` for the base or tuned release. Set
 `B` to the positive batch size and `Q` to the number of unpadded tokens
 per sequence, from 1 through 2,048. Pass INT64 `token_ids[B, Q]` in the
 range 0–129,279 and INT64 `positions[Q]` in the range 0–2,047. All rows
@@ -19,9 +19,8 @@ extend the positions and call again with the full sequence. There is
 no state to carry between calls.
 
 Each of the eight decoder blocks routes every token to two of four
-experts. The selected entry evaluates those two experts, weights their
-outputs and adds the shared expert. The reference `nanowhale_100m`
-accepts the same inputs and evaluates all four before masking.
+experts. Each block evaluates the two chosen experts, weights their
+outputs by the router scores and adds the shared expert’s output.
 
 The released Torch forward builds a full causal mask and shares one key/value projection across all attention heads. It runs without a persistent cache. The attention projection uses the publisher's half-split rotary convention and grouped output. The published forward skips the stored attention-sink values. [Pinned publisher model code](https://huggingface.co/HuggingFaceTB/nanowhale-100m/blob/6a3bed5ff8f3ffa23238e146caa003191e6f3c0a/modeling_deepseek_v4.py)
 

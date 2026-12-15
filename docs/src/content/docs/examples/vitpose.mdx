@@ -38,19 +38,16 @@ The ViTPose+ entries use the [same crop preparation](#predict-keypoint-heatmaps)
 and return BF16 `heatmaps[B, 17, 64, 48]`. Set `B` to the positive crop
 count and pass both `pixels[B, 3, 256, 192]` and INT64 `dataset_index[B]`.
 Each value from 0 through 5 selects the corresponding learned expert for
-one crop across all transformer layers. The entry always uses the shared
-channels as well. The selected entry reads one expert matrix and bias
-per crop in each layer and applies them to all 192 patches.
+one crop across all transformer layers. Each layer reads the chosen
+expert’s matrix and bias once per crop and applies them to all 192
+patches alongside the shared channels.
 
-| Checkpoint | Selected entry | Reference | Shared channels | Expert channels |
-| --- | --- | --- | ---: | ---: |
-| ViTPose+ Small | `vitpose_plus_small_selected` | `vitpose_plus_small` | 288 | 96 |
-| ViTPose+ Base | `vitpose_plus_base_selected` | `vitpose_plus_base` | 576 | 192 |
-| ViTPose+ Large | `vitpose_plus_large_selected` | `vitpose_plus_large` | 768 | 256 |
-| ViTPose+ Huge | `vitpose_plus_huge_selected` | `vitpose_plus_huge` | 960 | 320 |
-
-The reference entries evaluate all six projections and mask out five.
-Both versions take the same inputs and return heatmaps in the same order.
+| Checkpoint | STIR module | Shared channels | Expert channels |
+| --- | --- | ---: | ---: |
+| ViTPose+ Small | `vitpose_plus_small` | 288 | 96 |
+| ViTPose+ Base | `vitpose_plus_base` | 576 | 192 |
+| ViTPose+ Large | `vitpose_plus_large` | 768 | 256 |
+| ViTPose+ Huge | `vitpose_plus_huge` | 960 | 320 |
 
 For example, pass `dataset_index=[0, 0]` for two crops using the
 [release’s COCO example](https://huggingface.co/usyd-community/vitpose-plus-base).
