@@ -25,16 +25,21 @@ flattened to `token_ids[B * Q]` in batch-major order. Read BF16
 
 | Phase | Settings | State and computation |
 | --- | --- | --- |
-| Prefill | `CACHED=0`, `past=0`, `Q>=1` | Start with empty indexed caches and zero KDA state. Use blocked KDA and ordinary attention. |
+| Prefill | `CACHED=0`, `past=0`, `Q>=1` | Start with empty indexed caches and zero KDA state. Use blocked KDA and gather the selected key and value rows. |
 | Single-token continuation | `CACHED=1`, `past>0`, `Q=1` | Advance recurrent KDA and attend to selected latent rows. |
-| Chunked continuation | `CACHED=1`, `past>0`, `Q>1` | Resume blocked KDA and use the ordinary attention path. |
+| Chunked continuation | `CACHED=1`, `past>0`, `Q>1` | Resume blocked KDA and gather each query’s selection. |
 
-For single-token continuation, the 11 indexed layers rank complete
-four-token pools. They gather up to 512 winning pools plus the unfinished
-tail of zero to three tokens. They project the query into the latent
-space and project the weighted latent into each value head. The maximum
-score width is 2,051 positions. The index still examines every complete
-pool. The order of BF16 products can change rounding.
+In every phase, the 11 indexed layers rank complete four-token pools.
+Each query attends to up to 512 winning pools plus its own unfinished
+tail of zero to three tokens. For example, a chunk starting at `past=9`
+has two complete pools and a two-token tail for its first query.
+Its third query can use all three complete pools. The maximum score
+width is 2,051 positions.
+
+Prefill and cached chunks expand the keys and values once per layer
+and gather just the rows for the current query. Single-token continuation
+projects the query into latent space and projects the weighted latent
+into each value head. The order of BF16 products can change rounding.
 
 <EntryInterfaces />
 

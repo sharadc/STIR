@@ -1,11 +1,11 @@
 from llm.qwen3_5.ops import fc;
 from llm.glm.ops import key_layer_norm;
 from torch.nn_ops import linear, softmax;
-from torch.binary_ops import add, sub, mul, lt, le, ge, ne, bitwise_and, remainder;
+from torch.binary_ops import add, sub, mul, lt, le, ne, bitwise_and, remainder;
 from torch.unary_ops import relu, clamp, bitwise_not, nan_to_num;
 from torch.reduction_ops import all, any, sum, argmax;
 from torch.creation_ops import arange, full_like;
-from torch.selection_ops import index, gather, topk, where, scatter_add;
+from torch.selection_ops import index, gather, topk, where;
 from torch.shape_ops import unsqueeze, squeeze, unflatten, flatten, reshape, expand;
 from torch.shape_ops import swap_axis, slice, select, cat, pad;
 from torch.linalg_ops import matmul;
@@ -166,22 +166,4 @@ module pooled_indexer<B, Q, D, QR, IH, ID, POOL, INDEX_TOPK, MAX_T>(in extent pa
     query_mask = ne(a=valid_queries.y, b=0);
     invalid_queries = bitwise_not(x=query_mask.y);
     result = where(condition=invalid_queries.y, a=negative_one, b=truncated.y, y=indices);
-}
-
-module selected_bias<B, Q, H, INDEX_TOPK, POOL>(in extent total[],
-    in indices[B, Q, INDEX_TOPK + POOL - 1], in x[B, H, Q, total], out y[B, 1, Q, total]) {
-    const integer_zero[];
-    const zero[];
-    const minimum[];
-    extent last = sub(a=total, b=1);
-    nonnegative = ge(a=indices, b=0);
-    within_cache = lt(a=indices, b=total);
-    valid = bitwise_and(a=nonnegative.y, b=within_cache.y);
-    safe = clamp(x=indices, minimum=0, maximum=last.y);
-    prototype = select<AXIS=1, INDEX=0>(x=x);
-    counts = full_like(x=prototype.y, value=integer_zero);
-    selected = scatter_add<AXIS=2>(x=counts.y, indices=safe.y, values=valid.y);
-    visible = ne(a=selected.y, b=integer_zero);
-    heads = unsqueeze<AXIS=1>(x=visible.y);
-    bias = where(condition=heads.y, a=zero, b=minimum, y=y);
 }

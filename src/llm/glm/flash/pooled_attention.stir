@@ -1,0 +1,54 @@
+from torch.binary_ops import add, bitwise_and, ge, lt, mul;
+from torch.creation_ops import full_like;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, expand, slice, slice_scatter, swap_axis, unsqueeze;
+from torch.unary_ops import clamp;
+
+// Complete pools occupy a fixed prefix of every index row. The unfinished
+// pool starts after that reservation, even for an early query in a chunk.
+paramfn glm5_pool_slots(end, top, pool) = minimum(floor_div(end, pool), exact_div(top, pool)) * pool;
+paramfn glm5_tail(end, pool) = end - floor_div(end, pool) * pool;
+
+module glm5_pooled_attention<B, Q, H, KD, VD, INDEX_TOPK, POOL>(
+    in extent past[], in q[B, H, Q, KD], in k[B, H, past + Q, KD], in v[B, H, past + Q, VD],
+    in indices[B, Q, INDEX_TOPK + POOL - 1], out y[B, H, Q, VD]) {
+    const scale[];
+    const minimum[];
+    prototype = slice<AXIS=3, START=0, STOP=1, STEP=1>(x=q);
+    shape = expand<AXIS=3, SIZE=VD>(x=prototype.y);
+    blank = full_like(x=shape.y, value=0);
+    for queries[t in 0:Q; carry context=blank.y] {
+        row = slice<AXIS=1, START=t, STOP=t + 1, STEP=1>(x=indices);
+        extent last = add(a=past, b=t);
+        extent visible = add(a=last.y, b=1);
+        complete = slice<AXIS=2, START=0, STOP=glm5_pool_slots(visible.y, INDEX_TOPK, POOL), STEP=1>(x=row.y);
+        tail = slice<AXIS=2, START=glm5_pool_slots(past + Q, INDEX_TOPK, POOL),
+            STOP=glm5_pool_slots(past + Q, INDEX_TOPK, POOL) + glm5_tail(visible.y, POOL), STEP=1>(x=row.y);
+        selected = cat<AXIS=2>(a=complete.y, b=tail.y);
+        // Invalid candidates carry -1. Clamp only the gather coordinates and
+        // exclude invalid slots from the softmax on this compact row.
+        nonnegative = ge(a=selected.y, b=0);
+        causal = lt(a=selected.y, b=visible.y);
+        valid = bitwise_and(a=nonnegative.y, b=causal.y);
+        safe = clamp(x=selected.y, minimum=0, maximum=last.y);
+        column = unsqueeze<AXIS=3>(x=safe.y);
+        heads = expand<AXIS=1, SIZE=H>(x=column.y);
+        key_ids = expand<AXIS=3, SIZE=KD>(x=heads.y);
+        value_ids = expand<AXIS=3, SIZE=VD>(x=heads.y);
+        keys = gather<AXIS=2>(x=k, indices=key_ids.y);
+        values = gather<AXIS=2>(x=v, indices=value_ids.y);
+        query = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=q);
+        transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+        product = matmul(a=query.y, b=transposed.y);
+        scaled = mul(a=product.y, b=scale);
+        mask = unsqueeze<AXIS=1>(x=valid.y);
+        masked = where(condition=mask.y, a=scaled.y, b=minimum);
+        probabilities = softmax<AXIS=3>(x=masked.y);
+        weighted = matmul(a=probabilities.y, b=values.y);
+        write = slice_scatter<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=context, src=weighted.y);
+        next(context) = write.y;
+    }
+    y = context;
+}

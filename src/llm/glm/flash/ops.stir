@@ -2,15 +2,15 @@ from llm.qwen3_5.ops import fc, delta_convolution;
 from llm.deepseek.ops import r1_router, expert_fc;
 from llm.deepseek.v4_ops import norm;
 from llm.glm.flash.kda_ops import chunk_kda, recurrent_kda;
-from llm.glm.flash.pooled_indexer import pooled_indexer, selected_bias;
-from torch.nn_ops import linear, rms_norm, softmax;
+from llm.glm.flash.pooled_indexer import pooled_indexer;
+from llm.glm.flash.pooled_attention import glm5_pooled_attention;
+from torch.nn_ops import linear, rms_norm;
 from torch.creation_ops import full_like;
 from torch.binary_ops import add, mul, minimum;
 from torch.unary_ops import exp, sigmoid, clamp, silu;
 from torch.shape_ops import cat, unflatten, flatten, swap_axis, unsqueeze, slice, select;
 from torch.shape_ops import repeat_interleave, chunk;
 from torch.reduction_ops import sum;
-from torch.linalg_ops import matmul;
 
 bundle routing_tensors<N, TOP_K> {
     indices[N, TOP_K];
@@ -148,13 +148,9 @@ module indexed_attention<B, Q, D, H, QR, LR, KD, VD, IH, ID, POOL, INDEX_TOPK, M
     expanded = expand_kv<H=H, KD=KD, VD=VD>(total=total.y, latent=latent_rows.y);
     indexer = pooled_indexer<IH=IH, ID=ID, POOL=POOL, INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
         past=past, total=total.y, x=x, q_residual=q_a_norm.y);
-    scores = attention_scores(total=total.y, x=q.y, k=expanded.cache.keys);
-    bias = selected_bias<INDEX_TOPK=INDEX_TOPK, POOL=POOL>(
-        total=total.y, indices=indexer.indices, x=scores.y);
-    masked = add(a=scores.y, b=bias.y);
-    probabilities = softmax<AXIS=3>(x=masked.y);
-    context = matmul(a=probabilities.y, b=expanded.cache.values);
-    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    scores = glm5_pooled_attention<INDEX_TOPK=INDEX_TOPK, POOL=POOL>(
+        past=past, q=q.y, k=expanded.cache.keys, v=expanded.cache.values, indices=indexer.indices);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=scores.y);
     merged = flatten<AXIS=2>(x=tokens.y);
     output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
 }
@@ -172,14 +168,6 @@ module latent_projection<B, INPUT_DIM, OUTPUT_DIM>(in extent total[],
     in x[B, total, INPUT_DIM], out y[B, total, OUTPUT_DIM]) {
     const weight[OUTPUT_DIM, INPUT_DIM];
     projection = linear(x=x, weight=weight, y=y);
-}
-
-module attention_scores<B, H, Q, KD>(in extent total[], in x[B, H, Q, KD],
-    in k[B, H, total, KD], out y[B, H, Q, total]) {
-    const scale[];
-    columns = swap_axis<AXIS0=2, AXIS1=3>(x=k);
-    product = matmul(a=x, b=columns.y);
-    scaled = mul(a=product.y, b=scale, y=y);
 }
 
 module mask_tokens<B,Q,D>(in x[B,Q,D],out y[B,Q,D]) {
