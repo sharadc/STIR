@@ -2,12 +2,12 @@ from activation_rounding import deepseek_v41_block_round;
 from index_selection import block_count, candidate_rows;
 from torch.creation_ops import arange, full_like;
 from torch.binary_ops import add, mul, sub;
-from torch.linalg_ops import bmm, matmul;
+from torch.linalg_ops import bmm;
 from torch.nn_ops import linear, softmax;
 from torch.reduction_ops import amax, sum;
-from torch.selection_ops import gather, where;
+from torch.selection_ops import gather;
 from torch.shape_ops import cat, expand, flatten, pad, select, select_scatter, slice, split, swap_axis, unflatten, unsqueeze;
-from torch.unary_ops import bitwise_not, cos, neg, relu, sin;
+from torch.unary_ops import cos, neg, relu, sin;
 
 module deepseek_v41_rope_tables<B, RD>(
     in extent length[], in positions[B, length], in inverse_frequency[exact_div(RD, 2)],
@@ -101,64 +101,70 @@ module deepseek_v41_index_scores<B, Q, H, D, RATE, BLOCK, LIMIT, REINDEX>(
     }
 }
 
-module deepseek_v41_sparse_attention<B, Q, H, D, COMPRESSED>(
-    in extent window_size[], in extent picked_size[],
-    in q[B, H, Q, D], in window[B, window_size, D], in bias[B, 1, Q, window_size],
-    in picked[B, Q, picked_size, D], in picked_valid[B, Q, picked_size], out y[B, Q, H, D]) {
+paramfn picked_width(N, RATE, TOP, REINDEX, BLOCK, LIMIT) =
+    minimum(TOP, REINDEX ? candidate_rows(floor_div(N, RATE), BLOCK, LIMIT) : floor_div(N, RATE));
+
+// Each query sees its own causal window and a prefix of its owner's packed
+// picks. Gather a single set of shared KV rows for every head of that query.
+module deepseek_v41_sparse_attention<B, Q, H, D, W, RATE, TOP, REINDEX, BLOCK, LIMIT>(
+    in extent past[], in extent entries[], in q[B, H, Q, D],
+    in window[B, minimum(past, W - 1) + Q, D], in history[B, entries, D],
+    in indices[B, Q, minimum(entries, TOP)], out y[B, Q, H, D]) {
     const sinks[H];
     const scale[];
-    local_values = unsqueeze<AXIS=1>(x=window);
-    local_keys = swap_axis<AXIS0=2, AXIS1=3>(x=local_values.y);
-    window_dot = matmul(a=q, b=local_keys.y);
-    scaled_window = mul(a=window_dot.y, b=scale);
-    window_scores = add(a=scaled_window.y, b=bias);
-    IF (COMPRESSED) {
-        const negative_infinity[];
-        query_first = swap_axis<AXIS0=1, AXIS1=2>(x=q);
-        flat_queries = flatten<AXIS=0>(x=query_first.y);
-        flat_picked = flatten<AXIS=0>(x=picked);
-        picked_keys = swap_axis<AXIS0=1, AXIS1=2>(x=flat_picked.y);
-        flat_matches = bmm(a=flat_queries.y, b=picked_keys.y);
-        grouped = unflatten<AXIS=0, FACTOR=B>(x=flat_matches.y);
-        transposed = swap_axis<AXIS0=1, AXIS1=2>(x=grouped.y);
-        picked_scores = mul(a=transposed.y, b=scale);
-        valid = unsqueeze<AXIS=1>(x=picked_valid);
-        missing = bitwise_not(x=valid.y);
-        masked = where(condition=missing.y, a=negative_infinity, b=picked_scores.y);
-        combined = cat<AXIS=3>(a=window_scores.y, b=masked.y);
-        scores = combined.y;
-    }
-    else {
-        scores = window_scores.y;
-    }
-
+    static ratio = RATE > 0 ? RATE : 1;
+    static cap = RATE > 0 ? TOP : 0;
     sink_batch = unsqueeze<AXIS=0>(x=sinks);
-    sink_query = unsqueeze<AXIS=2>(x=sink_batch.y);
-    sink_entry = unsqueeze<AXIS=3>(x=sink_query.y);
-    all_batches = expand<AXIS=0, SIZE=B>(x=sink_entry.y);
-    all_queries = expand<AXIS=2, SIZE=Q>(x=all_batches.y);
-    with_sink = cat<AXIS=3>(a=scores, b=all_queries.y);
-    maxima = amax<AXIS=3, KEEPDIM=1>(x=with_sink.y);
-    shifted = sub(a=with_sink.y, b=maxima.y);
-    all_probs = softmax<AXIS=3>(x=shifted.y);
-    probabilities = slice<AXIS=3, START=0, STOP=window_size + (COMPRESSED ? picked_size : 0), STEP=1>(x=all_probs.y);
-    local_weights = slice<AXIS=3, START=0, STOP=window_size, STEP=1>(x=probabilities.y);
-    window_sum = matmul(a=local_weights.y, b=local_values.y);
-    IF (COMPRESSED) {
-        sparse_weights = slice<AXIS=3, START=window_size, STOP=window_size + picked_size, STEP=1>(
-            x=probabilities.y);
-        query_first_probs = swap_axis<AXIS0=1, AXIS1=2>(x=sparse_weights.y);
-        per_query = flatten<AXIS=0>(x=query_first_probs.y);
-        sparse_sum = bmm(a=per_query.y, b=flat_picked.y);
-        sparse_unflat = unflatten<AXIS=0, FACTOR=B>(x=sparse_sum.y);
-        sparse_heads = swap_axis<AXIS0=1, AXIS1=2>(x=sparse_unflat.y);
-        output = add(a=window_sum.y, b=sparse_heads.y);
-        heads = output.y;
+    sink_entry = unsqueeze<AXIS=2>(x=sink_batch.y);
+    batched = expand<AXIS=0, SIZE=B>(x=sink_entry.y);
+    blank = full_like(x=q, value=0);
+    for queries[t in 0:Q; carry output=blank.y] {
+        query = select<AXIS=2, INDEX=t>(x=q);
+        recent = slice<AXIS=1, STEP=1,
+            START=minimum(past, W - 1) + t + 1 - minimum(past + t + 1, W),
+            STOP=minimum(past, W - 1) + t + 1>(x=window);
+        local_keys = swap_axis<AXIS0=1, AXIS1=2>(x=recent.y);
+        window_dot = bmm(a=query.y, b=local_keys.y);
+        scaled_window = mul(a=window_dot.y, b=scale);
+        IF (RATE > 0) {
+            row = select<AXIS=1, INDEX=t>(x=indices);
+            ids = slice<AXIS=1, START=0, STEP=1,
+                STOP=picked_width(past + t + 1, ratio, cap, REINDEX, BLOCK, LIMIT)>(x=row.y);
+            column = unsqueeze<AXIS=2>(x=ids.y);
+            targets = expand<AXIS=2, SIZE=D>(x=column.y);
+            picked_kv = gather<AXIS=1>(x=history, indices=targets.y);
+            sparse_keys = swap_axis<AXIS0=1, AXIS1=2>(x=picked_kv.y);
+            matches = bmm(a=query.y, b=sparse_keys.y);
+            picked_scores = mul(a=matches.y, b=scale);
+            combined = cat<AXIS=2>(a=scaled_window.y, b=picked_scores.y);
+            scores = combined.y;
+        }
+        else {
+            scores = scaled_window.y;
+        }
+        with_sink = cat<AXIS=2>(a=scores, b=batched.y);
+        maxima = amax<AXIS=2, KEEPDIM=1>(x=with_sink.y);
+        shifted = sub(a=with_sink.y, b=maxima.y);
+        all_probs = softmax<AXIS=2>(x=shifted.y);
+        probabilities = slice<AXIS=2, START=0, STEP=1, STOP=minimum(past + t + 1, W)
+            + picked_width(past + t + 1, ratio, cap, REINDEX, BLOCK, LIMIT)>(x=all_probs.y);
+        local_weights = slice<AXIS=2, START=0, STOP=minimum(past + t + 1, W), STEP=1>(x=probabilities.y);
+        window_sum = bmm(a=local_weights.y, b=recent.y);
+        IF (RATE > 0) {
+            sparse_weights = slice<AXIS=2, START=minimum(past + t + 1, W), STEP=1,
+                STOP=minimum(past + t + 1, W)
+                    + picked_width(past + t + 1, ratio, cap, REINDEX, BLOCK, LIMIT)>(x=probabilities.y);
+            sparse_sum = bmm(a=sparse_weights.y, b=picked_kv.y);
+            combined_output = add(a=window_sum.y, b=sparse_sum.y);
+            context = combined_output.y;
+        }
+        else {
+            context = window_sum.y;
+        }
+        write = select_scatter<AXIS=2, INDEX=t>(x=output, src=context);
+        next(output) = write.y;
     }
-    else {
-        heads = window_sum.y;
-    }
-    by_query = swap_axis<AXIS0=1, AXIS1=2>(x=heads, y=y);
+    by_query = swap_axis<AXIS0=1, AXIS1=2>(x=output, y=y);
 }
 
 module deepseek_v41_grouped_output<B, Q, H, HD, D, GROUPS, RANK>(

@@ -50,8 +50,10 @@ of 384 experts.
 The [compressed attention components](../deepseek-v41-compression/)
 handle shared KV and candidate selection. Layer 20 publishes block IDs.
 Layers 24, 28, 32 and 36 gather the visible rows in those blocks before
-reranking them. Later calls can select different rows, so carry the
-entire shared history forward. The [activation-rounding
+reranking them. Each layer [gathers one query at a time](../deepseek-v41-compression/#gather-one-query-at-a-time)
+using up to 128 local rows and, in compressed layers, up to 512 selected
+KV rows. Later calls can select different rows, so carry the entire
+shared history forward. The [activation-rounding
 component](../deepseek-v41-rounding/) rounds live activations at the KV,
 indexer, and grouped output boundaries. [Engram](../deepseek-v41-engram/)
 adds conditional memory at layers 1 and 14.
@@ -60,12 +62,12 @@ adds conditional memory at layers 1 and 14.
 
 The V4.1-Flash-1017 release uses the same text entry. Its configuration and checkpoint index match the original V4.1-Flash release. [DeepSeek-V4.1-Flash-1017 release](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
 
-The source-size audit checks 55 state fields, 966 logical tensor
-bindings, and their corresponding checkpoint index entries. Reduced
-CPU comparisons verify shapes, FX operations, constants, and data types
-for prefill, cached chunks, single-token decode, and last-token logits.
-Six sequential calls match logits and cache values across the sliding
-window and compressed selection boundaries using synthetic BF16 tensors.
+The text decoder keeps 55 state fields. The original BF16 comparison
+covered six sequential calls through prefill, cached chunks, single-token
+decode and last-token logits. Separate CPU checks compare compact
+reranking against dense scores and streamed attention against the prior
+padded computation. They include a partial newest block, a cache handoff
+and the 2,048-block selection limit.
 Image inputs, DSpark drafting, and physical FP4 and FP8 checkpoint loading
 use separate execution paths.
 [Pinned DeepSeek V4.1 Flash release](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/314113f8a7dadb388215396ba5fbee2c610a04d6)

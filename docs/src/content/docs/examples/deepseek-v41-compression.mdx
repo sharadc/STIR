@@ -41,10 +41,24 @@ example, the newest block contains just one row. The layer gathers
 2,047 complete blocks and that row, for a total of 16,377 entries.
 The compact score table masks its unused trailing slots for batched
 top-k. `deepseek_v41_select_groups` maps the chosen offsets back to
-the original cache IDs. Layers that share the ranking use those same
-IDs to gather up to 512 compressed KV rows.
+the original cache IDs. It preserves the order of valid picks from
+unsorted top-k and moves any `-1` placeholders to the end. Layers that
+share the ranking read those same IDs.
 
-For a direct component call with `REINDEX=1`, pass the published
+## Gather one query at a time
+
+For zero-based query `t`, set `n = past + t + 1`. Each layer uses
+`min(n, 128)` local rows. A compressed layer also gathers
+`min(floor(n / rate), 512)` rows from its shared KV history. All heads
+use this one set of gathered rows. A single softmax normalizes the
+local scores, the compressed scores and the learned sink together.
+
+For example, a ratio-two layer starting at `past=1` with three new
+tokens sees 1, 1 and 2 complete groups. A query skips incomplete groups
+and the trailing placeholders. The full history remains available to
+later calls.
+
+For a direct indexer call with `REINDEX=1`, pass the published
 integer block IDs as `candidates`. With `REINDEX=0`, pass a zero-width
 tensor and score the full index history. Until the first group completes,
 attention uses the sliding window alone.

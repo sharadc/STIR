@@ -62,5 +62,11 @@ module deepseek_v41_select_groups<B, Q, TOP, REINDEX, BLOCK, LIMIT>(
         ids = chosen.indices;
     }
     reachable = gt(a=chosen.values, b=negative_infinity);
-    selected = where(condition=reachable.y, a=ids, b=-1, y=indices);
+    // Keep unsorted top-k's tie choices and the order of its real picks.
+    // Move filler slots to the end once per owner, before sharing the IDs.
+    selected = where(condition=reachable.y, a=ids, b=-1);
+    slots = arange<N=minimum(entries, TOP)>();
+    priority = where(condition=reachable.y, a=slots.y, b=TOP);
+    order = sort<AXIS=2, DESCENDING=0>(x=priority.y);
+    packed = gather<AXIS=2>(x=selected.y, indices=order.indices, y=indices);
 }
