@@ -1,0 +1,55 @@
+---
+title: ULTRA
+description: Rank candidate tail entities for a batch of knowledge graph queries with ULTRA 50G.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Score candidate entities
+
+Use `ultra_50g` to ask which tail entities complete triples of the form
+`(head, relation, ?)`. Each query has a candidate list. Queries in the
+same batch share the entity graph and the relation graph. Build both
+graphs from the facts available at inference time.
+
+| Size | What to set |
+| --- | --- |
+| `B` | Number of queries |
+| `N` | Number of entities, including isolated ones |
+| `R` | Number of relation types, including the inverse of each type |
+| `K` | Number of candidate tails to score per query |
+| `E` | Number of directed entity edges, including inverse edges |
+| `A` | Number of directed edges in the relation graph |
+
+Use positive sizes. Entity and relation IDs are zero-based. For `r`
+original relation types, set `R = 2 * r`. For each fact `(h, p, t)`
+where `p` is the relation type, include the edge from `h` to `t`
+with type `p` and the reverse edge with type `p + r`.
+
+| Graph port | What to pass |
+| --- | --- |
+| `edges[2, E]` | Int64 entity IDs. Row 0 lists sources and row 1 lists destinations. |
+| `edge_types[E]` | Int64 relation type for each entity edge. |
+| `links[2, A]` | Int64 directed pairs of relation IDs, again source first. |
+| `interactions[A]` | Int64 interaction type for each relation pair. |
+
+Use the release's `build_relation_graph` convention. Two relations are
+linked when they share an entity. For each ordered pair, include each
+observed interaction type once. Keep self-links. Type 0 means the
+entity is a head for both relations, 1 means a tail for both, 2 means
+a head for the source and a tail for the destination, and 3 means
+a tail for the source and a head for the destination.
+
+Pass one FP32 one-hot row in `head[B, N]` and one in `relation[B, R]`
+per query. Put the requested int64 tail IDs in `candidates[B, K]`.
+The module returns BF16 `scores[B, K]` in candidate order. Rank larger
+scores first. The values are raw scores.
+
+For example, if type 0 means *located in*, a query for the location of
+entity 2 sets `head[0, 2] = 1` and `relation[0, 0] = 1`. For candidates
+`[4, 7, 9]`, the second score belongs to entity 7. To predict a head
+instead, mark the known tail as the head and select the inverse type.
+The graph inputs can be reused until the facts change. There is no
+state to carry between calls.
+
+<EntryInterfaces usage="score-candidate-entities" />

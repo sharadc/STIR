@@ -1,0 +1,12 @@
+from ultra import ultra_tail_scores;
+
+// Each row marks one head entity and one query relation.
+// The entity and relation graphs are shared across queries.
+module ultra_50g<B, N, R, K, E, A>(
+    in head[B, N], in relation[B, R], in candidates[B, K],
+    in edges[2, E], in edge_types[E], in links[2, A], in interactions[A],
+    out scores[B, K]) {
+    model = ultra_tail_scores<D=64, LR=6, LE=6>(
+        head=head, relation=relation, candidates=candidates, edges=edges,
+        edge_types=edge_types, links=links, interactions=interactions, scores=scores);
+}
