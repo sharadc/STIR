@@ -109,3 +109,18 @@ from that call. Use `past=[4097]` for the next token even though the
 snapshots still contain 4,095 positions.
 
 <EntryInterfaces usage="boptruth-agatha-7b" />
+
+## Releases with incomplete token tables
+
+Two Arcee releases have 32,000 rows in both token tables. In each
+tokenizer the end-of-sequence token has ID 32,000, one past the final
+stored row. Their STIR entries describe the configured shapes.
+
+| Release | Configured vocabulary | Stored token IDs |
+| --- | ---: | --- |
+| `arcee-ai/Hermes-2-Pro-WizardMath-7B-SLERP` | 32,032 | 0–31,999 |
+| `arcee-ai/Saul-Nous-Hermes-2-Mistral-7B-DPO-slerp` | 32,002 | 0–31,999 |
+
+Check the tokenizer and both tables together before binding either
+release. Cropping to 32,000 rows would leave the end-of-sequence token
+without a logit.
