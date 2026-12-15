@@ -1,0 +1,10 @@
+from "ViTPose-Plus-Large.stir" import vitpose_plus_large;
+from vitpose_selected import vitpose_selected_mixture;
+
+module vitpose_plus_large_selected<B>(
+    in pixels[B, 3, 256, 192], in dataset_index[B], out heatmaps[B, 17, 64, 48]) {
+    base = vitpose_plus_large<B=B>(pixels=pixels, dataset_index=dataset_index, heatmaps=heatmaps);
+    FOR (i in 0:24) {
+        replace base.model.layers[i].mlp with vitpose_selected_mixture<FFN=4096, PART=256, EXPERTS=6>;
+    }
+}

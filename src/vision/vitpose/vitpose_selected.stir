@@ -1,0 +1,21 @@
+from vision.common.transformer_ops import biased_fc;
+from torch.batched_addmm import baddbmm;
+from torch.selection_ops import index_select;
+from torch.shape_ops import cat, swap_axis, unsqueeze;
+from torch.unary_ops import gelu;
+
+// Select one matrix and bias per crop, then reuse them across its patches.
+module vitpose_selected_mixture<B, T, D, FFN, PART, EXPERTS>(
+    in x[B, T, D], in dataset_index[B], out y[B, T, D]) {
+    const weight[EXPERTS, PART, FFN];
+    const bias[EXPERTS, PART];
+    up = biased_fc<OUTPUT=FFN>(x=x);
+    active = gelu<APPROXIMATE=0>(x=up.y);
+    shared = biased_fc<OUTPUT=D - PART>(x=active.y);
+    selected_weight = index_select<AXIS=0>(x=weight, indices=dataset_index);
+    selected_bias = index_select<AXIS=0>(x=bias, indices=dataset_index);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=selected_weight.y);
+    offsets = unsqueeze<AXIS=1>(x=selected_bias.y);
+    routed = baddbmm(input=offsets.y, a=active.y, b=columns.y, beta=1, alpha=1);
+    combined = cat<AXIS=2>(a=shared.y, b=routed.y, y=y);
+}
