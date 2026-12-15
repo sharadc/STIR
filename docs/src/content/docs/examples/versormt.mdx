@@ -37,7 +37,7 @@ outputs for the entire translation.
 
 ## Predict one token
 
-Call `versormt_eu10_step` with the saved `valid` and `context` and
+Call `versormt_eu10_step_selected` with the saved `valid` and `context` and
 an Int64 `token[B,1]`. Use the same `S` as the encoder. For greedy
 decoding keep `B` unchanged. Set `P` to the number of decoder tokens
 already processed, shared by the entire batch. Use 0 through 511 for
@@ -52,6 +52,11 @@ Each call returns BF16 `logits[B,100000]` for the next token and
 `present.keys` and `present.values`, each BF16 `[3,B,8,P+1,64]`.
 Pass these back as `past.keys` and `past.values`, then increment `P`.
 Select tokens outside STIR. Stop each sentence at EOS token 2.
+
+Each decoder layer combines its shared expert with the single expert
+that has the highest router score for that sequence. The reference
+`versormt_eu10_step` evaluates all three routed experts before masking.
+Both entries accept the same source context and self-attention cache.
 
 For example, translate one English sentence to Polish with `B=1`,
 `FROM_LANG=2` and `TO_LANG=7`. Start with `token=[[1]]`. If the first
