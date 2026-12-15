@@ -1,31 +1,43 @@
 from dfly_sparse_attention import dfly_project_heads;
 from llm.deepseek.v4_ops import norm;
 from llm.qwen3_5.ops import fc;
-from torch.binary_ops import add, ge, lt, mul, remainder, sub;
+from torch.binary_ops import add, ge, lt, mul, ne, remainder, sub;
 from torch.creation_ops import arange, full_like;
 from torch.index_columns import index_columns;
 from torch.linalg_ops import bmm;
 from torch.logaddexp import logaddexp;
 from torch.reduction_ops import any, logsumexp;
-from torch.selection_ops import index_select, scatter, where;
-from torch.shape_ops import cat, expand, flatten, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.order_ops import sort;
+from torch.selection_ops import index, index_select, where;
+from torch.shape_ops import cat, flatten, pad, slice, split, swap_axis, unflatten, unsqueeze;
 from torch.unary_ops import bitwise_not, clamp_min, exp, silu, tanh;
 
-// The extra column absorbs unused candidate IDs. Scatter coalesces repeats.
-module dfly_correction_context_keep<B, S, C, K>(in indices[B, S, K], out keep[B, S, C]) {
-    const clear[];
-    const set_value[];
+// A correction list is a set. Adjacent equal IDs in sorted order contribute
+// once. Pack the first occurrence of each row before truncating when K > C.
+module dfly_correction_rows<B, S, C, K, D>(
+    in latent[B, C, D], in indices[B, S, K],
+    out rows[B, S, minimum(K, C), D], out keep[B, S, minimum(K, C)]) {
     valid = ge(a=indices, b=0);
-    safe = where(condition=valid.y, a=indices, b=C);
-    column_ids = arange<N=C + 1>();
-    row = unsqueeze<AXIS=0>(x=column_ids.y);
-    row_block = unsqueeze<AXIS=0>(x=row.y);
-    slots = expand<AXIS=1, SIZE=S>(x=row_block.y);
-    batches = expand<AXIS=0, SIZE=B>(x=slots.y);
-    empty = full_like(x=batches.y, value=clear);
-    flags = full_like(x=indices, value=set_value);
-    updated = scatter<AXIS=2>(x=empty.y, indices=safe.y, values=flags.y);
-    trimmed = slice<AXIS=2, START=0, STOP=C, STEP=1>(x=updated.y, y=keep);
+    marked = where(condition=valid.y, a=indices, b=C);
+    ordered = sort<AXIS=2, DESCENDING=0>(x=marked.y);
+    shifted = pad<AXIS=2, LEFT=1, RIGHT=0>(x=ordered.values, value=-1);
+    previous = slice<AXIS=2, START=0, STOP=K, STEP=1>(x=shifted.y);
+    first = ne(a=ordered.values, b=previous.y);
+    unique = where(condition=first.y, a=ordered.values, b=C);
+    IF (K > C) {
+        packed = sort<AXIS=2, DESCENDING=0>(x=unique.y);
+        prefix = slice<AXIS=2, START=0, STOP=C, STEP=1>(x=packed.values);
+        selected = prefix.y;
+    }
+    else {
+        selected = unique.y;
+    }
+    used = lt(a=selected, b=C, y=keep);
+    safe = where(condition=used.y, a=selected, b=0);
+    batches = arange<N=B>();
+    batch_ids = unsqueeze<AXIS=1>(x=batches.y);
+    batch_slots = unsqueeze<AXIS=2>(x=batch_ids.y);
+    picked = index(x=latent, batch=batch_slots.y, indices=safe.y, y=rows);
 }
 
 module dfly_correction_context<B, S, C, K, H, LR>(in query[B, S, H, LR],
@@ -33,26 +45,23 @@ module dfly_correction_context<B, S, C, K, H, LR>(in query[B, S, H, LR],
     const scale[];
     const blocked[];
     const zero[];
-    listed = dfly_correction_context_keep<C=C>(indices=indices);
+    listed = dfly_correction_rows(latent=latent, indices=indices);
     live_context = any<AXIS=2, KEEPDIM=0>(x=listed.keep, y=alive);
-    head_queries = swap_axis<AXIS0=1, AXIS1=2>(x=query);
-    query_rows = flatten<AXIS=1>(x=head_queries.y);
-    key_columns = swap_axis<AXIS0=1, AXIS1=2>(x=latent);
-    attention_scores = bmm(a=query_rows.y, b=key_columns.y);
-    by_head = unflatten<AXIS=1, FACTOR=H>(x=attention_scores.y);
-    scaled = mul(a=by_head.y, b=scale);
+    head_queries = flatten<AXIS=0>(x=query);
+    picked = flatten<AXIS=0>(x=listed.rows);
+    key_columns = swap_axis<AXIS0=1, AXIS1=2>(x=picked.y);
+    attention_scores = bmm(a=head_queries.y, b=key_columns.y);
+    scaled = mul(a=attention_scores.y, b=scale);
     inverse_keep = bitwise_not(x=listed.keep);
-    mask = unsqueeze<AXIS=1>(x=inverse_keep.y);
+    per_slot = flatten<AXIS=0>(x=inverse_keep.y);
+    mask = unsqueeze<AXIS=1>(x=per_slot.y);
     masked = where(condition=mask.y, a=blocked, b=scaled.y);
-    log_total = logsumexp<AXIS=3, KEEPDIM=1>(x=masked.y);
+    log_total = logsumexp<AXIS=2, KEEPDIM=1>(x=masked.y);
     centered = sub(a=masked.y, b=log_total.y);
     probs = exp(x=centered.y);
-    token_probs = swap_axis<AXIS0=1, AXIS1=2>(x=probs.y);
-    prob_rows = flatten<AXIS=1>(x=token_probs.y);
-    // Read the value extent separately before its FP32 conversion.
-    value_latent = slice<AXIS=2, START=0, STOP=LR, STEP=1>(x=latent);
-    value_rows = bmm(a=prob_rows.y, b=value_latent.y);
-    read_rows = unflatten<AXIS=1, FACTOR=S>(x=value_rows.y);
+    values = slice<AXIS=2, START=0, STOP=LR, STEP=1>(x=picked.y);
+    value_rows = bmm(a=probs.y, b=values.y);
+    read_rows = unflatten<AXIS=0, FACTOR=B>(x=value_rows.y);
     alive_slots = unsqueeze<AXIS=2>(x=live_context.y);
     alive_heads = unsqueeze<AXIS=3>(x=alive_slots.y);
     zero_empty = where(condition=alive_heads.y, a=read_rows.y, b=zero, y=read);
