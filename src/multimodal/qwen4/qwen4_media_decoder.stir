@@ -1,5 +1,4 @@
 from llm.qwen4.qwen4_decoder import qwen4_block;
-from multimodal.qwen4.qsa import qsa_indexer, masked_scores;
 from llm.qwen4.ops import final_mixer;
 from llm.qwen3_5.ops import fc;
 from multimodal.qwen3_5.qwen35_multimodal import multimodal_rope;
@@ -50,11 +49,6 @@ module qwen4_decode_media<B, Q, P, static TEXT, static PLAN>(
             IH=TEXT.IH, ID=TEXT.ID, BUDGET=TEXT.BUDGET, POOL=TEXT.POOL, INDEXED=CFG.indexed, PLE=CFG.ple>(
             size=queries, size1=past, size2=past, past=past, token_ids=ids, rope=tables.rope,
             x=i == 0 ? streams.y : layers[i - 1].block.y);
-        IF (CFG.indexed > 0) {
-            replace block.attention.indexer with qsa_indexer<
-                IH=TEXT.IH, ID=TEXT.ID, RD=TEXT.RD, BUDGET=TEXT.BUDGET, POOL=TEXT.POOL, MAX_T=TEXT.MAX_T>;
-            replace block.attention.masked with masked_scores;
-        }
     }
     final_mixer = final_mixer<B=B, D=TEXT.D, HC=TEXT.HC, RANK=TEXT.RANK>(
         size=queries, x=layers[len(PLAN) - 1].block.y);

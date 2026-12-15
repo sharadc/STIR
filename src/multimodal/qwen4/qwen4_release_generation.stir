@@ -1,6 +1,5 @@
 from multimodal.qwen4.qwen4_media_decoder import qwen4_prefill_positions, qwen4_continue_positions, qwen4_decode_media;
 from multimodal.qwen4.qwen4_media_embeddings import qwen4_media_embeddings;
-from llm.qwen4.qwen4_moe.qsa import qsa_indexer as release_indexer, masked_scores as release_masked_scores;
 from multimodal.qwen3_5.qwen35_multimodal import qwen35_embeddings;
 
 module qwen4_release_media_prefill<B, Q, NI, NV, static TEXT, static VISION, static PLAN>(
@@ -22,13 +21,6 @@ module qwen4_release_media_prefill<B, Q, NI, NV, static TEXT, static VISION, sta
     position_memory = qwen4_prefill_positions<MAX_T=TEXT.MAX_T>(past=past, prompt_positions=prompt_positions);
     decoder = qwen4_decode_media<TEXT=TEXT, PLAN=PLAN, P=0>(
         queries=queries, past=past, ids=ids, x=media.embedded, positions=position_memory.positions, logits=logits);
-    FOR (i in 0:len(PLAN)) {
-        IF (PLAN[i].indexed > 0) {
-            replace decoder.layers[i].block.attention.indexer with release_indexer<
-                IH=TEXT.IH, ID=TEXT.ID, RD=TEXT.RD, BUDGET=TEXT.BUDGET, POOL=TEXT.POOL, MAX_T=TEXT.MAX_T>;
-            replace decoder.layers[i].block.attention.masked with release_masked_scores;
-        }
-    }
 }
 
 module qwen4_release_media_continue<B, Q, P, static TEXT, static PLAN>(
@@ -37,11 +29,4 @@ module qwen4_release_media_continue<B, Q, P, static TEXT, static PLAN>(
     position_memory = qwen4_continue_positions<B=B, Q=Q, P=P, MAX_T=TEXT.MAX_T>(past=past);
     decoder = qwen4_decode_media<TEXT=TEXT, PLAN=PLAN, P=P>(
         queries=queries, past=past, ids=ids, x=embedded.y, positions=position_memory.positions, logits=logits);
-    FOR (i in 0:len(PLAN)) {
-        IF (PLAN[i].indexed > 0) {
-            replace decoder.layers[i].block.attention.indexer with release_indexer<
-                IH=TEXT.IH, ID=TEXT.ID, RD=TEXT.RD, BUDGET=TEXT.BUDGET, POOL=TEXT.POOL, MAX_T=TEXT.MAX_T>;
-            replace decoder.layers[i].block.attention.masked with release_masked_scores;
-        }
-    }
 }
