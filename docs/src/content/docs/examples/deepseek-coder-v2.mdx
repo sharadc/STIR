@@ -49,3 +49,33 @@ sequence passes each implementation's own cache to its next call.
 [Pinned release](https://huggingface.co/deepseek-ai/DeepSeek-Coder-V2-Instruct/tree/2453c79a2a0947968a054947b53daa598cb3be52)
 
 <Code code={source} lang="stir" title="DeepSeek-Coder-V2-Instruct.stir" />
+
+## Decode with absorbed MLA
+
+`deepseek_coder_v2_absorbed` appends one token per sequence to a nonempty
+prefix. Set the batch size `B` at elaboration, pass one int64 token ID
+per sequence in `token_ids[B]`, and supply the committed lengths in
+`past[B]`. Each length must be between 1 and 163,839 inclusive.
+The call returns BF16 `logits[B, 102400]` and both updated snapshots
+for every layer.
+
+| Call | Entry and settings | Next length |
+| --- | --- | ---: |
+| Prefill five tokens | `deepseek_coder_v2`, `B=1, Q=5, past=[0]` | 5 |
+| Append one token | `deepseek_coder_v2_absorbed`, `B=1, past=[5]` | 6 |
+| Append another | `deepseek_coder_v2_absorbed`, `B=1, past=[6]` | 7 |
+| Append a chunk | `deepseek_coder_v2`, `B=1, Q=3, past=[7]` | 10 |
+
+Carry the BF16 `cache.latent[B, past, 1, 512]` and
+`cache.rotary[B, past, 1, 64]` snapshots under
+`decoder.layers[i].block.attention` for all 60 layers. Add the
+`base.` prefix when binding the absorbed entry. The per-sequence
+history axis stays before the shared head in both calls.
+
+The absorbed entry preserves the 1,536-wide query projection and grouped
+expert routing. It applies the key weights to the query and the value
+weights to the weighted latent, avoiding expansion of the full history.
+The changed order of operations can affect BF16 rounding in logits
+and later layers' cache rows.
+
+<EntryInterfaces usage="decode-with-absorbed-mla" />

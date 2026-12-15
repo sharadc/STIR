@@ -1,0 +1,10 @@
+from "Youtu-LLM-2B.stir" import youtu_2b;
+from youtu_absorbed_attention import youtu_absorbed_attention;
+
+module youtu_2b_absorbed<B>(in extent past[B], in token_ids[B], out logits) {
+    base = youtu_2b<Q=1>(past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:32) {
+        replace base.decoder.layers[i].block.attention with youtu_absorbed_attention<
+            H=16, LATENT=512, QRANK=1536, NOPE=128, R=64, V=128, MAX_T=131072>;
+    }
+}

@@ -25,3 +25,29 @@ Choose `B` and `Q` as the batch size and the number of new tokens per sequence. 
 Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
 
 <EntryInterfaces />
+
+## Decode with absorbed MLA
+
+`glm4_7_flash_absorbed` consumes one additional token for each sequence.
+Set the batch size `B` at elaboration. Pass one integer token ID per
+sequence in `token_ids[B]` and the committed lengths in `past[B]`.
+Each length must be between 1 and 202,751 inclusive. The result is BF16
+`logits[B, 154880]` and both updated snapshots for each of the 47 layers.
+
+| Call | Entry and settings | History for the next call |
+| --- | --- | ---: |
+| Prefill five tokens | `glm4_7_flash`, `B=1, Q=5, past=[0]` | 5 |
+| Decode one token | `glm4_7_flash_absorbed`, `B=1, past=[5]` | 6 |
+| Decode one more | `glm4_7_flash_absorbed`, `B=1, past=[6]` | 7 |
+| Append a chunk | `glm4_7_flash`, `B=1, Q=3, past=[7]` | 10 |
+
+Carry each layer's BF16 `cache.latent[B, 1, past, 512]` and
+`cache.rotary[B, 1, past, 64]` under
+`decoder.trunk.layers[i].block.attention`. Add the prefix `base.` for
+the absorbed entry. The history length is per sequence. Both entries
+use the same cache format, expert routing and checkpoint weights.
+Absorbed attention contracts the 192-wide nonrotary query with the key
+weights and applies the 256-wide value projection after attending to
+the latent history.
+
+<EntryInterfaces usage="decode-with-absorbed-mla" />

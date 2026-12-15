@@ -1,0 +1,11 @@
+from "Kimi-K2.6.stir" import kimi_k2_6;
+from kimi_absorbed_attention import kimi_absorbed_attention;
+
+// One new token per sequence, continuing the original decoder's committed prefix.
+module kimi_k2_6_absorbed<B>(in extent past[B], in token_ids[B], out logits) {
+    base = kimi_k2_6<Q=1>(past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:61) {
+        replace base.decoder.stack.layers[i].block.attention with kimi_absorbed_attention<
+            H=64, LATENT=512, QRANK=1536, NOPE=128, R=64, V=128, MAX_T=262144>;
+    }
+}

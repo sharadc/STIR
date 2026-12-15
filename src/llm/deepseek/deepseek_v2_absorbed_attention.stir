@@ -1,0 +1,45 @@
+from deepseek_decoder import cache_tensors;
+from ops import apply_rotary, latent_norm, absorbed_mla;
+from llm.llama.ops import fc;
+from torch.binary_ops import add;
+from torch.shape_ops import swap_axis, split, cat, flatten, unsqueeze, unflatten;
+
+module deepseek_v2_absorbed_attention<
+    B, D, QUERY_HEADS, LATENT_DIM, NOPE_DIM, ROPE_DIM, VALUE_DIM, MAX_T>(
+    in extent past[B], in frequencies[B, 1, exact_div(ROPE_DIM, 2)], in x[B, D], out y[B, D]
+) {
+    extent total = add(a=past, b=1);
+    state cache: cache_tensors<B, jagged(past), MAX_T, LATENT_DIM, ROPE_DIM>;
+
+    // Coder V2 replaces q_projection with its normalized low-rank query path.
+    q_projection = fc<OUTPUT_DIM=QUERY_HEADS *(NOPE_DIM + ROPE_DIM)>(x=x);
+    q_heads_tokens = unflatten<AXIS=0, FACTOR=B>(x=q_projection.y);
+    q_heads = unflatten<AXIS=2, FACTOR=QUERY_HEADS>(x=q_heads_tokens.y);
+    q_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    query_parts = split<AXIS=3, FIRST=NOPE_DIM>(x=q_head_first.y);
+    kv_a_projection = fc<OUTPUT_DIM=LATENT_DIM + ROPE_DIM>(x=x);
+    latent_rows_tokens = unflatten<AXIS=0, FACTOR=B>(x=kv_a_projection.y);
+    latent_rows = unflatten<AXIS=2, FACTOR=1>(x=latent_rows_tokens.y);
+    latent_tokens = flatten<AXIS=2>(x=latent_rows.y);
+    latent_parts = split<AXIS=2, FIRST=LATENT_DIM>(x=latent_tokens.y);
+    kv_norm = latent_norm(x=latent_parts.first);
+    latent_heads = unsqueeze<AXIS=2>(x=kv_norm.y);
+    rotary_heads = unsqueeze<AXIS=2>(x=latent_parts.second);
+    rotary_head_first = swap_axis<AXIS0=1, AXIS1=2>(x=rotary_heads.y);
+    q_rotary = apply_rotary(x=query_parts.second, frequencies=frequencies);
+    k_rotary = apply_rotary(x=rotary_head_first.y, frequencies=frequencies);
+    rotary_cache_rows = swap_axis<AXIS0=1, AXIS1=2>(x=k_rotary.y);
+
+    // Keep V2's history axis before the shared head in both stored snapshots.
+    append_latents = cat<AXIS=1>(a=cache.latent, b=latent_heads.y, y=next(cache.latent));
+    append_rotary = cat<AXIS=1>(a=cache.rotary, b=rotary_cache_rows.y, y=next(cache.rotary));
+    cached_latents = swap_axis<AXIS0=1, AXIS1=2>(x=next(cache.latent));
+    cached_rotary = swap_axis<AXIS0=1, AXIS1=2>(x=next(cache.rotary));
+    core = absorbed_mla<NOPE_DIM=NOPE_DIM, ROPE_DIM=ROPE_DIM, VALUE_DIM=VALUE_DIM>(
+        past=past, total=total.y, q=query_parts.first, q_rotary=q_rotary.y, latent=cached_latents.y,
+        rotary=cached_rotary.y);
+    token_context = swap_axis<AXIS0=1, AXIS1=2>(x=core.context);
+    merged_heads = flatten<AXIS=2>(x=token_context.y);
+    merged = flatten<AXIS=0>(x=merged_heads.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

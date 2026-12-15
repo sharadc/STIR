@@ -1,0 +1,43 @@
+from ops import rope_tensors, cache_tensors;
+from llm.llama.ops import fc;
+from llm.deepseek.ops import latent_norm, r1_rotary, absorbed_mla;
+from llm.youtu.support.ops import fc as batched_fc;
+from torch.binary_ops import add;
+from torch.shape_ops import flatten, unflatten, swap_axis, split, cat, unsqueeze;
+
+module youtu_absorbed_attention<B, D, H, LATENT, QRANK, NOPE, R, V, MAX_T>(
+    in extent past[B],
+    in x[B, D],
+    in rope: rope_tensors<B, 1, R>,
+    in bias[B, 1, 1, (jagged(past) + 1)],
+    out y[B, D]
+) {
+    extent total = add(a=past, b=1);
+    state cache: cache_tensors<B, jagged(past), MAX_T, LATENT, R>;
+
+    rows = unflatten<AXIS=0, FACTOR=B>(x=x);
+    q_a_projection = batched_fc<OUTPUT_DIM=QRANK>(x=rows.y);
+    q_a_norm = latent_norm(x=q_a_projection.y);
+    q_b_projection = batched_fc<OUTPUT_DIM=H *(NOPE + R)>(x=q_a_norm.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_b_projection.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    query_parts = split<AXIS=3, FIRST=NOPE>(x=query.y);
+    kv_a_projection = batched_fc<OUTPUT_DIM=LATENT + R>(x=rows.y);
+    latent_parts = split<AXIS=2, FIRST=LATENT>(x=kv_a_projection.y);
+    kv_norm = latent_norm(x=latent_parts.first);
+    latent = unsqueeze<AXIS=1>(x=kv_norm.y);
+    rotary = unsqueeze<AXIS=1>(x=latent_parts.second);
+    q_rotary = r1_rotary(x=query_parts.second, rope=rope);
+    k_rotary = r1_rotary(x=rotary.y, rope=rope);
+    latent_append = cat<AXIS=2>(a=cache.latent, b=latent.y, y=next(cache.latent));
+    rotary_append = cat<AXIS=2>(a=cache.rotary, b=k_rotary.y, y=next(cache.rotary));
+
+    // One causal query sees all rows of its updated history. The bias is zero.
+    core = absorbed_mla<NOPE_DIM=NOPE, ROPE_DIM=R, VALUE_DIM=V>(
+        past=past, total=total.y, q=query_parts.first, q_rotary=q_rotary.y,
+        latent=next(cache.latent), rotary=next(cache.rotary));
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=core.context);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    flat = flatten<AXIS=0>(x=merged.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=flat.y, y=y);
+}

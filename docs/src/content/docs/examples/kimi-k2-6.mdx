@@ -42,3 +42,33 @@ weights. This entry covers the language decoder.
 [Kimi K2.6 release](https://huggingface.co/moonshotai/Kimi-K2.6)
 
 <Code code={model} lang="stir" title="Kimi-K2.6.stir" />
+
+## Decode with absorbed MLA
+
+Use `kimi_k2_6_absorbed` to append **one token per sequence** to a
+nonempty prefix. Set only the batch size `B` at elaboration. Supply the
+committed length of each sequence in `past[B]` and one integer text ID
+per sequence in `token_ids[B]`. Each length must be between 1 and
+262,143 inclusive. The result is one BF16 logit row per sequence,
+`logits[B, 163840]`, plus updated layer states.
+
+The decoder projects each query into the latent space and applies the
+value projection after attention. This avoids expanding every cached
+token into 64 heads. Reuse the checkpoint's KV expansion weight in
+`attention.core.weight` and the same attention scale in
+`attention.core.scale`. No cache conversion is needed.
+
+| Call for one sequence | Entry and settings | Next prefix length |
+| --- | --- | ---: |
+| Prefill five IDs | `kimi_k2_6`, `B=1, Q=5, past=[0]` | 5 |
+| Append one ID | `kimi_k2_6_absorbed`, `B=1, past=[5]` | 6 |
+| Append another ID | `kimi_k2_6_absorbed`, `B=1, past=[6]` | 7 |
+| Append a chunk of three IDs | `kimi_k2_6`, `B=1, Q=3, past=[7]` | 10 |
+
+At each step pass both next snapshots for every layer to the following
+call. For layer `i`, use `decoder.stack.layers[i].block.attention.cache.latent`
+and `cache.rotary`, adding the prefix `base.` on the absorbed entry.
+The BF16 snapshots have one shared head and shapes `[B, 1, past, 512]`
+and `[B, 1, past, 64]`, with the history axis sized per sequence.
+
+<EntryInterfaces usage="decode-with-absorbed-mla" />
