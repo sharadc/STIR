@@ -90,6 +90,9 @@ For a 129-token prompt, supply 129 main and compression rotary rows and
 one window rotary row for position zero. The entry starts with four BF16
 residual streams, runs the dense first layer, then applies the sparse
 feed-forward blocks. Layers 7, 14, 21, 28, 35, and 42 use indexed MLA.
+Each of these six layers [gathers the selected positions](../ernie-5-5-flash-indexed-mla/#run-attention-on-normalized-hidden-rows)
+for one query at a time. For token 129 the layer gathers the first
+token as a remote key and the latest 128 tokens as its local window.
 The other layers use heavily compressed attention.
 
 The entry returns normalized BF16 `hidden[B, Q, 4096]` and FP32
@@ -98,9 +101,10 @@ four streams before final RMS normalization. Its vocabulary head casts
 the BF16 weights and hidden states to FP32 for projection and applies
 the four MultiMax corrections.
 
-The reduced-width BF16 fixture covers all 43 layers and a 129-token
-prompt crossing the 128-token window boundary. Hidden states and logits
-match the native implementation bitwise.
+The original reduced-width BF16 check covered all 43 layers and a
+129-token prompt crossing the 128-token window boundary. The indexed
+attention check compares per-query gathers with the dense reference,
+including the 2,048-key remote limit.
 
 <Code code={decoder} lang="stir" title="ERNIE-5.5-Flash-Preview-BF16-Prefill.stir" />
 
