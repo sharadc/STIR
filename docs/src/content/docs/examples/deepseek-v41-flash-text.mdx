@@ -48,7 +48,10 @@ feed-forward block uses one shared expert and routes each token to six
 of 384 experts.
 
 The [compressed attention components](../deepseek-v41-compression/)
-handle shared KV and candidate selection. The [activation-rounding
+handle shared KV and candidate selection. Layer 20 publishes block IDs.
+Layers 24, 28, 32 and 36 gather the visible rows in those blocks before
+reranking them. Later calls can select different rows, so carry the
+entire shared history forward. The [activation-rounding
 component](../deepseek-v41-rounding/) rounds live activations at the KV,
 indexer, and grouped output boundaries. [Engram](../deepseek-v41-engram/)
 adds conditional memory at layers 1 and 14.

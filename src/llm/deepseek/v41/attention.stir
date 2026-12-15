@@ -2,9 +2,10 @@ from activation_rounding import deepseek_v41_block_round;
 from attention_core import deepseek_v41_index_scores, deepseek_v41_rope_tables, deepseek_v41_rotary;
 from cache import deepseek_v41_compressed_cache, deepseek_v41_visible_groups;
 from compression import deepseek_v41_compressor, total_groups;
-from index_selection import deepseek_v41_visible_scores;
+from index_selection import block_count, deepseek_v41_visible_scores;
+from torch.unary_ops import clamp_min;
 from llm.deepseek.v4_ops import norm;
-from torch.binary_ops import add, floor_divide, mul, remainder;
+from torch.binary_ops import add, floor_divide, minimum, mul, remainder, sub;
 from torch.nn_ops import linear, rms_norm;
 from torch.shape_ops import flatten, squeeze, swap_axis, unflatten, unsqueeze;
 
@@ -67,10 +68,11 @@ module deepseek_v41_publish_groups<B, Q, D, HD, RD, ID, RATE, MAX_T>(
         past=past, current=kv_values.y, history=kv_history);
 }
 
-module deepseek_v41_indexer<B, Q, D, QR, IH, ID, RD, RATE>(
+module deepseek_v41_indexer<B, Q, D, QR, IH, ID, RD, RATE, REINDEX, BLOCK, LIMIT>(
     in extent past[], in extent entries[], in x[B, Q, D], in low_rank[B, Q, QR], in keys[B, entries, ID],
     in cosine[B, Q, exact_div(RD, 2)], in sine[B, Q, exact_div(RD, 2)],
-    out scores[B, Q, entries], out visible[B, Q, 1]) {
+    in candidates[B, Q, (REINDEX ? minimum(block_count(entries, BLOCK), LIMIT) : 0)],
+    out scores[B, Q, (REINDEX ? minimum(entries, LIMIT * BLOCK) : entries)], out visible[B, Q, 1]) {
     const q_weight[IH * ID, QR];
     const head_weight[IH, D];
     projected = linear(x=low_rank, weight=q_weight);
@@ -83,8 +85,24 @@ module deepseek_v41_indexer<B, Q, D, QR, IH, ID, RD, RATE>(
     query_heads = unflatten<AXIS=0, FACTOR=B * Q>(x=rounded.y);
     query = unflatten<AXIS=0, FACTOR=B>(x=query_heads.y);
     weights = linear(x=x, weight=head_weight);
-    score = deepseek_v41_index_scores<B=B, Q=Q, H=IH, D=ID>(
-        entries=entries, q=query.y, keys=keys, weights=weights.y);
+    score = deepseek_v41_index_scores<RATE=RATE, BLOCK=BLOCK, LIMIT=LIMIT, REINDEX=REINDEX>(
+        past=past, entries=entries, q=query.y, keys=keys, weights=weights.y, candidates=candidates);
     count = deepseek_v41_visible_groups<B=B, Q=Q, RATE=RATE>(past=past, counts=visible);
-    allowed = deepseek_v41_visible_scores<B=B, Q=Q>(entries=entries, scores=score.scores, visible=visible, y=scores);
+    IF (REINDEX) {
+        // Only pad the compact score table for batched top-k. The newest
+        // block is partial until its last row becomes visible.
+        extent capacity = minimum(a=entries, b=LIMIT * BLOCK);
+        last = sub(a=visible, b=1);
+        newest = floor_divide(a=last.y, b=BLOCK);
+        extra = sub(a=newest.y, b=LIMIT - 1);
+        dropped = clamp_min(x=extra.y, minimum=0);
+        removed = mul(a=dropped.y, b=BLOCK);
+        active = sub(a=visible, b=removed.y);
+        allowed = deepseek_v41_visible_scores<B=B, Q=Q>(
+            entries=capacity.y, scores=score.scores, visible=active.y, y=scores);
+    }
+    else {
+        allowed = deepseek_v41_visible_scores<B=B, Q=Q>(
+            entries=entries, scores=score.scores, visible=visible, y=scores);
+    }
 }

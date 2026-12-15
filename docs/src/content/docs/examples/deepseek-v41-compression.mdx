@@ -22,27 +22,35 @@ latent and the position of the first token in the pair. Start with a
 zero-filled pending KV and gate pair of buffers. Each buffer keeps
 one projected row per sequence when a call ends mid-pair.
 
-For example, a call with `P=0` and `Q=3` returns one latent and saves
-the third token's projections. The next call with `P=3` and `Q=1`
+For example, a call with `past=0` and `Q=3` returns one latent and saves
+the third token's projections. The next call with `past=3` and `Q=1`
 returns the latent for the second pair. The ratio-one branch projects
 each token separately and has no partial group buffers.
 
 ## Select compressed positions
 
-`deepseek_v41_visible_scores` masks a group until its last token is
-visible. Layer 20 publishes a candidate mask using
-`deepseek_v41_candidate_blocks`. It scores eight-position blocks by
-their best visible entry, keeps up to 2,048 blocks per query, and
-includes the block with the newest visible entry. Layers 24, 28, 32,
-and 36 rescore entries inside these blocks. Each query selects up to
-512 visible compressed positions. Pass a zero-width `candidates` tensor
-when `REINDEX=0` to score every visible position. Until the first group
-completes, the selector returns an empty selection and attention uses the
-sliding window.
+Layer 20 scores the shared index keys and publishes up to 2,048 block
+IDs per query. Each block covers eight entries. Its highest visible
+score determines its rank, and the block containing the newest visible
+entry always takes one slot. `deepseek_v41_candidate_blocks` returns
+these IDs in cache order.
 
-The reduced offline comparisons cover the two compression rates,
-including a call that ends before its first group completes, and
-exact masking and selection values for both indexer paths.
+Layers 24, 28, 32 and 36 gather the visible rows of those blocks before
+rescoring them. At the first query with 16,385 visible entries, for
+example, the newest block contains just one row. The layer gathers
+2,047 complete blocks and that row, for a total of 16,377 entries.
+The compact score table masks its unused trailing slots for batched
+top-k. `deepseek_v41_select_groups` maps the chosen offsets back to
+the original cache IDs. Layers that share the ranking use those same
+IDs to gather up to 512 compressed KV rows.
+
+For a direct component call with `REINDEX=1`, pass the published
+integer block IDs as `candidates`. With `REINDEX=0`, pass a zero-width
+tensor and score the full index history. Until the first group completes,
+attention uses the sliding window alone.
+
+The reduced offline comparisons cover both compression rates, a partial
+newest block, shared cache IDs and the 2,048-block limit.
 [Pinned publisher attention code](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/inference/model.py)
 
 <Code code={compression} lang="stir" title="compression.stir" />

@@ -1,10 +1,12 @@
 from activation_rounding import deepseek_v41_block_round;
+from index_selection import block_count, candidate_rows;
+from torch.creation_ops import arange, full_like;
 from torch.binary_ops import add, mul, sub;
 from torch.linalg_ops import bmm, matmul;
 from torch.nn_ops import linear, softmax;
 from torch.reduction_ops import amax, sum;
-from torch.selection_ops import where;
-from torch.shape_ops import cat, expand, flatten, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, expand, flatten, pad, select, select_scatter, slice, split, swap_axis, unflatten, unsqueeze;
 from torch.unary_ops import bitwise_not, cos, neg, relu, sin;
 
 module deepseek_v41_rope_tables<B, RD>(
@@ -45,21 +47,58 @@ module deepseek_v41_rotary<B, H, D, RD, INVERSE>(
     output = cat<AXIS=3>(a=parts.first, b=interleaved.y, y=y);
 }
 
-module deepseek_v41_index_scores<B, Q, H, D>(
-    in extent entries[], in q[B, Q, H, D], in keys[B, entries, D], in weights[B, Q, H],
-    out scores[B, Q, entries]) {
+module deepseek_v41_index_scores<B, Q, H, D, RATE, BLOCK, LIMIT, REINDEX>(
+    in extent past[], in extent entries[], in q[B, Q, H, D], in keys[B, entries, D], in weights[B, Q, H],
+    in candidates[B, Q, (REINDEX ? minimum(block_count(entries, BLOCK), LIMIT) : 0)],
+    out scores[B, Q, (REINDEX ? minimum(entries, LIMIT * BLOCK) : entries)]) {
     const score_scale[];
     const head_scale[];
-    flat_queries = flatten<AXIS=1>(x=q);
-    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=keys);
-    product = bmm(a=flat_queries.y, b=transposed.y);
-    grouped = unflatten<AXIS=1, FACTOR=Q>(x=product.y);
-    positive = relu(x=grouped.y);
-    scaled = mul(a=positive.y, b=score_scale);
     mixed = mul(a=weights, b=head_scale);
-    broadcast = unsqueeze<AXIS=3>(x=mixed.y);
-    weighted = mul(a=scaled.y, b=broadcast.y);
-    combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=scores);
+    IF (REINDEX) {
+        // A later owner reranks only the selected blocks. Keep one query's
+        // gathered keys live, independent of the prompt and head counts.
+        column = slice<AXIS=2, START=0, STOP=1, STEP=1>(x=mixed.y);
+        slots = expand<AXIS=2, SIZE=minimum(entries, LIMIT * BLOCK)>(x=column.y);
+        blank = full_like(x=slots.y, value=0);
+        offsets = arange<N=BLOCK>();
+        for queries[t in 0:Q; carry table=blank.y] {
+            blocks = select<AXIS=1, INDEX=t>(x=candidates);
+            origins = mul(a=blocks.y, b=BLOCK);
+            starts = unsqueeze<AXIS=2>(x=origins.y);
+            rows = add(a=starts.y, b=offsets.y);
+            packed = flatten<AXIS=1>(x=rows.y);
+            ids = slice<AXIS=1, START=0, STEP=1,
+                STOP=candidate_rows(floor_div(past + t + 1, RATE), BLOCK, LIMIT)>(x=packed.y);
+            index_column = unsqueeze<AXIS=2>(x=ids.y);
+            index = expand<AXIS=2, SIZE=D>(x=index_column.y);
+            picked_keys = gather<AXIS=1>(x=keys, indices=index.y);
+            flat_queries = select<AXIS=1, INDEX=t>(x=q);
+            transposed = swap_axis<AXIS0=1, AXIS1=2>(x=picked_keys.y);
+            product = bmm(a=flat_queries.y, b=transposed.y);
+            positive = relu(x=product.y);
+            scaled = mul(a=positive.y, b=score_scale);
+            per_head = select<AXIS=1, INDEX=t>(x=mixed.y);
+            broadcast = unsqueeze<AXIS=2>(x=per_head.y);
+            weighted = mul(a=scaled.y, b=broadcast.y);
+            combined = sum<AXIS=1, KEEPDIM=0>(x=weighted.y);
+            padded = pad<AXIS=1, LEFT=0, RIGHT=minimum(entries, LIMIT * BLOCK)
+                - candidate_rows(floor_div(past + t + 1, RATE), BLOCK, LIMIT)>(x=combined.y, value=0);
+            write = select_scatter<AXIS=1, INDEX=t>(x=table, src=padded.y);
+            next(table) = write.y;
+        }
+        scores = table;
+    }
+    else {
+        flat_queries = flatten<AXIS=1>(x=q);
+        transposed = swap_axis<AXIS0=1, AXIS1=2>(x=keys);
+        product = bmm(a=flat_queries.y, b=transposed.y);
+        grouped = unflatten<AXIS=1, FACTOR=Q>(x=product.y);
+        positive = relu(x=grouped.y);
+        scaled = mul(a=positive.y, b=score_scale);
+        broadcast = unsqueeze<AXIS=3>(x=mixed.y);
+        weighted = mul(a=scaled.y, b=broadcast.y);
+        combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=scores);
+    }
 }
 
 module deepseek_v41_sparse_attention<B, Q, H, D, COMPRESSED>(

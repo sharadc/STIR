@@ -87,16 +87,19 @@ module deepseek_v41_decoder<B, Q, D, V, HEADS, HD, RD, QR, GROUPS, RANK, W, HC, 
                 shared_keys = layers[CFG.kv].published.index_history;
             }
             IF (CFG.index == i) {
-                indexer = deepseek_v41_indexer<B=B, Q=Q, D=D, QR=QR, IH=IH, ID=ID, RD=RD, RATE=RATE>(
+                static reindex = i > CANDIDATE_SOURCE;
+                blocks = reindex ? layers[CANDIDATE_SOURCE].published_candidates.selected : empty_candidates;
+                indexer = deepseek_v41_indexer<IH=IH, ID=ID, RD=RD, RATE=RATE, REINDEX=reindex,
+                    BLOCK=CANDIDATE_BLOCK, LIMIT=CANDIDATE_TOP>(
                     past=past, entries=entries.y, x=attention_norm.y, low_rank=window_projections.low_rank,
-                    keys=shared_keys, cosine=cosine, sine=sine);
+                    keys=shared_keys, cosine=cosine, sine=sine, candidates=blocks);
                 IF (i == CANDIDATE_SOURCE) {
                     published_candidates = deepseek_v41_candidate_blocks<B=B, Q=Q, BLOCK=CANDIDATE_BLOCK, LIMIT=CANDIDATE_TOP>(
                         entries=entries.y, scores=indexer.scores, visible=indexer.visible);
                 }
-                candidate_mask = (i > CANDIDATE_SOURCE) ? layers[CANDIDATE_SOURCE].published_candidates.selected : empty_candidates;
-                ranked = deepseek_v41_select_groups<B=B, Q=Q, TOP=INDEX_TOP, REINDEX=(i > CANDIDATE_SOURCE)>(
-                    entries=entries.y, scores=indexer.scores, candidates=candidate_mask);
+                ranked = deepseek_v41_select_groups<TOP=INDEX_TOP, REINDEX=reindex,
+                    BLOCK=CANDIDATE_BLOCK, LIMIT=CANDIDATE_TOP>(
+                    entries=entries.y, scores=indexer.scores, candidates=blocks);
                 selected = ranked.indices;
             }
             else {
