@@ -1,14 +1,16 @@
 from llm.qwen3_5.ops import fc, ffn;
 from llm.deepseek.ops import latent_norm, expand_kv, r1_router;
-from llm.glm.ops import key_layer_norm, sparse_mask;
+from llm.glm.ops import key_layer_norm;
+from llm.glm.selected_rows import selected_rows;
 from llm.glm5_next.ops import clamped_experts;
-from llm.llama.ops import apply_rope, qk_scores;
+from llm.llama.ops import apply_rope;
 from torch.nn_ops import linear, softmax;
-from torch.binary_ops import add, sub, mul, pow;
+from torch.binary_ops import add, sub, mul, pow, minimum as min_tensor;
+from torch.creation_ops import full_like;
 from torch.unary_ops import sigmoid, rsqrt, relu, neg;
 from torch.reduction_ops import mean, sum, amax;
 from torch.shape_ops import flatten, unflatten, split, cat, unsqueeze, squeeze, select;
-from torch.shape_ops import slice, swap_axis, expand;
+from torch.shape_ops import slice, slice_scatter, swap_axis, expand;
 from torch.linalg_ops import matmul;
 from torch.selection_ops import topk;
 
@@ -204,6 +206,38 @@ module sink_probabilities<B, H, Q>(in extent past[B],
     selected = slice<AXIS=3, START=0, STOP=jagged(past) + Q, STEP=1>(x=probabilities.y, y=y);
 }
 
+// Each query has one learned sink per head. Keep its denominator term
+// alongside the ranked prefix while gathering only that query's visible rows.
+module hy4_preview_context<B, H, Q, KD, V, INDEX_TOPK>(
+    in extent past[B], in q[B, H, Q, KD],
+    in keys[B, H, jagged(past) + Q, KD], in values[B, H, jagged(past) + Q, V],
+    in indices[B, Q, minimum(jagged(past) + Q, INDEX_TOPK)],
+    in bias[B, 1, Q, jagged(past) + Q], in sinks[H], out y[B, H, Q, V]) {
+    const scale[];
+    extent total = add(a=past, b=Q);
+    prototype = slice<AXIS=3, START=0, STOP=1, STEP=1>(x=q);
+    shape = expand<AXIS=3, SIZE=V>(x=prototype.y);
+    blank = full_like(x=shape.y, value=0);
+    for queries[t in 0:Q; carry context=blank.y] {
+        picked = selected_rows<Q=Q, LIMIT=INDEX_TOPK>(
+            past=past, total=total.y, t=t, keys=keys, values=values, indices=indices, bias=bias);
+        query = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=q);
+        transposed = swap_axis<AXIS0=2, AXIS1=3>(x=picked.k);
+        product = matmul(a=query.y, b=transposed.y);
+        scaled = mul(a=product.y, b=scale);
+        adjusted = add(a=scaled.y, b=picked.selected_bias);
+        extent last = add(a=past, b=t);
+        extent visible = add(a=last.y, b=1);
+        extent count = min_tensor(a=visible.y, b=INDEX_TOPK);
+        extent before = sub(a=count.y, b=1);
+        probabilities = sink_probabilities(past=before.y, x=adjusted.y, sinks=sinks);
+        weighted = matmul(a=probabilities.y, b=picked.v);
+        write = slice_scatter<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=context, src=weighted.y);
+        next(context) = write.y;
+    }
+    y = context;
+}
+
 module hy4_attend<B, Q, D, H, KD, V, INDEX_TOPK>(
     in extent past[B],
     in x[B, H, Q, KD],
@@ -214,13 +248,9 @@ module hy4_attend<B, Q, D, H, KD, V, INDEX_TOPK>(
     out y[B, Q, D]
 ) {
     const sinks[H];
-    extent total = add(a=past, b=Q);
-    scores = qk_scores(total=total.y, q=x, k=cache.keys);
-    masked = sparse_mask<INDEX_TOPK=INDEX_TOPK>(
-        past=past, total=total.y, x=scores.scores, bias=bias, indices=indices);
-    probabilities = sink_probabilities(past=past, x=masked.y, sinks=sinks);
-    context = matmul(a=probabilities.y, b=cache.values);
-    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    scores = hy4_preview_context<INDEX_TOPK=INDEX_TOPK>(past=past, q=x, keys=cache.keys, values=cache.values,
+        indices=indices, bias=bias, sinks=sinks);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=scores.y);
     activated_gate = sigmoid(x=gate);
     gated = mul(a=tokens.y, b=activated_gate.y);
     merged = flatten<AXIS=2>(x=gated.y);

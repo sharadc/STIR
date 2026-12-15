@@ -25,7 +25,8 @@ call with one token per row and `DECODE=1, Q=1, past=3`. This step scores
 up to 2,048 selected positions in latent space. Use the returned
 [cache layout](../hy4-base-text/#carry-the-compressed-cache) with `past=4`
 for the next step. Set `DECODE=0` for a cold start or a cached chunk.
-Multi-token queries use expanded keys and values.
+Prefill and cached chunks gather up to 2,048 expanded key and value
+rows per query, following the [shared selection schedule](../hy4-base-text/#follow-the-sparse-attention-schedule).
 
 Use [prepared media](#call-hy4_prepared_media) for prompts containing
 image or video placeholders. The separate DFly draft stack runs outside

@@ -2,11 +2,10 @@ from llm.hunyuan.flash.attention import hy4_flash_mla_cache;
 from llm.hunyuan.flash.rope import hy4_flash_rope_tables, hy4_flash_text_rope;
 from llm.granite.ops import norm;
 from torch.binary_ops import add, mul, sub;
-from torch.creation_ops import full_like;
 from torch.layout_primitives import contiguous;
 from torch.linalg_ops import matmul;
 from torch.nn_ops import layer_norm, linear;
-from torch.selection_ops import scatter, topk, where;
+from torch.selection_ops import topk;
 from torch.shape_ops import cat, expand, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
 from torch.unary_ops import relu;
 
@@ -112,15 +111,4 @@ module hy4_base_indexer<B, Q, D, QR, R, IH, ID, TOP, MAX_T>(in extent past[],
     eligible = add(a=scores.y, b=causal_rows.y);
     chosen = topk<AXIS=2, K=minimum(past + Q, TOP), SORTED=1>(x=eligible.y);
     ranked = contiguous(x=chosen.indices, y=indices);
-}
-
-module hy4_base_sparse_mask<B, Q, TOP>(in extent length[], in selected[B, Q, minimum(length, TOP)],
-    in causal[B, 1, Q, length], out bias[B, 1, Q, length]) {
-    const masked[];
-    rows = squeeze<AXIS=1>(x=causal);
-    missing = full_like(x=rows.y, value=1);
-    present = full_like(x=selected, value=0);
-    unselected = scatter<AXIS=2>(x=missing.y, indices=selected, values=present.y);
-    heads = unsqueeze<AXIS=1>(x=unselected.y);
-    combined = where(condition=heads.y, a=masked, b=causal, y=bias);
 }

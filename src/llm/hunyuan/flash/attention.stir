@@ -1,14 +1,14 @@
-from indexer import hy4_flash_compressed_indexer;
+from indexer import hy4_flash_compressed_indexer, hy4_flash_window;
 from rope import hy4_flash_rope_tables, hy4_flash_rotary;
 from llm.granite.ops import norm;
 from torch.binary_ops import add, bitwise_and, ge, le, minimum as min_tensor, mul, sub;
-from torch.creation_ops import arange;
+from torch.creation_ops import arange, full_like;
 from torch.layout_primitives import contiguous;
 from torch.linalg_ops import matmul;
 from torch.nn_ops import linear, softmax;
 from torch.reduction_ops import amax;
-from torch.selection_ops import where;
-from torch.shape_ops import cat, expand, flatten, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, expand, flatten, slice, slice_scatter, split, squeeze, swap_axis, unflatten, unsqueeze;
 from torch.unary_ops import sigmoid;
 
 paramfn hy4_flash_retained(P, WINDOW, SLIDING) = SLIDING ? minimum(P, WINDOW - 1) : P;
@@ -67,29 +67,52 @@ module hy4_flash_mla_cache<B, Q, LR, R, SLIDING, WINDOW, MAX_T>(in extent past[]
     }
 }
 
-module hy4_flash_attention_output<B, Q, D, H, K, V>(in extent entries[], in x[B, Q, D],
-    in q[B, H, Q, K], in k[B, H, entries, K], in v[B, H, entries, V],
-    in bias[B, 1, Q, entries], out y[B, Q, D]) {
+// A grouped query keeps at most TOP / WIDTH - 1 full groups plus the
+// visible part of its own group. WIDTH=1 gives the token or window cap.
+paramfn hy4_query_width(end, top, width) = minimum(end, top - width + end - floor_div(end - 1, width) * width);
+
+module hy4_flash_attention_output<B, Q, D, H, K, V, TOP, WIDTH>(
+    in extent entries[], in x[B, Q, D], in q[B, H, Q, K], in k[B, H, entries, K], in v[B, H, entries, V],
+    in indices[B, Q, minimum(entries, TOP)], in bias[B, 1, Q, entries], out y[B, Q, D]) {
     const sink[H];
     const scale[];
     const gate_weight[H * V, D];
     const output_weight[D, H * V];
-    key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=k);
-    products = matmul(a=q, b=key_columns.y);
-    scaled = mul(a=products.y, b=scale);
-    masked = add(a=scaled.y, b=bias);
     sink_batch = unsqueeze<AXIS=0>(x=sink);
     sink_query = unsqueeze<AXIS=2>(x=sink_batch.y);
     sink_column = unsqueeze<AXIS=3>(x=sink_query.y);
     sink_batches = expand<AXIS=0, SIZE=B>(x=sink_column.y);
-    sink_queries = expand<AXIS=2, SIZE=Q>(x=sink_batches.y);
-    with_sink = cat<AXIS=3>(a=masked.y, b=sink_queries.y);
-    peak = amax<AXIS=3, KEEPDIM=1>(x=with_sink.y);
-    stable = sub(a=with_sink.y, b=peak.y);
-    probabilities = softmax<AXIS=3>(x=stable.y);
-    token_weights = slice<AXIS=3, START=0, STOP=entries, STEP=1>(x=probabilities.y);
-    attended = matmul(a=token_weights.y, b=v);
-    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    prototype = slice<AXIS=3, START=0, STOP=1, STEP=1>(x=q);
+    shape = expand<AXIS=3, SIZE=V>(x=prototype.y);
+    blank = full_like(x=shape.y, value=0);
+    for queries[t in 0:Q; carry context=blank.y] {
+        row = slice<AXIS=1, START=t, STOP=t + 1, STEP=1>(x=indices);
+        ids = slice<AXIS=2, START=0, STOP=hy4_query_width(entries - Q + t + 1, TOP, WIDTH), STEP=1>(x=row.y);
+        column = unsqueeze<AXIS=3>(x=ids.y);
+        heads = expand<AXIS=1, SIZE=H>(x=column.y);
+        key_ids = expand<AXIS=3, SIZE=K>(x=heads.y);
+        value_ids = expand<AXIS=3, SIZE=V>(x=heads.y);
+        picked_keys = gather<AXIS=2>(x=k, indices=key_ids.y);
+        picked_values = gather<AXIS=2>(x=v, indices=value_ids.y);
+        row_bias = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=bias);
+        slots = unsqueeze<AXIS=2>(x=ids.y);
+        picked_bias = gather<AXIS=3>(x=row_bias.y, indices=slots.y);
+        query = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=q);
+        key_columns = swap_axis<AXIS0=2, AXIS1=3>(x=picked_keys.y);
+        products = matmul(a=query.y, b=key_columns.y);
+        scaled = mul(a=products.y, b=scale);
+        masked = add(a=scaled.y, b=picked_bias.y);
+        with_sink = cat<AXIS=3>(a=masked.y, b=sink_batches.y);
+        peak = amax<AXIS=3, KEEPDIM=1>(x=with_sink.y);
+        stable = sub(a=with_sink.y, b=peak.y);
+        probabilities = softmax<AXIS=3>(x=stable.y);
+        token_weights = slice<AXIS=3, START=0,
+            STOP=hy4_query_width(entries - Q + t + 1, TOP, WIDTH), STEP=1>(x=probabilities.y);
+        attended = matmul(a=token_weights.y, b=picked_values.y);
+        write = slice_scatter<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=context, src=attended.y);
+        next(context) = write.y;
+    }
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=context);
     ordered = contiguous(x=rows.y);
     gates = linear(x=x, weight=gate_weight);
     by_head = unflatten<AXIS=2, FACTOR=H>(x=gates.y);
@@ -140,13 +163,15 @@ module hy4_flash_attention<B, Q, D, H, LR, QR, NOPE, R, V, IH, ID, INDEX_WIDTH, 
     full_key = cat<AXIS=3>(a=content.first, b=positional.y);
 
     IF (SLIDING) {
-        bias = causal;
+        local = hy4_flash_window<B=B, Q=Q, WINDOW=WINDOW>(entries=entries.y);
+        selected = local.indices;
     }
     else {
         indexed = hy4_flash_compressed_indexer<R=R, IH=IH, ID=ID, WIDTH=INDEX_WIDTH, TOP=INDEX_TOP, MAX_T=MAX_T>(
-            past=past, x=x, low_rank=query_norm.y, query_rope=rope, causal=causal);
-        bias = indexed.bias;
+            past=past, x=x, low_rank=query_norm.y, query_rope=rope);
+        selected = indexed.indices;
     }
-    output = hy4_flash_attention_output(entries=entries.y, x=x, q=query_rotated.y, k=full_key.y, v=content.second,
-        bias=bias, y=y);
+    output = hy4_flash_attention_output<TOP=(SLIDING ? WINDOW : INDEX_TOP), WIDTH=(SLIDING ? 1 : INDEX_WIDTH)>(
+        entries=entries.y, x=x, q=query_rotated.y, k=full_key.y, v=content.second,
+        indices=selected, bias=causal, y=y);
 }

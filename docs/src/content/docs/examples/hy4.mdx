@@ -34,7 +34,10 @@ call, each reading its own latent and rotary rows.
 Set `DECODE=1` only for a single new token per sequence when every prefix
 is populated. Each layer scores up to 2,048 selected positions in latent
 space and projects the weighted result into the value channels.
-Multi-token calls use expanded keys and values.
+For prefill and cached chunks, each layer expands its keys and values
+once. Each query gathers up to 2,048 selected rows from its own sequence,
+limited to the prefix through that query. The learned sink still contributes
+to the softmax denominator.
 
 Hy4 carries four residual streams within each call. Independent
 hyper-connections gate the streams around attention and feed-forward

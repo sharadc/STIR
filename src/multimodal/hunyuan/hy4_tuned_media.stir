@@ -1,5 +1,5 @@
 from hy4_vision import hy4_vision;
-from llm.hunyuan.base.attention import hy4_base_indexer, hy4_base_mla, hy4_base_sparse_mask;
+from llm.hunyuan.base.attention import hy4_base_indexer, hy4_base_mla;
 from llm.hunyuan.base.decoder import hy4_base_moe;
 from llm.granite.ops import norm;
 from llm.hunyuan.flash.attention import hy4_flash_attention_bias, hy4_flash_attention_output;
@@ -92,10 +92,9 @@ module hy4_tuned_media<B, Q, NI, NV, D, HC, VOCAB, H, LR, QR, NOPE, R, V, IH, ID
         else {
             selection = layers[CFG.index_source].selection;
         }
-        mask = hy4_base_sparse_mask<B=B, Q=Q, TOP=INDEX_TOP>(
-            length=length.y, selected=selection, causal=causal.bias);
-        attention = hy4_flash_attention_output(entries=length.y, x=attention_norm.y, q=projected.query,
-            k=projected.key, v=projected.value, bias=mask.bias);
+        attention = hy4_flash_attention_output<TOP=INDEX_TOP, WIDTH=1>(
+            entries=length.y, x=attention_norm.y, q=projected.query, k=projected.key, v=projected.value,
+            indices=selection, bias=causal.bias);
         attention_residual = hc_update(x=hidden, branch=attention.y, post=attention_hc.post);
         ffn_hc = independent_hc(x=attention_residual.y);
         ffn_norm = norm(x=ffn_hc.collapsed);

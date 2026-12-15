@@ -1,11 +1,11 @@
 from rope import hy4_flash_rope_tables, hy4_flash_rotary, hy4_flash_text_rope;
 from llm.granite.ops import norm;
-from torch.binary_ops import add, floor_divide, ge, minimum as min_tensor, mul, sub;
-from torch.creation_ops import arange, full_like;
+from torch.binary_ops import add, floor_divide, ge, lt, maximum as max_tensor, mul, sub;
+from torch.creation_ops import arange;
 from torch.linalg_ops import matmul;
 from torch.nn_ops import linear, rms_norm, softmax;
 from torch.reduction_ops import sum;
-from torch.selection_ops import scatter, topk, where;
+from torch.selection_ops import topk, where;
 from torch.shape_ops import cat, expand, flatten, slice, squeeze, swap_axis, unflatten, unsqueeze;
 from torch.unary_ops import relu;
 
@@ -28,9 +28,8 @@ module hy4_flash_pool_groups<B, ID, WIDTH>(in extent groups[], in extent entries
 }
 
 module hy4_flash_recall_groups<B, Q, WIDTH, TOP>(in extent past[], in extent entries[], in extent groups[],
-    in scores[B, Q, groups], in causal[B, 1, Q, entries], out bias[B, 1, Q, entries]) {
+    in scores[B, Q, groups], out indices[B, Q, minimum(entries, TOP * WIDTH)]) {
     const negative_infinity[];
-    const masked[];
     slots = arange<N=Q>();
     absolute = add(a=slots.y, b=past);
     query_groups = floor_divide(a=absolute.y, b=WIDTH);
@@ -47,21 +46,33 @@ module hy4_flash_recall_groups<B, Q, WIDTH, TOP>(in extent past[], in extent ent
     offsets = arange<N=WIDTH>();
     slots_in_groups = add(a=group_columns.y, b=offsets.y);
     slots_flat = flatten<AXIS=2>(x=slots_in_groups.y);
-    last = sub(a=entries, b=1);
-    clipped = min_tensor(a=slots_flat.y, b=last.y);
+    // Early queries have fewer complete groups than the block-wide TopK.
+    // Read these in causal order so padding never displaces the current group.
+    early = lt(a=own_group.y, b=TOP);
+    prefix = arange<N=minimum(entries, TOP * WIDTH)>();
+    ranked = slice<AXIS=2, START=0, STOP=minimum(entries, TOP * WIDTH), STEP=1>(x=slots_flat.y);
+    selected = where(condition=early.y, a=prefix.y, b=ranked.y, y=indices);
+}
 
-    shape = squeeze<AXIS=1>(x=causal);
-    missing = full_like(x=shape.y, value=1);
-    present = full_like(x=clipped.y, value=0);
-    unselected = scatter<AXIS=2>(x=missing.y, indices=clipped.y, values=present.y);
-    unselected_heads = unsqueeze<AXIS=1>(x=unselected.y);
-    final = where(condition=unselected_heads.y, a=masked, b=causal, y=bias);
+// The left edge of a sliding query advances as the window fills. The
+// attention loop consumes only the available prefix of each index row.
+module hy4_flash_window<B, Q, WINDOW>(in extent entries[], out indices[B, Q, minimum(entries, WINDOW)]) {
+    slots = arange<N=Q>();
+    start = sub(a=entries, b=Q);
+    positions = add(a=slots.y, b=start.y);
+    left = sub(a=positions.y, b=WINDOW - 1);
+    first = max_tensor(a=left.y, b=0);
+    offsets = arange<N=minimum(entries, WINDOW)>();
+    rows = unsqueeze<AXIS=1>(x=first.y);
+    local = add(a=rows.y, b=offsets.y);
+    batch = unsqueeze<AXIS=0>(x=local.y);
+    broadcast = expand<AXIS=0, SIZE=B>(x=batch.y, y=indices);
 }
 
 module hy4_flash_compressed_indexer<B, Q, D, QR, R, IH, ID, WIDTH, TOP, MAX_T>(
     in extent past[], in x[B, Q, D], in low_rank[B, Q, QR],
-    in query_rope: hy4_flash_rope_tables<B, Q, R>, in causal[B, 1, Q, past + Q],
-    out bias[B, 1, Q, past + Q]) {
+    in query_rope: hy4_flash_rope_tables<B, Q, R>,
+    out indices[B, Q, minimum(past + Q, TOP)]) {
     const key_weight[ID, D];
     const query_weight[IH * ID, QR];
     const head_weight[IH, D];
@@ -94,9 +105,13 @@ module hy4_flash_compressed_indexer<B, Q, D, QR, R, IH, ID, WIDTH, TOP, MAX_T>(
         weighted = matmul(a=head_columns.y, b=positive.y);
         scores = squeeze<AXIS=2>(x=weighted.y);
         chosen = hy4_flash_recall_groups<WIDTH=WIDTH, TOP=exact_div(TOP, WIDTH)>(
-            past=past, entries=entries.y, groups=groups.y, scores=scores.y, causal=causal, bias=bias);
+            past=past, entries=entries.y, groups=groups.y, scores=scores.y, indices=indices);
     }
     else {
-        bias = causal;
+        slots = arange<N=minimum(past + Q, TOP)>();
+        row = unsqueeze<AXIS=0>(x=slots.y);
+        batch = unsqueeze<AXIS=0>(x=row.y);
+        queries = expand<AXIS=1, SIZE=Q>(x=batch.y);
+        all = expand<AXIS=0, SIZE=B>(x=queries.y, y=indices);
     }
 }
