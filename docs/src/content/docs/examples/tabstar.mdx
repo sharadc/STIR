@@ -1,0 +1,73 @@
+---
+title: TabSTAR
+description: Encode field descriptions, score candidate labels and predict continuous targets with TabSTAR v1.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+The `alana89/TabSTAR` checkpoint is a pretrained table model. Use the
+v1 verbalizer and the model parameters, field transforms and target
+encoder fitted for your task. STIR covers the phrase encoder and the
+two prediction heads. Fitting, tokenization and label conversion belong
+to the caller.
+
+## Encode phrases
+
+Call `tabstar_encode` with `B ≥ 1` distinct phrases and a padded width
+`2 ≤ Q ≤ 512`, including special tokens. Batch the target descriptions
+together with the field descriptions. Use the E5 small v2 tokenizer
+expected by the checkpoint.
+
+| Port | Shape | Meaning |
+| --- | --- | --- |
+| `ids` | `[B, Q]` | Int64 single-sequence IDs, starting with the classification token. Use ID 0 for right padding. |
+| `mask` | `[B, Q]` | Boolean. True for tokens including both special tokens, false for padding. |
+| `hidden` | `[B, 384]` | BF16 first-token hidden state for each phrase, before pooling or vector normalization. |
+
+The module assigns consecutive positions and segment zero. Keep a
+lookup from each original phrase to its row in `hidden`. A field value
+that appears on several records can reuse the same vector when the
+complete verbalized phrase matches.
+
+<EntryInterfaces usage="encode-phrases" />
+
+## Classify records
+
+Call `tabstar_classify` with `B ≥ 1` **records**, `F ≥ 1` predictive
+fields and `K ≥ 2` candidate classes. The batch size can differ from
+the earlier phrase batch. Use the fitted label encoder's class order.
+
+| BF16 port | Shape | What it contains |
+| --- | --- | --- |
+| `targets` | `[K, 384]` | One encoded target description per candidate class, shared by every record. |
+| `fields` | `[B, F, 384]` | Encoded field descriptions in verbalizer order, including the bin description for a numeric field. |
+| `numbers` | `[B, F]` | Clipped, standardized numeric values in the corresponding field positions. Use zero for text and categorical fields. |
+| `scores` | `[B, K]` | One output logit per record and candidate class. Apply softmax across classes for probabilities. |
+
+Keep the target descriptions separate from the predictive fields. The
+entry prepends the target vectors and supplies zero for their numerical
+inputs. Every field participates in attention. Apply the fitted missing
+value policy before building the inputs.
+
+For example, for four records with seven fields and three classes, use
+`B=4, F=7, K=3`. Gather three vectors for `targets` and 28 vectors
+for `fields` from the phrase lookup. Use the index of the largest score
+in each output row to look up the predicted label.
+
+<EntryInterfaces usage="classify-records" />
+
+## Predict a number
+
+Use `tabstar_regress` for a continuous target. Set `B ≥ 1` to the
+number of records and `F ≥ 1` to the number of predictive fields.
+Supply one encoded numeric-target description as BF16
+`targets[1, 384]`. Pass BF16 `fields[B, F, 384]` and `numbers[B, F]`
+with the same conventions as for classification.
+
+The regression head returns BF16 `scores[B, 1]`. Apply the inverse of
+the fitted target standardization to recover the original units. For
+four records, the result contains four scalar estimates. Both heads
+are stateless. Keep the fitted transforms and target vectors across
+batches for the same task.
+
+<EntryInterfaces usage="predict-a-number" />

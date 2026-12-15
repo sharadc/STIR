@@ -1,0 +1,20 @@
+from tabstar import tabstar_phrases, tabstar_scores;
+
+// Encode each distinct phrase once. The field and target order is supplied by the caller.
+module tabstar_encode<B, Q>(in ids[B, Q], in mask[B, Q], out hidden[B, 384]) {
+    model = tabstar_phrases<D=384, FFN=1536, HEADS=12, LAYERS=12, VOCAB=30522, TYPES=2, POSITIONS=512>(
+        ids=ids, mask=mask, hidden=hidden);
+}
+
+// The classification and regression layers have the same shapes but distinct weights.
+module tabstar_classify<B, K, F>(in targets[K, 384], in fields[B, F, 384],
+    in numbers[B, F], out scores[B, K]) {
+    model = tabstar_scores<D=384, H=6, L=6, FUSION_HEADS=2>(
+        targets=targets, fields=fields, numbers=numbers, scores=scores);
+}
+
+module tabstar_regress<B, F>(in targets[1, 384], in fields[B, F, 384],
+    in numbers[B, F], out scores[B, 1]) {
+    model = tabstar_scores<D=384, H=6, L=6, FUSION_HEADS=2>(
+        targets=targets, fields=fields, numbers=numbers, scores=scores);
+}

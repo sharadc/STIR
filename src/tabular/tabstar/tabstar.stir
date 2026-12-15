@@ -1,0 +1,66 @@
+from llm.bert.bert_text import bert_encoder;
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from world.gawm.gawm_attention import gawm_self_attention;
+from torch.binary_ops import add;
+from torch.creation_ops import arange;
+from torch.patch_sequence_ops import zeros_like;
+from torch.reduction_ops import mean;
+from torch.sequence_padding import new_zero_rows;
+from torch.shape_ops import cat, expand, flatten, select, slice, squeeze, unflatten, unsqueeze;
+from torch.stack_vectors import stack_vectors;
+from torch.unary_ops import relu;
+
+// TabSTAR takes the first hidden state of each distinct phrase before pooling.
+module tabstar_phrases<B, Q, D, FFN, HEADS, LAYERS, VOCAB, TYPES, POSITIONS>(
+    in ids[B, Q], in mask[B, Q], out hidden[B, D]) {
+    row = arange<N=Q>();
+    axis = unsqueeze<AXIS=0>(x=row.y);
+    positions = expand<AXIS=0, SIZE=B>(x=axis.y);
+    types = zeros_like(x=ids);
+    encoder = bert_encoder<VOCAB=VOCAB, TYPES=TYPES, POSITIONS=POSITIONS, D=D,
+        HEADS=HEADS, FFN=FFN, LAYERS=LAYERS>(
+        ids=ids, positions=positions.y, types=types.y, mask=mask);
+    first = select<AXIS=1, INDEX=0>(x=encoder.last_hidden_state, y=hidden);
+}
+
+module tabstar_block<B, N, D, H>(in x[B, N, D], out y[B, N, D]) {
+    attention_norm = vision_norm(x=x);
+    attention = gawm_self_attention<HEADS=H>(x=attention_norm.y);
+    residual = add(a=x, b=attention.y);
+    mlp_norm = vision_norm(x=residual.y);
+    first = biased_fc<OUTPUT=4 * D>(x=mlp_norm.y);
+    active = relu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=active.y);
+    result = add(a=residual.y, b=second.y, y=y);
+}
+
+module tabstar_fuse<B, N, D, H>(in text[B, N, D], in numbers[B, N, 1], out y[B, N, D]) {
+    first = biased_fc<OUTPUT=2 * D>(x=numbers);
+    active = relu(x=first.y);
+    second = biased_fc<OUTPUT=D>(x=active.y);
+    pairs = stack_vectors(a=text, b=second.y);
+    fields = flatten<AXIS=0>(x=pairs.y);
+    block = tabstar_block<H=H>(x=fields.y);
+    both = unflatten<AXIS=0, FACTOR=B>(x=block.y);
+    merged = mean<AXIS=2, KEEPDIM=0>(x=both.y, y=y);
+}
+
+module tabstar_scores<B, K, F, D, H, L, FUSION_HEADS>(
+    in targets[K, D], in fields[B, F, D], in numbers[B, F], out scores[B, K]) {
+    row = unsqueeze<AXIS=0>(x=targets);
+    shared = expand<AXIS=0, SIZE=B>(x=row.y);
+    text = cat<AXIS=1>(a=shared.y, b=fields);
+    scalar = unsqueeze<AXIS=2>(x=numbers);
+    // Only the data fields have numeric inputs. Target tokens use zero.
+    zero = new_zero_rows<ROWS=K>(x=scalar.y);
+    values = cat<AXIS=1>(a=zero.y, b=scalar.y);
+    fusion = tabstar_fuse<H=FUSION_HEADS>(text=text.y, numbers=values.y);
+    FOR layers[i in 0:L] {
+        block = tabstar_block<H=H>(x=i == 0 ? fusion.y : layers[i - 1].block.y);
+    }
+    selected = slice<AXIS=1, START=0, STOP=K, STEP=1>(x=layers[L - 1].block.y);
+    first = biased_fc<OUTPUT=4 * D>(x=selected.y);
+    active = relu(x=first.y);
+    second = biased_fc<OUTPUT=1>(x=active.y);
+    output = squeeze<AXIS=2>(x=second.y, y=scores);
+}
