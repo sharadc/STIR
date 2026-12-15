@@ -1,0 +1,128 @@
+from attention import hy4_flash_mla_cache, hy4_flash_retained;
+from indexer import hy4_flash_pool_groups;
+from rope import hy4_flash_rope_tables, hy4_flash_rotary, hy4_flash_text_rope;
+from llm.granite.ops import norm;
+from llm.hunyuan.hy4_absorbed import hy4_select_rows, hy4_absorbed_output;
+from torch.binary_ops import add, floor_divide, ge, minimum as min_tensor, mul, remainder;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear;
+from torch.selection_ops import topk, where;
+from torch.shape_ops import cat, expand, flatten, slice, split, squeeze, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import relu;
+
+// Keep the current group exactly once. When the last group is incomplete
+// its missing positions must not receive any softmax probability.
+module hy4_flash_decode_groups<B, WIDTH, TOP>(
+    in extent own[], in extent groups[], in extent count[],
+    in scores[B, 1, groups], out indices[B, 1, count]) {
+    const negative_infinity[];
+    numbers = arange<N=groups>();
+    incomplete = ge(a=numbers.y, b=own);
+    eligible = where(condition=incomplete.y, a=negative_infinity, b=scores);
+    recalled = topk<AXIS=2, K=minimum(TOP - 1, groups), SORTED=1>(x=eligible.y);
+    row = unsqueeze<AXIS=0>(x=own);
+    query = unsqueeze<AXIS=0>(x=row.y);
+    batch = unsqueeze<AXIS=0>(x=query.y);
+    own_group = expand<AXIS=0, SIZE=B>(x=batch.y);
+    selected_groups = cat<AXIS=2>(a=recalled.indices, b=own_group.y);
+    group_starts = mul(a=selected_groups.y, b=WIDTH);
+    group_columns = unsqueeze<AXIS=3>(x=group_starts.y);
+    offsets = arange<N=WIDTH>();
+    slots_in_groups = add(a=group_columns.y, b=offsets.y);
+    slots_flat = flatten<AXIS=2>(x=slots_in_groups.y);
+    visible = slice<AXIS=2, START=0, STOP=count, STEP=1>(x=slots_flat.y, y=indices);
+}
+
+module hy4_flash_decode_indexer<B, D, QR, R, IH, ID, WIDTH, TOP, MAX_T>(
+    in extent past[], in extent own[], in extent count[],
+    in x[B, 1, D], in low_rank[B, 1, QR], in query_rope: hy4_flash_rope_tables<B, 1, R>,
+    out indices[B, 1, count]) {
+    const key_weight[ID, D];
+    const query_weight[IH * ID, QR];
+    const head_weight[IH, D];
+    const score_scale[];
+    state token_keys[B, (past:MAX_T), ID];
+    extent entries = add(a=past, b=1);
+    projected = linear(x=x, weight=key_weight);
+    normalized = norm(x=projected.y);
+    all_keys = cat<AXIS=1>(a=token_keys, b=normalized.y);
+    next(token_keys) = all_keys.y;
+    if (entries.y > TOP) {
+        extent groups = floor_divide(a=entries.y, b=WIDTH);
+        pool = hy4_flash_pool_groups<WIDTH=WIDTH>(groups=groups.y, entries=entries.y, tokens=all_keys.y);
+        group_rope = hy4_flash_text_rope<B=B, R=R, STEP=WIDTH>(start=0, entries=groups.y);
+        k_head = unsqueeze<AXIS=2>(x=pool.keys);
+        rotated_k = hy4_flash_rotary<B=B, H=1, D=ID, R=R, HEAD_FIRST=0>(
+            entries=groups.y, x=k_head.y, tables=group_rope.tables);
+        keys = squeeze<AXIS=2>(x=rotated_k.y);
+        columns = unsqueeze<AXIS=1>(x=keys.y);
+        transposed = swap_axis<AXIS0=2, AXIS1=3>(x=columns.y);
+        query_projection = linear(x=low_rank, weight=query_weight);
+        query_heads = unflatten<AXIS=2, FACTOR=IH>(x=query_projection.y);
+        rotated_q = hy4_flash_rotary<B=B, H=IH, D=ID, R=R, HEAD_FIRST=0>(
+            entries=1, x=query_heads.y, tables=query_rope);
+        dot = matmul(a=rotated_q.y, b=transposed.y);
+        positive = relu(x=dot.y);
+        head_projection = linear(x=x, weight=head_weight);
+        head_scores = mul(a=head_projection.y, b=score_scale);
+        head_columns = unsqueeze<AXIS=2>(x=head_scores.y);
+        weighted = matmul(a=head_columns.y, b=positive.y);
+        scores = squeeze<AXIS=2>(x=weighted.y);
+        chosen = hy4_flash_decode_groups<WIDTH=WIDTH, TOP=exact_div(TOP, WIDTH)>(
+            own=own, groups=groups.y, count=count, scores=scores.y, indices=indices);
+    }
+    else {
+        slots = arange<N=count>();
+        row = unsqueeze<AXIS=0>(x=slots.y);
+        batch = unsqueeze<AXIS=0>(x=row.y);
+        all = expand<AXIS=0, SIZE=B>(x=batch.y, y=indices);
+    }
+}
+
+module hy4_flash_decode<B, D, H, LR, QR, NOPE, R, V, IH, ID, INDEX_WIDTH, INDEX_TOP,
+    SLIDING, WINDOW, MAX_T>(in extent past[], in x[B, 1, D], in rope: hy4_flash_rope_tables<B, 1, R>,
+    in causal[B, 1, 1, hy4_flash_retained(past, WINDOW, SLIDING) + 1], out y[B, 1, D]) {
+    const query_a[QR, D];
+    const query_b[H * (NOPE + R), QR];
+    const key_value_a[LR + R, D];
+    const key_value_b[H * (NOPE + V), LR];
+    query_low = linear(x=x, weight=query_a);
+    query_norm = norm(x=query_low.y);
+    query_full = linear(x=query_norm.y, weight=query_b);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_full.y);
+    head_first = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    query_rotated = hy4_flash_rotary<B=B, H=H, D=NOPE + R, R=R, HEAD_FIRST=1>(
+        entries=1, x=head_first.y, tables=rope);
+    projected = linear(x=x, weight=key_value_a);
+    key_parts = split<AXIS=2, FIRST=LR>(x=projected.y);
+    latent_norm = norm(x=key_parts.first);
+    latent = unsqueeze<AXIS=1>(x=latent_norm.y);
+    rotary_head = unsqueeze<AXIS=1>(x=key_parts.second);
+    key_rotated = hy4_flash_rotary<B=B, H=1, D=R, R=R, HEAD_FIRST=1>(
+        entries=1, x=rotary_head.y, tables=rope);
+    history = hy4_flash_mla_cache<SLIDING=SLIDING, WINDOW=WINDOW, MAX_T=MAX_T>(past=past,
+        latent=latent.y, rotary=key_rotated.y);
+    IF (SLIDING) {
+        extent retained = min_tensor(a=past, b=WINDOW - 1);
+        extent width = add(a=retained.y, b=1);
+        rows = history.all_latent;
+        positions = history.all_rotary;
+        bias = causal;
+    }
+    else {
+        extent entries = add(a=past, b=1);
+        extent own = floor_divide(a=past, b=INDEX_WIDTH);
+        extent complete = min_tensor(a=own.y, b=exact_div(INDEX_TOP, INDEX_WIDTH) - 1);
+        extent bulk = mul(a=complete.y, b=INDEX_WIDTH);
+        extent rem = remainder(a=past, b=INDEX_WIDTH);
+        extent tail = add(a=rem.y, b=1);
+        extent width = add(a=bulk.y, b=tail.y);
+        indexed = hy4_flash_decode_indexer<R=R, IH=IH, ID=ID, WIDTH=INDEX_WIDTH, TOP=INDEX_TOP, MAX_T=MAX_T>(
+            past=past, own=own.y, count=width.y, x=x, low_rank=query_norm.y, query_rope=rope);
+        picked = hy4_select_rows(entries=entries.y, count=width.y, indices=indexed.indices,
+            latent=history.all_latent, rotary=history.all_rotary, bias=causal, rows=rows, positions=positions, mask=bias);
+    }
+    output = hy4_absorbed_output<NOPE=NOPE, V=V>(count=width.y, x=x, q=query_rotated.y,
+        latent=rows, rotary=positions, bias=bias, weight=key_value_b, y=y);
+}

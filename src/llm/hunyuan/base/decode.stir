@@ -1,0 +1,91 @@
+from attention import hy4_base_indexer, hy4_base_rotate, hy4_base_text_rope;
+from decoder import hy4_base_moe;
+from llm.granite.ops import norm;
+from llm.hunyuan.flash.attention import hy4_flash_attention_bias, hy4_flash_mla_cache;
+from llm.hunyuan.flash.rope import hy4_flash_rope_tables;
+from llm.hunyuan.hy4_absorbed import hy4_absorbed_output, hy4_select_rows;
+from llm.hunyuan.hy4_ops import hc_update, independent_hc, independent_head;
+from llm.qwen3_5.ops import ffn;
+from torch.binary_ops import add, minimum as min_tensor;
+from torch.layout_primitives import contiguous;
+from torch.nn_ops import embedding, linear;
+from torch.shape_ops import expand, split, swap_axis, unflatten, unsqueeze;
+
+module hy4_base_latents<B, D, H, LR, QR, NOPE, R, V, MAX_T>(
+    in extent past[], in x[B, 1, D], in rope: hy4_flash_rope_tables<B, 1, R>,
+    out query[B, H, 1, NOPE + R], out query_residual[B, 1, QR],
+    out keys[B, 1, past + 1, LR], out positions[B, 1, past + 1, R], out weight[H * (NOPE + V), LR]) {
+    const query_a[QR, D];
+    const query_b[H * (NOPE + R), QR];
+    const key_value_a[LR + R, D];
+    const key_value_b[H * (NOPE + V), LR];
+    weight = key_value_b;
+    query_low = linear(x=x, weight=query_a);
+    query_norm = norm(x=query_low.y, y=query_residual);
+    query_full = linear(x=query_residual, weight=query_b);
+    query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_full.y);
+    head_first = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    query_rotated = hy4_base_rotate<B=B, H=H, D=NOPE + R, R=R, HEAD_FIRST=1>(
+        length=1, x=head_first.y, rope=rope, y=query);
+    projected = linear(x=x, weight=key_value_a);
+    parts = split<AXIS=2, FIRST=LR>(x=projected.y);
+    latent_norm = norm(x=parts.first);
+    latent = unsqueeze<AXIS=1>(x=latent_norm.y);
+    rotary_head = unsqueeze<AXIS=1>(x=parts.second);
+    key_rotated = hy4_base_rotate<B=B, H=1, D=R, R=R, HEAD_FIRST=1>(
+        length=1, x=rotary_head.y, rope=rope);
+    history = hy4_flash_mla_cache<SLIDING=0, WINDOW=1, MAX_T=MAX_T>(past=past,
+        latent=latent.y, rotary=key_rotated.y, all_latent=keys, all_rotary=positions);
+}
+
+// The original decoder passes expanded K and V between sibling modules.
+// This single-query path keeps them compressed across the selection boundary.
+module hy4_base_decode<B, D, HC, VOCAB, H, LR, QR, NOPE, R, V, IH, ID, INDEX_TOP,
+    MAX_T, DENSE_DIM, WIDTH, EXPERTS, EXPERT_TOP, SHARED, LAYERS, STRIDE>(
+    in extent past[], in token_ids[B, 1], out logits[B, 1, VOCAB]) {
+    const token_embedding[VOCAB, D];
+    const lm_head[VOCAB, D];
+    extent length = add(a=past, b=1);
+    extent count = min_tensor(a=length.y, b=INDEX_TOP);
+    tokens = embedding(indices=token_ids, weight=token_embedding);
+    streams = unsqueeze<AXIS=2>(x=tokens.y);
+    copies = expand<AXIS=2, SIZE=HC>(x=streams.y);
+    first = contiguous(x=copies.y);
+    rope = hy4_base_text_rope<B=B, R=R>(past=past, length=1);
+    causal = hy4_flash_attention_bias<B=B, Q=1, WINDOW=1, SLIDING=0>(past=past);
+    FOR layers[i in 0:LAYERS] {
+        hidden = (i == 0) ? first.y : layers[i - 1].ffn_residual.y;
+        attention_hc = independent_hc(x=hidden);
+        attention_norm = norm(x=attention_hc.collapsed);
+        projected = hy4_base_latents<H=H, LR=LR, QR=QR, NOPE=NOPE, R=R, V=V, MAX_T=MAX_T>(
+            past=past, x=attention_norm.y, rope=rope.tables);
+        // The dense first block and every fourth block starting at layer 1 own an indexer.
+        IF ((i == 0) ? 1 : (i % STRIDE == 1)) {
+            choose = hy4_base_indexer<IH=IH, ID=ID, R=R, TOP=INDEX_TOP, MAX_T=MAX_T>(past=past,
+                x=attention_norm.y, query_residual=projected.query_residual, rope=rope.tables, causal=causal.bias);
+            selection = choose.indices;
+        }
+        else {
+            selection = layers[i - 1].selection;
+        }
+        picked = hy4_select_rows(entries=length.y, count=count.y, indices=selection,
+            latent=projected.keys, rotary=projected.positions, bias=causal.bias);
+        attention = hy4_absorbed_output<NOPE=NOPE, V=V>(count=count.y, x=attention_norm.y, q=projected.query,
+            latent=picked.rows, rotary=picked.positions, bias=picked.mask, weight=projected.weight);
+        attention_residual = hc_update(x=hidden, branch=attention.y, post=attention_hc.post);
+        ffn_hc = independent_hc(x=attention_residual.y);
+        ffn_norm = norm(x=ffn_hc.collapsed);
+        IF (i == 0) {
+            dense = ffn<FFN_DIM=DENSE_DIM>(x=ffn_norm.y);
+            branch = dense.y;
+        }
+        else {
+            sparse = hy4_base_moe<WIDTH=WIDTH, EXPERTS=EXPERTS, TOP=EXPERT_TOP, SHARED=SHARED>(x=ffn_norm.y);
+            branch = sparse.y;
+        }
+        ffn_residual = hc_update(x=attention_residual.y, branch=branch, post=ffn_hc.post);
+    }
+    head = independent_head(x=layers[LAYERS - 1].ffn_residual.y);
+    last_norm = norm(x=head.y);
+    output_projection = linear(x=last_norm.y, weight=lm_head, y=logits);
+}

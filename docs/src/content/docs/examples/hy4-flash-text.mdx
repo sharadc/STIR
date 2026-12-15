@@ -7,8 +7,36 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/hunyuan/flash/Hy4-flash-text.stir?raw';
+import serving from '../../../../../src/llm/hunyuan/flash/Hy4-flash-text-Serving.stir?raw';
+
+## Optimized inference
+
+Choose the serving entry that matches your checkpoint. Both accept unpadded integer IDs `[B, Q]`
+for a batch of `B` sequences with a common prefix length `past`. Keep `past + Q <= 1048576`.
+Set `LAST_ONLY=0` for FP32 logits `[B, Q, 120832]` or `LAST_ONLY=1` for `[B, 1, 120832]`.
+
+| Checkpoint | Serving entry | Engram read |
+| --- | --- | --- |
+| Hy4-flash | `hy4_flash_text_serving` | BF16 vectors |
+| Hy4-flash Base | `hy4_flash_base_text_serving` | BF16 vectors with a per-vector E4M3 round trip |
+
+Start with `DECODE=0, Q=4, past=0`, empty attention state and two padding IDs (`120002`) per row.
+For one more token, pass `DECODE=1, Q=1, past=4` with all returned [cache and Engram state](#continue-a-text-sequence).
+The next prefix length is five. Set `DECODE=0` for a fresh prompt or a cached chunk.
+Multi-token calls always use the expanded path.
+
+Single-token decode computes attention in latent space. Sliding layers use at most 511 previous
+positions plus the current one. Above 2,048 total tokens, indexed layers gather 511 earlier groups
+of four and the valid part of the current group. At `past=2048`, the current group contains one token,
+so each indexed layer scores 2,045 positions. The partial group contributes each valid token once.
+
+<EntryInterfaces usage="optimized-inference" />
+
+<Code code={serving} lang="stir" title="Hy4-flash-text-Serving.stir" />
 
 ## Usage
+
+The entry below keeps the expanded attention calculation for comparison.
 
 Both entries accept unpadded token IDs shaped `[B, Q]` and the uniform cached prefix length `past`. Each returns FP32 logits for a 120,832-token vocabulary. Set `LAST_ONLY=1` to project the final query row. The text context supports up to 1,048,576 tokens.
 

@@ -1,0 +1,101 @@
+from hy4_ops import cache_group_tensors, hy4_indexer, sink_probabilities;
+from hy4_decoder import rope_tensors;
+from llm.qwen3_5.ops import fc;
+from llm.deepseek.ops import latent_norm;
+from llm.llama.ops import apply_rope;
+from torch.binary_ops import add, minimum, mul, sub;
+from torch.linalg_ops import matmul;
+from torch.selection_ops import gather;
+from torch.shape_ops import cat, expand, flatten, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+// Preview uses a separate logical length per sequence and its original RoPE layout.
+module hy4_preview_latents<B, D, H, LR, QR, NOPE, R, V, MAX_T>(
+    in extent past[B], in x[B, 1, D], in rope: rope_tensors<B, 1, R>,
+    out q[B, H, 1, NOPE], out rotated[B, H, 1, R], out q_residual[B, 1, QR],
+    out keys[B, 1, jagged(past) + 1, LR], out positions[B, 1, jagged(past) + 1, R],
+    out gate[B, 1, H, V]) {
+    state cache_group: cache_group_tensors<B, jagged(past), MAX_T, LR, R>;
+    gate_projection = fc<OUTPUT_DIM=H * V>(x=x);
+    gate_heads = unflatten<AXIS=2, FACTOR=H>(x=gate_projection.y, y=gate);
+    q_a_projection = fc<OUTPUT_DIM=QR>(x=x);
+    q_a_norm = latent_norm(x=q_a_projection.y, y=q_residual);
+    q_b_projection = fc<OUTPUT_DIM=H * (NOPE + R)>(x=q_residual);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_b_projection.y);
+    head_first = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    q_parts = split<AXIS=3, FIRST=NOPE>(x=head_first.y, first=q);
+    kv_a_projection = fc<OUTPUT_DIM=LR + R>(x=x);
+    kv_parts = split<AXIS=2, FIRST=LR>(x=kv_a_projection.y);
+    kv_norm = latent_norm(x=kv_parts.first);
+    latent = unsqueeze<AXIS=1>(x=kv_norm.y);
+    rotary_key = unsqueeze<AXIS=1>(x=kv_parts.second);
+    q_rotary = apply_rope(x=q_parts.second, rope=rope, y=rotated);
+    k_rotary = apply_rope(x=rotary_key.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache_group.latent, b=latent.y, y=next(cache_group.latent));
+    append_v = cat<AXIS=2>(a=cache_group.rotary, b=k_rotary.y, y=next(cache_group.rotary));
+    keys = next(cache_group.latent);
+    positions = next(cache_group.rotary);
+}
+
+// The learned sink and output gate are part of Preview's attention contract.
+module hy4_preview_selected<B, D, H, LR, NOPE, R, V, INDEX_TOPK>(
+    in extent past[B], in q[B, H, 1, NOPE], in rotated[B, H, 1, R],
+    in latent[B, 1, jagged(past) + 1, LR], in rotary[B, 1, jagged(past) + 1, R],
+    in indices[B, 1, minimum(jagged(past) + 1, INDEX_TOPK)],
+    in bias[B, 1, 1, jagged(past) + 1], in gate[B, 1, H, V], out y[B, 1, D]) {
+    const key_value_b[H * (NOPE + V), LR];
+    const scale[];
+    const sinks[H];
+    extent total = add(a=past, b=1);
+    extent count = minimum(a=total.y, b=INDEX_TOPK);
+    extent before = sub(a=count.y, b=1);
+    column = unsqueeze<AXIS=3>(x=indices);
+    latent_ids = expand<AXIS=3, SIZE=LR>(x=column.y);
+    rotary_ids = expand<AXIS=3, SIZE=R>(x=column.y);
+    row_ids = unsqueeze<AXIS=2>(x=indices);
+    picked_latent = gather<AXIS=2>(x=latent, indices=latent_ids.y);
+    picked_rotary = gather<AXIS=2>(x=rotary, indices=rotary_ids.y);
+    picked_bias = gather<AXIS=3>(x=bias, indices=row_ids.y);
+    heads = unflatten<AXIS=0, FACTOR=H>(x=key_value_b);
+    projections = split<AXIS=1, FIRST=NOPE>(x=heads.y);
+    query_latent = matmul(a=q, b=projections.first);
+    keys = swap_axis<AXIS0=2, AXIS1=3>(x=picked_latent.y);
+    positional = swap_axis<AXIS0=2, AXIS1=3>(x=picked_rotary.y);
+    content_scores = matmul(a=query_latent.y, b=keys.y);
+    position_scores = matmul(a=rotated, b=positional.y);
+    products = add(a=content_scores.y, b=position_scores.y);
+    scaled = mul(a=products.y, b=scale);
+    masked = add(a=scaled.y, b=picked_bias.y);
+    probabilities = sink_probabilities(past=before.y, x=masked.y, sinks=sinks);
+    latent_context = matmul(a=probabilities.y, b=picked_latent.y);
+    value_weights = swap_axis<AXIS0=1, AXIS1=2>(x=projections.second);
+    context = matmul(a=latent_context.y, b=value_weights.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    activated_gate = sigmoid(x=gate);
+    gated = mul(a=tokens.y, b=activated_gate.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+module hy4_preview_attention<B, D, H, LR, QR, NOPE, R, V, IH, ID, INDEX_TOPK, MAX_T>(
+    in extent past[B], in x[B, 1, D], in rope: rope_tensors<B, 1, R>,
+    in bias[B, 1, 1, jagged(past) + 1], out y[B, 1, D], out indices) {
+    mla = hy4_preview_latents<H=H, LR=LR, QR=QR, NOPE=NOPE, V=V, MAX_T=MAX_T>(
+        past=past, x=x, rope=rope);
+    indexer = hy4_indexer<IH=IH, ID=ID, INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
+        past=past, x=x, q_residual=mla.q_residual, rope=rope, bias=bias, indices=indices);
+    attend = hy4_preview_selected<D=D, INDEX_TOPK=INDEX_TOPK>(
+        past=past, q=mla.q, rotated=mla.rotated, latent=mla.keys, rotary=mla.positions,
+        indices=indices, bias=bias, gate=mla.gate, y=y);
+}
+
+module hy4_preview_attention<B, D, H, LR, QR, NOPE, R, V, IH, ID, INDEX_TOPK, MAX_T>(
+    in extent past[B], in x[B, 1, D], in rope: rope_tensors<B, 1, R>,
+    in bias[B, 1, 1, jagged(past) + 1],
+    in previous_indices[B, 1, minimum(jagged(past) + 1, INDEX_TOPK)], out y[B, 1, D]) {
+    mla = hy4_preview_latents<H=H, LR=LR, QR=QR, NOPE=NOPE, V=V, MAX_T=MAX_T>(
+        past=past, x=x, rope=rope);
+    attend = hy4_preview_selected<D=D, INDEX_TOPK=INDEX_TOPK>(
+        past=past, q=mla.q, rotated=mla.rotated, latent=mla.keys, rotary=mla.positions,
+        indices=previous_indices, bias=bias, gate=mla.gate, y=y);
+}

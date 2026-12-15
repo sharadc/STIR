@@ -1,0 +1,16 @@
+from "Hy4-base-text.stir" import hy4_base_text;
+from decode import hy4_base_decode;
+
+// For one committed prefix shared by the batch, supply one new ID per row.
+module hy4_base_text_serving<B, Q, LAST_ONLY, DECODE>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), 120832]) {
+    base = hy4_base_text<B=B, Q=Q, LAST_ONLY=LAST_ONLY>(past=past, token_ids=token_ids, logits=logits);
+    IF (DECODE) {
+        IF (Q == 1) {
+            replace base.decoder with hy4_base_decode<
+                D=6144, HC=4, VOCAB=120832, H=64, LR=512, QR=2048, NOPE=192, R=64, V=256,
+                IH=32, ID=128, INDEX_TOP=2048, MAX_T=1048576, DENSE_DIM=18432, WIDTH=2048,
+                EXPERTS=256, EXPERT_TOP=8, SHARED=1, LAYERS=78, STRIDE=4>;
+        }
+    }
+}

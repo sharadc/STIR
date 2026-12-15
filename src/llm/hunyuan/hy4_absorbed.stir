@@ -1,0 +1,68 @@
+from torch.binary_ops import add, mul, sub;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import linear, softmax;
+from torch.reduction_ops import amax;
+from torch.selection_ops import gather;
+from torch.shape_ops import cat, expand, flatten, slice, split, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+// Base and Flash use one committed prefix length for the batch. A single
+// query shares a list of positions across heads but not across batch rows.
+module hy4_select_rows<B, LR, R>(
+    in extent entries[], in extent count[], in indices[B, 1, count],
+    in latent[B, 1, entries, LR], in rotary[B, 1, entries, R], in bias[B, 1, 1, entries],
+    out rows[B, 1, count, LR], out positions[B, 1, count, R], out mask[B, 1, 1, count]) {
+    column = unsqueeze<AXIS=3>(x=indices);
+    latent_ids = expand<AXIS=3, SIZE=LR>(x=column.y);
+    rotary_ids = expand<AXIS=3, SIZE=R>(x=column.y);
+    row_ids = unsqueeze<AXIS=2>(x=indices);
+    picked_latent = gather<AXIS=2>(x=latent, indices=latent_ids.y, y=rows);
+    picked_rotary = gather<AXIS=2>(x=rotary, indices=rotary_ids.y, y=positions);
+    picked_bias = gather<AXIS=3>(x=bias, indices=row_ids.y, y=mask);
+}
+
+// Project one query into latent space, then project one reduced context
+// back to the value channels. The original key/value weight stays packed.
+module hy4_absorbed_output<B, D, H, NOPE, R, V, LR>(
+    in extent count[], in x[B, 1, D], in q[B, H, 1, NOPE + R],
+    in latent[B, 1, count, LR], in rotary[B, 1, count, R], in bias[B, 1, 1, count],
+    in weight[H * (NOPE + V), LR], out y[B, 1, D]) {
+    const sink[H];
+    const scale[];
+    const gate_weight[H * V, D];
+    const output_weight[D, H * V];
+    query = split<AXIS=3, FIRST=NOPE>(x=q);
+    heads = unflatten<AXIS=0, FACTOR=H>(x=weight);
+    projections = split<AXIS=1, FIRST=NOPE>(x=heads.y);
+    query_latent = matmul(a=query.first, b=projections.first);
+    keys = swap_axis<AXIS0=2, AXIS1=3>(x=latent);
+    positional = swap_axis<AXIS0=2, AXIS1=3>(x=rotary);
+    content_scores = matmul(a=query_latent.y, b=keys.y);
+    position_scores = matmul(a=query.second, b=positional.y);
+    products = add(a=content_scores.y, b=position_scores.y);
+    scaled = mul(a=products.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+
+    // The learned sink contributes only to the softmax denominator.
+    sink_batch = unsqueeze<AXIS=0>(x=sink);
+    sink_query = unsqueeze<AXIS=2>(x=sink_batch.y);
+    sink_column = unsqueeze<AXIS=3>(x=sink_query.y);
+    sink_batches = expand<AXIS=0, SIZE=B>(x=sink_column.y);
+    with_sink = cat<AXIS=3>(a=masked.y, b=sink_batches.y);
+    peak = amax<AXIS=3, KEEPDIM=1>(x=with_sink.y);
+    stable = sub(a=with_sink.y, b=peak.y);
+    probabilities = softmax<AXIS=3>(x=stable.y);
+    token_weights = slice<AXIS=3, START=0, STOP=count, STEP=1>(x=probabilities.y);
+    latent_context = matmul(a=token_weights.y, b=latent);
+    value_weights = swap_axis<AXIS0=1, AXIS1=2>(x=projections.second);
+    attended = matmul(a=latent_context.y, b=value_weights.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    ordered = contiguous(x=rows.y);
+    gates = linear(x=x, weight=gate_weight);
+    by_head = unflatten<AXIS=2, FACTOR=H>(x=gates.y);
+    opened = sigmoid(x=by_head.y);
+    gated = mul(a=ordered.y, b=opened.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    projected = linear(x=merged.y, weight=output_weight, y=y);
+}

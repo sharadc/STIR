@@ -7,8 +7,30 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/hunyuan/base/Hy4-base-text.stir?raw';
+import serving from '../../../../../src/llm/hunyuan/base/Hy4-base-text-Serving.stir?raw';
+
+## Optimized inference
+
+Bind the tuned checkpoint to `hy4_base_text_serving<B, Q, LAST_ONLY, DECODE>` and use its chat template.
+Pass unpadded integer IDs `[B, Q]` and a scalar `past` shared by the batch. Keep `past + Q <= 1048576`.
+The output is FP32 logits `[B, Q, 120832]` for `LAST_ONLY=0` or `[B, 1, 120832]` for `LAST_ONLY=1`.
+
+With an empty cache, prefill three tokens using `DECODE=0, Q=3, past=0`. Pass the 78 BF16 latent
+and rotary cache pairs and 21 index-key histories into the next call with one ID per row and
+`DECODE=1, Q=1, past=3`. This call scores up to 2,048 selected positions directly in latent space.
+Use the returned [cache layout](../hy4-base-text/#carry-the-compressed-cache) with `past=4` for
+the next step. Set `DECODE=0` for cold starts and cached chunks. Multi-token queries always
+run the expanded path.
+
+For prompts containing image or video placeholders, first [prepare the media inputs](#call-hy4_prepared_media).
+
+<EntryInterfaces usage="optimized-inference" />
+
+<Code code={serving} lang="stir" title="Hy4-base-text-Serving.stir" />
 
 ## Usage
+
+The entry below keeps the expanded attention calculation for comparison.
 
 `tencent/Hy4` uses the shared `hy4_base_text<B, Q, LAST_ONLY>` entry for ordinary
 text generation. Bind the tuned checkpoint, and prepare the prompt with
