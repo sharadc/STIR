@@ -1309,7 +1309,12 @@
     {"sizes": ["B", "F", "H", "W"], "selectors": [], "ports": [["in", "latent", "[B, 16, F, 2 * H, 2 * W]"], ["in", "keep", "[B, 4, F, 2 * H, 2 * W]"], ["in", "image", "[B, 16, F, 2 * H, 2 * W]"], ["in", "timestep", "[B]"], ["in", "text", "[B, 512, 4096]"], ["out", "velocity", "[B, 16, F, 2 * H, 2 * W]"]], "states": []},
     {"sizes": ["B", "F", "H", "W"], "selectors": [], "ports": [["in", "latent", "[B, 48, F, 2 * H, 2 * W]"], ["in", "timestep", "[B, (F * H) * W]"], ["in", "text", "[B, 512, 4096]"], ["out", "velocity", "[B, 48, F, 2 * H, 2 * W]"]], "states": []},
     {"sizes": ["B"], "selectors": [], "ports": [["in", "context", "[B, 3, 36, 1024]"], ["in", "action", "[B, 3, 7, 7]"], ["in", "time", "[]"], ["out", "updated", "[B, 3, 7, 7]"]], "states": []},
-    {"sizes": ["B"], "selectors": [], "ports": [["in", "primary", "[B, 3, 197, 768]"], ["in", "wrist", "[B, 3, 197, 768]"], ["in", "state", "[B, 3, 8]"], ["in", "text", "[B, 3, 512]"], ["out", "context", "[B, 3, 36, 1024]"]], "states": []}
+    {"sizes": ["B"], "selectors": [], "ports": [["in", "primary", "[B, 3, 197, 768]"], ["in", "wrist", "[B, 3, 197, 768]"], ["in", "state", "[B, 3, 8]"], ["in", "text", "[B, 3, 512]"], ["out", "context", "[B, 3, 36, 1024]"]], "states": []},
+    {"sizes": ["B"], "selectors": [], "ports": [["extent", "past", "[B]"], ["in", "token_ids", "[B]"], ["out", "logits", "[B, 102400]"]], "states": ["cache.latent", "cache.rotary"]},
+    {"sizes": ["B"], "selectors": [], "ports": [["extent", "past", "[B]"], ["in", "token_ids", "[B]"], ["out", "logits", ""]], "states": ["cache.latent", "cache.rotary", "index_cache"]},
+    {"sizes": ["B"], "selectors": [], "ports": [["extent", "past", "[B]"], ["in", "token_ids", "[B]"], ["out", "logits", ""]], "states": ["cache.latent", "cache.rotary"]},
+    {"sizes": ["B", "Q"], "selectors": [], "ports": [["extent", "past", "[B]"], ["in", "token_ids", "[B * Q]"], ["out", "logits", "[B * Q, 202048]"]], "states": ["cache.keys", "cache.values"]},
+    {"sizes": ["B"], "selectors": [], "ports": [["extent", "past", "[]"], ["in", "token_ids", "[B]"], ["out", "logits", ""]], "states": ["cache.keys", "cache.values", "index_cache"]}
   ],
   "entries": {
     "audio/ace_music/ACE-Music-V1-Flash.stir": {"ace_music_v1_flash_lyrics": [0, {"vocabulary": 248320}], "ace_music_v1_flash_prompt": [1, {"vocabulary": 248320}], "ace_music_v1_flash_tokens": [2, {"vocabulary": 280845, "capacity": 24576}], "ace_music_v1_flash_velocity": [3, {}], "ace_music_v1_flash_waveform": [4, {}]},
@@ -5308,6 +5313,25 @@
     "world/wan/Wan2.2-Animate-14B.stir": {"wan2_2_animate_14b": [1304, {}], "wan2_2_animate_motion": [1305, {}]},
     "world/wan/Wan2.2-I2V-A14B.stir": {"wan2_2_i2v_a14b": [1306, {}]},
     "world/wan/Wan2.2-TI2V-5B.stir": {"wan2_2_ti2v_5b": [1307, {}]},
-    "world/worlddit/WorldDiT.stir": {"worlddit_action_step": [1308, {}], "worlddit_prepare": [1309, {}]}
+    "world/worlddit/WorldDiT.stir": {"worlddit_action_step": [1308, {}], "worlddit_prepare": [1309, {}]},
+    "llm/deepseek/DeepSeek-Coder-V2-Instruct-Absorbed.stir": {"deepseek_coder_v2_absorbed": [1310, {}]},
+    "llm/deepseek/DeepSeek-V2-Lite-Absorbed.stir": {"deepseek_v2_lite_absorbed": [1310, {}]},
+    "llm/deepseek/v32/DeepSeek-V3.2-Indexed.stir": {"deepseek_v32_indexed": [1311, {}]},
+    "llm/deepseek/v32/Xing4.1-Preview-Indexed.stir": {"xing_4_1_preview_indexed": [1311, {}]},
+    "llm/dozero/DoZero-Embed-PT-1.5M-Selected.stir": {"dozero_embed_pt_1_5m_selected": [381, {}]},
+    "llm/glm/GLM-5-Indexed.stir": {"glm_5_indexed": [1311, {}]},
+    "llm/glm/GLM-5.1-Indexed.stir": {"glm_5_1_indexed": [1311, {}]},
+    "llm/glm/GLM-5.2-Indexed.stir": {"glm_5_2_indexed": [1311, {}]},
+    "llm/glm/GLM-5.3-BF16-Indexed.stir": {"glm_5_3_indexed": [1311, {}]},
+    "llm/glm/Macaron-V1-Coding-Venti-Indexed.stir": {"glm_5_2_indexed": [1311, {}]},
+    "llm/glm/Macaron-V1-Venti-Indexed.stir": {"glm_5_2_indexed": [1311, {}]},
+    "llm/glm/Macaron-V1.1-Indexed.stir": {"glm_5_3_indexed": [1311, {}]},
+    "llm/glm_lite/GLM-4.7-Flash-Absorbed.stir": {"glm4_7_flash_absorbed": [1312, {}]},
+    "llm/kimi/Kimi-K2.6-Absorbed.stir": {"kimi_k2_6_absorbed": [1312, {}]},
+    "llm/llama/Llama-4-Maverick-17B-128E-Instruct-Selected.stir": {"llama4_maverick_selected": [1313, {}]},
+    "llm/llama/Llama-4-Scout-17B-16E-Instruct-Selected.stir": {"llama4_scout_selected": [1313, {}]},
+    "llm/minimax/MiniMax-M3-Selected.stir": {"minimax_m3_selected": [1314, {}]},
+    "llm/minimax/MiniMax-M3.1-Flash-Selected.stir": {"minimax_m3_1_flash_selected": [1314, {}]},
+    "llm/youtu/Youtu-LLM-2B-Absorbed.stir": {"youtu_2b_absorbed": [1312, {}]}
   }
 }
