@@ -1,0 +1,49 @@
+from minimax_h3_image import h3_image_angles, h3_image_refine, h3_image_block, h3_image_modulate;
+from vision.common.transformer_ops import biased_fc;
+from vision.stable_diffusion.stable_diffusion_conditioning import sd_frequencies;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import arange;
+from torch.shape_ops import cat, expand, unsqueeze;
+from torch.selection_ops import index_select, scatter;
+from torch.unary_ops import silu;
+
+// Text is a contiguous prefix. Video and audio may interleave across the reference blocks.
+// Every destination occurs exactly once, so one scatter packs all three streams.
+module minimax_h3_av_model<V, A, T, U, C, Z, W, D, F, H, K, R, E, REFINERS, LAYERS>(
+    in video[1, V, C], in audio[1, A, Z], in text[1, T, W],
+    in positions[T + V + A, 3], in tags[T + V + A], in timesteps[U], in time_rows[T + V + A],
+    in video_rows[V], in audio_rows[A], out video_velocity[1, V, C], out audio_velocity[1, A, Z]) {
+    const modalities[];
+    angles = h3_image_angles<R=R>(positions=positions);
+    image = biased_fc<OUTPUT=D>(x=video);
+    sound = biased_fc<OUTPUT=D>(x=audio);
+    context = biased_fc<OUTPUT=D>(x=text);
+    refined = h3_image_refine<F=F, H=H, K=K, LAYERS=REFINERS>(x=context.y);
+    visual = cat<AXIS=1>(a=refined.y, b=image.y);
+    streams = cat<AXIS=1>(a=visual.y, b=sound.y);
+    text_rows = arange<N=T>();
+    media = cat(a=video_rows, b=audio_rows);
+    order = cat(a=text_rows.y, b=media.y);
+    batch = unsqueeze<AXIS=0>(x=order.y);
+    rows = unsqueeze<AXIS=2>(x=batch.y);
+    destinations = expand<AXIS=2, SIZE=D>(x=rows.y);
+    sequence = scatter<AXIS=1>(x=streams.y, indices=destinations.y, values=streams.y);
+    encoding = sd_frequencies<D=256>(values=timesteps);
+    time_in = biased_fc<OUTPUT=D>(x=encoding.y);
+    active = silu(x=time_in.y);
+    step = biased_fc<OUTPUT=E>(x=active.y);
+    base = mul(a=time_rows, b=modalities);
+    indices = add(a=base.y, b=tags);
+    FOR layers[i in 0:LAYERS] {
+        input = i == 0 ? sequence.y : layers[i - 1].block.y;
+        block = h3_image_block<F=F, H=H, K=K>(
+            x=input, step=step.y, indices=indices.y, cosine=angles.cosine, sine=angles.sine);
+    }
+    activated = silu(x=step.y);
+    final_params = biased_fc<OUTPUT=2 * D>(x=activated.y);
+    output = h3_image_modulate(x=layers[LAYERS - 1].block.y, affine=final_params.y, indices=time_rows);
+    prediction = biased_fc<OUTPUT=C>(x=output.y);
+    soundtrack = biased_fc<OUTPUT=Z>(x=output.y);
+    frames = index_select<AXIS=1>(x=prediction.y, indices=video_rows, y=video_velocity);
+    samples = index_select<AXIS=1>(x=soundtrack.y, indices=audio_rows, y=audio_velocity);
+}

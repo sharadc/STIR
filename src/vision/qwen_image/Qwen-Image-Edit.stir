@@ -1,0 +1,9 @@
+from qwen_image_edit import qwen_image_edit_model;
+
+module qwen_image_edit<B, N, R, S>(
+    in target[B, N, 64], in references[B, R, 64], in timestep[B], in text[B, S, 3584], in valid[B, S],
+    in image_rope[N + R, 64, 2], in text_rope[S, 64, 2], out velocity[B, N, 64]) {
+    model = qwen_image_edit_model<C=64, E=3584, D=3072, H=24, K=128, LAYERS=60, ZERO_REF=0>(
+        target=target, references=references, timestep=timestep, text=text, valid=valid,
+        image_rope=image_rope, text_rope=text_rope, velocity=velocity);
+}

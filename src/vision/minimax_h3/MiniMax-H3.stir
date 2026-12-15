@@ -1,0 +1,12 @@
+from minimax_h3_av import minimax_h3_av_model;
+
+module minimax_h3_av<V, A, T, U>(
+    in video[1, V, 96], in audio[1, A, 32], in text[1, T, 5120],
+    in positions[T + V + A, 3], in tags[T + V + A], in timesteps[U], in time_rows[T + V + A],
+    in video_rows[V], in audio_rows[A], out video_velocity[1, V, 96], out audio_velocity[1, A, 32]) {
+    model = minimax_h3_av_model<C=96, Z=32, W=5120, D=5376, F=14336, H=56, K=128,
+        R=16, E=2688, REFINERS=2, LAYERS=50>(
+        video=video, audio=audio, text=text, positions=positions, tags=tags, timesteps=timesteps,
+        time_rows=time_rows, video_rows=video_rows, audio_rows=audio_rows,
+        video_velocity=video_velocity, audio_velocity=audio_velocity);
+}
