@@ -1,12 +1,35 @@
 ---
-title: ERNIE 5.5 Flash text prefill
-description: Run a new unpadded prompt through all 43 ordinary decoder layers and the Transformers vocabulary head.
+title: ERNIE 5.5 Flash text inference
+description: Run a new unpadded prompt through the 43-layer decoder and continue a Base session with indexed latent attention.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16-Prefill.stir?raw';
+
+## Optimized decoder
+
+For Base BF16, call `ernie_55_flash_base_bf16_serving` from the first
+prompt through the final token. Set `B` to the number of unpadded
+sequences, `Q` to the number of new tokens and `past` to their common
+committed length. Use `LOCAL=min(past, 127)`, `PENDING=past % 128`
+and `HISTORY=floor(past / 128)`. Keep `past + Q` within 1,048,576.
+
+| Call | Settings | State and result |
+| --- | --- | --- |
+| First prompt, even one token | `DECODE=0`, `Q>=1`, `past=0` | Supply empty memory and indexed states. Receive one hidden row and logit vector per input token. |
+| Continue with a chunk | `DECODE=0`, `Q>=1`, `past>0` | Reuse all caches. Append the new rows and pool any completed windows. |
+| Generate the next token | `DECODE=1`, `Q=1`, `past>0` | Read the selected latent rows, append one token and return the same outputs. |
+
+In all phases, pass token IDs, absolute positions, rotary tables, both
+additive masks and the HCA memory. Feed `next_memory` and all 18 indexed
+state tensors into the next call, then advance `past` by `Q`. See the
+[cache handoff example](../ernie-5-5-flash-base-cached/#pass-the-cache)
+for the layouts and window boundaries. A multi-token call with `DECODE=1`
+uses the chunk path.
+
+<EntryInterfaces usage="optimized-decoder" />
 
 ## Usage
 
