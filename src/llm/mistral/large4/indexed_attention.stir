@@ -1,0 +1,70 @@
+from ops import rotary_tables, scale_head_queries;
+from llm.deepseek.ops import r1_rotary;
+from llm.qwen3_5.ops import fc;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.selection_ops import gather;
+from torch.shape_ops import cat, expand, flatten, split, swap_axis, unflatten, unsqueeze;
+
+// The decoder supplies the KV owner's history and the index owner's chosen rows.
+// A single new query can see every chosen row, including the new token itself.
+module large4_selected_attention<B, D, H, LATENT, NOPE, R, V, LIMIT, WIDTH>(
+    in extent past[B], in extent total[B], in x[B, 1, D], in positions[B, 1],
+    in rope: rotary_tables<B, 1, R>,
+    in latent[B, 1, jagged(total), LATENT], in rotary[B, 1, jagged(total), WIDTH],
+    in indices[B, 1, minimum(jagged(total), LIMIT)], in bias[B, 1, 1, jagged(total)],
+    out y[B, 1, D]) {
+    static CONTENT = NOPE + R - WIDTH;
+    const weight[H * (CONTENT + V), LATENT];
+    const scale[];
+
+    rows = unsqueeze<AXIS=3>(x=indices);
+    latent_ids = expand<AXIS=3, SIZE=LATENT>(x=rows.y);
+    picked_latent = gather<AXIS=2>(x=latent, indices=latent_ids.y);
+    IF (WIDTH > 0) {
+        rotary_ids = expand<AXIS=3, SIZE=WIDTH>(x=rows.y);
+        picked_rotary = gather<AXIS=2>(x=rotary, indices=rotary_ids.y);
+    }
+
+    // A zero-width rotary bank means all query channels are content channels.
+    q_projection = fc<OUTPUT_DIM=H * (NOPE + R)>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    q_ordered = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    IF (WIDTH > 0) {
+        q_parts = split<AXIS=3, FIRST=CONTENT>(x=q_ordered.y);
+        q_rotated = r1_rotary(x=q_parts.second, rope=rope);
+        q_joined = cat<AXIS=3>(a=q_parts.first, b=q_rotated.y);
+        channels = q_joined.y;
+    }
+    else {
+        channels = q_ordered.y;
+    }
+    query = scale_head_queries(x=channels, positions=positions);
+    parts = split<AXIS=3, FIRST=CONTENT>(x=query.y);
+
+    // Move the key projection onto the query and the value projection after
+    // reduction. The full per-head KV history is never materialized.
+    heads = unflatten<AXIS=0, FACTOR=H>(x=weight);
+    projections = split<AXIS=1, FIRST=CONTENT>(x=heads.y);
+    query_latent = matmul(a=parts.first, b=projections.first);
+    latent_keys = swap_axis<AXIS0=2, AXIS1=3>(x=picked_latent.y);
+    latent_scores = matmul(a=query_latent.y, b=latent_keys.y);
+    IF (WIDTH > 0) {
+        rotary_keys = swap_axis<AXIS0=2, AXIS1=3>(x=picked_rotary.y);
+        rotary_scores = matmul(a=parts.second, b=rotary_keys.y);
+        combined = add(a=latent_scores.y, b=rotary_scores.y);
+        scores = combined.y;
+    }
+    else {
+        scores = latent_scores.y;
+    }
+    scaled = mul(a=scores, b=scale);
+    probabilities = softmax<AXIS=3>(x=scaled.y);
+    latent_context = matmul(a=probabilities.y, b=picked_latent.y);
+    value_weights = swap_axis<AXIS0=1, AXIS1=2>(x=projections.second);
+    context = matmul(a=latent_context.y, b=value_weights.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

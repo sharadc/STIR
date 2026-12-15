@@ -6,7 +6,38 @@ description: Use the Mistral Large 4 decoder with sparse attention and separate 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
+import serving from '../../../../../src/llm/mistral/large4/Mistral-Large-4-1T-A52B-text-Serving.stir?raw';
 import source from '../../../../../src/llm/mistral/large4/Mistral-Large-4-1T-A52B-text.stir?raw';
+
+## Optimized inference
+
+Call `mistral_large4_1t_a52b_text_serving<B, Q, DECODE>` with `B` sequences
+of `Q` new tokens each. Flatten the checkpoint’s token IDs in batch-major
+order into `token_ids[B * Q]`. Pass each sequence’s cached prefix length
+in `past[B]`. The result is `logits[B * Q, 204800]` with a soft cap of
+30. Keep each prefix plus its new tokens within 1,048,576 positions.
+
+| Call | Settings | Inputs and state |
+| --- | --- | --- |
+| Prefill | `DECODE=0, Q>=1` | Start with empty histories and zero lengths. The decoder returns logits and histories for all new tokens. |
+| Decode | `DECODE=1, Q=1` | Pass one token per sequence with the saved histories. Append one row to each owned history. |
+| Cached chunk | `DECODE=0, Q>=1` | Append the whole chunk. `DECODE=1, Q>1` also uses this causal path. |
+
+For example, prefill five tokens with `B=1, Q=5, DECODE=0, past=[0]`.
+Keep each owner’s updated `latent_cache`, `rotary_cache` and `index_cache`
+where present. Feed them back at the same paths with the next token and
+`B=1, Q=1, DECODE=1, past=[5]`. The next call starts at `past=[6]` with
+the newly returned histories.
+
+On single-token decode, each active indexer scans the full prefix and
+the current row. Attention gathers at most 2,048 selected latent rows
+and their rotary channels where present. It applies the key projection
+to the scaled query and the value projection to the reduced context.
+Keep the full histories because the next query can select different rows.
+
+<EntryInterfaces usage="optimized-inference" />
+
+<Code code={serving} lang="stir" title="Mistral-Large-4-1T-A52B-text-Serving.stir" />
 
 ## Usage
 
