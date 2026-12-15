@@ -1,0 +1,16 @@
+from "DeepSeek-Coder-V2-Instruct.stir" import deepseek_coder_v2;
+from deepseek_v2_absorbed_attention import deepseek_v2_absorbed_attention;
+
+// Carry the same decoder state across prompt, one-token decode and chunk calls.
+module deepseek_coder_v2_serving<B, Q, DECODE>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 102400]) {
+    base = deepseek_coder_v2<Q=Q>(past=past, token_ids=token_ids, logits=logits);
+    IF (DECODE == 1) {
+        IF (Q == 1) {
+            FOR (i in 0:60) {
+                replace base.decoder.layers[i].block.attention with deepseek_v2_absorbed_attention<
+                    QUERY_HEADS=128, LATENT_DIM=512, NOPE_DIM=128, ROPE_DIM=64, VALUE_DIM=128,
+                    MAX_T=163840>;
+            }
+        }
+    }
+}

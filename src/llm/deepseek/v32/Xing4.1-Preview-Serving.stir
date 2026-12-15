@@ -1,0 +1,16 @@
+from "Xing4.1-Preview.stir" import xing_4_1_preview;
+from llm.glm.glm_indexed_decode import glm_indexed_attention;
+
+// Carry the same decoder state across prompt, one-token decode and chunk calls.
+module xing_4_1_preview_serving<B, Q, DECODE>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 131072]) {
+    base = xing_4_1_preview<Q=Q>(past=past, token_ids=token_ids, logits=logits);
+    IF (DECODE == 1) {
+        IF (Q == 1) {
+            FOR (i in 0:45) {
+                replace base.decoder.layers[i].block.attention with glm_indexed_attention<
+                    H=128, LATENT=512, QRANK=1536, NOPE=128, R=64, V=128, IH=64, ID=128, INDEX_TOPK=2048,
+                    MAX_T=1048576>;
+            }
+        }
+    }
+}
