@@ -1,0 +1,56 @@
+from torch.shape_ops import expand, slice, unsqueeze, swap_axis, slice_scatter;
+from torch.selection_ops import gather;
+from torch.binary_ops import add, mul;
+from torch.creation_ops import full_like;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+
+// The indexer ranks visible rows first. Each batch member can have a different
+// prefix. A query early in a chunk can see fewer than LIMIT rows.
+module selected_rows<B, H, Q, D, V, LIMIT>(
+    in extent past[B], in extent total[B], in extent t[],
+    in keys[B, H, jagged(total), D], in values[B, H, jagged(total), V],
+    in indices[B, Q, minimum(jagged(total), LIMIT)],
+    in bias[B, 1, Q, jagged(total)],
+    out k[B, H, minimum(jagged(past) + t + 1, LIMIT), D],
+    out v[B, H, minimum(jagged(past) + t + 1, LIMIT), V],
+    out selected_bias[B, 1, 1, minimum(jagged(past) + t + 1, LIMIT)]) {
+    row = slice<AXIS=1, START=t, STOP=t + 1, STEP=1>(x=indices);
+    ids = slice<AXIS=2, START=0, STOP=minimum(jagged(past) + t + 1, LIMIT), STEP=1>(x=row.y);
+    column = unsqueeze<AXIS=3>(x=ids.y);
+    heads = expand<AXIS=1, SIZE=H>(x=column.y);
+    key_ids = expand<AXIS=3, SIZE=D>(x=heads.y);
+    value_ids = expand<AXIS=3, SIZE=V>(x=heads.y);
+    picked_keys = gather<AXIS=2>(x=keys, indices=key_ids.y, y=k);
+    picked_values = gather<AXIS=2>(x=values, indices=value_ids.y, y=v);
+    row_bias = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=bias);
+    slots = unsqueeze<AXIS=2>(x=ids.y);
+    picked_bias = gather<AXIS=3>(x=row_bias.y, indices=slots.y, y=selected_bias);
+}
+
+// Project each cached row once, then reuse the projections across queries.
+// Only a single query's selected keys and values are live inside the loop.
+module selected_attention<B, H, Q, D, V, LIMIT>(
+    in extent past[B], in extent total[B], in q[B, H, Q, D],
+    in keys[B, H, jagged(total), D], in values[B, H, jagged(total), V],
+    in indices[B, Q, minimum(jagged(total), LIMIT)],
+    in bias[B, 1, Q, jagged(total)], out y[B, H, Q, V]) {
+    const scale[];
+    prototype = slice<AXIS=3, START=0, STOP=1, STEP=1>(x=q);
+    shape = expand<AXIS=3, SIZE=V>(x=prototype.y);
+    blank = full_like(x=shape.y, value=0);
+    for queries[t in 0:Q; carry context=blank.y] {
+        picked = selected_rows<Q=Q, LIMIT=LIMIT>(
+            past=past, total=total, t=t, keys=keys, values=values, indices=indices, bias=bias);
+        query = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=q);
+        transposed = swap_axis<AXIS0=2, AXIS1=3>(x=picked.k);
+        product = matmul(a=query.y, b=transposed.y);
+        scaled = mul(a=product.y, b=scale);
+        adjusted = add(a=scaled.y, b=picked.selected_bias);
+        probabilities = softmax<AXIS=3>(x=adjusted.y);
+        weighted = matmul(a=probabilities.y, b=picked.v);
+        write = slice_scatter<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=context, src=weighted.y);
+        next(context) = write.y;
+    }
+    y = context;
+}

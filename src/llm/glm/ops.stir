@@ -1,15 +1,14 @@
-from llm.llama.ops import qk_scores;
 from llm.deepseek.ops import r1_router, r1_rotary, latent_norm;
 from llm.llama.llama_decoder import llama_ffn;
 from llm.lfm2.moe.ops import packed_experts;
 from llm.qwen3_5.ops import fc;
-from torch.nn_ops import layer_norm, softmax;
+from torch.nn_ops import layer_norm;
 from torch.binary_ops import add, sub, mul, gt;
 from torch.unary_ops import relu;
-from torch.creation_ops import arange, full_like;
-from torch.selection_ops import where, topk, scatter;
+from torch.creation_ops import arange;
+from torch.selection_ops import where, topk;
 from torch.shape_ops import flatten, unflatten, swap_axis, unsqueeze, squeeze, slice;
-from torch.shape_ops import cat, split, expand;
+from torch.shape_ops import cat, split;
 from torch.linalg_ops import matmul;
 
 bundle affine_parameters<D> {
@@ -108,21 +107,6 @@ module indexer<B, Q, D, QUERY_RANK, IH, ID, R, INDEX_TOPK, MAX_T>(
     masked = add(a=combined.y, b=row_bias.y);
     chosen = topk<AXIS=2, K=minimum(jagged(total.y), INDEX_TOPK), SORTED=1>(
         x=masked.y, indices=indices);
-}
-
-module sparse_mask<B, H, Q, INDEX_TOPK>(in extent past[B], in extent total[B],
-    in x[B, H, Q, jagged(total)], in bias[B, 1, Q, jagged(total)],
-    in indices[B, Q, minimum(jagged(total), INDEX_TOPK)], out y[B, H, Q, jagged(total)]) {
-    const one[];
-    const zero[];
-    const minimum[];
-    rows = squeeze<AXIS=1>(x=bias);
-    all_tokens = full_like(x=rows.y, value=one);
-    selected_values = full_like(x=indices, value=zero);
-    selected = scatter<AXIS=2>(x=all_tokens.y, indices=indices, values=selected_values.y);
-    mask = unsqueeze<AXIS=1>(x=selected.y);
-    sparse_bias = where(condition=mask.y, a=minimum, b=bias);
-    masked = add(a=x, b=sparse_bias.y, y=y);
 }
 
 module sparse_moe<N, D, MOE_DIM, SHARED, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(

@@ -1,10 +1,11 @@
 from llm.deepseek.ops import yarn_rope_frequencies, latent_norm, r1_rotary, expand_kv;
-from llm.glm.ops import key_layer_norm, index_rotary, sparse_mask;
-from llm.llama.ops import qk_scores, rope_tables;
+from llm.glm.ops import key_layer_norm, index_rotary;
+from llm.glm.selected_rows import selected_attention;
+from llm.llama.ops import rope_tables;
 from llm.qwen3_5.ops import fc;
 from torch.binary_ops import add, mul;
 from torch.linalg_ops import matmul;
-from torch.nn_ops import linear, softmax;
+from torch.nn_ops import linear;
 from torch.selection_ops import topk;
 from torch.shape_ops import cat, flatten, split, squeeze, swap_axis, unflatten, unsqueeze;
 from torch.unary_ops import exp, log, relu;
@@ -159,12 +160,10 @@ module attention<B, Q, D, H, LATENT, NOPE, R, V, LIMIT, ROTARY>(
     query = scale_head_queries(x=q_joined.y, positions=positions);
     expanded = expand_kv<QUERY_HEADS=H, NOPE_DIM=CONTENT, VALUE_DIM=V>(
         total=total, latent=latent, rotary=rotary);
-    scores = qk_scores(total=total, q=query.y, k=expanded.cache.keys);
-    masked = sparse_mask<INDEX_TOPK=LIMIT>(past=past, total=total, x=scores.scores,
-        bias=bias, indices=indices);
-    probabilities = softmax<AXIS=3>(x=masked.y);
-    context = matmul(a=probabilities.y, b=expanded.cache.values);
-    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    scores = selected_attention<LIMIT=LIMIT>(
+        past=past, total=total, q=query.y, keys=expanded.cache.keys, values=expanded.cache.values,
+        indices=indices, bias=bias);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=scores.y);
     merged = flatten<AXIS=2>(x=tokens.y);
     output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
 }
