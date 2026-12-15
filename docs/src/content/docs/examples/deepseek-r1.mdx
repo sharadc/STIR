@@ -15,6 +15,12 @@ length for each batch row. It returns one 129,280-element logit row per input
 token. The first three of its 61 layers use dense feed-forward blocks. The
 remaining layers select eight routed experts and apply one shared expert.
 
+Each token keeps four of eight groups, ranked by the sum of each group's
+two highest bias-corrected scores. The router gathers the 128 eligible
+experts, selects eight and weights them by their original sigmoid scores.
+A tie at the cutoff can yield different expert IDs than ranking a masked
+array of all 256 scores.
+
 <EntryInterfaces />
 
 ## Prefill, decode, and cached chunks

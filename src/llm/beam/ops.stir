@@ -1,16 +1,16 @@
+from llm.deepseek.grouped_routing import grouped_expert_topk;
 from llm.qwen3_5.ops import fc;
 from llm.granite.ops import norm;
 from llm.lfm2.moe.ops import packed_experts;
 from llm.llama.ops import apply_rope, qk_scores;
 from llm.cohere_dense.ops import attention_mask;
 from torch.binary_ops import add, sub, mul, div, minimum;
-from torch.unary_ops import sigmoid, tanh, exp, log1p, bitwise_not;
-from torch.creation_ops import arange, full_like;
+from torch.unary_ops import sigmoid, tanh, exp, log1p;
+from torch.creation_ops import arange;
 from torch.shape_ops import flatten, unflatten, unsqueeze, swap_axis, cat, slice, repeat_interleave;
-from torch.shape_ops import expand;
 from torch.nn_ops import softmax, linear;
 from torch.linalg_ops import matmul;
-from torch.selection_ops import topk, scatter, gather, where;
+from torch.selection_ops import gather;
 from torch.reduction_ops import sum;
 
 bundle routing_tensors<N, TOP_K> {
@@ -78,27 +78,11 @@ module beam_router<N, D, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(in x[N, D], out log
     const weight[EXPERTS, D];
     const correction_bias[EXPERTS];
     const epsilon[];
-    const zero[];
-    const one[];
-    const minimum[];
     projection = linear(x=x, weight=weight, y=logits);
     scores = sigmoid(x=projection.y);
     choices = add(a=scores.y, b=correction_bias);
-    grouped = unflatten<AXIS=1, FACTOR=GROUPS>(x=choices.y);
-    group_top = topk<AXIS=2, K=2, SORTED=1>(x=grouped.y);
-    group_scores = sum<AXIS=2, KEEPDIM=0>(x=group_top.values);
-    groups = topk<AXIS=1, K=TOP_GROUPS, SORTED=1>(x=group_scores.y);
-    empty = full_like(x=group_scores.y, value=zero);
-    selected_ones = full_like(x=groups.values, value=one);
-    group_mask = scatter<AXIS=1>(x=empty.y, indices=groups.indices, values=selected_ones.y);
-    column = unsqueeze<AXIS=2>(x=group_mask.y);
-    expanded = expand<AXIS=2, SIZE=exact_div(EXPERTS, GROUPS)>(x=column.y);
-    batch = unsqueeze<AXIS=0>(x=expanded.y);
-    joined = flatten<AXIS=2>(x=batch.y);
-    mask = flatten<AXIS=0>(x=joined.y);
-    excluded = bitwise_not(x=mask.y);
-    masked = where(condition=excluded.y, a=minimum, b=choices.y);
-    selected = topk<AXIS=1, K=TOP_K, SORTED=1>(x=masked.y, indices=routing.indices);
+    selected = grouped_expert_topk<GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS, TOP_K=TOP_K,
+        USE_MAX=0, SORTED=1>(scores=choices.y, indices=routing.indices);
     original_scores = gather<AXIS=1>(x=scores.y, indices=selected.indices);
     denominator = sum<AXIS=1, KEEPDIM=1>(x=original_scores.y);
     stabilized = add(a=denominator.y, b=epsilon);

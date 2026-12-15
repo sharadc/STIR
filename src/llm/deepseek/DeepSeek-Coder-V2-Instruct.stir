@@ -1,14 +1,11 @@
+from grouped_routing import grouped_expert_topk;
 from deepseek_v2_absorbed_attention import deepseek_v2_absorbed_attention;
 from deepseek_decoder import deepseek_decoder;
 from ops import routing_tensors;
 from llm.llama.ops import fc, rms_norm;
 from torch.binary_ops import mul;
-from torch.creation_ops import full_like;
 from torch.nn_ops import linear, softmax;
-from torch.reduction_ops import amax;
-from torch.selection_ops import scatter, topk, where;
-from torch.shape_ops import expand, flatten, unflatten, unsqueeze;
-from torch.unary_ops import bitwise_not;
+from torch.shape_ops import flatten, unflatten;
 
 module deepseek_coder_v2<B, Q, DECODE>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 102400]) {
     static PLAN = [
@@ -114,17 +111,7 @@ module v2_group_limited_router<N, D, EXPERTS, TOP_K, GROUPS, TOP_GROUPS>(
     rows = flatten<AXIS=0>(x=token_view.y);
     projected = linear(x=rows.y, weight=weight, y=logits);
     probabilities = softmax<AXIS=1>(x=logits);
-    grouped = unflatten<AXIS=1, FACTOR=GROUPS>(x=probabilities.y);
-    maxima = amax<AXIS=2, KEEPDIM=0>(x=grouped.y);
-    groups = topk<AXIS=1, K=TOP_GROUPS, SORTED=0>(x=maxima.y);
-    clear = full_like(x=maxima.y, value=0);
-    values = full_like(x=groups.values, value=1);
-    selected_groups = scatter<AXIS=1>(x=clear.y, indices=groups.indices, values=values.y);
-    columns = unsqueeze<AXIS=2>(x=selected_groups.y);
-    expanded = expand<AXIS=2, SIZE=exact_div(EXPERTS, GROUPS)>(x=columns.y);
-    flat = flatten<AXIS=1>(x=expanded.y);
-    excluded = bitwise_not(x=flat.y);
-    masked = where(condition=excluded.y, a=0, b=probabilities.y);
-    chosen = topk<AXIS=1, K=TOP_K, SORTED=0>(x=masked.y, indices=routing.indices);
+    chosen = grouped_expert_topk<GROUPS=GROUPS, TOP_GROUPS=TOP_GROUPS, TOP_K=TOP_K,
+        USE_MAX=1, SORTED=0>(scores=probabilities.y, indices=routing.indices);
     scaled = mul(a=chosen.values, b=scale, y=routing.weights);
 }

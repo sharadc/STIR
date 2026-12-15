@@ -1,15 +1,21 @@
 ---
 title: LLaDA2.2 block expert routing
-description: Block-capacity masking and learned top-8 expert routing.
+description: Select 48 experts per block and eight per token.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-Each 32-token block selects up to 48 of the 256 experts using the maximum routing
-score within the block. Each token then selects its top eight from that allowed set.
-The returned mixture weights use the original sigmoid scores and the released routing scale.
+Each 32-token block selects 48 of the 256 experts using each expert's
+highest bias-corrected score within the block. Each token ranks those
+48 scores and selects eight experts. The returned IDs index the full
+expert bank (0 through 255). Keep each ID paired with its weight, which
+uses the original sigmoid score and the checkpoint's routing scale.
+
+The router returns all 256 raw logits. If eligible scores tie at the
+cutoff, ranking the 48 candidates can yield different expert IDs than
+ranking a masked array of all 256 scores.
 
 The BF16 entries compare one-block and two-block routing against the pinned publisher’s
 PyTorch gate. The forward pass uses the model’s FP32 gating arithmetic.

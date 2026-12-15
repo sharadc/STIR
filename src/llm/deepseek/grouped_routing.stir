@@ -1,0 +1,35 @@
+from torch.creation_ops import arange;
+from torch.reduction_ops import amax, sum;
+from torch.selection_ops import gather, index_select, topk;
+from torch.shape_ops import flatten, unflatten;
+
+// Groups contain consecutive expert IDs. The second top-k sees only the
+// shortlisted groups. Its indices are local offsets into each token's list.
+module grouped_expert_topk<N, EXPERTS, GROUPS, TOP_GROUPS, TOP_K, USE_MAX, SORTED>(
+    in scores[N, EXPERTS], out values[N, TOP_K], out indices[N, TOP_K]) {
+    IF (TOP_GROUPS == GROUPS) {
+        chosen = topk<AXIS=1, K=TOP_K, SORTED=SORTED>(x=scores, values=values, indices=indices);
+    }
+    else {
+        grouped = unflatten<AXIS=1, FACTOR=GROUPS>(x=scores);
+        IF (USE_MAX) {
+            maxima = amax<AXIS=2, KEEPDIM=0>(x=grouped.y);
+            ranks = maxima.y;
+        }
+        else {
+            pair = topk<AXIS=2, K=2, SORTED=1>(x=grouped.y);
+            combined = sum<AXIS=2, KEEPDIM=0>(x=pair.values);
+            ranks = combined.y;
+        }
+        groups = topk<AXIS=1, K=TOP_GROUPS, SORTED=SORTED>(x=ranks);
+        ids = arange<N=EXPERTS>();
+        bank = unflatten<AXIS=0, FACTOR=GROUPS>(x=ids.y);
+        group_ids = flatten<AXIS=0>(x=groups.indices);
+        picked = index_select<AXIS=0>(x=bank.y, indices=group_ids.y);
+        tokens = unflatten<AXIS=0, FACTOR=N>(x=picked.y);
+        candidates = flatten<AXIS=1>(x=tokens.y);
+        available = gather<AXIS=1>(x=scores, indices=candidates.y);
+        chosen = topk<AXIS=1, K=TOP_K, SORTED=SORTED>(x=available.y, values=values);
+        global_ids = gather<AXIS=1>(x=candidates.y, indices=chosen.indices, y=indices);
+    }
+}

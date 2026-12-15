@@ -52,9 +52,10 @@ and later layers' cache rows.
 The first layer uses a dense feed-forward network. Each later layer
 uses two shared experts and 160 routed experts divided into eight
 groups. The router ranks groups by their highest softmax score,
-keeps three groups, and chooses six experts from those groups. It
-scales the selected probabilities by 16 before combining the expert
-outputs.
+keeps three groups and chooses six experts from the 60 eligible IDs.
+It multiplies the selected probabilities by 16 without renormalizing
+them. A tie at the cutoff can yield different expert IDs than ranking
+a masked array of all 160 scores.
 
 ## Verification
 

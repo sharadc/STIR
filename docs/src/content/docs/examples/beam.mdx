@@ -16,8 +16,10 @@ import scores from '../../../../../src/llm/beam/drafts/Beam-1.0-501B-A23B-DFlash
 
 Beam 1.0 has 52 decoder blocks. The first three use dense feed-forward layers,
 and later blocks select eight of 256 experts across four of eight expert
-groups. Group selection uses corrected sigmoid scores. Expert weighting
-uses the selected experts' original scores.
+groups. The router ranks groups by the sum of their two highest corrected
+sigmoid scores, then ranks just the 128 eligible experts. It weights the
+winners by their original scores. A tie at the cutoff can yield different
+expert IDs than ranking a masked array of all 256 scores.
 [Beam model card](https://huggingface.co/reflection/Beam-1.0-501B-A23B)
 
 <EntryInterfaces />
