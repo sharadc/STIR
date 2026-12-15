@@ -88,3 +88,24 @@ The BF16 handoff check crosses the reduced fixture's window boundary.
 NeMo Minitron 8B uses full causal attention, a width of 4,096, and a
 feed-forward width of 11,520. Its entry retains the full prefix up to
 the configured 8,192 tokens.
+
+## Boptruth Agatha 7B
+
+Use `mistral_window_theprint_boptruth_agatha_7b_32k` for
+`theprint/Boptruth-Agatha-7B`. Its tokenizer, embedding and output head
+all cover token IDs **0 through 31,999**. The published configuration lists
+32,768 vocabulary rows. The release entry uses the 32,000 rows that exist
+in both tables and returns `logits[B * Q, 32000]`.
+
+Set positive `B` and `Q`. Pass `token_ids[B * Q]` in batch-major order
+and the absolute prefix length `past[B]` for each sequence. Keep
+`past[b] + Q <= 32768`. Each of the 32 layers attends to a 4,096-token
+window. Pass on its key and value snapshots for the most recent 4,095
+tokens, keeping eight KV heads of width 128.
+
+For example, prefill with `B=1, Q=4096, past=[0]` and empty snapshots.
+Then decode one token with `Q=1, past=[4096]` and the 4,095 cached positions
+from that call. Use `past=[4097]` for the next token even though the
+snapshots still contain 4,095 positions.
+
+<EntryInterfaces usage="boptruth-agatha-7b" />
