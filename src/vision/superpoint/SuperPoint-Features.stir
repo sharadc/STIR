@@ -1,0 +1,14 @@
+from superpoint import superpoint_detect, superpoint_describe;
+
+module superpoint_detector<B, H, W>(
+    in pixels[B, 1, 8 * H, 8 * W],
+    out features[B, 128, H, W], out scores[B, 8 * H, 8 * W]) {
+    model = superpoint_detect<C=64, D=128, F=256, R=4>(
+        pixels=pixels, features=features, scores=scores);
+}
+
+module superpoint_descriptors<B, H, W, N>(
+    in features[B, 128, H, W], in grid[B, N, 2], out descriptors[B, N, 256]) {
+    model = superpoint_describe<D=128, F=256, E=256>(
+        features=features, grid=grid, descriptors=descriptors);
+}

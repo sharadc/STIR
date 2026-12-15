@@ -1,0 +1,11 @@
+from torch.cnn_primitives import pool_extent;
+
+// Bilinear grid sampling with zero padding. In each spatial dimension,
+// -1 and 1 address the first and last pixel centers (align_corners=True).
+primitive module grid_sample_bilinear_aligned<B, C, H, W, OH, OW>(
+    in x[B, C, H, W], in grid[B, OH, OW, 2], out y[B, C, OH, OW]);
+
+// Pool each plane independently on unbatched CHW input.
+primitive module max_pool2d_unbatched<static KH, static KW, static SH, static SW, static PH, static PW,
+    static DH, static DW, static CEIL, C, H, W>(in x[C, H, W],
+    out y[C, pool_extent(H, KH, SH, PH, DH, CEIL), pool_extent(W, KW, SW, PW, DW, CEIL)]);

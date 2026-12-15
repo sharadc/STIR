@@ -1,0 +1,63 @@
+---
+title: SuperPoint
+description: Detect interest points in grayscale images and sample 256-channel descriptors for image matching.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Detect interest points
+
+Call `superpoint_detector` once per batch of equally sized grayscale
+images. The entry returns a dense score map and the features needed to
+describe the points you select. Set these positive sizes at elaboration.
+
+| Size | Meaning | Example |
+| --- | --- | --- |
+| `B` | Images in the batch | 2 for an image pair |
+| `H` | Processed height divided by eight | 60 for 480 pixels |
+| `W` | Processed width divided by eight | 80 for 640 pixels |
+
+Pass `pixels[B, 1, 8 * H, 8 * W]` in BF16, with intensity in
+`[0, 1]`. If your processor repeats a grayscale image across three
+channels, supply just the first channel. The release uses 480 by 640
+pixels. Both spatial dimensions must be multiples of eight.
+
+- `scores[B, 8 * H, 8 * W]` holds BF16 point scores after non-maximum
+  suppression with radius four. Read `scores[b, y, x]` in pixel units.
+- Retain `features[B, 128, H, W]` in BF16 for the descriptor call below.
+
+Select points on the host. For example, keep scores above `0.005` and
+discard points within four pixels of the image edge. Keep the coordinates
+and scores in the same order. There is no fixed top-k requirement.
+
+<EntryInterfaces usage="detect-interest-points" />
+
+## Sample descriptors
+
+Call `superpoint_descriptors` with the detector's `B`, `H`, `W` and
+`features`. Set `N` to a positive number of selected locations per image.
+If the counts differ, pad to the longest list and remember which rows
+are valid. Skip images with no points.
+
+For `grid[B, N, 2]`, convert each pixel pair `(x, y)` into these two
+BF16 coordinates in order. Use the processed image dimensions.
+
+```text
+gx = 2 * (x - 3.5) / (8 * W - 4.5) - 1
+gy = 2 * (y - 3.5) / (8 * H - 4.5) - 1
+```
+
+The sampler uses bilinear interpolation with aligned corners and zero
+padding. It returns L2-normalized BF16 `descriptors[B, N, 256]` in input
+order. For example, two images with 120 and 95 points use `B=2, N=120`.
+Ignore the last 25 vectors in the second image. The features can be
+reused for another selection from the same images. New images need a
+new detector call.
+
+For [LightGlue](../lightglue/#match-superpoint-descriptors), group
+the two descriptor lists into a single pair, zero unused rows and supply
+a Boolean validity mask. Compute the matcher's positions from the original
+pixel coordinates. The sampling grid above is specific to the descriptor
+map.
+
+<EntryInterfaces usage="sample-descriptors" />

@@ -1,0 +1,93 @@
+from vision.convnext.convnext_ops import spatial_conv;
+from torch.cnn_primitives import max_pool2d;
+from torch.binary_ops import bitwise_and, bitwise_or, div, eq, gt;
+from torch.unary_ops import bitwise_not, clamp_min, relu;
+from torch.reduction_ops import norm;
+from torch.patch_sequence_ops import zeros_like;
+from torch.selection_ops import where;
+from torch.nn_ops import softmax;
+from torch.point_ops import grid_sample_bilinear_aligned, max_pool2d_unbatched;
+from torch.shape_ops import expand, flatten, slice, squeeze, swap_axis, unflatten, unsqueeze;
+
+module superpoint_conv<B, C, H, W, D>(in x[B, C, H, W], out y[B, D, H, W]) {
+    conv = spatial_conv<OUTPUT=D, KERNEL=3, STRIDE=1, PADDING=1, GROUPS=1>(x=x);
+    active = relu(x=conv.y, y=y);
+}
+
+module superpoint_block<B, C, H, W, D>(in x[B, C, H, W], out y[B, D, H, W]) {
+    first = superpoint_conv<D=D>(x=x);
+    second = superpoint_conv<D=D>(x=first.y, y=y);
+}
+
+module superpoint_stage<B, C, H, W, D>(
+    in x[B, C, 2 * H, 2 * W], out y[B, D, H, W]) {
+    block = superpoint_block<D=D>(x=x);
+    down = max_pool2d<KH=2, KW=2, SH=2, SW=2, PH=0, PW=0, DH=1, DW=1, CEIL=0>(x=block.y, y=y);
+}
+
+module superpoint_head<B, C, H, W, D, OUT>(in x[B, C, H, W], out y[B, OUT, H, W]) {
+    hidden = superpoint_conv<D=D>(x=x);
+    logits = spatial_conv<OUTPUT=OUT, KERNEL=1, STRIDE=1, PADDING=0, GROUPS=1>(x=hidden.y, y=y);
+}
+
+module superpoint_peak<B, H, W, R>(in x[B, H, W], out y[B, H, W]) {
+    maximum = max_pool2d_unbatched<KH=2 * R + 1, KW=2 * R + 1, SH=1, SW=1, PH=R, PW=R,
+        DH=1, DW=1, CEIL=0>(x=x, y=y);
+}
+
+module superpoint_nms<B, H, W, R>(in x[B, H, W], out y[B, H, W]) {
+    const zero[];
+    zeros = zeros_like(x=x);
+    peaks = superpoint_peak<R=R>(x=x);
+    initial = eq(a=x, b=peaks.y);
+    FOR rounds[i in 0:2] {
+        mask = max_pool2d_unbatched<KH=2 * R + 1, KW=2 * R + 1, SH=1, SW=1, PH=R, PW=R,
+            DH=1, DW=1, CEIL=0>(x=i == 0 ? initial.y : rounds[i - 1].retain.y);
+        suppress = gt(a=mask.y, b=zero);
+        candidates = where(condition=suppress.y, a=zeros.y, b=x);
+        nearby = superpoint_peak<R=R>(x=candidates.y);
+        local = eq(a=candidates.y, b=nearby.y);
+        free = bitwise_not(x=suppress.y);
+        added = bitwise_and(a=local.y, b=free.y);
+        retain = bitwise_or(a=i == 0 ? initial.y : rounds[i - 1].retain.y, b=added.y);
+    }
+    filtered = where(condition=rounds[1].retain.y, a=x, b=zeros.y, y=y);
+}
+
+module superpoint_detect<B, H, W, C, D, F, R>(
+    in pixels[B, 1, H * 8, W * 8], out features[B, D, H, W], out scores[B, H * 8, W * 8]) {
+    stage0 = superpoint_stage<D=C>(x=pixels);
+    stage1 = superpoint_stage<D=C>(x=stage0.y);
+    stage2 = superpoint_stage<D=D>(x=stage1.y);
+    stage3 = superpoint_block<D=D>(x=stage2.y, y=features);
+    head = superpoint_head<D=F, OUT=65>(x=stage3.y);
+    cells = softmax<AXIS=1>(x=head.y);
+    // The last class means the cell contains no interest point.
+    offsets = slice<AXIS=1, START=0, STOP=64, STEP=1>(x=cells.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=offsets.y);
+    spatial = swap_axis<AXIS0=2, AXIS1=3>(x=rows.y);
+    blocks = unflatten<AXIS=3, FACTOR=8>(x=spatial.y);
+    scan = swap_axis<AXIS0=2, AXIS1=3>(x=blocks.y);
+    width = flatten<AXIS=3>(x=scan.y);
+    height = flatten<AXIS=1>(x=width.y);
+    nms = superpoint_nms<R=R>(x=height.y, y=scores);
+}
+
+
+module superpoint_describe<B, H, W, D, F, E, N>(
+    in features[B, D, H, W], in grid[B, N, 2], out descriptors[B, N, E]) {
+    const epsilon[];
+    projected = superpoint_head<D=F, OUT=E>(x=features);
+    length = norm<AXIS=1, KEEPDIM=1>(x=projected.y);
+    bound = clamp_min(x=length.y, minimum=epsilon);
+    divisor = expand<AXIS=1, SIZE=E>(x=bound.y);
+    maps = div(a=projected.y, b=divisor.y);
+    row = unsqueeze<AXIS=1>(x=grid);
+    selected = grid_sample_bilinear_aligned(x=maps.y, grid=row.y);
+    points = squeeze<AXIS=2>(x=selected.y);
+    magnitude = norm<AXIS=1, KEEPDIM=1>(x=points.y);
+    safe = clamp_min(x=magnitude.y, minimum=epsilon);
+    denominator = expand<AXIS=1, SIZE=E>(x=safe.y);
+    vectors = div(a=points.y, b=denominator.y);
+    transpose = swap_axis<AXIS0=1, AXIS1=2>(x=vectors.y, y=descriptors);
+}
