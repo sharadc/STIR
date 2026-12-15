@@ -1,0 +1,9 @@
+from lightglue import lightglue_matcher;
+
+// Run all layers with both early exit and adaptive point pruning disabled.
+module lightglue_superpoint<B, N>(
+    in points[B, 2, N, 2], in descriptors[B, 2, N, 256], in valid[B, 2, N],
+    out matches[B, 2, N], out confidence[B, 2, N]) {
+    model = lightglue_matcher<D=256, H=4, L=9>(
+        points=points, descriptors=descriptors, valid=valid, matches=matches, confidence=confidence);
+}

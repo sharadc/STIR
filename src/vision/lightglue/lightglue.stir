@@ -1,0 +1,179 @@
+from vision.common.transformer_ops import biased_fc, vision_norm;
+from vision.detr.detr import detr_heads;
+from torch.audio_primitives import flip;
+from torch.binary_ops import add, bitwise_and, div, eq, gt, mul;
+from torch.codec_primitives import max;
+from torch.creation_ops import arange;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.log_softmax_ops import log_softmax;
+from torch.masked_selection import masked_fill;
+from torch.nn_ops import linear, softmax;
+from torch.region_tensor_ops import stack_planes;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import cat, flatten, repeat_interleave, select, slice, swap_axis, unflatten, unsqueeze;
+from torch.stack_pair import stack_pair;
+from torch.unary_ops import cos, exp, gelu, logsigmoid, neg, sin;
+
+module lg_rotary<B, H, N, HD>(in x[B, H, N, HD], in cosine[B, 1, N, HD],
+    in sine[B, 1, N, HD], out y[B, H, N, HD]) {
+    even = slice<AXIS=3, START=0, STOP=HD, STEP=2>(x=x);
+    odd = slice<AXIS=3, START=1, STOP=HD, STEP=2>(x=x);
+    negative = neg(x=odd.y);
+    pairs = stack_pair(a=negative.y, b=even.y);
+    rotated = flatten<AXIS=3>(x=pairs.y);
+    original = mul(a=x, b=cosine);
+    shifted = mul(a=rotated.y, b=sine);
+    result = add(a=original.y, b=shifted.y, y=y);
+}
+
+module lg_attention<B, N, D, H>(in x[B, N, D], in source[B, N, D],
+    in bias[B, 1, 1, N], out y[B, N, D]) {
+    query = detr_heads<HEADS=H>(x=x);
+    key = detr_heads<HEADS=H>(x=source);
+    mix = lg_mix<H=H>(q=query.y, k=key.y, source=source, bias=bias, y=y);
+}
+
+module lg_attention<B, N, D, H>(in x[B, N, D], in bias[B, 1, 1, N],
+    in cosine[B, 1, N, exact_div(D, H)], in sine[B, 1, N, exact_div(D, H)],
+    out y[B, N, D]) {
+    query = detr_heads<HEADS=H>(x=x);
+    key = detr_heads<HEADS=H>(x=x);
+    q = lg_rotary(x=query.y, cosine=cosine, sine=sine);
+    k = lg_rotary(x=key.y, cosine=cosine, sine=sine);
+    mix = lg_mix<H=H>(q=q.y, k=k.y, source=x, bias=bias, y=y);
+}
+
+module lg_mix<B, N, D, H>(
+    in q[B, H, N, exact_div(D, H)], in k[B, H, N, exact_div(D, H)],
+    in source[B, N, D], in bias[B, 1, 1, N], out y[B, N, D]) {
+    const scale[];
+    value = detr_heads<HEADS=H>(x=source);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=k);
+    dots = matmul(a=q, b=columns.y);
+    scaled = mul(a=dots.y, b=scale);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    mixed = matmul(a=probabilities.y, b=value.y);
+    rows = swap_axis<AXIS0=1, AXIS1=2>(x=mixed.y);
+    layout = contiguous(x=rows.y);
+    merged = flatten<AXIS=2>(x=layout.y);
+    output = biased_fc<OUTPUT=D>(x=merged.y, y=y);
+}
+
+module lg_message<B, N, D>(in x[B, N, D], in message[B, N, D], out y[B, N, D]) {
+    combined = cat<AXIS=2>(a=x, b=message);
+    first = biased_fc<OUTPUT=2 * D>(x=combined.y);
+    norm = vision_norm(x=first.y);
+    active = gelu<APPROXIMATE=0>(x=norm.y);
+    second = biased_fc<OUTPUT=D>(x=active.y);
+    result = add(a=x, b=second.y, y=y);
+}
+
+module lg_layer<B, N, D, H>(
+    in x[B * 2, N, D], in bias[B * 2, 1, 1, N], in other_bias[B * 2, 1, 1, N],
+    in cosine[B * 2, 1, N, exact_div(D, H)], in sine[B * 2, 1, N, exact_div(D, H)],
+    out y[B * 2, N, D]) {
+    local = lg_attention<H=H>(x=x, bias=bias, cosine=cosine, sine=sine);
+    update = lg_message(x=x, message=local.y);
+    paired = unflatten<AXIS=0, FACTOR=B>(x=update.y);
+    opposite = flip<AXIS=1>(x=paired.y);
+    other = flatten<AXIS=0>(x=opposite.y);
+    cross = lg_attention<H=H>(x=update.y, source=other.y, bias=other_bias);
+    finish = lg_message(x=update.y, message=cross.y, y=y);
+}
+
+// Only the upper-left N by N block participates in mutual nearest matching.
+// Unmatched dustbin scores never enter the row or column maxima.
+module lg_assignment<B, N, D>(
+    in x[B * 2, N, D], in valid[B, 2, N], out y[B, N, N]) {
+    const divisor[];
+    const zero[];
+    const minimum[];
+    projected = biased_fc<OUTPUT=D>(x=x);
+    scaled = div(a=projected.y, b=divisor);
+    pair = unflatten<AXIS=0, FACTOR=B>(x=scaled.y);
+    left = select<AXIS=1, INDEX=0>(x=pair.y);
+    right = select<AXIS=1, INDEX=1>(x=pair.y);
+    columns = swap_axis<AXIS0=1, AXIS1=2>(x=right.y);
+    similarity = matmul(a=left.y, b=columns.y);
+    valid_left = select<AXIS=1, INDEX=0>(x=valid);
+    valid_right = select<AXIS=1, INDEX=1>(x=valid);
+    rows = unsqueeze<AXIS=2>(x=valid_left.y);
+    cols = unsqueeze<AXIS=1>(x=valid_right.y);
+    live = mul(a=rows.y, b=cols.y);
+    padded = eq(a=live.y, b=zero);
+    scores = masked_fill(x=similarity.y, mask=padded.y, value=minimum);
+    matchable = biased_fc<OUTPUT=1>(x=x);
+    both = unflatten<AXIS=0, FACTOR=B>(x=matchable.y);
+    a = select<AXIS=1, INDEX=0>(x=both.y);
+    b = select<AXIS=1, INDEX=1>(x=both.y);
+    pa = logsigmoid(x=a.y);
+    pb = logsigmoid(x=b.y);
+    pb_row = swap_axis<AXIS0=1, AXIS1=2>(x=pb.y);
+    confidence = add(a=pa.y, b=pb_row.y);
+    forward = log_softmax<AXIS=2>(x=scores.y);
+    transposed = swap_axis<AXIS0=1, AXIS1=2>(x=scores.y);
+    layout = contiguous(x=transposed.y);
+    reverse = log_softmax<AXIS=2>(x=layout.y);
+    aligned = swap_axis<AXIS0=1, AXIS1=2>(x=reverse.y);
+    combined = add(a=forward.y, b=aligned.y);
+    adjusted = add(a=combined.y, b=confidence.y, y=y);
+}
+
+
+module lg_mutual<B, N>(in scores[B, N, N], out matches[B, 2, N], out confidence[B, 2, N]) {
+    const zero[];
+    const invalid[];
+    const threshold[];
+    row = max<AXIS=2, KEEPDIM=0>(x=scores);
+    col = max<AXIS=1, KEEPDIM=0>(x=scores);
+    indices = arange<N=N>();
+    order = unsqueeze<AXIS=0>(x=indices.y);
+    returned_left = gather<AXIS=1>(x=col.indices, indices=row.indices);
+    returned_right = gather<AXIS=1>(x=row.indices, indices=col.indices);
+    mutual_left = eq(a=order.y, b=returned_left.y);
+    mutual_right = eq(a=order.y, b=returned_right.y);
+    probability = exp(x=row.values);
+    left_scores = where(condition=mutual_left.y, a=probability.y, b=zero);
+    selected = gather<AXIS=1>(x=left_scores.y, indices=col.indices);
+    right_scores = where(condition=mutual_right.y, a=selected.y, b=zero);
+    above = gt(a=left_scores.y, b=threshold);
+    accepted_left = bitwise_and(a=mutual_left.y, b=above.y);
+    paired = gather<AXIS=1>(x=accepted_left.y, indices=col.indices);
+    accepted_right = bitwise_and(a=mutual_right.y, b=paired.y);
+    left = where(condition=accepted_left.y, a=row.indices, b=invalid);
+    right = where(condition=accepted_right.y, a=col.indices, b=invalid);
+    directions = stack_planes(a=left.y, b=right.y);
+    pairs = swap_axis<AXIS0=0, AXIS1=1>(x=directions.y, y=matches);
+    weights = stack_planes(a=left_scores.y, b=right_scores.y);
+    probabilities = swap_axis<AXIS0=0, AXIS1=1>(x=weights.y, y=confidence);
+}
+
+module lightglue_matcher<B, N, D, H, L>(
+    in points[B, 2, N, 2], in descriptors[B, 2, N, D], in valid[B, 2, N],
+    out matches[B, 2, N], out confidence[B, 2, N]) {
+    const weight[exact_div(D, 2 * H), 2];
+    const zero[];
+    const minimum[];
+    locations = flatten<AXIS=0>(x=points);
+    projected = linear(x=locations.y, weight=weight);
+    angles = repeat_interleave<AXIS=2, REPEATS=2>(x=projected.y);
+    cosines = cos(x=angles.y);
+    sines = sin(x=angles.y);
+    cosine = unsqueeze<AXIS=1>(x=cosines.y);
+    sine = unsqueeze<AXIS=1>(x=sines.y);
+    additive = where(condition=valid, a=zero, b=minimum);
+    heads = unsqueeze<AXIS=2>(x=additive.y);
+    masks = unsqueeze<AXIS=2>(x=heads.y);
+    opposite = flip<AXIS=1>(x=masks.y);
+    bias = flatten<AXIS=0>(x=masks.y);
+    other_bias = flatten<AXIS=0>(x=opposite.y);
+    input = flatten<AXIS=0>(x=descriptors);
+    FOR layers[i in 0:L] {
+        block = lg_layer<B=B, H=H>(x=i == 0 ? input.y : layers[i - 1].block.y,
+            bias=bias.y, other_bias=other_bias.y, cosine=cosine.y, sine=sine.y);
+    }
+    assignment = lg_assignment(x=layers[L - 1].block.y, valid=valid);
+    mutual = lg_mutual(scores=assignment.y, matches=matches, confidence=confidence);
+}

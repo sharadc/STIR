@@ -1,0 +1,38 @@
+---
+title: LightGlue
+description: Match SuperPoint descriptors in pairs of images and read the correspondences in both directions.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Match SuperPoint descriptors
+
+Use `lightglue_superpoint` after extracting SuperPoint features. This
+entry runs all nine layers. To use the same mode in the native matcher,
+disable early exit and point pruning with `depth_confidence=-1` and
+`width_confidence=-1`. The checkpoint usually enables both.
+
+Set `B` to the number of image pairs and `N` to the longest point list
+in the batch. Both must be positive. Keep at least one valid point per
+image. Use the second axis for images 0 and 1, in that order.
+
+| Input | What to pass |
+| --- | --- |
+| `points[B, 2, N, 2]` | BF16 positions in `(x, y)` order. For each image, subtract `(width/2, height/2)` from the pixel position and divide both coordinates by `max(width, height)/2`. |
+| `descriptors[B, 2, N, 256]` | BF16 SuperPoint descriptors in the same order as the positions. |
+| `valid[B, 2, N]` | Boolean. Set true for real points and false for padding. Zero-fill both padded input arrays. |
+
+The two outputs have shape `[B, 2, N]`. A nonnegative int64
+`matches[b, 0, i]` gives the zero-based index of the corresponding
+point in image 1. For a match at `j`, the reverse entry
+`matches[b, 1, j]` is `i`. Unmatched points have index `-1`.
+Read the BF16 `confidence` for each pair **after** checking its index.
+A reciprocal candidate can retain a positive score even when it fails
+the strict `score > 0.1` acceptance test. Ignore padded rows.
+
+For example, for 120 and 95 points set `B=1, N=120`. In the second image
+mark the last 25 positions invalid. If `matches[0, 0, 8]` is `17`, use
+point 8 from the first image and point 17 from the second. Calls share
+no state. Supply new features and masks for each batch.
+
+<EntryInterfaces usage="match-superpoint-descriptors" />
