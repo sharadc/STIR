@@ -1,0 +1,42 @@
+from llama_decoder import llama_ffn;
+from ops import llama4_router;
+from torch.binary_ops import add, mul;
+from torch.linalg_ops import bmm;
+from torch.selection_ops import gather, index_select;
+from torch.shape_ops import chunk, flatten, squeeze, unsqueeze;
+from torch.unary_ops import silu;
+
+// Llama 4 stores each expert matrix in input-by-output order. The bank
+// selection feeds the product directly, allowing grouped execution by expert.
+module llama4_selected_fc<N, D, EXPERTS, OUTPUT_DIM>(
+    in x[N, D], in indices[N], out y[N, OUTPUT_DIM]) {
+    const weight[EXPERTS, D, OUTPUT_DIM];
+    selected = index_select<AXIS=0>(x=weight, indices=indices);
+    rows = unsqueeze<AXIS=1>(x=x);
+    product = bmm(a=rows.y, b=selected.y);
+    result = squeeze<AXIS=1>(x=product.y, y=y);
+}
+
+module llama4_selected_experts<N, D, EXPERTS, FFN_DIM>(
+    in x[N, D], in indices[N], out y[N, D]) {
+    gate_up_projection = llama4_selected_fc<EXPERTS=EXPERTS, OUTPUT_DIM=2 * FFN_DIM>(
+        x=x, indices=indices);
+    halves = chunk<AXIS=1>(x=gate_up_projection.y);
+    activated = silu(x=halves.left);
+    gated = mul(a=halves.right, b=activated.y);
+    down_projection = llama4_selected_fc<EXPERTS=EXPERTS, OUTPUT_DIM=D>(
+        x=gated.y, indices=indices, y=y);
+}
+
+// Scout and Maverick each choose one expert. Scale its input before the
+// nonlinear product. The shared expert always receives the original input.
+module llama4_selected_moe<N, D, FFN_DIM, EXPERTS>(in x[N, D], out y[N, D]) {
+    router = llama4_router<EXPERTS=EXPERTS, TOP_K=1>(x=x);
+    chosen = gather<AXIS=1>(x=router.scores, indices=router.chosen.indices);
+    indices = flatten<AXIS=0>(x=router.chosen.indices);
+    routed_input = mul(a=x, b=chosen.y);
+    experts = llama4_selected_experts<EXPERTS=EXPERTS, FFN_DIM=FFN_DIM>(
+        x=routed_input.y, indices=indices.y);
+    shared_expert = llama_ffn<FFN_DIM=FFN_DIM>(x=x);
+    combined = add(a=shared_expert.y, b=experts.y, y=y);
+}

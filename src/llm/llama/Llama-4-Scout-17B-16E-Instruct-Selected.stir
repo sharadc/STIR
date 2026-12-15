@@ -1,0 +1,10 @@
+from "Llama-4-Scout-17B-16E-Instruct.stir" import llama4_scout;
+from llama4_selected import llama4_selected_moe;
+
+module llama4_scout_selected<B, Q>(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, 202048]) {
+    base = llama4_scout<B=B, Q=Q>(past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:48) {
+        replace base.decoder.layers[i].block.ffn with llama4_selected_moe<FFN_DIM=8192, EXPERTS=16>;
+    }
+}

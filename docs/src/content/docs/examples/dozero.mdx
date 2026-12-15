@@ -39,3 +39,23 @@ You can store the processed document vectors for subsequent queries.
 There is no recurrent state or attention cache between calls.
 
 <EntryInterfaces usage="encode-a-query-or-document" />
+
+## Selected expert encoding
+
+Call `dozero_embed_pt_1_5m_selected` with the same
+[query or document preparation](#encode-a-query-or-document). Set the batch
+size `B` and padded width `Q` at elaboration, with `B > 0` and `1 ≤ Q ≤ 512`.
+Pass int64 `ids[B, Q]` and Boolean `valid[B, Q]`. A true value makes that
+key visible. Each row needs at least one visible key.
+
+The BF16 binding returns `hidden[B, Q, 128]` and `vectors[B, Q, 128]` in
+batch, token, feature order. Normalize the projected `vectors` for MaxSim
+as above. Each call is independent and has no state to carry forward.
+
+Both encoder layers select two of eight routed experts per token. They
+renormalize the two softmax probabilities and scale the gated features
+before the down projection. The shared expert still processes every token.
+Backends can group rows by expert to avoid copying a matrix per token.
+The original search encoder’s resources live under `base.model.`.
+
+<EntryInterfaces usage="selected-expert-encoding" />

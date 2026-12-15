@@ -111,3 +111,41 @@ and state handoff between them. The vision tower and image preparation use
 separate interfaces.
 
 <EntryInterfaces usage="llama-4-maverick-text" />
+
+## Selected expert routing
+
+Use these text entries to evaluate one routed expert per token alongside the
+shared expert. Both accept the same inputs and return the same vocabulary
+rows as their original Llama 4 entries.
+
+| Entry | Routed layers (zero-based) | Experts per routed layer | Maximum tokens per sequence |
+| --- | --- | ---: | ---: |
+| `llama4_scout_selected` | All 48 | 16 | 10,485,760 |
+| `llama4_maverick_selected` | Odd layers 1 through 47 | 128 | 1,048,576 |
+
+Set positive integers `B` and `Q` at elaboration for the batch size and new
+tokens per sequence. Pass the full cached length for each sequence as
+`past[B]` and the **new** token IDs in batch-major order as `token_ids[B * Q]`.
+Both inputs use int64. Keep each `past[b] + Q` within the checkpoint limit.
+The BF16 binding returns `logits[B * Q, 202048]` in the same row order.
+
+| Call | Settings and inputs | Result |
+| --- | --- | --- |
+| Prefill | `Q` prompt tokens per sequence, zero `past`, empty caches | Logits and the first `Q` key/value rows per sequence |
+| Decode | `Q=1`, one new ID per sequence and its cached length | Logits for the new token and one appended cache row |
+| Cached chunk | `Q > 1`, a new chunk per sequence and the cached lengths | Logits for all new tokens and `Q` appended rows per sequence |
+
+For example, prefill with `B=1, Q=3, past=[0]`. For every layer `i`, carry
+the next `base.decoder.layers[i].block.attention.cache.keys` and
+`base.decoder.layers[i].block.attention.cache.values` into the same resources
+on the next call. Each is BF16 with shape `[B, jagged(past), 8, 128]`. Decode
+with `B=1, Q=1, past=[3]` and one new ID. The next prefix length is four.
+
+The router selects the largest logit with `topk`, applies its sigmoid to the
+expert **input**, and adds the shared expert’s output. The shared expert sees
+the unscaled token. Backends should preserve `topk` tie handling and fuse
+each expert weight selection with its matrix product to avoid copying a
+weight matrix per token. Bind weights under `base.` using the original
+decoder’s tensor layouts.
+
+<EntryInterfaces usage="selected-expert-routing" />
