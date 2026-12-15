@@ -4,7 +4,8 @@ from "ERNIE-5.5-Flash-Base-BF16-Layer-7-FFN-Branch.stir" import ernie_55_layer7_
 from "ERNIE-5.5-Flash-BF16-HCA.stir" import ernie_55_hca, retained_rows;
 from "ERNIE-5.5-Flash-BF16-HCA-Compression.stir" import closed_windows, trailing_rows, ernie_55_hca_norm;
 from "ERNIE-5.5-Flash-BF16-Residual-Streams.stir" import ernie_55_mhc_prepare, ernie_55_mhc_update;
-from "ERNIE-5.5-Flash-Base-BF16-Prefill.stir" import ernie_55_native_head_collapse;
+from ernie_55_native_head_collapse import ernie_55_native_head_collapse;
+from ernie_55_decode import ernie_55_decode_mla;
 from ernie_55_multimax import ernie_55_multimax;
 from llm.llama.ops import rope_tensors;
 from torch.layout_primitives import contiguous;
@@ -21,8 +22,9 @@ bundle ernie_55_hca_memory<N, B, LOCAL, PENDING, HISTORY, HD> {
 paramfn hca_layer_count(LAYERS) = LAYERS - floor_div(LAYERS - 1, 7);
 paramfn hca_layer(j) = j == 0 ? 0 : j + floor_div(j - 1, 6);
 
-// Feed back the HCA memory and indexed-layer state from a previous call.
-module ernie_55_flash_base_bf16_cached<B, Q, LOCAL, PENDING, HISTORY>(
+// Start with DECODE=0 and empty memory. Set DECODE=1 for a single token
+// following a committed prefix. Both phases share all HCA and index state.
+module ernie_55_flash_base_bf16<B, Q, LOCAL, PENDING, HISTORY, DECODE>(
     in extent past[], in token_ids[B, Q], in position_ids[B, Q],
     in attention_rope: rope_tensors<B, Q, 32>, in compression_rope: rope_tensors<B, Q, 32>,
     in window_rope: rope_tensors<B, closed_windows(PENDING, Q, 128), 32>,
@@ -38,6 +40,15 @@ module ernie_55_flash_base_bf16_cached<B, Q, LOCAL, PENDING, HISTORY>(
         past=past, token_ids=token_ids, position_ids=position_ids, attention_rope=attention_rope,
         compression_rope=compression_rope, window_rope=window_rope, causal_bias=causal_bias,
         local_bias=local_bias, memory=memory, next_memory=next_memory, hidden=hidden, logits=logits);
+    IF (DECODE == 1) {
+        IF (Q == 1) {
+            FOR (i in 1:7) {
+                replace model.layers[7 * i].indexed.attention.attention with ernie_55_decode_mla<
+                    H=64, QR=1024, KR=512, NOPE=192, ROPE=64, V=256, IH=64, ID=128,
+                    TOP=2048, WINDOW=128, VIRTUAL=16, MAX_T=1048576>;
+            }
+        }
+    }
 }
 
 module ernie_55_text_cached<B, Q, LAYERS, D, HC, ITERATIONS, VOCAB, H, LATENT, HD, NOPE, ROPE,

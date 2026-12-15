@@ -3,16 +3,11 @@ title: ERNIE 5.5 Flash Base cache continuation
 description: Continue an unpadded prompt through the full Base decoder with its compressed and indexed caches.
 ---
 
-import { Code } from '@astrojs/starlight/components';
-import serving from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16-Serving.stir?raw';
-import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16-Cached.stir?raw';
-
-Start with the [optimized Base decoder](../ernie-5-5-flash-base-prefill/#optimized-decoder),
-`ernie_55_flash_base_bf16_serving<B, Q, LOCAL, PENDING, HISTORY, DECODE>`.
+Use [the Base decoder](../ernie-5-5-flash-base-prefill/#optimized-decoder)
+`ernie_55_flash_base_bf16<B, Q, LOCAL, PENDING, HISTORY, DECODE>`.
 Use `DECODE=0` for prefill and chunks, then `DECODE=1` for one token
-after a committed prefix. The release entry
-`ernie_55_flash_base_bf16_cached<B, Q, LOCAL, PENDING, HISTORY>`
-uses the same tensors and the full projection path in every call.
+after a committed prefix. At the start of each call, set
+`LOCAL=min(past, 127)`, `PENDING=past % 128` and `HISTORY=floor(past / 128)`.
 
 In single-token decode, each indexed layer scans the index keys and
 combines up to 2,048 remote positions with the latest 128 positions,
@@ -76,16 +71,3 @@ cache handoff across a compression boundary. A separate indexed layer
 test exercises the full 2,048-position limit and tied scores. The
 selected rows and cache updates match the release implementation exactly
 in these fixtures. The projected outputs allow for BF16 reassociation.
-
-The release entry's full-depth BF16 fixture retains all 43 layers at reduced widths.
-It starts from a native seven-token prompt and continues with two more
-tokens across a reduced compression boundary. Hidden states, logits,
-all four HCA banks, and the 18 indexed-layer state tensors match
-bitwise. A separate eight-layer fixture verifies both steps with
-independently generated native and STIR cache snapshots. The source-size
-audit covers 2,253 resources and all 18 indexed-layer state slots.
-[ERNIE Flash Base cold prefill](../ernie-5-5-flash-base-prefill/)
-
-<Code code={serving} lang="stir" title="ERNIE-5.5-Flash-Base-BF16-Serving.stir" />
-
-<Code code={source} lang="stir" title="ERNIE-5.5-Flash-Base-BF16-Cached.stir" />

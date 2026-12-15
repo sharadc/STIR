@@ -6,14 +6,21 @@ description: Run a new unpadded prompt through the 43-layer decoder and continue
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
-import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16-Prefill.stir?raw';
+import source from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-Base-BF16.stir?raw';
+
+## Usage
+
+Run an unpadded Base prompt and continue it with the
+[Base decoder](#optimized-decoder). For Preview, see
+[Preview text prefill](../ernie-5-5-flash-preview-multimax/#call-ernie_55_flash_preview_bf16_prefill).
 
 ## Optimized decoder
 
-For Base BF16, call `ernie_55_flash_base_bf16_serving` from the first
-prompt through the final token. Set `B` to the number of unpadded
-sequences, `Q` to the number of new tokens and `past` to their common
-committed length. Use `LOCAL=min(past, 127)`, `PENDING=past % 128`
+Call `ernie_55_flash_base_bf16<B, Q, LOCAL, PENDING, HISTORY, DECODE>`
+from the first prompt through the final token. Use a batch of `B`
+unpadded sequences with `Q` new tokens per row. Both sizes must be
+positive. Set the scalar `past` to the common committed length.
+Use `LOCAL=min(past, 127)`, `PENDING=past % 128`
 and `HISTORY=floor(past / 128)`. Keep `past + Q` within 1,048,576.
 
 | Call | Settings | State and result |
@@ -23,39 +30,13 @@ and `HISTORY=floor(past / 128)`. Keep `past + Q` within 1,048,576.
 | Generate the next token | `DECODE=1`, `Q=1`, `past>0` | Read the selected latent rows, append one token and return the same outputs. |
 
 In all phases, pass token IDs, absolute positions, rotary tables, both
-additive masks and the HCA memory. Feed `next_memory` and all 18 indexed
+additive masks and the heavily compressed attention (HCA) memory. Feed `next_memory` and all 18 indexed
 state tensors into the next call, then advance `past` by `Q`. See the
 [cache handoff example](../ernie-5-5-flash-base-cached/#pass-the-cache)
 for the layouts and window boundaries. A multi-token call with `DECODE=1`
 uses the chunk path.
 
 <EntryInterfaces usage="optimized-decoder" />
-
-## Usage
-
-Use `ernie_55_flash_base_bf16_prefill<B, Q>` to get hidden states and
-logits for an unpadded text prompt. Set `past=0` and start with empty
-indexed states. Base and Preview share this ordinary text entry. Bind
-the tensors from the release you are using.
-
-<EntryInterfaces />
-
-## Prepare the prefill inputs
-
-| Input | Contents |
-| --- | --- |
-| `token_ids`, `position_ids` | Int64 tensors of shape `[B, Q]`. Begin positions at zero for each sequence. |
-| `attention_rope` | BF16 main rotary cosine and sine for the indexed layers. Each field has shape `[B, Q, 32]`. |
-| `compression_rope` | BF16 compression rotary cosine and sine for the 37 HCA layers. Each field has shape `[B, Q, 32]`. |
-| `window_rope` | Compression rotary rows for the starts of completed windows at positions 0, 128, and so on. Supply `floor(Q / 128)` rows per sequence. |
-| `causal_bias`, `local_bias` | BF16 additive masks of shape `[B, 1, Q, Q]`. Supply one full causal mask and one 128-token local causal mask. |
-| `empty_local`, `empty_compressed` | BF16 tensors with shapes `[B, 1, 0, 512]` and `[B, 0, 512]`. |
-
-For a 129-token prompt, supply 129 main and compression rotary rows and
-one window rotary row for position zero. The entry starts with four BF16
-residual streams, runs the dense first layer, then applies the sparse
-feed-forward blocks. Layers 7, 14, 21, 28, 35, and 42 use indexed MLA.
-The other layers use heavily compressed attention.
 
 ## Read the outputs
 
@@ -65,22 +46,17 @@ four streams before final RMS normalization. Its vocabulary head casts
 the BF16 weights and hidden states to FP32 for projection and applies
 the four MultiMax corrections.
 
-The Base and Preview BF16 fixtures both run all 43 layers at reduced
-widths and match hidden states and logits bitwise. The Preview fixture
-runs 129 tokens across the published 128-token window. Its synthetic
-expert weights use signed powers of two to keep the comparison stable
-across the two CPU matrix multiplication layouts.
+The [cache guide](../ernie-5-5-flash-base-cached/#prepare-a-call) gives
+the rotary table layouts, mask values and cache transitions at a
+128-token window boundary.
 
-Each source-size audit covers 66,110 ordinary checkpoint index names.
-The safetensors headers confirm 1,612 representative Base descriptors
-and 2,619 Preview descriptors. The layer guides cover individual cache
-handoffs. The serving readout and ECHO guides cover separate serving
-and draft paths. [First layer and HCA](../ernie-5-5-flash-hca-output/), [Indexed layer](../ernie-5-5-flash-layer-7/), [vLLM serving readout](../ernie-5-5-flash-readout/), [ECHO input](../ernie-5-5-flash-base-echo-input/), [Pinned Base release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base-BF16/tree/dfab899dadcff8f4d08af24b75a26c6d4d2e0b09), [Pinned Preview release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-BF16/tree/33a9925b17506c5ff57accac2b31a6520c951c4e)
+<Code code={source} lang="stir" title="ERNIE-5.5-Flash-Base-BF16.stir" />
 
-Use the cached Base entry to retain the full decoder state for later
-chunks. [ERNIE Flash Base cache continuation](../ernie-5-5-flash-base-cached/)
+## Related components
 
-<Code code={source} lang="stir" title="ERNIE-5.5-Flash-Base-BF16-Prefill.stir" />
+The layer guides detail individual cache handoffs. The readout and ECHO
+guides cover the vocabulary head and draft inputs.
+[First layer and HCA](../ernie-5-5-flash-hca-output/), [Indexed layer](../ernie-5-5-flash-layer-7/), [vLLM serving readout](../ernie-5-5-flash-readout/), [ECHO input](../ernie-5-5-flash-base-echo-input/), [Pinned Base release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Base-BF16/tree/dfab899dadcff8f4d08af24b75a26c6d4d2e0b09), [Pinned Preview release](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-BF16/tree/33a9925b17506c5ff57accac2b31a6520c951c4e)
 
 ## Call `ernie_55_flash_hca_compression`
 
@@ -113,10 +89,6 @@ chunks. [ERNIE Flash Base cache continuation](../ernie-5-5-flash-base-cached/)
 ## Call `ernie_55_flash_mhc_prepare`
 
 <EntryInterfaces usage="call-ernie_55_flash_mhc_prepare" />
-
-## Call `ernie_55_flash_base_bf16_cached`
-
-<EntryInterfaces usage="call-ernie_55_flash_base_bf16_cached" />
 
 ## Call `ernie_55_flash_base_bf16_echo_input`
 

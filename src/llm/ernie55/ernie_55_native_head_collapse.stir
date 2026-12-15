@@ -1,0 +1,28 @@
+from torch.binary_ops import add, mul, pow;
+from torch.nn_ops import linear;
+from torch.reduction_ops import mean, sum;
+from torch.shape_ops import flatten, unsqueeze;
+from torch.unary_ops import rsqrt, sigmoid;
+
+module ernie_55_native_head_collapse<B, Q, HC, D>(in x[B, Q, HC, D], out y[B, Q, D]) {
+    const weight[HC, HC * D];
+    const scale[1];
+    const bias[HC];
+    const rms_eps[];
+    const hc_eps[];
+
+    flat = flatten<AXIS=2>(x=x);
+    squared = pow(a=flat.y, b=2);
+    variance = mean<AXIS=2, KEEPDIM=1>(x=squared.y);
+    shifted = add(a=variance.y, b=rms_eps);
+    inverse = rsqrt(x=shifted.y);
+    normalized = mul(a=flat.y, b=inverse.y);
+    mixes = linear(x=normalized.y, weight=weight);
+    scaled = mul(a=mixes.y, b=scale);
+    biased = add(a=scaled.y, b=bias);
+    pre = sigmoid(x=biased.y);
+    stable = add(a=pre.y, b=hc_eps);
+    columns = unsqueeze<AXIS=3>(x=stable.y);
+    weighted = mul(a=columns.y, b=x);
+    combined = sum<AXIS=2, KEEPDIM=0>(x=weighted.y, y=y);
+}
