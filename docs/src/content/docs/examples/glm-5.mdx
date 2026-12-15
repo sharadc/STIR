@@ -48,3 +48,45 @@ GLM-5.3 stores selected learned weights in block FP8. STIR uses the same
 text decoder entry for GLM-5.3 and GLM-5.3-BF16. It checks the FP8
 release’s decoder geometry with seeded synthetic BF16 resources, under
 a separate model ID and verification profile. [GLM-5.3 model card](https://huggingface.co/zai-org/GLM-5.3)
+
+## Decode with selected latents
+
+Use the indexed entry for one new token per sequence after a committed
+prefix from the same checkpoint. Set `B` to the positive batch size.
+Pass one `int64` token ID in `token_ids[B]` and the committed length of
+each sequence in `past[B]`. The result is one row of BF16 vocabulary
+logits per sequence, `logits[B, 154880]`.
+
+| Checkpoint | Indexed entry | Valid prefix lengths | Indexer owners |
+| --- | --- | ---: | ---: |
+| GLM-5 | `glm_5_indexed` | 1–202,751 | 78 |
+| GLM-5.1 | `glm_5_1_indexed` | 1–202,751 | 78 |
+| GLM-5.2, Macaron-V1-Venti and Macaron-V1-Coding-Venti | `glm_5_2_indexed` | 1–1,048,575 | 21 |
+| GLM-5.3, GLM-5.3-BF16, Atria-Dawn-Preview, Sage-S2.1 and Macaron-V1.1 | `glm_5_3_indexed` | 1–1,048,575 | 21 |
+
+For a checkpoint with its own file, use its indexed source from the
+catalogue. The table below follows one GLM-5.2 sequence.
+
+| Call | Entry and settings | Cache handoff for one sequence |
+| --- | --- | --- |
+| Prefill | `glm_5_2<B=1, Q=3>`, `past=[0]` | Start empty. Supply all three rows to the indexed entry. |
+| Decode | `glm_5_2_indexed<B=1>`, `past=[3]` | Carry all four rows forward. |
+| Decode again | `glm_5_2_indexed<B=1>`, `past=[4]` | Carry all five rows forward. |
+| Append a chunk | `glm_5_2<B=1, Q=2>`, `past=[5]` | Resume the ordinary decoder and keep all seven rows. |
+
+At each layer, carry `cache.latent[B, 1, T, 512]` and
+`cache.rotary[B, 1, T, 64]`. For each indexer owner, also
+carry `indexer.index_cache[B, T, 128]`. Here `T` is the committed
+length for that sequence. When switching to indexed decode, bind each
+`decoder.layers[i].block.attention` snapshot under
+`base.decoder.layers[i].block.attention`. Remove the `base.` prefix
+when switching back. Keep every row, even when attention selects a subset.
+
+Each owner selects up to 2,048 rows from the prefix and current token.
+Sharing layers use the same row IDs with their own caches. The decoder
+gathers the selected rows and applies the key and value projections on
+the query and context sides of attention. This changes BF16 rounding.
+The selection lasts for one call. Use the ordinary entry for an empty
+prefix or multiple new tokens per sequence.
+
+<EntryInterfaces usage="decode-with-selected-latents" />

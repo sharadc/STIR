@@ -42,3 +42,28 @@ The released entry uses 64 index heads of width 128, applies half-split YaRN to 
 [Publisher model card](https://huggingface.co/XingChen-AGI/Xing4.1-Preview/blob/0b056837dd19d4348e8d71395b340e7af0236382/README.md)
 
 <EntryInterfaces usage="sparse-mla-layer" />
+
+## Decode with selected latents
+
+Use `xing_4_1_preview_indexed<B>` to decode one token per sequence after
+prefill. Set `B` to the positive batch size. Supply one `int64` token ID
+per sequence in `token_ids[B]` and the length of each committed prefix in
+`past[B]`. Each length must be between 1 and 1,048,575. The result is
+BF16 `logits[B, 131072]`.
+
+First call `xing_4_1_preview<B=1, Q=4>` with four IDs, `past=[0]` and
+empty history. Carry all four rows to `xing_4_1_preview_indexed<B=1>`
+with one new ID and `past=[4]`. For another indexed step, pass the
+five updated rows, one more ID and `past=[5]`.
+
+For each of the 45 layers carry BF16 `cache.latent[B, 1, T, 512]`,
+`cache.rotary[B, 1, T, 64]` and `indexer.logical.index_cache[B, T, 128]`,
+where `T` is the committed length of that sequence. Bind them under
+`base.decoder.layers[i].block.attention`. The ordinary entry uses the
+same paths without `base.` for prefill and multi-token chunks.
+
+Every layer selects up to 2,048 rows for this step. Keep the full history
+for subsequent calls. The indexed entry applies the key and value
+projections to the query and context, which changes BF16 rounding.
+
+<EntryInterfaces usage="decode-with-selected-latents" />

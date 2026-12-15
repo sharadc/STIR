@@ -1,0 +1,115 @@
+from llm.llama.ops import fc;
+from llm.qwen3_5.ops import fc as batched_fc;
+from llm.deepseek.ops import latent_norm, r1_rotary, absorbed_mla;
+from ops import indexer;
+from torch.binary_ops import add, minimum;
+from torch.shape_ops import flatten, unflatten, swap_axis, split, cat, unsqueeze, expand;
+from torch.selection_ops import gather;
+
+bundle rope_tensors<B, Q, R> {
+    cosine[B, Q, R];
+    sine[B, Q, R];
+}
+
+bundle cache_tensors<B, T, MAX_T, LATENT, R> {
+    latent[B, 1, (T:MAX_T), LATENT];
+    rotary[B, 1, (T:MAX_T), R];
+}
+
+// For one new query every row through the current token is causally visible.
+// Gather before the head dimension is introduced. Keep the full cache intact.
+module glm_indexed_mla<B, H, LATENT, NOPE, R, V, INDEX_TOPK>(
+    in extent past[B],
+    in extent total[B],
+    in q[B, H, 1, NOPE],
+    in q_rotary[B, H, 1, R],
+    in latent[B, 1, jagged(total), LATENT],
+    in rotary[B, 1, jagged(total), R],
+    in indices[B, 1, minimum(jagged(total), INDEX_TOPK)],
+    out y[B, H, 1, V]
+) {
+    extent count = minimum(a=total, b=INDEX_TOPK);
+    column = unsqueeze<AXIS=3>(x=indices);
+    latent_ids = expand<AXIS=3, SIZE=LATENT>(x=column.y);
+    rotary_ids = expand<AXIS=3, SIZE=R>(x=column.y);
+    rows = gather<AXIS=2>(x=latent, indices=latent_ids.y);
+    positions = gather<AXIS=2>(x=rotary, indices=rotary_ids.y);
+    core = absorbed_mla<VALUE_DIM=V>(
+        past=past, total=count.y, q=q, q_rotary=q_rotary, latent=rows.y, rotary=positions.y,
+        context=y);
+}
+
+// The owner produces indices for its own attention and dependent layers.
+module glm_indexed_attention<B, Q, D, H, LATENT, QRANK, NOPE, R, V, IH, ID, INDEX_TOPK, MAX_T>(
+    in extent past[B],
+    in x[(B * Q), D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    out y[(B * Q), D]
+) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, jagged(past), MAX_T, LATENT, R>;
+
+    rows = unflatten<AXIS=0, FACTOR=B>(x=x);
+    q_a_projection = batched_fc<OUTPUT_DIM=QRANK>(x=rows.y);
+    q_a_norm = latent_norm(x=q_a_projection.y);
+    q_b_projection = batched_fc<OUTPUT_DIM=H *(NOPE + R)>(x=q_a_norm.y);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q_b_projection.y);
+    query_heads = swap_axis<AXIS0=1, AXIS1=2>(x=queries.y);
+    query_parts = split<AXIS=3, FIRST=NOPE>(x=query_heads.y);
+    kv_a_projection = batched_fc<OUTPUT_DIM=LATENT + R>(x=rows.y);
+    compressed = split<AXIS=2, FIRST=LATENT>(x=kv_a_projection.y);
+    kv_norm = latent_norm(x=compressed.first);
+    latent = unsqueeze<AXIS=1>(x=kv_norm.y);
+    rotary_key = unsqueeze<AXIS=1>(x=compressed.second);
+    q_rotary = r1_rotary(x=query_parts.second, rope=rope);
+    k_rotary = r1_rotary(x=rotary_key.y, rope=rope);
+    append_latent = cat<AXIS=2>(a=cache.latent, b=latent.y, y=next(cache.latent));
+    append_rotary = cat<AXIS=2>(a=cache.rotary, b=k_rotary.y, y=next(cache.rotary));
+    indexer = indexer<IH=IH, ID=ID, R=R, INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
+        past=past, x=rows.y, q_residual=q_a_norm.y, rope=rope, bias=bias);
+    indexed = glm_indexed_mla<V=V, INDEX_TOPK=INDEX_TOPK>(
+        past=past, total=total.y, q=query_parts.first, q_rotary=q_rotary.y,
+        latent=next(cache.latent), rotary=next(cache.rotary), indices=indexer.indices);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=indexed.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    flat = flatten<AXIS=0>(x=merged.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=flat.y, y=y);
+}
+
+// A sharing layer reuses row IDs, reading its own latent and rotary cache.
+module glm_indexed_attention<B, Q, D, H, LATENT, QRANK, NOPE, R, V, IH, ID, INDEX_TOPK, MAX_T>(
+    in extent past[B],
+    in x[(B * Q), D],
+    in rope: rope_tensors<B, Q, R>,
+    in bias[B, 1, Q, (jagged(past) + Q)],
+    in previous_indices[B, Q, minimum((jagged(past) + Q), INDEX_TOPK)],
+    out y[(B * Q), D]
+) {
+    extent total = add(a=past, b=Q);
+    state cache: cache_tensors<B, jagged(past), MAX_T, LATENT, R>;
+
+    rows = unflatten<AXIS=0, FACTOR=B>(x=x);
+    q_a_projection = batched_fc<OUTPUT_DIM=QRANK>(x=rows.y);
+    q_a_norm = latent_norm(x=q_a_projection.y);
+    q_b_projection = batched_fc<OUTPUT_DIM=H *(NOPE + R)>(x=q_a_norm.y);
+    queries = unflatten<AXIS=2, FACTOR=H>(x=q_b_projection.y);
+    query_heads = swap_axis<AXIS0=1, AXIS1=2>(x=queries.y);
+    query_parts = split<AXIS=3, FIRST=NOPE>(x=query_heads.y);
+    kv_a_projection = batched_fc<OUTPUT_DIM=LATENT + R>(x=rows.y);
+    compressed = split<AXIS=2, FIRST=LATENT>(x=kv_a_projection.y);
+    kv_norm = latent_norm(x=compressed.first);
+    latent = unsqueeze<AXIS=1>(x=kv_norm.y);
+    rotary_key = unsqueeze<AXIS=1>(x=compressed.second);
+    q_rotary = r1_rotary(x=query_parts.second, rope=rope);
+    k_rotary = r1_rotary(x=rotary_key.y, rope=rope);
+    append_latent = cat<AXIS=2>(a=cache.latent, b=latent.y, y=next(cache.latent));
+    append_rotary = cat<AXIS=2>(a=cache.rotary, b=k_rotary.y, y=next(cache.rotary));
+    indexed = glm_indexed_mla<V=V, INDEX_TOPK=INDEX_TOPK>(
+        past=past, total=total.y, q=query_parts.first, q_rotary=q_rotary.y,
+        latent=next(cache.latent), rotary=next(cache.rotary), indices=previous_indices);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=indexed.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    flat = flatten<AXIS=0>(x=merged.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=flat.y, y=y);
+}

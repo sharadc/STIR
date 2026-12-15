@@ -37,6 +37,31 @@ Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next to
 
 <EntryInterfaces />
 
+## Decode with absorbed MLA
+
+Use `deepseek_v2_lite_absorbed` for a single new token per sequence
+after prefill. Set only the batch size `B`. Supply one int64 token ID
+per sequence in `token_ids[B]` and committed lengths in `past[B]`.
+Each length must be between 1 and 163,839 inclusive. The decoder
+returns BF16 `logits[B, 102400]` and two updated snapshots per layer.
+It uses the 16 direct query heads to attend to the compressed history.
+
+1. Prefill five tokens with `deepseek_v2_lite`, `B=1, Q=5, past=[0]`.
+2. Call `deepseek_v2_lite_absorbed` with `B=1, past=[5]`. For each of
+   the 27 layers, bind the previous `cache.latent` and `cache.rotary`
+   snapshots under `base.decoder.layers[i].block.attention`.
+3. Carry those next snapshots into another absorbed call with
+   `past=[6]`. To append several tokens instead, return to
+   `deepseek_v2_lite` and drop the `base.` prefix on the state paths.
+
+Both entries store the BF16 latent as `[B, past, 1, 512]` and the rotary
+key as `[B, past, 1, 64]`. The history axis comes before the shared
+head and varies with each sequence's prefix length. No caller-side
+transpose is needed. Applying the same weights in a different order
+can change BF16 rounding in logits and later layers' cache rows.
+
+<EntryInterfaces usage="decode-with-absorbed-mla" />
+
 ## DeepSeek V3.2 decoder
 
 Use `deepseek_v32` for ordinary text generation with DeepSeek-V3.2,
@@ -74,3 +99,30 @@ specify 0.6. All four specify top-p 0.95.
 <Code code={v32} lang="stir" title="DeepSeek-V3.2.stir" />
 
 <EntryInterfaces usage="deepseek-v32-decoder" />
+
+## Decode with selected latents
+
+Use `deepseek_v32_indexed<B>` for one new token per sequence after a
+DeepSeek V3.2 prefix. Choose a positive batch size `B`. Pass one `int64`
+token ID per sequence in `token_ids[B]` and one committed prefix length
+per sequence in `past[B]`. Each length must be between 1 and 163,839.
+The result is BF16 `logits[B, 129280]`.
+
+| Call | Entry and inputs | State for the next call |
+| --- | --- | --- |
+| Prefill | `deepseek_v32<B=1, Q=4>`, `past=[0]`, four IDs | Four rows per layer |
+| Decode | `deepseek_v32_indexed<B=1>`, `past=[4]`, one ID | Five rows per layer |
+| Decode again | `deepseek_v32_indexed<B=1>`, `past=[5]`, one ID | Six rows per layer |
+
+Carry the latent, rotary and index-key histories from the
+[ordinary decoder](#deepseek-v32-decoder). Bind each layer’s
+`decoder.layers[i].block.attention` state under
+`base.decoder.layers[i].block.attention` for indexed decode. Drop the
+`base.` prefix to resume the ordinary entry for a multi-token chunk.
+
+Each layer gathers up to 2,048 rows from its own complete history,
+including the current token among the candidates. Keep all rows for the
+next call. Applying the key and value projections to the query and
+context changes BF16 rounding and may affect later token choices.
+
+<EntryInterfaces usage="decode-with-selected-latents" />
