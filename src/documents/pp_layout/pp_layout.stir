@@ -58,7 +58,7 @@ module pp_layout_v4<B, H, W, STEM, START, static PLAN, D, EHEADS, EFFN,
         fine=tower.fine, middle=tower.middle, coarse=tower.coarse);
     proposals = layout_queries<Q=Q, LABELS=LABELS>(memory=hybrid.memory);
     geometry = page_geometry<D=GEOM, BINS=BINS>(features=hybrid.p4, y=warp_params);
-    boxes = layout_quads(encoded=proposals.encoded, selected=proposals.selected);
+    boxes = layout_quads<N=21 * H * W>(target=proposals.target, selected=proposals.selected);
     FOR layers[i in 0:LAYERS] {
         block = layout_refine<H=H, W=W, HEADS=HEADS, P=P, FFN=FFN>(
             x=i == 0 ? proposals.target : layers[i - 1].block.hidden,

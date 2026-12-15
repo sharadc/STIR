@@ -7,7 +7,7 @@ from torch.binary_ops import add, sub, mul, div;
 from torch.codec_primitives import max;
 from torch.deformable_sampling import stack_six;
 from torch.selection_ops import gather, topk;
-from torch.shape_ops import repeat, select, unsqueeze;
+from torch.shape_ops import expand, select, unsqueeze;
 from torch.stack_ops import stack_three;
 from torch.unary_ops import clamp, clamp_min, log, relu, sigmoid;
 
@@ -28,16 +28,18 @@ module rt_candidates<B, N, D, Q, LABELS>(in memory[B, N, D],
     projection = biased_fc<OUTPUT=D>(x=masked.y);
     normalized = vision_norm(x=projection.y);
     classes = biased_fc<OUTPUT=LABELS>(x=normalized.y);
-    corners = rt_box_head(x=normalized.y);
-    adjusted = add(a=corners.y, b=anchors);
     best = max<AXIS=2, KEEPDIM=0>(x=classes.y);
     chosen = topk<K=Q, SORTED=1, AXIS=1>(x=best.values);
     row = unsqueeze<AXIS=2>(x=chosen.indices);
-    four = repeat<REPEATS=(1, 1, 4)>(x=row.y);
-    gathered = gather<AXIS=1>(x=adjusted.y, indices=four.y);
-    normalized_boxes = sigmoid(x=gathered.y, y=boxes);
-    columns = repeat<REPEATS=(1, 1, D)>(x=row.y);
+    // Box regression is row-local. The class head alone determines the winners.
+    columns = expand<AXIS=2, SIZE=D>(x=row.y);
     tokens = gather<AXIS=1>(x=normalized.y, indices=columns.y, y=target);
+    four = expand<AXIS=2, SIZE=4>(x=row.y);
+    priors = expand<AXIS=0, SIZE=B>(x=anchors);
+    selected = gather<AXIS=1>(x=priors.y, indices=four.y);
+    corners = rt_box_head(x=tokens.y);
+    adjusted = add(a=corners.y, b=selected.y);
+    normalized_boxes = sigmoid(x=adjusted.y, y=boxes);
 }
 
 module rt_update<B, Q>(in boxes[B, Q, 4], in offsets[B, Q, 4], out y[B, Q, 4]) {

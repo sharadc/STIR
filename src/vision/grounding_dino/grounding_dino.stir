@@ -9,7 +9,7 @@ from torch.join_features import cat_four;
 from torch.linalg_ops import matmul;
 from torch.packed_video_ops import stack_components;
 from torch.selection_ops import gather, topk, where;
-from torch.shape_ops import flatten, repeat, select, slice, swap_axis, unsqueeze;
+from torch.shape_ops import expand, flatten, repeat, select, slice, swap_axis, unsqueeze;
 from torch.unary_ops import clamp, cos, log, relu, sigmoid, sin;
 
 // Anchors are the log-odds of the four regular grids for this resolution.
@@ -24,14 +24,18 @@ module gd_proposals<B, N, D, T, Q>(
     normalized = vision_norm(x=projection.y);
     columns = swap_axis<AXIS0=1, AXIS1=2>(x=text);
     classes = matmul(a=normalized.y, b=columns.y);
-    offsets = rt_box_head(x=normalized.y);
-    adjusted = add(a=offsets.y, b=anchors);
     best = max<AXIS=2, KEEPDIM=0>(x=classes.y);
     chosen = topk<K=Q, SORTED=1, AXIS=1>(x=best.values);
     row = unsqueeze<AXIS=2>(x=chosen.indices);
-    four = repeat<REPEATS=(1, 1, 4)>(x=row.y);
-    gathered = gather<AXIS=1>(x=adjusted.y, indices=four.y);
-    normalized_boxes = sigmoid(x=gathered.y, y=boxes);
+    // Keep each winning visual row paired with the anchor at that location.
+    features = expand<AXIS=2, SIZE=D>(x=row.y);
+    tokens = gather<AXIS=1>(x=normalized.y, indices=features.y);
+    four = expand<AXIS=2, SIZE=4>(x=row.y);
+    priors = expand<AXIS=0, SIZE=B>(x=anchors);
+    selected = gather<AXIS=1>(x=priors.y, indices=four.y);
+    offsets = rt_box_head(x=tokens.y);
+    adjusted = add(a=offsets.y, b=selected.y);
+    normalized_boxes = sigmoid(x=adjusted.y, y=boxes);
 }
 
 module gd_position<B, Q, D>(in boxes[B, Q, 4], out y[B, Q, D]) {

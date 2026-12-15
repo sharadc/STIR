@@ -8,7 +8,7 @@ from torch.codec_primitives import max;
 from torch.quantile_ops import cat_three;
 from torch.reduction_ops import amax, amin;
 from torch.selection_ops import gather, topk;
-from torch.shape_ops import repeat, unsqueeze, slice;
+from torch.shape_ops import expand, repeat, unsqueeze, slice;
 from torch.unary_ops import clamp, clamp_min, log, relu, sigmoid;
 from torch.vae_primitives import nearest_scale2d;
 
@@ -75,13 +75,15 @@ module layout_queries<B, N, D, Q, LABELS>(in memory[B, N, D],
     tokens = gather<AXIS=1>(x=normalized.y, indices=columns.y, y=target);
 }
 
-module layout_quads<B, N, D, Q>(in encoded[B, N, D], in selected[B, Q, 1], out y[B, Q, 10]) {
+module layout_quads<B, N, D, Q>(in target[B, Q, D], in selected[B, Q, 1], out y[B, Q, 10]) {
     const anchors[1, N, 10];
-    corners = layout_mlp<OUT=10>(x=encoded);
-    adjusted = add(a=corners.y, b=anchors);
-    columns = repeat<REPEATS=(1, 1, 10)>(x=selected);
-    gathered = gather<AXIS=1>(x=adjusted.y, indices=columns.y);
-    normalized = sigmoid(x=gathered.y, y=y);
+    // Use the same selected features that seed the first decoder layer.
+    columns = expand<AXIS=2, SIZE=10>(x=selected);
+    priors = expand<AXIS=0, SIZE=B>(x=anchors);
+    gathered = gather<AXIS=1>(x=priors.y, indices=columns.y);
+    corners = layout_mlp<OUT=10>(x=target);
+    adjusted = add(a=corners.y, b=gathered.y);
+    normalized = sigmoid(x=adjusted.y, y=y);
 }
 
 module quad_extent<B, Q>(in offsets[B, Q, 4], out span[B, Q, 1]) {
