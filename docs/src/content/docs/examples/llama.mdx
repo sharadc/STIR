@@ -16,15 +16,31 @@ The Llama 3.1 8B entry point supplies architecture parameters to a shared decode
 
 ## Usage
 
-Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+Set positive integers `B` and `Q` at elaboration for the batch size and
+number of new tokens per sequence. For the flattened text entries, pass
+int64 `token_ids[B * Q]` in batch-major order and int64 `past[B]` with
+each sequence’s full prefix length. Keep `past[b] + Q` within the checkpoint
+limit. [Poro 2 Long](#llama-poro-2-long) takes a two-dimensional token tensor.
 
-Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+The BF16 output `logits[B * Q, V]` follows the input row order. For example,
+Llama 3.1 8B returns `[1, 128256]` for one token in one sequence. Both
+`llama4_scout` and `llama4_maverick` return 202,048 logits per token.
+See the [Llama 4 cache layout and routing table](#llama-4-maverick-text).
 
-- `past[B]` supplies the cached token count for each sequence. The decoder uses these extents to describe jagged key and value caches bounded by `MAX_T`.
-- `token_ids[B * Q]` contains the new token IDs. The decoder computes one row of 128,256 vocabulary logits per token. For `B=1, Q=1`, the output shape is `[1, 128256]`.
-- `llama3_1_decoder` reuses the grouped-query decoder and replaces its rotary frequency generator. The layer code appends new keys and values through `next(cache.keys)` and `next(cache.values)`.
+| Call | Inputs | State after the call |
+| --- | --- | --- |
+| Prefill | `Q` prompt tokens per sequence, zero prefix lengths, empty caches | The first `Q` key/value rows per sequence |
+| Decode | `Q=1`, one new ID per sequence and the cached lengths | One more key/value row per sequence |
+| Cached chunk | `Q > 1`, a new chunk per sequence and the cached lengths | `Q` more key/value rows per sequence |
 
-A backend supplies the weights, datatypes, and primitive implementations. The source defines the model's connections, tensor contracts, and cache transitions. [State and bindings](../../reference/state-and-bindings/)
+For example, prefill with `B=1, Q=3, past=[0]`. Pass every layer’s
+`next(cache.keys)` and `next(cache.values)` back to the same layer for
+`B=1, Q=1, past=[3]` with one new token. The following call starts at
+`past=[4]`. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+The `llama3_1_decoder` module reuses the grouped-query decoder and replaces
+its rotary frequency generator. A backend supplies weights, datatypes
+and primitive implementations. [State and bindings](../../reference/state-and-bindings/)
 
 The Llama 3.1 8B entry point was checked against the native model with reduced,
 synthetic inputs and weights in BF16. The cases used BF16 cache and covered
@@ -99,53 +115,26 @@ The two Math Reasoning Preview decoders return 128,384.
 
 ## Llama 4 Maverick text
 
-`llama4_maverick` has 48 layers and returns 202,048 vocabulary logits per
-token. It alternates dense feed-forward blocks with blocks that route tokens
-to experts. Three in every four layers use rotary positions and chunked
-causal attention. Every fourth layer attends over the full prefix without
-rotary positions. The cache capacity is 1,048,576 tokens.
-
-The text decoder accepts flattened token IDs and the cached prefix length
-per sequence. Reduced BF16 checks cover prefill, token decode, cached chunks,
-and state handoff between them. The vision tower and image preparation use
-separate interfaces.
-
-<EntryInterfaces usage="llama-4-maverick-text" />
-
-## Selected expert routing
-
-Use these text entries to evaluate one routed expert per token alongside the
-shared expert. Both accept the same inputs and return the same vocabulary
-rows as their original Llama 4 entries.
+Call `llama4_maverick<B, Q>` or `llama4_scout<B, Q>` using the
+[flattened text convention](#usage). Both decoders have 48 layers and
+return BF16 `logits[B * Q, 202048]`. Prepare images separately.
 
 | Entry | Routed layers (zero-based) | Experts per routed layer | Maximum tokens per sequence |
 | --- | --- | ---: | ---: |
-| `llama4_scout_selected` | All 48 | 16 | 10,485,760 |
-| `llama4_maverick_selected` | Odd layers 1 through 47 | 128 | 1,048,576 |
+| `llama4_maverick` | Odd layers 1 through 47 | 128 | 1,048,576 |
+| `llama4_scout` | All 48 | 16 | 10,485,760 |
 
-Set positive integers `B` and `Q` at elaboration for the batch size and new
-tokens per sequence. Pass the full cached length for each sequence as
-`past[B]` and the **new** token IDs in batch-major order as `token_ids[B * Q]`.
-Both inputs use int64. Keep each `past[b] + Q` within the checkpoint limit.
-The BF16 binding returns `logits[B * Q, 202048]` in the same row order.
+In each routed layer, `topk` selects one expert per token. The sigmoid of
+the winning logit scales the expert’s **input**. The shared expert receives
+the unscaled token. The layer adds the two outputs. Maverick’s even layers
+use dense feed-forward blocks.
 
-| Call | Settings and inputs | Result |
-| --- | --- | --- |
-| Prefill | `Q` prompt tokens per sequence, zero `past`, empty caches | Logits and the first `Q` key/value rows per sequence |
-| Decode | `Q=1`, one new ID per sequence and its cached length | Logits for the new token and one appended cache row |
-| Cached chunk | `Q > 1`, a new chunk per sequence and the cached lengths | Logits for all new tokens and `Q` appended rows per sequence |
+Three of every four layers use rotary positions and causal attention
+within 8,192-token chunks. Every fourth layer attends to the full prefix
+without rotary positions. Keep the full history for all layers.
+For each layer `i`, carry `decoder.layers[i].block.attention.cache.keys`
+and `decoder.layers[i].block.attention.cache.values` forward. Each has
+BF16 shape `[B, jagged(past), 8, 128]`. For example, after the three-token
+prefill above, supply `[1, 3, 8, 128]` for both tensors at every layer.
 
-For example, prefill with `B=1, Q=3, past=[0]`. For every layer `i`, carry
-the next `base.decoder.layers[i].block.attention.cache.keys` and
-`base.decoder.layers[i].block.attention.cache.values` into the same resources
-on the next call. Each is BF16 with shape `[B, jagged(past), 8, 128]`. Decode
-with `B=1, Q=1, past=[3]` and one new ID. The next prefix length is four.
-
-The router selects the largest logit with `topk`, applies its sigmoid to the
-expert **input**, and adds the shared expert’s output. The shared expert sees
-the unscaled token. Backends should preserve `topk` tie handling and fuse
-each expert weight selection with its matrix product to avoid copying a
-weight matrix per token. Bind weights under `base.` using the original
-decoder’s tensor layouts.
-
-<EntryInterfaces usage="selected-expert-routing" />
+<EntryInterfaces usage="llama-4-maverick-text" />

@@ -1,62 +1,80 @@
 ---
 title: Step 3.5 Flash
-description: BF16 text generation with full or windowed cache storage for Step 3.5 Flash and its base releases.
+description: Generate text with Step 3.5 Flash and its base releases using sliding local caches and full global history.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-The ordinary decoder accepts unpadded token IDs shaped `[B, Q]` and the number of tokens already processed by each sequence in `past[B]`. It returns logits shaped `[B, Q, vocabulary]` and a key and value snapshot for each of its 45 layers.
+Choose the entry and tokenizer for your checkpoint. Set positive integers
+`B` and `Q` at elaboration for the batch size and number of new tokens per
+sequence. Pass the unpadded int64 token IDs in `ids[B, Q]` and each
+sequence’s **full prefix length** in int64 `past[B]`. These lengths
+set absolute rotary positions and can differ between sequences.
 
-| Release | STIR entry | Vocabulary | Context |
+| Release | STIR entry | Vocabulary | Maximum `past[b] + Q` |
 | --- | --- | ---: | ---: |
 | Step 3.5 Flash | `step_3_5_flash` | 128,896 | 262,144 |
 | Step 3.5 Flash Base | `step_3_5_flash_base` | 128,815 | 32,768 |
 | Step 3.5 Flash Base Midtrain | `step_3_5_flash_base_midtrain` | 128,896 | 131,072 |
 
-The first three layers use dense feed-forward networks. The remaining 42 layers combine eight selected experts from a bank of 288 with a shared expert. The routed SwiGLU at layers 43 and 44 clamps the activated gate at 7 and the up projection to the interval from −7 to 7. Layer 44 also clamps the shared expert at 16. Layer numbers start at zero.
-
-Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
-
-Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+Each call returns BF16 `logits[B, Q, vocabulary]` and updated BF16 keys
+and values for each of the 45 layers.
 
 <EntryInterfaces />
 
 ## Cache handoff
 
-Initialize each key and value snapshot with zero tokens for prefill. Pass the returned snapshots into the next call with `past` incremented by the preceding query length. In the publisher's eager interface these snapshots come from the caller's updated `DynamicCache`. A batch uses one aligned position sequence. Sliding attention applies a 512-token visibility mask and carries the full history. The 12 global layers use partial rotary embedding. The instruction release applies Llama 3 frequency scaling to those layers.
+For each layer `i`, pass the previous call’s keys and values back to
+`release.decoder.layers[i].block.attention.cache.keys` and
+`release.decoder.layers[i].block.attention.cache.values`. Each snapshot
+uses batch, head, token, channel order. For one sequence with prefix
+length `p = past[b]`, keep the rows in chronological order.
 
-## Windowed cache
-
-Use the windowed entry for the same unpadded text calls when you want to carry only the visible history of the local layers. Match the checkpoint's vocabulary and context limit in the table above.
-
-| Release | Windowed entry |
-| --- | --- |
-| Step 3.5 Flash | `step_3_5_flash_windowed` |
-| Step 3.5 Flash Base | `step_3_5_flash_base_windowed` |
-| Step 3.5 Flash Base Midtrain | `step_3_5_flash_base_midtrain_windowed` |
-
-Set `B` to the batch size and `Q` to the number of new tokens per sequence. Pass int64 token IDs in `ids[B, Q]` and the **full** int64 prefix lengths in `past[B]`. These lengths set absolute rotary positions and can differ between rows. Keep `past[b] + Q` within the checkpoint's context. Each call returns BF16 logits `[B, Q, vocabulary]` and updated BF16 key and value snapshots.
-
-| Mode | Inputs | State returned per sequence |
+| Layer type | Layer indices (zero-based) | Shape per sequence for each tensor |
 | --- | --- | --- |
-| Prefill | `past=0`, empty snapshots, `Q ≥ 1` | All `Q` global rows and the last `min(Q, 511)` local rows |
-| Decode | `Q=1`, prior snapshots | One more global row and up to 511 local rows |
-| Cached chunk | `Q > 1`, prior snapshots | All global rows and the last `min(past + Q, 511)` local rows |
+| Global | 0, 4, 8, …, 44 | `[8, p, 128]` |
+| Local | The other 33 layers | `[8, min(p, 511), 128]` |
 
-For each sequence with prefix length `p`, each key and value snapshot has eight heads of width 128. The 12 global layers (indices 0, 4, …, 44) use `[8, p, 128]`. The other 33 layers use `[8, min(p, 511), 128]`, oldest retained row first. A local query sees up to 511 prior rows plus itself. Earlier queries in a long chunk still see the rows they need.
+A local query sees up to 511 previous tokens plus itself. After each
+chunk, the decoder keeps up to 511 of the newest rows. Always
+increase each `past[b]` by `Q`, even when the local cache is full.
 
-For example, prefill 600 tokens with `B=1`, `Q=600` and `past=[0]`. Carry all 600 global rows and the 511 newest local rows into a decode with `Q=1` and `past=[600]`. The next decode uses `past=[601]`, 601 global rows and 511 local rows. To start from an ordinary snapshot, trim just the local layers to the required suffix. After eviction, returning to the ordinary entry requires rebuilding the missing history.
+| Call | Inputs | Global rows returned | Local rows returned |
+| --- | --- | ---: | ---: |
+| Prefill | `B=1, Q=600, past=[0]`, empty snapshots | 600 | 511 |
+| Decode | `Q=1, past=[600]`, one new ID and the prefill snapshots | 601 | 511 |
+| Cached chunk | `Q=4, past=[601]`, four new IDs and the decode snapshots | 605 | 511 |
 
-<EntryInterfaces usage="windowed-cache" />
+The next call starts with `past=[605]`, all 605 global rows and the
+511 newest local rows. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+
+## Attention and routing
+
+The 12 global layers use partial rotary embedding. The instruction
+release applies Llama 3 frequency scaling to those layers. Layers 0–2
+use dense feed-forward networks. Layers 3–44 combine eight selected
+experts from a bank of 288 with a shared expert. In layers 43 and 44
+the routed SwiGLU caps the activated gate at 7 and clamps the up
+projection to the interval from −7 to 7. In layer 44 the shared expert
+uses a gate cap of 16 and an up projection range of −16 to 16.
 
 ## Verification scope
 
-The CPU reference uses the publisher's Step 3.5 eager implementation. Both base releases use that shared implementation with their own pinned geometry and checkpoint descriptor evidence. The ordinary forward uses BF16 activations and KV snapshots, with FP32 router and expert computations. Each weighted expert contribution is cast to BF16 before it is added in expert-index order.
+The CPU reference uses the publisher’s Step 3.5 eager implementation and
+each checkpoint’s configuration. Activations and cache snapshots use
+BF16. Routing and expert computations use FP32. Each weighted expert
+contribution is cast to BF16 before addition in expert-index order.
 
-The source-size audit checks 753 checkpoint tensors, including 42 fixed router corrections, and 90 BF16 cache states per release. The numerical BF16 fixture exercises six layers that cover full and sliding attention, dense and routed feed-forward networks, and each enabled clamp. It compares prefill, a one-token decode beyond the reduced sliding window, and a cached chunk. The cache from each implementation's own prefix is passed into its continuation.
+The source audit checks 753 checkpoint tensors, including 42 fixed router
+corrections, and 90 BF16 cache states per release. A six-layer fixture
+covers both attention patterns, dense and routed layers, and each clamp.
+The checks include unequal prefix lengths, chunks longer than the window
+and repeated decode after eviction. A separate Torch FX check compares
+local attention outputs and retained keys and values with vLLM’s Step
+attention forward using a CPU adapter for device operations.
 
-For the windowed entries, the reduced decoder checks cover unequal prefix lengths, chunks longer than the window and repeated decode after eviction. A separate Torch FX check compares the local attention output and retained keys and values with vLLM’s Step attention forward using a CPU adapter for its device operations.
-
-The instruction checkpoint includes three separate predictors. Each base checkpoint includes one. Predictor execution and fused serving kernels have separate verification scopes. [StepFun release documentation](https://github.com/stepfun-ai/Step-3.5-Flash/tree/21d85a5f6c291f3f138da0bc09979af43345251a)
+The instruction checkpoint includes three separate predictors. Each
+base checkpoint includes one. Predictor execution and fused serving
+kernels have separate verification scopes. [StepFun release documentation](https://github.com/stepfun-ai/Step-3.5-Flash/tree/21d85a5f6c291f3f138da0bc09979af43345251a)
