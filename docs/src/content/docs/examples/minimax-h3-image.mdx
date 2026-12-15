@@ -1,6 +1,6 @@
 ---
-title: MiniMax H3 Image
-description: Pack a text prompt, optional references and a target canvas for six denoising steps.
+title: MiniMax H3
+description: Predict image velocity or denoise video and stereo audio together from a prompt, keyframes or mixed references.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -65,3 +65,98 @@ using `0.999 * reference + 0.001 * noise`. Keep that result fixed.
 The updated target is the only denoising state passed between calls.
 
 <EntryInterfaces usage="predict-image-velocity" />
+
+## Predict video and audio velocity
+
+Call `minimax_h3_av` once per denoising step for one
+[MiniMax H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) request.
+The checkpoint includes guidance, so you only need the conditioned pass.
+Use the same weights throughout the loop.
+The caller encodes the prompt and references, runs both schedulers and
+decodes the finished latents.
+
+### Choose the weights and conditions
+
+| Request | Weight folder | What to prepend to the target latents |
+| --- | --- | --- |
+| Text only | `transformer` | Nothing. Generate both video and stereo audio. |
+| First frame, last frame or both | `transformer` | One visual block for each supplied keyframe, first before last. Use the target canvas. |
+| Mixed references | `transformer_ref` | Image and video blocks in the video input, sounds and soundtracks in the audio input. Preserve request order within each stream. |
+
+For mixed references, include at least one image or video. The release
+accepts up to nine images, three videos and three audio clips, with
+twelve references in total. Use the video VAE's sampled latents for visual
+conditions and the audio VAE's posterior mean for sound. Normalize each
+with its VAE's latent mean and standard deviation. Mix each visual
+condition with noise once at `t=0.999` as in image editing. Keep reference
+audio clean. Initialize both targets with independent noise.
+
+### Pack the two streams
+
+Set positive `T`, `V` and `A` at elaboration. Count all rows, including
+conditions. Let `L=T+V+A`. The packed sequence starts with the prompt,
+then the condition blocks in request order, then target audio and finally
+target video. Put a reference video's soundtrack immediately before its
+video rows.
+
+| Input | Contents |
+| --- | --- |
+| `text[1,T,5120]` | BF16 Qwen3-VL `hidden_states[50]` including reference labels and vision blocks, without padding. |
+| `video[1,V,96]` | FP32 patches in frame order, then row order. Flatten each 24-channel, 1 by 2 by 2 patch as in the image entry. |
+| `audio[1,A,32]` | FP32 stereo latents. Within each block, pass all times for the first channel, then all times for the second. |
+| `video_rows[V]`, `audio_rows[A]` | Int64 destination of each input row in the packed sequence. Together they must cover indices `T` through `L-1` exactly once. |
+| `tags[L]` | Int64 in packed order. Use 0 for video, images and entire vision blocks inside the prompt, 1 for other prompt rows and 2 for audio. |
+| `positions[L,3]` | FP32 rotary time, height and width in packed order. |
+
+For the target, use pixel dimensions divisible by 32. Round the frame
+count up to `17*n+5` for a duration of 5 to 15 seconds at 24 fps. This
+gives `5*n+2` latent frames, each with `(height/32)*(width/32)` rows.
+Add `2*round(frames*40/24)` target audio rows using the aligned frame count.
+
+Use the H3 pipeline's `build_packed_sequence` for prompt or keyframe
+inputs and `build_ref2va_packed_sequence` for mixed references. They return
+positions, tags, both row maps, prompt indices and the two condition
+lengths. Cast positions from FP64 to FP32. Prompt row `j` sits at
+`(j,0,0)`. Target audio and video share a time origin. Keyframes anchor
+to the target's endpoints, while mixed references advance the origin.
+Keep the returned condition lengths for the scheduler updates.
+
+### Advance both targets
+
+Use the video scheduler with shift 12 and the audio scheduler with
+shift 3. Read `t=1-sigma` from each schedule at the same step index.
+Use the video time `tv` for all prompt and target video rows.
+Use the audio time `ta` for target audio. Assign
+`max(tv, 0.999)` to visual conditions and `1.0` to reference audio.
+Pass the sorted distinct FP32 values as `timesteps[U]` and the Int64
+index for every packed row as `time_rows[L]`. Set `U` to the number of
+distinct times, from 1 to 4. Re-elaborate if it changes.
+
+The FP32 outputs `video_velocity[1,V,96]` and `audio_velocity[1,A,32]`
+follow their respective input orders. For a small indexing example, take
+nine prompt rows, six image rows, four audio rows and a reference video
+with eight soundtrack rows and eight visual rows. Append twelve target
+rows in each stream. Set `T=9`, `V=26` and `A=24`. In half-open ranges,
+`video_rows` covers `[9,15), [27,35), [47,59)` and `audio_rows` covers
+`[15,27), [35,47)`.
+
+For a four-point scheduler grid, make the first two calls as follows.
+
+1. Start at `tv=ta=0` with `U=3` and `timesteps=[0,0.999,1]`.
+   Update only the target slices.
+
+   ```python
+   video[0, 14:] = scheduler.step(
+       video_velocity[0, 14:], tv, video[0, 14:], return_dict=False
+   )[0]
+   audio[0, 12:] = audio_scheduler.step(
+       audio_velocity[0, 12:], ta, audio[0, 12:], return_dict=False
+   )[0]
+   ```
+
+2. Pass the updated targets to the next call. Keep the condition
+   rows, prompt, positions, tags and row maps fixed. Now `tv` and `ta`
+   differ, so use `U=4`, `timesteps=[tv,ta,0.999,1]` and rebuild
+   `time_rows`. Continue until the schedulers reach zero sigma.
+
+<EntryInterfaces usage="predict-video-and-audio-velocity" />
