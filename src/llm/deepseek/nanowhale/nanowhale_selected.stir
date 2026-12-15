@@ -1,0 +1,28 @@
+from forward import nanowhale_router;
+from llm.llama.llama_decoder import llama_ffn;
+from llm.qwen3_moe.ops import expert_fc;
+from torch.binary_ops import add, mul;
+from torch.reduction_ops import sum;
+from torch.shape_ops import flatten, repeat_interleave, unflatten, unsqueeze;
+from torch.unary_ops import silu;
+
+// Pack the three matrices of each expert in expert ID order. Dispatch
+// one row per chosen token/expert pair and scale after the down projection.
+module nanowhale_selected_moe<B, Q, D, F, E, TOP>(in x[B, Q, D], out y[B, Q, D]) {
+    tokens = flatten<AXIS=0>(x=x);
+    router = nanowhale_router<E=E, TOP=TOP>(x=tokens.y);
+    ids = flatten<AXIS=0>(x=router.route.indices);
+    pairs = repeat_interleave<AXIS=0, REPEATS=TOP>(x=tokens.y);
+    gate = expert_fc<EXPERTS=E, OUTPUT_DIM=F>(x=pairs.y, indices=ids.y);
+    up = expert_fc<EXPERTS=E, OUTPUT_DIM=F>(x=pairs.y, indices=ids.y);
+    activated = silu(x=gate.y);
+    gated = mul(a=activated.y, b=up.y);
+    down = expert_fc<EXPERTS=E, OUTPUT_DIM=D>(x=gated.y, indices=ids.y);
+    choices = unflatten<AXIS=0, FACTOR=B * Q>(x=down.y);
+    coefficients = unsqueeze<AXIS=2>(x=router.route.weights);
+    contributions = mul(a=coefficients.y, b=choices.y);
+    routed = sum<AXIS=1, KEEPDIM=0>(x=contributions.y);
+    shared = llama_ffn<FFN_DIM=F>(x=tokens.y);
+    totals = add(a=routed.y, b=shared.y);
+    result = unflatten<AXIS=0, FACTOR=B>(x=totals.y, y=y);
+}

@@ -1,0 +1,9 @@
+from "NanoWhale-100M.stir" import nanowhale_100m;
+from nanowhale_selected import nanowhale_selected_moe;
+
+module nanowhale_100m_selected<B, Q>(in token_ids[B, Q], in positions[Q], out logits[B, Q, 129280]) {
+    base = nanowhale_100m<B=B, Q=Q>(token_ids=token_ids, positions=positions, logits=logits);
+    FOR (i in 0:8) {
+        replace base.model.layers[i].block.ffn with nanowhale_selected_moe<F=640, E=4, TOP=2>;
+    }
+}

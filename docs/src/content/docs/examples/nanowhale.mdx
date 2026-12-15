@@ -7,7 +7,21 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-The `nanowhale_100m` entry accepts unpadded token IDs `[B, Q]` and one position row `[Q]` shared by the batch. Use positions zero through `Q - 1` for the default prompt. The entry returns per-token logits shaped `[B, Q, 129280]`. It uses eight decoder blocks, four residual streams, four routed experts with top-two selection, and one shared expert per block.
+Call `nanowhale_100m_selected<B, Q>` for the base or tuned release. Set
+`B` to the positive batch size and `Q` to the number of unpadded tokens
+per sequence, from 1 through 2,048. Pass INT64 `token_ids[B, Q]` in the
+range 0–129,279 and INT64 `positions[Q]` in the range 0–2,047. All rows
+use the same positions. Use `[0, 1, 2]` for a three-token prompt.
+
+The output is `logits[B, Q, 129280]` in batch, token and vocabulary
+order. To generate another token, append the chosen ID to each row,
+extend the positions and call again with the full sequence. There is
+no state to carry between calls.
+
+Each of the eight decoder blocks routes every token to two of four
+experts. The selected entry evaluates those two experts, weights their
+outputs and adds the shared expert. The reference `nanowhale_100m`
+accepts the same inputs and evaluates all four before masking.
 
 The released Torch forward builds a full causal mask and shares one key/value projection across all attention heads. It runs without a persistent cache. The attention projection uses the publisher's half-split rotary convention and grouped output. The published forward skips the stored attention-sink values. [Pinned publisher model code](https://huggingface.co/HuggingFaceTB/nanowhale-100m/blob/6a3bed5ff8f3ffa23238e146caa003191e6f3c0a/modeling_deepseek_v4.py)
 
