@@ -1,9 +1,16 @@
-// Unpadded causal token inference and full-length eager KV snapshots.
+// Keep full history in global layers and a sliding window in local layers.
 
+from step35_windowed import step35_windowed_attention;
 from llm.step.step35_fixed import step35_fixed_release;
 
 module step_3_5_flash_base<B, Q>(in extent past[B], in ids[B, Q], out logits[B, Q, 128815])
 {
     release = step35_fixed_release<VOCAB=128815, FULL_SCALED=0,
         MAX_T=32768>(past=past, ids=ids, logits=logits);
+    FOR (i in 0:45) {
+        IF ((i % 4) != 0) {
+            replace release.decoder.layers[i].block.attention with step35_windowed_attention<
+                H=96, KV=8, HD=128, WINDOW=512>;
+        }
+    }
 }

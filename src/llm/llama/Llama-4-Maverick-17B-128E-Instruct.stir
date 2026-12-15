@@ -1,5 +1,6 @@
 // Maverick interleaves dense and expert FFNs and rotates queries without L2 normalization.
 
+from llama4_selected import llama4_selected_moe;
 from llama_decoder import llama_decoder, llama_ffn;
 from llama4_decoder import llama4_decoder;
 from ops import default_rope_frequencies;
@@ -74,6 +75,12 @@ module llama4_maverick<B, Q>
         IF (REPLACEMENT_PLAN[i].no_rope == 0) {
             replace decoder.layers[i].block.attention.q_norm with unnormalized_heads;
             replace decoder.layers[i].block.attention.k_norm with unnormalized_heads;
+        }
+    }
+    FOR (i in 0:48) {
+        IF ((i % 2) == 1) {
+            replace decoder.layers[i].block.ffn with llama4_selected_moe<
+                FFN_DIM=8192, EXPERTS=128>;
         }
     }
 }
