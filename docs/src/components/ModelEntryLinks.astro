@@ -7,12 +7,10 @@ interface Props {
 
 const { model } = Astro.props;
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-const entries = [model, ...(model.secondaryEntries ?? [])];
+const { entry, guide, usage = 'usage' } = model;
 ---
 
-{entries.map(({ entry, usage }) => (
-  <div><a class="entry-link" href={`${base}/${model.guide}/#${encodeURIComponent(usage ?? 'usage')}`}><code>{entry}</code></a></div>
-))}
+<a class="entry-link" href={`${base}/${guide}/#${encodeURIComponent(usage)}`}><code>{entry}</code></a>
 
 <style>
   .entry-link {

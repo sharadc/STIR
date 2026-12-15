@@ -600,7 +600,16 @@
       "H": {"values": "At least one patch side", "description": "Image height in pixels. Square inputs with the original complete patch grid reuse the learned positions."},
       "W": {"values": "At least one patch side", "description": "Image width in pixels. A rectangle or a different patch grid selects bicubic position interpolation."}
     },
-    "ernie_55_flash_(?:base_bf16_cached|hca|hca_compression|layer_0)": {
+    "ernie_55_flash_base_bf16": {
+      "LOCAL": {"values": "0–127", "description": "Keep the most recent min(past, 127) local rows per sequence. Start with 0."}
+    },
+    "longcat_2_5_text_over_embedding": {
+      "DECODE": {"description": "Set 0 for prompt tokens, including a single prompt token. Set 1 for one sampled token with T=1."}
+    },
+    "amazon_hqwen3_8b_mamba2_prepare": {
+      "DECODE": {"description": "Set 0 for a fresh convolution window. Set 1 to continue with one new hidden row and Q=1."}
+    },
+    "ernie_55_flash_(?:base_bf16|hca|hca_compression|layer_0)": {
       "PENDING": {"values": "0–127", "description": "Number of uncompressed rows in the previous HCA window. Use 0 for an empty window. Each group of 128 rows from the saved tail and new chunk adds a compressed row."},
       "HISTORY": {"values": "Nonnegative integer", "description": "Number of completed compressed rows carried in the HCA memory."}
     },
@@ -665,6 +674,14 @@
       {"name": "Prefill", "parameters": {"DECODE": 0, "CACHED": 0}, "inputs": "Use an empty cache and a zero prefix."},
       {"name": "Single-token decode", "parameters": {"DECODE": 1, "CACHED": 1, "Q": 1}, "inputs": "Supply the saved cache, prefix and one new token per sequence."},
       {"name": "Cached chunk", "parameters": {"DECODE": 0, "CACHED": 1}, "inputs": "Supply the saved cache and prefix. Set Q to the chunk width."}
+    ],
+    "embeddingDecode": [
+      {"name": "Prompt", "parameters": {"DECODE": 0}, "inputs": "Pass T token IDs. Prompt markers are filtered before updating the four saved IDs."},
+      {"name": "Continuation", "parameters": {"DECODE": 1, "T": 1}, "inputs": "Pass the sampled ID and the four saved IDs. Retain the updated history."}
+    ],
+    "convolutionDecode": [
+      {"name": "Fresh prompt", "parameters": {"DECODE": 0}, "inputs": "Supply Q new rows, starting with zero convolution history."},
+      {"name": "Continuation", "parameters": {"DECODE": 1, "Q": 1}, "inputs": "Use one new row and the last four projected rows from the previous call."}
     ],
     "fixedDecode": [
       {"name": "Prefill or cached chunk", "parameters": {"DECODE": 0}, "inputs": "Set Q to the query width. Supply the cache for the current prefix."},
