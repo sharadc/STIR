@@ -2,9 +2,10 @@ from torch.binary_ops import add, sub, mul, div, pow, ge, lt, floor_divide, rema
 from torch.unary_ops import neg, cos, sin, sigmoid, sqrt, softplus, relu, clamp, silu;
 from torch.nn_ops import linear, rms_norm as torch_norm, softmax, embedding as torch_embedding;
 from torch.shape_ops import unsqueeze, squeeze, unflatten, flatten, reshape, swap_axis;
-from torch.shape_ops import split, chunk, cat, slice, select, repeat_interleave, expand, pad;
+from torch.shape_ops import split, chunk, cat, slice, select, repeat_interleave, expand, slice_scatter;
 from torch.creation_ops import arange, full_like;
-from torch.selection_ops import where, topk, scatter, gather, index_select;
+from torch.selection_ops import where, topk, gather, index_select;
+from torch.order_ops import sort;
 from torch.linalg_ops import matmul, bmm;
 from torch.reduction_ops import sum, amax;
 from ops import expert_fc;
@@ -377,7 +378,6 @@ module indexer<B, Q, D, QUERY_RANK, HEADS, HEAD_DIM, ROPE_DIM, RATE, TOP_K, MAX_
     in extent past[B], in extent count[B], in x[B, Q, D], in q_residual[B, Q, QUERY_RANK],
     in positions[B, Q], in inv_freq[exact_div(ROPE_DIM, 2)], out indices) {
     const negative_infinity[];
-    const invalid_index[];
     pool = compressed_pool<
         HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, OVERLAP=1, MAX_T=MAX_T, DECODE=DECODE>(
         past=past, x=x, inv_freq=inv_freq);
@@ -388,12 +388,10 @@ module indexer<B, Q, D, QUERY_RANK, HEADS, HEAD_DIM, ROPE_DIM, RATE, TOP_K, MAX_
     head_first = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y);
     rotated = rotary<ROPE_DIM=ROPE_DIM>(count=count, x=head_first.y, rope=table.rope);
     query = swap_axis<AXIS0=1, AXIS1=2>(x=rotated.y);
-    extent scoring_total = add(a=past, b=Q);
-    extent scoring_entries = floor_divide(a=scoring_total.y, b=RATE);
-    score_keys = squeeze<AXIS=1>(x=pool.kv);
-    scorer = index_scorer(entries=scoring_entries.y, q=query.y, kv=score_keys.y, x=x);
     extent total = add(a=past, b=Q);
     extent entries = floor_divide(a=total.y, b=RATE);
+    score_keys = squeeze<AXIS=1>(x=pool.kv);
+    scorer = index_scorer(entries=entries.y, q=query.y, kv=score_keys.y, x=x);
     entry_ids = arange(lengths=entries.y);
     key_ids = unsqueeze<AXIS=1>(x=entry_ids.y);
     next_position = add(a=positions, b=1);
@@ -401,40 +399,20 @@ module indexer<B, Q, D, QUERY_RANK, HEADS, HEAD_DIM, ROPE_DIM, RATE, TOP_K, MAX_
     threshold_column = unsqueeze<AXIS=2>(x=threshold.y);
     future = ge(a=key_ids.y, b=threshold_column.y);
     masked = where(condition=future.y, a=negative_infinity, b=scorer.y);
-    chosen = topk<AXIS=2, K=minimum(jagged(entries.y), TOP_K), SORTED=1>(x=masked.y);
-    invalid = ge(a=chosen.indices, b=threshold_column.y);
-    selected = where(condition=invalid.y, a=invalid_index, b=chosen.indices, y=indices);
+    chosen = topk<AXIS=2, K=minimum(jagged(entries.y), TOP_K), SORTED=1>(x=masked.y, indices=indices);
 }
 
 module csa_compressor<B, Q, D, QUERY_RANK, HEAD_DIM, ROPE_DIM, RATE, INDEX_HEADS, INDEX_DIM, TOP_K,
     MAX_T, DECODE>(
     in extent past[B], in extent count[B], in x[B, Q, D], in q_residual[B, Q, QUERY_RANK],
-    in positions[B, Q], in inv_freq[exact_div(ROPE_DIM, 2)], out kv, out bias) {
-    const negative_infinity[];
-    const zero[];
+    in positions[B, Q], in inv_freq[exact_div(ROPE_DIM, 2)], out kv, out indices) {
     pool = compressed_pool<
         HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, OVERLAP=1, MAX_T=MAX_T, DECODE=DECODE>(
         past=past, x=x, inv_freq=inv_freq, kv=kv);
     indexer = indexer<
         HEADS=INDEX_HEADS, HEAD_DIM=INDEX_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, TOP_K=TOP_K,
         MAX_T=MAX_T, DECODE=DECODE>(
-        past=past, count=count, x=x, q_residual=q_residual, positions=positions, inv_freq=inv_freq);
-    extent total = add(a=past, b=Q);
-    extent entries = floor_divide(a=total.y, b=RATE);
-    valid = ge(a=indexer.indices, b=0);
-    entries_column = unsqueeze<AXIS=1>(x=entries.y);
-    entries_rank = unsqueeze<AXIS=2>(x=entries_column.y);
-    safe = where(condition=valid.y, a=indexer.indices, b=entries_rank.y);
-    slot_ids = arange(lengths=entries.y);
-    padded_slots = pad<AXIS=1, LEFT=0, RIGHT=1>(x=slot_ids.y, value=zero);
-    one_query = unsqueeze<AXIS=1>(x=padded_slots.y);
-    one_head = unsqueeze<AXIS=1>(x=one_query.y);
-    queries = expand<AXIS=2, SIZE=Q>(x=one_head.y);
-    empty = full_like(x=queries.y, value=negative_infinity);
-    indices_head = unsqueeze<AXIS=1>(x=safe.y);
-    zeros = full_like(x=indices_head.y, value=zero);
-    selected = scatter<AXIS=3>(x=empty.y, indices=indices_head.y, values=zeros.y);
-    trimmed = slice<AXIS=3, START=0, STOP=jagged(entries.y), STEP=1>(x=selected.y, y=bias);
+        past=past, count=count, x=x, q_residual=q_residual, positions=positions, inv_freq=inv_freq, indices=indices);
 }
 
 module hca_compressor<B, Q, D, QUERY_RANK, HEAD_DIM, ROPE_DIM, RATE, MAX_T, DECODE>(
@@ -464,6 +442,50 @@ module hca_compressor<B, Q, D, QUERY_RANK, HEAD_DIM, ROPE_DIM, RATE, MAX_T, DECO
     }
 }
 
+// CSA uses the recent causal window and at most TOP_K completed groups.
+// The indexer sorts visible groups ahead of future ones. Slice that prefix
+// per query, then gather once for all heads. A query before the first
+// completed group has a zero-width compressed side.
+module csa_attention<B, HEADS, HEAD_DIM, WINDOW, RATE, TOP_K>(
+    in extent size[], in extent past[B], in query[B, HEADS, size, HEAD_DIM],
+    in local[B, 1, minimum(jagged(past), WINDOW - 1) + size, HEAD_DIM],
+    in compressed[B, 1, floor_div(jagged(past) + size, RATE), HEAD_DIM],
+    in indices[B, size, minimum(floor_div(jagged(past) + size, RATE), TOP_K)],
+    in scaling[], in sinks[HEADS], out y[B, HEADS, size, HEAD_DIM]) {
+    sink_head = unsqueeze<AXIS=1>(x=sinks);
+    sink_batch = unsqueeze<AXIS=0>(x=sink_head.y);
+    sink_query = unsqueeze<AXIS=3>(x=sink_batch.y);
+    sink_batches = expand<AXIS=0, SIZE=B>(x=sink_query.y);
+    blank = full_like(x=query, value=0);
+    for queries[t in 0:size; carry context=blank.y] {
+        row = slice<AXIS=1, START=t, STOP=t + 1, STEP=1>(x=indices);
+        picks = slice<AXIS=2, START=0, STEP=1,
+            STOP=minimum(floor_div(jagged(past) + t + 1, RATE), TOP_K)>(x=row.y);
+        ordered = sort<AXIS=2, DESCENDING=0>(x=picks.y);
+        column = unsqueeze<AXIS=3>(x=ordered.values);
+        ids = expand<AXIS=3, SIZE=HEAD_DIM>(x=column.y);
+        picked_kv = gather<AXIS=2>(x=compressed, indices=ids.y);
+        recent = slice<AXIS=2, STEP=1,
+            START=minimum(jagged(past), WINDOW - 1) + t + 1 - minimum(jagged(past) + t + 1, WINDOW),
+            STOP=minimum(jagged(past), WINDOW - 1) + t + 1>(x=local);
+        keys = cat<AXIS=2>(a=recent.y, b=picked_kv.y);
+        keys_transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+        q = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=query);
+        scores = matmul(a=q.y, b=keys_transposed.y);
+        scaled = mul(a=scores.y, b=scaling);
+        logits = cat<AXIS=3>(a=scaled.y, b=sink_batches.y);
+        maximum = amax<AXIS=3, KEEPDIM=1>(x=logits.y);
+        shifted = sub(a=logits.y, b=maximum.y);
+        probabilities = softmax<AXIS=3>(x=shifted.y);
+        weights = slice<AXIS=3, START=0, STEP=1, STOP=minimum(jagged(past) + t + 1, WINDOW)
+            + minimum(floor_div(jagged(past) + t + 1, RATE), TOP_K)>(x=probabilities.y);
+        weighted = matmul(a=weights.y, b=keys.y);
+        write = slice_scatter<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=context, src=weighted.y);
+        next(context) = write.y;
+    }
+    y = context;
+}
+
 module attention<B, Q, D, HEADS, HEAD_DIM, QUERY_RANK, ROPE_DIM, WINDOW, KIND, RATE,
     INDEX_HEADS, INDEX_DIM, INDEX_TOP_K, OUTPUT_GROUPS, OUTPUT_RANK, DECODE, MAX_T>(
     in extent past[B],
@@ -476,8 +498,6 @@ module attention<B, Q, D, HEADS, HEAD_DIM, QUERY_RANK, ROPE_DIM, WINDOW, KIND, R
 ) {
     const scaling[];
     const sinks[HEADS];
-    const minimum[];
-    const zero[];
     const output_weight[OUTPUT_GROUPS * OUTPUT_RANK, exact_div(HEADS * HEAD_DIM, OUTPUT_GROUPS)];
     state local_cache[B, 1, (minimum(jagged(past), WINDOW - 1):WINDOW - 1), HEAD_DIM];
     q_a_projection = fc<OUTPUT_DIM=QUERY_RANK>(x=x);
@@ -498,63 +518,71 @@ module attention<B, Q, D, HEADS, HEAD_DIM, QUERY_RANK, ROPE_DIM, WINDOW, KIND, R
     extent start = sub(a=local_count.y, b=keep_count.y);
     save = slice<AXIS=2, START=jagged(start.y), STOP=jagged(local_count.y), STEP=1>(
         x=full.y, y=next(local_cache));
-    local_ids = arange(lengths=local_count.y);
-    local_column = unsqueeze<AXIS=1>(x=local_ids.y);
-    offset = sub(a=past, b=local_past.y);
-    offset_column = unsqueeze<AXIS=1>(x=offset.y);
-    absolute = add(a=local_ids.y, b=offset_column.y);
-    key_column = unsqueeze<AXIS=1>(x=absolute.y);
-    query_column = unsqueeze<AXIS=2>(x=positions);
-    future = lt(a=query_column.y, b=key_column.y);
-    earliest = sub(a=query_column.y, b=WINDOW);
-    too_old = ge(a=earliest.y, b=key_column.y);
-    future_mask = where(condition=future.y, a=minimum, b=zero);
-    mask = where(condition=too_old.y, a=minimum, b=future_mask.y);
-    local_bias = unsqueeze<AXIS=1>(x=mask.y);
-    IF (KIND > 0) {
-        compressor = hca_compressor<
-            HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, MAX_T=MAX_T, DECODE=DECODE>(
-            past=past, count=count, x=x, q_residual=q_a_norm.y, positions=positions,
-            inv_freq=inv_freq);
-        IF (KIND == 1) {
-            replace compressor with csa_compressor<
-                HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, INDEX_HEADS=INDEX_HEADS,
-                INDEX_DIM=INDEX_DIM, TOP_K=INDEX_TOP_K, MAX_T=MAX_T, DECODE=DECODE>;
+    IF (KIND == 1) {
+        compressor = csa_compressor<
+            HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, INDEX_HEADS=INDEX_HEADS,
+            INDEX_DIM=INDEX_DIM, TOP_K=INDEX_TOP_K, MAX_T=MAX_T, DECODE=DECODE>(
+            past=past, count=count, x=x, q_residual=q_a_norm.y,
+            positions=positions, inv_freq=inv_freq);
+        context = csa_attention<WINDOW=WINDOW, RATE=RATE, TOP_K=INDEX_TOP_K>(
+            size=Q, past=past, query=q_rotary.y, local=full.y, compressed=compressor.kv,
+            indices=compressor.indices, scaling=scaling, sinks=sinks, y=attended);
+    }
+    else {
+        const minimum[];
+        const zero[];
+        local_ids = arange(lengths=local_count.y);
+        offset = sub(a=past, b=local_past.y);
+        offset_column = unsqueeze<AXIS=1>(x=offset.y);
+        absolute = add(a=local_ids.y, b=offset_column.y);
+        key_column = unsqueeze<AXIS=1>(x=absolute.y);
+        query_column = unsqueeze<AXIS=2>(x=positions);
+        future = lt(a=query_column.y, b=key_column.y);
+        earliest = sub(a=query_column.y, b=WINDOW);
+        too_old = ge(a=earliest.y, b=key_column.y);
+        future_mask = where(condition=future.y, a=minimum, b=zero);
+        mask = where(condition=too_old.y, a=minimum, b=future_mask.y);
+        local_bias = unsqueeze<AXIS=1>(x=mask.y);
+        IF (KIND > 0) {
+            compressor = hca_compressor<
+                HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, MAX_T=MAX_T, DECODE=DECODE>(
+                past=past, count=count, x=x, q_residual=q_a_norm.y, positions=positions,
+                inv_freq=inv_freq);
+            cache_append = cat<AXIS=2>(a=full.y, b=compressor.kv, y=all_kv);
+            bias_append = cat<AXIS=3>(a=local_bias.y, b=compressor.bias, y=all_bias);
         }
-        cache_append = cat<AXIS=2>(a=full.y, b=compressor.kv, y=all_kv);
-        bias_append = cat<AXIS=3>(a=local_bias.y, b=compressor.bias, y=all_bias);
+        else {
+            all_kv = full.y;
+            all_bias = local_bias.y;
+        }
+        keys = repeat_interleave<AXIS=1, REPEATS=HEADS>(x=all_kv);
+        keys_transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+        scores = matmul(a=q_rotary.y, b=keys_transposed.y);
+        scaled = mul(a=scores.y, b=scaling);
+        masked = add(a=scaled.y, b=all_bias);
+        sink_head = unsqueeze<AXIS=1>(x=sinks);
+        sink_batch = unsqueeze<AXIS=0>(x=sink_head.y);
+        sink_query = unsqueeze<AXIS=3>(x=sink_batch.y);
+        sink_batches = expand<AXIS=0, SIZE=B>(x=sink_query.y);
+        sink_queries = expand<AXIS=2, SIZE=Q>(x=sink_batches.y);
+        logits = cat<AXIS=3>(a=masked.y, b=sink_queries.y);
+        maximum = amax<AXIS=3, KEEPDIM=1>(x=logits.y);
+        shifted = sub(a=logits.y, b=maximum.y);
+        probabilities = softmax<AXIS=3>(x=shifted.y);
+        IF (KIND > 0) {
+            extent total_tokens = add(a=past, b=Q);
+            extent compressed_count = floor_divide(a=total_tokens.y, b=RATE);
+            extent all_length = add(a=local_count.y, b=compressed_count.y, y=all_count);
+        }
+        else {
+            all_count = local_count.y;
+        }
+        weights = slice<AXIS=3, START=0, STOP=jagged(all_count), STEP=1>(x=probabilities.y);
+        context = matmul(a=weights.y, b=keys.y, y=attended);
     }
-    else {
-        all_kv = full.y;
-        all_bias = local_bias.y;
-    }
-    keys = repeat_interleave<AXIS=1, REPEATS=HEADS>(x=all_kv);
-    keys_transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
-    scores = matmul(a=q_rotary.y, b=keys_transposed.y);
-    scaled = mul(a=scores.y, b=scaling);
-    masked = add(a=scaled.y, b=all_bias);
-    sink_head = unsqueeze<AXIS=1>(x=sinks);
-    sink_batch = unsqueeze<AXIS=0>(x=sink_head.y);
-    sink_query = unsqueeze<AXIS=3>(x=sink_batch.y);
-    sink_batches = expand<AXIS=0, SIZE=B>(x=sink_query.y);
-    sink_queries = expand<AXIS=2, SIZE=Q>(x=sink_batches.y);
-    logits = cat<AXIS=3>(a=masked.y, b=sink_queries.y);
-    maximum = amax<AXIS=3, KEEPDIM=1>(x=logits.y);
-    shifted = sub(a=logits.y, b=maximum.y);
-    probabilities = softmax<AXIS=3>(x=shifted.y);
-    IF (KIND > 0) {
-        extent total_tokens = add(a=past, b=Q);
-        extent compressed_count = floor_divide(a=total_tokens.y, b=RATE);
-        extent all_length = add(a=local_count.y, b=compressed_count.y, y=all_count);
-    }
-    else {
-        all_count = local_count.y;
-    }
-    weights = slice<AXIS=3, START=0, STOP=jagged(all_count), STEP=1>(x=probabilities.y);
-    context = matmul(a=weights.y, b=keys.y);
     inverse_sine = neg(x=rope.sine);
     inverse = rotary<ROPE_DIM=ROPE_DIM>(
-        count=count, x=context.y, rope.cosine=rope.cosine, rope.sine=inverse_sine.y);
+        count=count, x=attended, rope.cosine=rope.cosine, rope.sine=inverse_sine.y);
     token_context = swap_axis<AXIS0=1, AXIS1=2>(x=inverse.y);
     joined_heads = flatten<AXIS=2>(x=token_context.y);
     groups = unflatten<AXIS=2, FACTOR=OUTPUT_GROUPS>(x=joined_heads.y);
@@ -873,7 +901,6 @@ module indexer<B, D, QUERY_RANK, HEADS, HEAD_DIM, ROPE_DIM, RATE, TOP_K, MAX_T,
     size, D], in q_residual[B, size, QUERY_RANK], in positions[B, size],
     in inv_freq[exact_div(ROPE_DIM, 2)], out indices) {
     const negative_infinity[];
-    const invalid_index[];
     pool = compressed_pool<
         HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, OVERLAP=1, MAX_T=MAX_T, DECODE=DECODE>(
         size=size, prefix=prefix, past=past, x=x, inv_freq=inv_freq);
@@ -884,12 +911,11 @@ module indexer<B, D, QUERY_RANK, HEADS, HEAD_DIM, ROPE_DIM, RATE, TOP_K, MAX_T,
     head_first = swap_axis<AXIS0=1, AXIS1=2>(x=heads.y);
     rotated = rotary<ROPE_DIM=ROPE_DIM>(count=count, x=head_first.y, rope=table.rope);
     query = swap_axis<AXIS0=1, AXIS1=2>(x=rotated.y);
-    extent scoring_total = add(a=past, b=size);
-    extent scoring_entries = floor_divide(a=scoring_total.y, b=RATE);
-    score_keys = squeeze<AXIS=1>(x=pool.kv);
-    scorer = index_scorer(size=size, entries=scoring_entries.y, q=query.y, kv=score_keys.y, x=x);
     extent total = add(a=past, b=size);
     extent entries = floor_divide(a=total.y, b=RATE);
+    complete = slice<AXIS=2, START=0, STOP=jagged(entries.y), STEP=1>(x=pool.kv);
+    score_keys = squeeze<AXIS=1>(x=complete.y);
+    scorer = index_scorer(size=size, entries=entries.y, q=query.y, kv=score_keys.y, x=x);
     entry_ids = arange(lengths=entries.y);
     key_ids = unsqueeze<AXIS=1>(x=entry_ids.y);
     next_position = add(a=positions, b=1);
@@ -897,42 +923,25 @@ module indexer<B, D, QUERY_RANK, HEADS, HEAD_DIM, ROPE_DIM, RATE, TOP_K, MAX_T,
     threshold_column = unsqueeze<AXIS=2>(x=threshold.y);
     future = ge(a=key_ids.y, b=threshold_column.y);
     masked = where(condition=future.y, a=negative_infinity, b=scorer.y);
-    chosen = topk<AXIS=2, K=minimum(jagged(entries.y), TOP_K), SORTED=1>(x=masked.y);
-    invalid = ge(a=chosen.indices, b=threshold_column.y);
-    selected = where(condition=invalid.y, a=invalid_index, b=chosen.indices, y=indices);
+    chosen = topk<AXIS=2, K=minimum(jagged(entries.y), TOP_K), SORTED=1>(x=masked.y, indices=indices);
 }
 
 module csa_compressor<B, D, QUERY_RANK, HEAD_DIM, ROPE_DIM, RATE, INDEX_HEADS, INDEX_DIM, TOP_K,
     MAX_T, DECODE>(in extent size[], in extent prefix[], in extent past[B], in extent count[B],
     in x[B, size, D], in q_residual[B, size, QUERY_RANK], in positions[B, size],
-    in inv_freq[exact_div(ROPE_DIM, 2)], out kv, out bias) {
-    const negative_infinity[];
-    const zero[];
+    in inv_freq[exact_div(ROPE_DIM, 2)], out kv, out indices) {
     pool = compressed_pool<
         HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, OVERLAP=1, MAX_T=MAX_T, DECODE=DECODE>(
-        size=size, prefix=prefix, past=past, x=x, inv_freq=inv_freq, kv=kv);
+        size=size, prefix=prefix, past=past, x=x, inv_freq=inv_freq);
+    // The retained and newly emitted branches both expose all complete groups.
+    extent total = add(a=past, b=size);
+    extent entries = floor_divide(a=total.y, b=RATE);
+    complete = slice<AXIS=2, START=0, STOP=jagged(entries.y), STEP=1>(x=pool.kv, y=kv);
     indexer = indexer<
         HEADS=INDEX_HEADS, HEAD_DIM=INDEX_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, TOP_K=TOP_K,
         MAX_T=MAX_T, DECODE=DECODE>(
         size=size, prefix=prefix, past=past, count=count, x=x, q_residual=q_residual,
-        positions=positions, inv_freq=inv_freq);
-    extent total = add(a=past, b=size);
-    extent entries = floor_divide(a=total.y, b=RATE);
-    valid = ge(a=indexer.indices, b=0);
-    // The uniform prefix and query width give every row the same fallback slot.
-    extent shared_total = add(a=prefix, b=size);
-    extent shared_entries = floor_divide(a=shared_total.y, b=RATE);
-    safe = where(condition=valid.y, a=indexer.indices, b=shared_entries.y);
-    slot_ids = arange(lengths=entries.y);
-    padded_slots = pad<AXIS=1, LEFT=0, RIGHT=1>(x=slot_ids.y, value=zero);
-    one_query = unsqueeze<AXIS=1>(x=padded_slots.y);
-    one_head = unsqueeze<AXIS=1>(x=one_query.y);
-    queries = expand<AXIS=2, SIZE=size>(x=one_head.y);
-    empty = full_like(x=queries.y, value=negative_infinity);
-    indices_head = unsqueeze<AXIS=1>(x=safe.y);
-    zeros = full_like(x=indices_head.y, value=zero);
-    selected = scatter<AXIS=3>(x=empty.y, indices=indices_head.y, values=zeros.y);
-    trimmed = slice<AXIS=3, START=0, STOP=jagged(entries.y), STEP=1>(x=selected.y, y=bias);
+        positions=positions, inv_freq=inv_freq, indices=indices);
 }
 
 module hca_compressor<B, D, QUERY_RANK, HEAD_DIM, ROPE_DIM, RATE, MAX_T, DECODE>(in extent size[],
@@ -977,8 +986,6 @@ module attention<B, D, HEADS, HEAD_DIM, QUERY_RANK, ROPE_DIM, WINDOW, KIND, RATE
 ) {
     const scaling[];
     const sinks[HEADS];
-    const minimum[];
-    const zero[];
     const output_weight[(OUTPUT_GROUPS * OUTPUT_RANK), exact_div((HEADS * HEAD_DIM),
         OUTPUT_GROUPS)];
     state local_cache[B, 1, (minimum(jagged(past), (WINDOW - 1)):(WINDOW - 1)), HEAD_DIM];
@@ -1000,63 +1007,71 @@ module attention<B, D, HEADS, HEAD_DIM, QUERY_RANK, ROPE_DIM, WINDOW, KIND, RATE
     extent start = sub(a=local_count.y, b=keep_count.y);
     save = slice<AXIS=2, START=jagged(start.y), STOP=jagged(local_count.y), STEP=1>(
         x=full.y, y=next(local_cache));
-    local_ids = arange(lengths=local_count.y);
-    local_column = unsqueeze<AXIS=1>(x=local_ids.y);
-    offset = sub(a=past, b=local_past.y);
-    offset_column = unsqueeze<AXIS=1>(x=offset.y);
-    absolute = add(a=local_ids.y, b=offset_column.y);
-    key_column = unsqueeze<AXIS=1>(x=absolute.y);
-    query_column = unsqueeze<AXIS=2>(x=positions);
-    future = lt(a=query_column.y, b=key_column.y);
-    earliest = sub(a=query_column.y, b=WINDOW);
-    too_old = ge(a=earliest.y, b=key_column.y);
-    future_mask = where(condition=future.y, a=minimum, b=zero);
-    mask = where(condition=too_old.y, a=minimum, b=future_mask.y);
-    local_bias = unsqueeze<AXIS=1>(x=mask.y);
-    IF ((KIND > 0)) {
-        compressor = hca_compressor<
-            HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, MAX_T=MAX_T, DECODE=DECODE>(
+    IF (KIND == 1) {
+        compressor = csa_compressor<
+            HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, INDEX_HEADS=INDEX_HEADS,
+            INDEX_DIM=INDEX_DIM, TOP_K=INDEX_TOP_K, MAX_T=MAX_T, DECODE=DECODE>(
             size=size, prefix=prefix, past=past, count=count, x=x, q_residual=q_a_norm.y,
             positions=positions, inv_freq=inv_freq);
-        IF ((KIND == 1)) {
-            replace compressor with csa_compressor<
-                HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, INDEX_HEADS=INDEX_HEADS,
-                INDEX_DIM=INDEX_DIM, TOP_K=INDEX_TOP_K, MAX_T=MAX_T, DECODE=DECODE>;
+        context = csa_attention<WINDOW=WINDOW, RATE=RATE, TOP_K=INDEX_TOP_K>(
+            size=size, past=past, query=q_rotary.y, local=full.y, compressed=compressor.kv,
+            indices=compressor.indices, scaling=scaling, sinks=sinks, y=attended);
+    }
+    else {
+        const minimum[];
+        const zero[];
+        local_ids = arange(lengths=local_count.y);
+        offset = sub(a=past, b=local_past.y);
+        offset_column = unsqueeze<AXIS=1>(x=offset.y);
+        absolute = add(a=local_ids.y, b=offset_column.y);
+        key_column = unsqueeze<AXIS=1>(x=absolute.y);
+        query_column = unsqueeze<AXIS=2>(x=positions);
+        future = lt(a=query_column.y, b=key_column.y);
+        earliest = sub(a=query_column.y, b=WINDOW);
+        too_old = ge(a=earliest.y, b=key_column.y);
+        future_mask = where(condition=future.y, a=minimum, b=zero);
+        mask = where(condition=too_old.y, a=minimum, b=future_mask.y);
+        local_bias = unsqueeze<AXIS=1>(x=mask.y);
+        IF ((KIND > 0)) {
+            compressor = hca_compressor<
+                HEAD_DIM=HEAD_DIM, ROPE_DIM=ROPE_DIM, RATE=RATE, MAX_T=MAX_T, DECODE=DECODE>(
+                size=size, prefix=prefix, past=past, count=count, x=x, q_residual=q_a_norm.y,
+                positions=positions, inv_freq=inv_freq);
+            cache_append = cat<AXIS=2>(a=full.y, b=compressor.kv, y=all_kv);
+            bias_append = cat<AXIS=3>(a=local_bias.y, b=compressor.bias, y=all_bias);
         }
-        cache_append = cat<AXIS=2>(a=full.y, b=compressor.kv, y=all_kv);
-        bias_append = cat<AXIS=3>(a=local_bias.y, b=compressor.bias, y=all_bias);
+        else {
+            all_kv = full.y;
+            all_bias = local_bias.y;
+        }
+        keys = repeat_interleave<AXIS=1, REPEATS=HEADS>(x=all_kv);
+        keys_transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
+        scores = matmul(a=q_rotary.y, b=keys_transposed.y);
+        scaled = mul(a=scores.y, b=scaling);
+        masked = add(a=scaled.y, b=all_bias);
+        sink_head = unsqueeze<AXIS=1>(x=sinks);
+        sink_batch = unsqueeze<AXIS=0>(x=sink_head.y);
+        sink_query = unsqueeze<AXIS=3>(x=sink_batch.y);
+        sink_batches = expand<AXIS=0, SIZE=B>(x=sink_query.y);
+        sink_queries = expand<AXIS=2, SIZE=size>(x=sink_batches.y);
+        logits = cat<AXIS=3>(a=masked.y, b=sink_queries.y);
+        maximum = amax<AXIS=3, KEEPDIM=1>(x=logits.y);
+        shifted = sub(a=logits.y, b=maximum.y);
+        probabilities = softmax<AXIS=3>(x=shifted.y);
+        IF ((KIND > 0)) {
+            extent total_tokens = add(a=past, b=size);
+            extent compressed_count = floor_divide(a=total_tokens.y, b=RATE);
+            extent all_length = add(a=local_count.y, b=compressed_count.y, y=all_count);
+        }
+        else {
+            all_count = local_count.y;
+        }
+        weights = slice<AXIS=3, START=0, STOP=jagged(all_count), STEP=1>(x=probabilities.y);
+        context = matmul(a=weights.y, b=keys.y, y=attended);
     }
-    else {
-        all_kv = full.y;
-        all_bias = local_bias.y;
-    }
-    keys = repeat_interleave<AXIS=1, REPEATS=HEADS>(x=all_kv);
-    keys_transposed = swap_axis<AXIS0=2, AXIS1=3>(x=keys.y);
-    scores = matmul(a=q_rotary.y, b=keys_transposed.y);
-    scaled = mul(a=scores.y, b=scaling);
-    masked = add(a=scaled.y, b=all_bias);
-    sink_head = unsqueeze<AXIS=1>(x=sinks);
-    sink_batch = unsqueeze<AXIS=0>(x=sink_head.y);
-    sink_query = unsqueeze<AXIS=3>(x=sink_batch.y);
-    sink_batches = expand<AXIS=0, SIZE=B>(x=sink_query.y);
-    sink_queries = expand<AXIS=2, SIZE=size>(x=sink_batches.y);
-    logits = cat<AXIS=3>(a=masked.y, b=sink_queries.y);
-    maximum = amax<AXIS=3, KEEPDIM=1>(x=logits.y);
-    shifted = sub(a=logits.y, b=maximum.y);
-    probabilities = softmax<AXIS=3>(x=shifted.y);
-    IF ((KIND > 0)) {
-        extent total_tokens = add(a=past, b=size);
-        extent compressed_count = floor_divide(a=total_tokens.y, b=RATE);
-        extent all_length = add(a=local_count.y, b=compressed_count.y, y=all_count);
-    }
-    else {
-        all_count = local_count.y;
-    }
-    weights = slice<AXIS=3, START=0, STOP=jagged(all_count), STEP=1>(x=probabilities.y);
-    context = matmul(a=weights.y, b=keys.y);
     inverse_sine = neg(x=rope.sine);
     inverse = rotary<ROPE_DIM=ROPE_DIM>(
-        count=count, x=context.y, rope.cosine=rope.cosine, rope.sine=inverse_sine.y);
+        count=count, x=attended, rope.cosine=rope.cosine, rope.sine=inverse_sine.y);
     token_context = swap_axis<AXIS0=1, AXIS1=2>(x=inverse.y);
     joined_heads = flatten<AXIS=2>(x=token_context.y);
     groups = unflatten<AXIS=2, FACTOR=OUTPUT_GROUPS>(x=joined_heads.y);

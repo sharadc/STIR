@@ -44,11 +44,30 @@ After a three-token prefill, the next token completes the first four-token
 sparse window. In Pro's heavily compressed layers, the first window completes
 after 128 tokens. Carry all returned snapshots into the next call.
 
+## Which rows participate in sparse attention?
+
+In compressed sparse attention the indexer ranks complete four-token
+groups. At zero-based query `t` in a call, let `n = past + t + 1` for
+that sequence. The layer gathers the selected groups once for all heads
+and joins them with the latest `min(n, 128)` tokens, including the
+current token. The learned sink participates in the same normalization.
+
+| Model | Compressed rows gathered at query `t` |
+| --- | --- |
+| Flash | `min(floor(n / 4), 512)` |
+| Pro | `min(floor(n / 4), 1024)` |
+
+Before the fourth token, the local window supplies all the rows.
+Selection changes which rows a query reads. Keep the complete pooled
+history and index keys so later queries can make different choices.
+
 ## Verified inference scope
 
 Each checkpoint has an independent BF16 review against the native text decoder
 with synthetic weights. The checks cover logits and cache snapshots through
-prefill, one-token decode, and cached chunks. Speculative prediction and
+prefill, one-token decode, and cached chunks. The sparse attention checks
+compare both call forms with dense BF16 attention and exercise both
+published selection limits. Speculative prediction and
 checkpoint loading use separate paths.
 
 <Code code={flash} lang="stir" title="DeepSeek-V4-Flash.stir" />
