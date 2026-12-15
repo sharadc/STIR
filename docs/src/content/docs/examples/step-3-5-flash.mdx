@@ -1,6 +1,6 @@
 ---
 title: Step 3.5 Flash
-description: Ordinary BF16 text generation for Step 3.5 Flash and its base releases.
+description: BF16 text generation with full or windowed cache storage for Step 3.5 Flash and its base releases.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -27,10 +27,36 @@ Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next to
 
 Initialize each key and value snapshot with zero tokens for prefill. Pass the returned snapshots into the next call with `past` incremented by the preceding query length. In the publisher's eager interface these snapshots come from the caller's updated `DynamicCache`. A batch uses one aligned position sequence. Sliding attention applies a 512-token visibility mask and carries the full history. The 12 global layers use partial rotary embedding. The instruction release applies Llama 3 frequency scaling to those layers.
 
+## Windowed cache
+
+Use the windowed entry for the same unpadded text calls when you want to carry only the visible history of the local layers. Match the checkpoint's vocabulary and context limit in the table above.
+
+| Release | Windowed entry |
+| --- | --- |
+| Step 3.5 Flash | `step_3_5_flash_windowed` |
+| Step 3.5 Flash Base | `step_3_5_flash_base_windowed` |
+| Step 3.5 Flash Base Midtrain | `step_3_5_flash_base_midtrain_windowed` |
+
+Set `B` to the batch size and `Q` to the number of new tokens per sequence. Pass int64 token IDs in `ids[B, Q]` and the **full** int64 prefix lengths in `past[B]`. These lengths set absolute rotary positions and can differ between rows. Keep `past[b] + Q` within the checkpoint's context. Each call returns BF16 logits `[B, Q, vocabulary]` and updated BF16 key and value snapshots.
+
+| Mode | Inputs | State returned per sequence |
+| --- | --- | --- |
+| Prefill | `past=0`, empty snapshots, `Q ≥ 1` | All `Q` global rows and the last `min(Q, 511)` local rows |
+| Decode | `Q=1`, prior snapshots | One more global row and up to 511 local rows |
+| Cached chunk | `Q > 1`, prior snapshots | All global rows and the last `min(past + Q, 511)` local rows |
+
+For each sequence with prefix length `p`, each key and value snapshot has eight heads of width 128. The 12 global layers (indices 0, 4, …, 44) use `[8, p, 128]`. The other 33 layers use `[8, min(p, 511), 128]`, oldest retained row first. A local query sees up to 511 prior rows plus itself. Earlier queries in a long chunk still see the rows they need.
+
+For example, prefill 600 tokens with `B=1`, `Q=600` and `past=[0]`. Carry all 600 global rows and the 511 newest local rows into a decode with `Q=1` and `past=[600]`. The next decode uses `past=[601]`, 601 global rows and 511 local rows. To start from an ordinary snapshot, trim just the local layers to the required suffix. After eviction, returning to the ordinary entry requires rebuilding the missing history.
+
+<EntryInterfaces usage="windowed-cache" />
+
 ## Verification scope
 
 The CPU reference uses the publisher's Step 3.5 eager implementation. Both base releases use that shared implementation with their own pinned geometry and checkpoint descriptor evidence. The ordinary forward uses BF16 activations and KV snapshots, with FP32 router and expert computations. Each weighted expert contribution is cast to BF16 before it is added in expert-index order.
 
 The source-size audit checks 753 ordinary learned tensors and 90 BF16 cache states per release. The numerical BF16 fixture exercises six layers that cover full and sliding attention, dense and routed feed-forward networks, and each enabled clamp. It compares prefill, a one-token decode beyond the reduced sliding window, and a cached chunk. The cache from each implementation's own prefix is passed into its continuation.
+
+For the windowed entries, the reduced decoder checks cover unequal prefix lengths, chunks longer than the window and repeated decode after eviction. A separate Torch FX check compares the local attention output and retained keys and values with vLLM’s Step attention forward using a CPU adapter for its device operations.
 
 The instruction checkpoint includes three separate predictors. Each base checkpoint includes one. Predictor execution and fused serving kernels have separate verification scopes. [StepFun release documentation](https://github.com/stepfun-ai/Step-3.5-Flash/tree/21d85a5f6c291f3f138da0bc09979af43345251a)

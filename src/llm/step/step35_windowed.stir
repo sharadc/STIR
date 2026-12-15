@@ -1,0 +1,57 @@
+from llm.gemma4.ops import attention_mask;
+from llm.llama.ops import qk_scores;
+from llm.qwen3_5.ops import fc;
+from llm.step.step35_decoder import step35_cache_tensors, step35_rope_tensors, step35_rotate;
+from llm.step.step35_ops import step35_norm;
+from torch.binary_ops import add, minimum, mul, sub;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import cat, flatten, repeat_interleave, slice, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import sigmoid;
+
+module step35_windowed_attention<B, Q, D, H, KV, HD, ROTARY, WINDOW>(
+    in extent past[B], in extent total[B], in x[B, Q, D],
+    in rope: step35_rope_tensors<B, Q, ROTARY>, out y[B, Q, D])
+{
+    // RoPE uses absolute positions. Local columns begin at the oldest retained row.
+    extent kept = minimum(a=past, b=WINDOW - 1);
+    extent available = add(a=kept.y, b=Q);
+    state cache: step35_cache_tensors<B, KV, jagged(kept.y), WINDOW - 1, HD>;
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = step35_norm(x=q_heads.y);
+    k_norm = step35_norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = step35_rotate(x=q.y, rope=rope);
+    k_rotary = step35_rotate(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y);
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y);
+    // Attend to the complete chunk before evicting rows needed by its earlier queries.
+    extent retain = minimum(a=total, b=WINDOW - 1);
+    extent start = sub(a=available.y, b=retain.y);
+    save_keys = slice<AXIS=2, START=jagged(start.y), STOP=jagged(available.y), STEP=1>(
+        x=append_k.y, y=next(cache.keys));
+    save_values = slice<AXIS=2, START=jagged(start.y), STOP=jagged(available.y), STEP=1>(
+        x=append_v.y, y=next(cache.values));
+
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_k.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=append_v.y);
+    scores = qk_scores(total=available.y, q=q_rotary.y, k=keys.y);
+    masked = attention_mask<WINDOW=WINDOW, SLIDING=1>(
+        past=kept.y, total=available.y, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    gate_projection = fc<OUTPUT_DIM=H>(x=x);
+    gate_column = unsqueeze<AXIS=3>(x=gate_projection.y);
+    gate = sigmoid(x=gate_column.y);
+    gated = mul(a=tokens.y, b=gate.y);
+    merged = flatten<AXIS=2>(x=gated.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
