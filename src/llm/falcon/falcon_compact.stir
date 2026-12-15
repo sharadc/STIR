@@ -1,0 +1,50 @@
+from falcon_decoder import falcon_projection;
+from llm.llama.ops import rope_tensors;
+from llm.starcoder2.starcoder2_decoder import starcoder2_apply_rope as apply_rope;
+from torch.binary_ops import add, div;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.shape_ops import cat, flatten, select, slice, swap_axis, unflatten;
+
+module falcon_compact_attention<B, Q, D, H, KV, HD, MAX_T>(in extent past[], in x[B, Q, D],
+    in rope: rope_tensors<1, Q, HD>, in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
+    const divisor[];
+    state keys[B, KV, (past:MAX_T), HD];
+    state values[B, KV, (past:MAX_T), HD];
+
+    // The checkpoint packs each group's queries followed by one key and one value.
+    qkv = falcon_projection<OUT=(H + 2 * KV) * HD>(x=x);
+    per_group = unflatten<AXIS=2, FACTOR=KV>(x=qkv.y);
+    packed = unflatten<AXIS=3, FACTOR=exact_div(H, KV) + 2>(x=per_group.y);
+    queries = slice<AXIS=3, START=0, STOP=exact_div(H, KV), STEP=1>(x=packed.y);
+    key_heads = select<AXIS=3, INDEX=exact_div(H, KV)>(x=packed.y);
+    value_heads = select<AXIS=3, INDEX=exact_div(H, KV) + 1>(x=packed.y);
+    query_heads = flatten<AXIS=2>(x=queries.y);
+    query = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+    key = swap_axis<AXIS0=1, AXIS1=2>(x=key_heads.y);
+    value = swap_axis<AXIS0=1, AXIS1=2>(x=value_heads.y);
+    rotary_query = apply_rope(x=query.y, rope=rope);
+    rotary_key = apply_rope(x=key.y, rope=rope);
+    save_keys = cat<AXIS=2>(a=keys, b=rotary_key.y, y=next(keys));
+    save_values = cat<AXIS=2>(a=values, b=value.y, y=next(values));
+
+    // Fold the group into the query rows for both products. Each product
+    // reads the compact history directly. Restore Q before applying the mask.
+    grouped = unflatten<AXIS=1, FACTOR=KV>(x=rotary_query.y);
+    rows = flatten<AXIS=2>(x=grouped.y);
+    transposed = swap_axis<AXIS0=2, AXIS1=3>(x=next(keys));
+    scores = matmul(a=rows.y, b=transposed.y);
+    score_groups = unflatten<AXIS=2, FACTOR=exact_div(H, KV)>(x=scores.y);
+    score_heads = flatten<AXIS=1>(x=score_groups.y);
+    scaled = div(a=score_heads.y, b=divisor);
+    masked = add(a=scaled.y, b=bias);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    probability_groups = unflatten<AXIS=1, FACTOR=KV>(x=probabilities.y);
+    weights = flatten<AXIS=2>(x=probability_groups.y);
+    context = matmul(a=weights.y, b=next(values));
+    context_groups = unflatten<AXIS=2, FACTOR=exact_div(H, KV)>(x=context.y);
+    context_heads = flatten<AXIS=1>(x=context_groups.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context_heads.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    projected = falcon_projection<OUT=D>(x=merged.y, y=y);
+}

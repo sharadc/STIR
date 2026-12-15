@@ -1,6 +1,6 @@
 ---
 title: Falcon-180B
-description: Run the 80-layer Falcon decoder with grouped projections and native BF16 cache layout.
+description: Run the 80-layer Falcon decoder with either expanded or compact BF16 cache state.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -37,3 +37,30 @@ last-token logits with the native eager reference. The cache comparison
 also checked that every group expands its key and value consistently.
 
 <Code code={source} lang="stir" title="Falcon-180B.stir" />
+
+## Compact cache
+
+Choose `falcon_180b_compact<B, Q, LAST_ONLY>` at the start of a request
+to keep one key and value per group. Its 29 query heads share that
+group's history. Each of the 80 layers stores BF16 `keys` and `values`
+of shape `[B, 8, past, 64]`. This uses 163,840 bytes per cached token
+per sequence across the model, one twenty-ninth of the expanded state.
+
+<EntryInterfaces usage="compact-cache" />
+
+Set `B` to the number of unpadded sequences and `Q` to the number of
+new tokens per sequence. Pass integer `token_ids[B, Q]` and one shared
+scalar `past`. Use positive sizes with `past + Q <= 2048`. Set
+`LAST_ONLY=0` for `logits[B, Q, 65024]` or `LAST_ONLY=1` for the last
+row `logits[B, 1, 65024]`. Either setting appends every new token.
+
+| Call | Inputs | State after the call |
+| --- | --- | --- |
+| Prefill | `past=0`, `Q=32`, empty keys and values | 32 rows per layer |
+| Cached chunk | `past=32`, `Q=4`, four new IDs per sequence | 36 rows per layer |
+| Decode | `past=36`, `Q=1`, one new ID per sequence | 37 rows per layer |
+
+At each step pass the previous call's `next(keys)` and `next(values)`
+back to the same layer. The keys already include the rotary transform.
+Keep using the same entry throughout the request. The expanded entry's
+232-head state has a different layout.

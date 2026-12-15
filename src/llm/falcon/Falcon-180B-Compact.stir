@@ -1,0 +1,12 @@
+from "Falcon-180B.stir" import falcon_180b;
+from falcon_compact import falcon_compact_attention;
+
+module falcon_180b_compact<B, Q, LAST_ONLY>(
+    in extent past[], in token_ids[B, Q], out logits[B, (LAST_ONLY ? 1 : Q), 65024]) {
+    base = falcon_180b<B=B, Q=Q, LAST_ONLY=LAST_ONLY>(
+        past=past, token_ids=token_ids, logits=logits);
+    FOR (i in 0:80) {
+        replace base.decoder.layers[i].block.attention with falcon_compact_attention<
+            H=232, KV=8, HD=64, MAX_T=2048>;
+    }
+}
