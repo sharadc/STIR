@@ -59,3 +59,34 @@ published release stores many weights in MXFP8.
 <Code code={flash} lang="stir" title="MiniMax-M3.1-Flash.stir" />
 
 <EntryInterfaces usage="minimax-m31-flash" />
+
+## Selected block decoding
+
+Use `minimax_m3_selected` or `minimax_m3_1_flash_selected` for one new
+token per sequence after a prompt. Set the positive batch size `B` at
+elaboration. The wrapper fixes `Q=1`. Pass `token_ids[B]` as int64 IDs and
+`past[]` as the **shared** cached length of every sequence. Each sequence
+must have room for one more token within 1,048,576 positions. The BF16
+binding returns `logits[B, 200064]`.
+
+| Entry | Full attention | Selected blocks | Dense feed-forward layers |
+| --- | --- | --- | --- |
+| `minimax_m3_selected` | Layers 0–2 | Layers 3–59 | 0–2 |
+| `minimax_m3_1_flash_selected` | None | Layers 0–59 | 0–2 |
+
+For example, prefill 256 tokens with the corresponding original decoder.
+Bind the resulting key and value caches under
+`base.decoder.layers[i].block.attention.cache.keys` and
+`base.decoder.layers[i].block.attention.cache.values` in every layer. Each
+has shape `[B, 4, past, 128]`. In selected layers, also bind
+`base.decoder.layers[i].block.attention.indexer.index_cache` with shape
+`[B, 1, past, 128]`. Decode with `past=256`. Carry **all** the next BF16
+caches into the next call with `past=257` and the next IDs.
+
+Each key/value head picks up to 16 blocks of 128 positions. The current
+block counts toward that limit, even when only its first row is filled.
+The decoder gathers the chosen keys, values and mask rows for attention.
+The indexer still reads the full prefix, and every cache grows by one row.
+Use the original decoder for multi-token continuations.
+
+<EntryInterfaces usage="selected-block-decoding" />

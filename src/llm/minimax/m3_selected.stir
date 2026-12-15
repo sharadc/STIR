@@ -1,0 +1,98 @@
+from m3_decoder import rope_tensors, cache_tensors;
+from llm.qwen3_5.ops import fc, partial_rope;
+from ops import norm;
+from m3_ops import attention_scores, block_indexer, block_mask, apply_bias;
+from torch.binary_ops import add, mul, floor_divide, minimum, remainder, ge;
+from torch.creation_ops import arange;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+from torch.order_ops import sort;
+from torch.selection_ops import gather, where;
+from torch.shape_ops import unflatten, flatten, swap_axis, cat, repeat_interleave, unsqueeze,
+    squeeze;
+from torch.shape_ops import slice, expand;
+
+module m3_selected_attention<B, D, H, KV, HD, ROTARY, IH, ID, BLOCK, INDEX_TOPK, LOCAL_BLOCKS,
+    MAX_T>(
+    in extent past[],
+    in extent total[],
+    in x[B, 1, D],
+    in rope: rope_tensors<B, 1, ROTARY>,
+    in bias[B, 1, 1, total],
+    out y[B, 1, D]
+) {
+    state cache: cache_tensors<B, KV, past, MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=KV * HD>(x=x);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_projection.y);
+    k_heads = unflatten<AXIS=2, FACTOR=KV>(x=k_projection.y);
+    v_heads = unflatten<AXIS=2, FACTOR=KV>(x=v_projection.y);
+    q_norm = norm(x=q_heads.y);
+    k_norm = norm(x=k_heads.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    q_rotary = partial_rope(x=q.y, rope=rope);
+    k_rotary = partial_rope(x=k.y, rope=rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y, y=next(cache.values));
+    indexer = block_indexer<
+        IH=IH, ID=ID, BLOCK=BLOCK, INDEX_TOPK=INDEX_TOPK, LOCAL_BLOCKS=LOCAL_BLOCKS, MAX_T=MAX_T>(
+        past=past, total=total, x=x, rope=rope);
+
+    // The single mandatory local block is the newest. Restore history order
+    // before dropping its unfilled tail. Never append a second local copy.
+    extent before = floor_divide(a=past, b=BLOCK);
+    extent complete = minimum(a=before.y, b=INDEX_TOPK - 1);
+    extent bulk = mul(a=complete.y, b=BLOCK);
+    extent rem = remainder(a=past, b=BLOCK);
+    extent local_width = add(a=rem.y, b=1);
+    extent width = add(a=bulk.y, b=local_width.y);
+    ordered = sort<AXIS=3, DESCENDING=0>(x=indexer.indices);
+    blocks = squeeze<AXIS=2>(x=ordered.values);
+    starts = mul(a=blocks.y, b=BLOCK);
+    start_ids = unsqueeze<AXIS=3>(x=starts.y);
+    offsets = arange<N=BLOCK>();
+    expanded = add(a=start_ids.y, b=offsets.y);
+    flat = flatten<AXIS=2>(x=expanded.y);
+    slots = slice<AXIS=2, START=0, STOP=width.y, STEP=1>(x=flat.y);
+    valid = ge(a=slots.y, b=0);
+    safe = where(condition=valid.y, a=slots.y, b=0);
+    columns = unsqueeze<AXIS=3>(x=safe.y);
+    rows = expand<AXIS=3, SIZE=HD>(x=columns.y);
+    selected_keys = gather<AXIS=2>(x=next(cache.keys), indices=rows.y);
+    selected_values = gather<AXIS=2>(x=next(cache.values), indices=rows.y);
+    keys = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=selected_keys.y);
+    values = repeat_interleave<AXIS=1, REPEATS=exact_div(H, KV)>(x=selected_values.y);
+
+    // Keep one selection per KV head. Gather the matching bias before
+    // broadcasting it to that head's query group. Invalid slots stay blocked.
+    grouped_rows = unsqueeze<AXIS=2>(x=safe.y);
+    group_bias = expand<AXIS=1, SIZE=KV>(x=bias);
+    gathered = gather<AXIS=3>(x=group_bias.y, indices=grouped_rows.y);
+    group_batches = flatten<AXIS=0>(x=gathered.y);
+    bias_rows = unsqueeze<AXIS=1>(x=group_batches.y);
+    compact = arange<N=minimum(INDEX_TOPK, floor_div(total + BLOCK - 1, BLOCK))>();
+    defined = ge(a=ordered.values, b=0);
+    slot_numbers = where(condition=defined.y, a=compact.y, b=ordered.values);
+    flat_slots = flatten<AXIS=0>(x=slot_numbers.y);
+    slot_rows = unsqueeze<AXIS=1>(x=flat_slots.y);
+    // Express the number of selected blocks in the coordinate system of the compact mask.
+    aligned = slice<
+        AXIS=3, START=0, STOP=minimum(INDEX_TOPK, floor_div(width.y + BLOCK - 1, BLOCK)), STEP=1>(
+        x=slot_rows.y);
+    selected = block_mask<H=exact_div(H, KV), BLOCK=BLOCK, INDEX_TOPK=INDEX_TOPK>(
+        total=width.y, indices=aligned.y, bias=bias_rows.y);
+    flat_mask = flatten<AXIS=0>(x=selected.y);
+    visible = unflatten<AXIS=0, FACTOR=B>(x=flat_mask.y);
+
+    scores = attention_scores(total=width.y, x=q_rotary.y, k=keys.y);
+    masked = apply_bias(total=width.y, x=scores.y, bias=visible.y);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=values.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
