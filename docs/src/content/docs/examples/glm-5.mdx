@@ -1,92 +1,69 @@
 ---
 title: GLM-5 decoders
-description: Sparse attention, shared indexers, and cache snapshots for the GLM-5 family.
+description: Run GLM-5 family decoders with per-sequence cache lengths and shared sparse indexers.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-Pass token IDs in batch-major order and the current cache lengths to the
-entry for your checkpoint. The entry returns the vocabulary logits for each
-new token and the state snapshots for the next call.
+Choose the source for your checkpoint in the [model map](../../models/hugging-face/).
+Keep the same module and weights across calls. All four modules take
+`<B, Q, DECODE>`. Set `B` to the positive batch size and `Q` to the
+positive number of new tokens per sequence.
 
-| Checkpoint | Entry | Context capacity | Indexer ownership |
-| --- | --- | ---: | --- |
-| GLM-5 | `glm_5` | 202,752 | 78 full indexers |
-| GLM-5.1 | `glm_5_1` | 202,752 | 78 full indexers |
-| GLM-5.2 | `glm_5_2` | 1,048,576 | 21 full indexers and 57 sharing layers |
-| GLM-5.3 and GLM-5.3-BF16 | `glm_5_3` | 1,048,576 | 21 full indexers and 57 sharing layers |
+| Checkpoint | Module | Context capacity | Layers with their own indexer |
+| --- | --- | ---: | ---: |
+| GLM-5 | `glm_5` | 202,752 | 78 |
+| GLM-5.1 | `glm_5_1` | 202,752 | 78 |
+| GLM-5.2, Macaron-V1-Venti, Macaron-V1-Coding-Venti | `glm_5_2` | 1,048,576 | 21 |
+| GLM-5.3, GLM-5.3-BF16, Atria-Dawn-Preview, Sage-S2.1, Macaron-V1.1 | `glm_5_3` | 1,048,576 | 21 |
 
-The first three blocks use dense feed-forward layers. The remaining 75
-blocks select eight of 256 routed experts and run one shared expert.
-Each attention block stores compressed KV latents and rotated key
-coordinates. An indexer owner also stores its index keys. A sharing
-layer uses the selected token indices from its configured owner in the
-same call.
+Pass int64 `token_ids[B * Q]` in batch-major order and the committed
+length of each sequence in `past[B]`. For every sequence, `past[b]` must
+be nonnegative and `past[b] + Q` must fit the context capacity. Read
+BF16 `logits[B * Q, 154880]` in the same order.
 
-For example, prefill three tokens with `B=1`, `Q=3`, and `past=[0]`.
-Supply the returned snapshots to a one-token decode with `Q=1` and
-`past=[3]`. Continue with the decode snapshots and `past=[4]` for
-either another decode or a multi-token chunk.
+| Call | Elaboration | Runtime history | Result |
+| --- | --- | --- | --- |
+| Prefill | `DECODE=0`, `Q>=1` | Zero lengths and empty caches | Append the prompt, even for a single token |
+| Decode | `DECODE=1`, `Q=1` | Every sequence has a committed prefix | Gather selected rows and append one token |
+| Continue a chunk | `DECODE=0`, `Q>=1` | Reuse all previous snapshots | Append `Q` rows per sequence |
 
-Each source selects up to 2,048 token indices per query. The reduced
-BF16 review uses a top-two limit so short prompts exercise sparse
-attention and the first-token clamp. It checks the native causal
-language model's logits and all cached latent, rotary-key, and index-key
-snapshots.
+For example, start with `glm_5_2<B=1, Q=3, DECODE=0>` and `past=[0]`.
+Pass the returned caches to `glm_5_2<B=1, Q=1, DECODE=1>` with `past=[3]`
+and one new ID. The next call starts with `past=[4]` and all four rows.
 
-Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
-
-Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+Carry the BF16 snapshots under `decoder.layers[i].block.attention`.
+For a sequence with `T` committed tokens, each of the 78 layers retains
+`cache.latent[B, 1, T, 512]` and `cache.rotary[B, 1, T, 64]`. Each indexer
+owner also retains `indexer.index_cache[B, T, 128]`. The history length
+`T` can differ by sequence. Replace every snapshot with its next value
+and increment each `past[b]` by `Q`.
 
 <EntryInterfaces />
 
+## Sparse attention and routing
+
+Each indexer selects up to 2,048 positions per query. In GLM-5.2 and
+GLM-5.3, the 57 sharing layers use their configured owner's row IDs with
+their own latent and rotary caches. The selection lasts for one call.
+Keep the entire history for the next query.
+
+During single-token decode, attention gathers the selected rows before
+scoring. It applies the key projection to the query and the value
+projection to the weighted latent. The changed order can affect BF16
+rounding. The first three blocks use dense feed-forward layers. Each
+of the other 75 blocks selects eight of 256 routed experts and runs one
+shared expert.
+
+The reduced BF16 review uses a top-two limit so short prompts exercise
+sparse attention and the first-token clamp. It checks the native model's
+logits and all latent, rotary and index-key snapshots.
+
 ## GLM-5.3 checkpoint formats
 
-GLM-5.3 stores selected learned weights in block FP8. STIR uses the same
-text decoder entry for GLM-5.3 and GLM-5.3-BF16. It checks the FP8
-release’s decoder geometry with seeded synthetic BF16 resources, under
-a separate model ID and verification profile. [GLM-5.3 model card](https://huggingface.co/zai-org/GLM-5.3)
-
-## Decode with selected latents
-
-Use the indexed entry for one new token per sequence after a committed
-prefix from the same checkpoint. Set `B` to the positive batch size.
-Pass one `int64` token ID in `token_ids[B]` and the committed length of
-each sequence in `past[B]`. The result is one row of BF16 vocabulary
-logits per sequence, `logits[B, 154880]`.
-
-| Checkpoint | Indexed entry | Valid prefix lengths | Indexer owners |
-| --- | --- | ---: | ---: |
-| GLM-5 | `glm_5_indexed` | 1–202,751 | 78 |
-| GLM-5.1 | `glm_5_1_indexed` | 1–202,751 | 78 |
-| GLM-5.2, Macaron-V1-Venti and Macaron-V1-Coding-Venti | `glm_5_2_indexed` | 1–1,048,575 | 21 |
-| GLM-5.3, GLM-5.3-BF16, Atria-Dawn-Preview, Sage-S2.1 and Macaron-V1.1 | `glm_5_3_indexed` | 1–1,048,575 | 21 |
-
-For a checkpoint with its own file, use its indexed source from the
-catalogue. The table below follows one GLM-5.2 sequence.
-
-| Call | Entry and settings | Cache handoff for one sequence |
-| --- | --- | --- |
-| Prefill | `glm_5_2<B=1, Q=3>`, `past=[0]` | Start empty. Supply all three rows to the indexed entry. |
-| Decode | `glm_5_2_indexed<B=1>`, `past=[3]` | Carry all four rows forward. |
-| Decode again | `glm_5_2_indexed<B=1>`, `past=[4]` | Carry all five rows forward. |
-| Append a chunk | `glm_5_2<B=1, Q=2>`, `past=[5]` | Resume the ordinary decoder and keep all seven rows. |
-
-At each layer, carry `cache.latent[B, 1, T, 512]` and
-`cache.rotary[B, 1, T, 64]`. For each indexer owner, also
-carry `indexer.index_cache[B, T, 128]`. Here `T` is the committed
-length for that sequence. When switching to indexed decode, bind each
-`decoder.layers[i].block.attention` snapshot under
-`base.decoder.layers[i].block.attention`. Remove the `base.` prefix
-when switching back. Keep every row, even when attention selects a subset.
-
-Each owner selects up to 2,048 rows from the prefix and current token.
-Sharing layers use the same row IDs with their own caches. The decoder
-gathers the selected rows and applies the key and value projections on
-the query and context sides of attention. This changes BF16 rounding.
-The selection lasts for one call. Use the ordinary entry for an empty
-prefix or multiple new tokens per sequence.
-
-<EntryInterfaces usage="decode-with-selected-latents" />
+GLM-5.3 stores selected learned weights in block FP8. It shares the text
+decoder with GLM-5.3-BF16. The FP8 release has a separate verification
+profile using seeded synthetic BF16 resources.
+[GLM-5.3 model card](https://huggingface.co/zai-org/GLM-5.3)

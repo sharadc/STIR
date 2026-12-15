@@ -1,6 +1,6 @@
 ---
 title: Youtu-LLM-2B
-description: Read the low-rank attention and persistent latent state in Youtu-LLM-2B.
+description: Run Youtu-LLM-2B with low-rank attention and persistent latent state.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -10,49 +10,41 @@ import source from '../../../../../src/llm/youtu/Youtu-LLM-2B.stir?raw';
 
 ## Usage
 
-Youtu-LLM-2B has 32 dense blocks with multi-head latent attention. The
-query projection uses a low-rank intermediate. The key-value projection
-produces a normalized latent and a rotary key.
+Call `youtu_2b<B, Q, DECODE>` with a positive batch size `B` and a positive
+number of new tokens `Q` per sequence. Pass int64 `token_ids[B * Q]`
+in batch-major order and one committed prefix length per sequence in
+`past[B]`. Each length must satisfy `0 <= past[b]` and
+`past[b] + Q <= 131072`. The decoder returns a BF16 vocabulary row
+for each token in `logits[B * Q, 128256]`.
 
-<Code code={source} lang="stir" title="Youtu-LLM-2B.stir" />
+| Call | Elaboration | Runtime history | Output state |
+| --- | --- | --- | --- |
+| Prefill | `DECODE=0`, `Q>=1` | Zero lengths and empty caches | `Q` rows per sequence |
+| Decode | `DECODE=1`, `Q=1` | Nonempty prefix for every sequence | Append one row |
+| Continue a chunk | `DECODE=0`, `Q>=1` | Previous lengths and caches | Append `Q` rows |
 
-Every attention layer keeps its latent and rotated key as two persistent
-state tensors. The current token appends to both through `next()`.
-Attention expands the cached latent into per-head keys and values for
-prefill, one-token decode and cached chunks.
+For example, prefill five IDs with `youtu_2b<B=1, Q=5, DECODE=0>` and
+`past=[0]`. Feed the returned snapshots into `youtu_2b<B=1, Q=1, DECODE=1>`
+with one new ID and `past=[5]`. Use all six rows and `past=[6]` for the
+next call, whether you decode a token or append a chunk.
 
-The vocabulary head shares the token embedding parameter. The decoder
-returns one vocabulary logit row for each token in `token_ids[B * Q]`.
-
-Find the entry point in the [Hugging Face Model Map](../../models/hugging-face/).
-
-Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
-
-Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+For each of the 32 layers, carry BF16 `cache.latent[B, 1, T, 512]`
+and `cache.rotary[B, 1, T, 64]` under
+`decoder.layers[i].block.attention`. Here `T` is the committed length
+of each sequence. Both tensors grow by `Q` positions per call.
 
 <EntryInterfaces />
 
-## Decode with absorbed MLA
+## Attention and vocabulary
 
-Use `youtu_2b_absorbed` to append a single token to each nonempty
-sequence. Set only the batch size `B`. Pass the number of committed
-tokens in `past[B]`, between 1 and 131,071 per sequence, and one integer
-token ID per sequence in `token_ids[B]`. The decoder returns BF16
-`logits[B, 128256]` and updated state for all 32 layers.
+Youtu-LLM-2B uses dense feed-forward blocks and multi-head latent
+attention. The query projection uses a low-rank intermediate. For
+prefill and chunks, attention expands the latent history into per-head
+keys and values. During single-token decode, it applies the key weights
+to the query and the value weights to the weighted latent. This can
+change BF16 rounding. The vocabulary head shares the token embedding
+parameter in every phase.
 
-1. Prefill five tokens with `youtu_2b`, `B=1, Q=5, past=[0]`.
-2. Call `youtu_2b_absorbed` with `B=1, past=[5]` and the next token ID.
-   For each layer `i`, bind the prefill snapshots of
-   `decoder.layers[i].block.attention.cache.latent` and `cache.rotary`
-   under the same path with `base.` prepended.
-3. Feed those updated snapshots into another absorbed call with
-   `past=[6]`. For a multi-token chunk, remove the `base.` prefix
-   and pass the same snapshots to `youtu_2b` with the desired `Q`.
+<Code code={source} lang="stir" title="Youtu-LLM-2B.stir" />
 
-Both entries store BF16 latent rows `[B, 1, past, 512]` and rotary keys
-`[B, 1, past, 64]`, with each history sized by its own prefix length.
-The absorbed entry applies the checkpoint's KV projection to the query
-and the weighted latent, avoiding expansion of the full history. Keep
-the vocabulary head tied to the embedding.
-
-<EntryInterfaces usage="decode-with-absorbed-mla" />
+Find the checkpoint in the [Hugging Face Model Map](../../models/hugging-face/).

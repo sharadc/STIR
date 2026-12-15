@@ -1,128 +1,90 @@
 ---
 title: DeepSeek-V2-Lite and V3.2
-description: Call DeepSeek-V2-Lite and V3.2 text decoders with per-sequence cached lengths.
+description: Call the DeepSeek-V2-Lite and V3.2 text decoders with per-sequence cache lengths.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/deepseek/DeepSeek-V2-Lite.stir?raw';
-
 import v32 from '../../../../../src/llm/deepseek/v32/DeepSeek-V3.2.stir?raw';
 
 ## Usage
 
-DeepSeek-V2-Lite uses multi-head latent attention and a static plan of
-dense and sparse feed-forward layers. `B` and `Q` give the batch size
-and query length. The runtime supplies the cached length of each
-sequence through `past[B]`.
+Use `deepseek_v2_lite<B, Q, DECODE>` for DeepSeek-V2-Lite and
+DeepSeek-Coder-V2-Lite-Instruct. For [DeepSeek V3.2](#deepseek-v32-decoder),
+use `deepseek_v32<B, Q, DECODE>`. The two entries share the following
+calling convention.
 
-<Code code={source} lang="stir" title="DeepSeek-V2-Lite.stir" />
+Set `B` to the positive batch size and `Q` to the positive number of new
+tokens per sequence. Flatten the int64 token IDs from `[B, Q]` to
+`token_ids[B * Q]` in batch-major order. At runtime, supply the committed
+length of each sequence in `past[B]`. Every row must satisfy
+`0 <= past[b]` and `past[b] + Q <= 163840`. Both decoders derive
+positions and causal masks from these lengths.
 
-Each attention layer retains the normalized key-value latent and the
-rotary key as separate cache tensors. It appends the new latent and key
-through `next()` and expands the latent into per-head keys and values for
-the current invocation. For example, when `past` is `[3, 5]` and
-`Q=2`, the next cached lengths are `[5, 7]`.
+| Call | Settings | Required state | Result |
+| --- | --- | --- | --- |
+| Prefill | `DECODE=0`, `Q>=1` | Zero lengths and empty caches | One logit row and one cached position per input token |
+| Append a chunk | `DECODE=0`, `Q>=1` | Previous lengths and snapshots | Append `Q` positions per sequence |
+| Decode | `DECODE=1`, `Q=1` | Nonempty prefix and snapshots for every sequence | One logit row and one new cached position per sequence |
 
+After each call, pass all updated snapshots to the same layer and
+increment each `past[b]` by `Q`. For example, after a chunk with
+`past=[3, 5]` and `Q=2`, pass `past=[5, 7]` into the next call. Use the
+tokenizer for the checkpoint listed in the [model map](../../models/hugging-face/).
+
+### DeepSeek-V2-Lite
+
+Read BF16 `logits[B * Q, 102400]`. Each of the 27 layers keeps BF16
+`cache.latent[B, T, 1, 512]` and `cache.rotary[B, T, 1, 64]` under
+`decoder.layers[i].block.attention`. The history axis `T` comes before
+the shared head and varies by sequence. Keep this layout in every phase.
+
+For a five-token prompt, use `deepseek_v2_lite<B=1, Q=5, DECODE=0>`
+and `past=[0]`. Feed the two updated snapshots per layer into
+`deepseek_v2_lite<B=1, Q=1, DECODE=1>` with `past=[5]` and one more ID.
+The next call starts at `past=[6]`.
+
+The 16 direct query heads attend to the compressed history during decode.
+The decoder applies the key weights to each query and the value weights
+to the resulting weighted latent. This changes the order of BF16 rounding.
 The first feed-forward layer is dense. Each later layer selects six
-experts per token and adds the shared feed-forward output to their
-weighted result.
-
-Find the source and entry point in the [Hugging Face Model Map](../../models/hugging-face/).
-
-Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
-
-Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+routed experts per token and adds the shared feed-forward output.
 
 <EntryInterfaces />
 
-## Decode with absorbed MLA
-
-Use `deepseek_v2_lite_absorbed` for a single new token per sequence
-after prefill. Set only the batch size `B`. Supply one int64 token ID
-per sequence in `token_ids[B]` and committed lengths in `past[B]`.
-Each length must be between 1 and 163,839 inclusive. The decoder
-returns BF16 `logits[B, 102400]` and two updated snapshots per layer.
-It uses the 16 direct query heads to attend to the compressed history.
-
-1. Prefill five tokens with `deepseek_v2_lite`, `B=1, Q=5, past=[0]`.
-2. Call `deepseek_v2_lite_absorbed` with `B=1, past=[5]`. For each of
-   the 27 layers, bind the previous `cache.latent` and `cache.rotary`
-   snapshots under `base.decoder.layers[i].block.attention`.
-3. Carry those next snapshots into another absorbed call with
-   `past=[6]`. To append several tokens instead, return to
-   `deepseek_v2_lite` and drop the `base.` prefix on the state paths.
-
-Both entries store the BF16 latent as `[B, past, 1, 512]` and the rotary
-key as `[B, past, 1, 64]`. The history axis comes before the shared
-head and varies with each sequence's prefix length. No caller-side
-transpose is needed. Applying the same weights in a different order
-can change BF16 rounding in logits and later layers' cache rows.
-
-<EntryInterfaces usage="decode-with-absorbed-mla" />
+<Code code={source} lang="stir" title="DeepSeek-V2-Lite.stir" />
 
 ## DeepSeek V3.2 decoder
 
-Use `deepseek_v32` for ordinary text generation with DeepSeek-V3.2,
-Speciale, Exp and Exp-Base. The decoder runs 61 layers, with three dense
-layers followed by 58 routed layers. The separate multi-token prediction
-head is outside this call.
+Use `deepseek_v32<B, Q, DECODE>` for DeepSeek-V3.2, Speciale, Exp and
+Exp-Base. Follow the [shared calling convention](#usage) with token IDs
+from 0 through 129279. Each new token produces a row of BF16
+`logits[B * Q, 129280]`. The decoder runs three dense layers followed by
+58 routed layers. The multi-token prediction head is separate.
 
-Set `B` to the number of sequences and `Q` to the positive number of new
-tokens per sequence. Supply `token_ids` as int64 token IDs in sequence-major
-order. Flatten `[B, Q]` to `[B * Q]` and use IDs from 0 through 129279.
-Pass the runtime extent `past[B]` with one prefix length per sequence.
-Every row must satisfy `0 <= past[b]` and `past[b] + Q <= 163840`.
-The decoder derives positions and the causal mask from those lengths.
-Every input token produces a row of BF16 `logits[B * Q, 129280]`.
-
-| Call | Set at elaboration | Supply at runtime | Result |
+| Call for `B=1` | Elaboration | Runtime input | Next `past` |
 | --- | --- | --- | --- |
-| Prefill | `B=1, Q=5` | Five prompt IDs, `past=[0]` and empty state | Five logit rows and five cached positions |
-| Continue a chunk | `B=1, Q=3` | Three new IDs, `past=[5]` and prefill state | Three logit rows and eight cached positions |
-| Decode one token | `B=1, Q=1` | One new ID, `past=[8]` and chunk state | One logit row and nine cached positions |
+| Prefill | `Q=5, DECODE=0` | Five IDs, `past=[0]` and empty state | `[5]` |
+| Append a chunk | `Q=3, DECODE=0` | Three IDs, `past=[5]` and prefill state | `[8]` |
+| Decode | `Q=1, DECODE=1` | One ID, `past=[8]` and chunk state | `[9]` |
 
-Between calls, carry each layer’s `attention.cache.latent`,
-`attention.cache.rotary` and `attention.indexer.logical.index_cache`.
-For a common prefix length `P` these BF16 states have shapes
-`[B, 1, P, 512]`, `[B, 1, P, 64]` and `[B, P, 128]` respectively.
-Replace them with the matching next states and increment every `past[b]`
-by `Q`. The sparse indexer selects up to 2,048 keys per query. Keep the
-entire history even when it passes that threshold.
+Carry three BF16 snapshots under `decoder.layers[i].block.attention`
+for each of the 61 layers. For a sequence with `T` committed positions
+these are `cache.latent[B, 1, T, 512]`, `cache.rotary[B, 1, T, 64]`
+and `indexer.logical.index_cache[B, T, 128]`. Here the history axis
+follows the shared head in the latent and rotary caches.
 
-Use the tokenizer and prompting format from the chosen checkpoint.
+In decode, each layer gathers up to 2,048 positions from its own cache,
+including the current token among the candidates. Keep all rows for the
+next call. Applying the key and value projections to the query and
+weighted latent can change BF16 rounding and later token choices.
+
 The caller chooses the next token from the logits. The V3.2 and Speciale
 generation configs specify temperature 1.0, while Exp and Exp-Base
 specify 0.6. All four specify top-p 0.95.
 
-<Code code={v32} lang="stir" title="DeepSeek-V3.2.stir" />
-
 <EntryInterfaces usage="deepseek-v32-decoder" />
 
-## Decode with selected latents
-
-Use `deepseek_v32_indexed<B>` for one new token per sequence after a
-DeepSeek V3.2 prefix. Choose a positive batch size `B`. Pass one `int64`
-token ID per sequence in `token_ids[B]` and one committed prefix length
-per sequence in `past[B]`. Each length must be between 1 and 163,839.
-The result is BF16 `logits[B, 129280]`.
-
-| Call | Entry and inputs | State for the next call |
-| --- | --- | --- |
-| Prefill | `deepseek_v32<B=1, Q=4>`, `past=[0]`, four IDs | Four rows per layer |
-| Decode | `deepseek_v32_indexed<B=1>`, `past=[4]`, one ID | Five rows per layer |
-| Decode again | `deepseek_v32_indexed<B=1>`, `past=[5]`, one ID | Six rows per layer |
-
-Carry the latent, rotary and index-key histories from the
-[ordinary decoder](#deepseek-v32-decoder). Bind each layer’s
-`decoder.layers[i].block.attention` state under
-`base.decoder.layers[i].block.attention` for indexed decode. Drop the
-`base.` prefix to resume the ordinary entry for a multi-token chunk.
-
-Each layer gathers up to 2,048 rows from its own complete history,
-including the current token among the candidates. Keep all rows for the
-next call. Applying the key and value projections to the query and
-context changes BF16 rounding and may affect later token choices.
-
-<EntryInterfaces usage="decode-with-selected-latents" />
+<Code code={v32} lang="stir" title="DeepSeek-V3.2.stir" />

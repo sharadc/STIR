@@ -10,26 +10,42 @@ import source from '../../../../../src/llm/deepseek/DeepSeek-Coder-V2-Instruct.s
 
 ## Usage
 
-`deepseek_coder_v2<B, Q>` accepts `B * Q` flattened token IDs and
-one cached prefix length per sequence in `past[B]`. It returns
-`logits[B * Q, 102400]` and advances the attention cache in each of
-the 60 layers.
+Call `deepseek_coder_v2<B, Q, DECODE>` for the full 60-layer decoder.
+Set `B` to the positive batch size and `Q` to the positive number of new
+tokens per sequence. Pass int64 `token_ids[B * Q]` in batch-major order
+and one committed length per sequence in `past[B]`. Each length must
+satisfy `0 <= past[b]` and `past[b] + Q <= 163840`. The decoder returns
+BF16 `logits[B * Q, 102400]` in the same order.
 
-Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
+For `DeepSeek-V2-Chat-0628`, format messages with the checkpoint's chat
+template before tokenization. Pass the IDs in the same flattened layout.
 
-For `DeepSeek-V2-Chat-0628`, format messages with that checkpoint’s chat template before tokenization. Pass the resulting token IDs in the same flattened layout.
+Use `DECODE=0` for a fresh prompt, even a one-token prompt, and for
+cached chunks. Use `DECODE=1` only for `Q=1` after every sequence has
+a committed prefix. The following calls use `B=1`.
 
-Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+| Call | `Q` | `DECODE` | Input `past` | Next `past` |
+| --- | ---: | ---: | --- | --- |
+| Prefill five IDs | 5 | 0 | `[0]` | `[5]` |
+| Decode one ID | 1 | 1 | `[5]` | `[6]` |
+| Decode one more | 1 | 1 | `[6]` | `[7]` |
+| Append three IDs | 3 | 0 | `[7]` | `[10]` |
+
+Start with empty caches. For each layer `i`, return the two updated
+BF16 snapshots to `decoder.layers[i].block.attention`. Their shapes
+are `cache.latent[B, T, 1, 512]` and `cache.rotary[B, T, 1, 64]`.
+The history axis `T` comes before the shared head and tracks each
+sequence's committed length.
 
 <EntryInterfaces />
 
-## Attention and cache
+## Attention
 
-The query projection passes through a 1,536-wide normalized latent.
-Each layer retains a 512-wide normalized KV latent and a 64-wide
-rotary key per cached token. Start with `past=0` and empty caches.
-For a three-token prefill followed by one token, pass back the
-prefill caches and set `past=3` and `Q=1` on the next call.
+The query projection passes through a normalized 1,536-wide latent.
+Single-token decode applies the key weights to the query and the value
+weights to the weighted latent, avoiding expansion of the full history.
+The changed order of operations can affect BF16 rounding in logits
+and later layers' cache rows.
 
 ## Grouped experts
 
@@ -42,40 +58,9 @@ outputs.
 
 ## Verification
 
-The offline review uses synthetic BF16 parameters and cache tensors.
-It checks source-size bindings and compares reduced FX graphs, data
-types, and values for prefill, decode, and cached chunks. A separate
-sequence passes each implementation's own cache to its next call.
+The offline review checks the full-size bindings and uses synthetic BF16
+parameters for reduced prefill, decode and chunked continuation. Each
+implementation passes its own updated cache to the next call.
 [Pinned release](https://huggingface.co/deepseek-ai/DeepSeek-Coder-V2-Instruct/tree/2453c79a2a0947968a054947b53daa598cb3be52)
 
 <Code code={source} lang="stir" title="DeepSeek-Coder-V2-Instruct.stir" />
-
-## Decode with absorbed MLA
-
-`deepseek_coder_v2_absorbed` appends one token per sequence to a nonempty
-prefix. Set the batch size `B` at elaboration, pass one int64 token ID
-per sequence in `token_ids[B]`, and supply the committed lengths in
-`past[B]`. Each length must be between 1 and 163,839 inclusive.
-The call returns BF16 `logits[B, 102400]` and both updated snapshots
-for every layer.
-
-| Call | Entry and settings | Next length |
-| --- | --- | ---: |
-| Prefill five tokens | `deepseek_coder_v2`, `B=1, Q=5, past=[0]` | 5 |
-| Append one token | `deepseek_coder_v2_absorbed`, `B=1, past=[5]` | 6 |
-| Append another | `deepseek_coder_v2_absorbed`, `B=1, past=[6]` | 7 |
-| Append a chunk | `deepseek_coder_v2`, `B=1, Q=3, past=[7]` | 10 |
-
-Carry the BF16 `cache.latent[B, past, 1, 512]` and
-`cache.rotary[B, past, 1, 64]` snapshots under
-`decoder.layers[i].block.attention` for all 60 layers. Add the
-`base.` prefix when binding the absorbed entry. The per-sequence
-history axis stays before the shared head in both calls.
-
-The absorbed entry preserves the 1,536-wide query projection and grouped
-expert routing. It applies the key weights to the query and the value
-weights to the weighted latent, avoiding expansion of the full history.
-The changed order of operations can affect BF16 rounding in logits
-and later layers' cache rows.
-
-<EntryInterfaces usage="decode-with-absorbed-mla" />

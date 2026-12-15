@@ -11,19 +11,38 @@ import decoder from '../../../../../src/llm/deepseek/v32/Xing4.1-Preview.stir?ra
 
 ## Text decoder
 
-`xing_4_1_preview` runs the 45-layer text backbone. The first three layers use
-dense feed-forward blocks. Each remaining layer routes tokens to eight of its
-256 experts and also applies a shared expert. All layers use sparse latent
-attention and carry three BF16 cache histories.
+Call `xing_4_1_preview<B, Q, DECODE>` for the 45-layer text backbone.
+Set `B` to the positive batch size and `Q` to the positive number of new
+tokens per sequence. Pass int64 `token_ids[B * Q]` in batch-major order
+and the committed length of each sequence in `past[B]`. Each row must
+satisfy `0 <= past[b]` and `past[b] + Q <= 1048576`. The result is
+BF16 `logits[B * Q, 131072]` and three updated snapshots per layer.
 
-The BF16 review covers prefill, cached chunks, and single-token decode. The
-reduced fixture retains all 256 experts and top-eight routing. The source-size
-review verifies the three dense and 42 routed layers. The separate multi-token
-prediction head is outside the ordinary text decoder.
+Use `DECODE=0` for prefill and cached chunks. Set `DECODE=1` only for
+`Q=1` when every sequence has a committed prefix.
 
-<Code code={decoder} lang="stir" title="Xing4.1-Preview.stir" />
+| Call for `B=1` | Elaboration | Runtime input | Next `past` |
+| --- | --- | --- | --- |
+| Prefill | `Q=4, DECODE=0` | Four IDs, `past=[0]` and empty state | `[4]` |
+| Decode | `Q=1, DECODE=1` | One ID, `past=[4]` and prefill state | `[5]` |
+| Continue a chunk | `Q=3, DECODE=0` | Three IDs, `past=[5]` and decode state | `[8]` |
+
+At each step feed the updated BF16 `cache.latent[B, 1, T, 512]`,
+`cache.rotary[B, 1, T, 64]` and `indexer.logical.index_cache[B, T, 128]`
+back to `decoder.layers[i].block.attention` in all 45 layers. Here `T`
+is the committed length of each sequence. In decode each layer gathers
+up to 2,048 positions before scoring. Keep the full history for future
+queries. Applying the key and value projections to the query and the
+weighted latent can change BF16 rounding.
+
+The first three layers use dense feed-forward blocks. Each remaining
+layer routes tokens to eight of 256 experts and applies a shared expert.
+The multi-token prediction head is separate. The reduced BF16 review
+retains all 256 experts and checks prefill, cached chunks and decode.
 
 <EntryInterfaces usage="text-decoder" />
+
+<Code code={decoder} lang="stir" title="Xing4.1-Preview.stir" />
 
 ## DSA indexer
 
@@ -42,28 +61,3 @@ The released entry uses 64 index heads of width 128, applies half-split YaRN to 
 [Publisher model card](https://huggingface.co/XingChen-AGI/Xing4.1-Preview/blob/0b056837dd19d4348e8d71395b340e7af0236382/README.md)
 
 <EntryInterfaces usage="sparse-mla-layer" />
-
-## Decode with selected latents
-
-Use `xing_4_1_preview_indexed<B>` to decode one token per sequence after
-prefill. Set `B` to the positive batch size. Supply one `int64` token ID
-per sequence in `token_ids[B]` and the length of each committed prefix in
-`past[B]`. Each length must be between 1 and 1,048,575. The result is
-BF16 `logits[B, 131072]`.
-
-First call `xing_4_1_preview<B=1, Q=4>` with four IDs, `past=[0]` and
-empty history. Carry all four rows to `xing_4_1_preview_indexed<B=1>`
-with one new ID and `past=[4]`. For another indexed step, pass the
-five updated rows, one more ID and `past=[5]`.
-
-For each of the 45 layers carry BF16 `cache.latent[B, 1, T, 512]`,
-`cache.rotary[B, 1, T, 64]` and `indexer.logical.index_cache[B, T, 128]`,
-where `T` is the committed length of that sequence. Bind them under
-`base.decoder.layers[i].block.attention`. The ordinary entry uses the
-same paths without `base.` for prefill and multi-token chunks.
-
-Every layer selects up to 2,048 rows for this step. Keep the full history
-for subsequent calls. The indexed entry applies the key and value
-projections to the query and context, which changes BF16 rounding.
-
-<EntryInterfaces usage="decode-with-selected-latents" />

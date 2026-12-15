@@ -1,6 +1,6 @@
 ---
 title: MiniMax M3 text decoders
-description: MiniMax M3's full and block-sparse attention layers with native BF16 cache state.
+description: Carry MiniMax M3 and M3.1 Flash attention and index caches across prefill, decode and chunked continuation.
 ---
 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
@@ -11,82 +11,74 @@ import flash from '../../../../../src/llm/minimax/MiniMax-M3.1-Flash.stir?raw';
 
 ## Usage
 
-`minimax_m3` takes `B × Q` unpadded text token IDs in batch order and
-the shared committed prefix length. It returns vocabulary logits for all
-input tokens and updates the attention cache.
+Call `minimax_m3<B, Q, DECODE>` for MiniMax M3 or
+`minimax_m3_1_flash<B, Q, DECODE>` for [M3.1 Flash](#minimax-m31-flash).
+Set `B` to the positive batch size and `Q` to the positive number of new
+tokens per sequence. Pass unpadded int64 `token_ids[B * Q]` in batch-major
+order. Both entries return BF16 `logits[B * Q, 200064]` in the same order.
+
+The scalar `past[]` is the **shared committed length** of all sequences in
+the batch. Group sequences of equal length together. Keep `past >= 0`
+and `past + Q <= 1048576`.
+
+| Call | Elaboration | Runtime input | Result |
+| --- | --- | --- | --- |
+| Prefill | `DECODE=0`, `Q>=1` | `past=0` and empty caches | Append the prompt and return one logit row per token |
+| Decode | `DECODE=1`, `Q=1` | `past>0` and all previous caches | Gather selected blocks in sparse layers and append one row |
+| Continue a chunk | `DECODE=0`, `Q>=1` | `past>0` and all previous caches | Append `Q` rows per sequence |
 
 <EntryInterfaces />
 
-## Attention and routing
-
-| Layers | Attention | Feed-forward |
-| --- | --- | --- |
-| 0–2 | Full causal attention | Dense gated MLP |
-| 3–59 | Lightning Indexer block-sparse causal attention | 128 routed experts and one shared expert |
-
-The decoder uses a hidden width of 6,144, 64 query heads, four key/value
-heads, and a head width of 128. Rotary position embedding covers 64
-channels per head. The sparse layers select up to 16 blocks of 128
-tokens before applying causal attention. Each routed layer chooses four
-experts per token. [MiniMax M3 release](https://huggingface.co/MiniMaxAI/MiniMax-M3)
-
 ## Carry the attention and index caches
 
-Start with empty states and a zero prefix length. After each call, carry
-forward the key and value tensors for all layers and the indexer keys
-for the sparse layers. All requests in a batch share the prefix length.
-For example, a call with `Q=5` and an empty cache produces the states
-for a one-token continuation at prefix length 5.
+Each layer stores two BF16 tensors under
+`decoder.layers[i].block.attention`. Keep `cache.keys` and `cache.values`,
+both shaped `[B, 4, past, 128]`. In each block-sparse layer, also keep
+`indexer.index_cache[B, 1, past, 128]`. Replace each snapshot with its
+next value and advance `past` by `Q`.
 
-The archived BF16 comparison covers prefill, single-token continuation,
-chunked continuation, and independent attention and index cache handoff.
-The media encoder and speculative decoder have their own interfaces.
+| Checkpoint | Full attention | Block-sparse attention | Dense feed-forward layers |
+| --- | --- | --- | --- |
+| MiniMax M3 | Layers 0–2 | Layers 3–59 | Layers 0–2 |
+| MiniMax M3.1 Flash | None | Layers 0–59 | Layers 0–2 |
+
+For example, prefill 256 IDs with `minimax_m3<B=1, Q=256, DECODE=0>`
+and `past=0`. Feed the resulting caches to
+`minimax_m3<B=1, Q=1, DECODE=1>` with `past=256` and one new ID.
+The first row of the next 128-token block is now filled. Keep all
+257 rows for the next call with `past=257`.
+
+## Attention and routing
+
+Both decoders use a hidden width of 6,144, 64 query heads, four key/value
+heads and a head width of 128. Rotary position embedding covers 64
+channels per head. In each sparse layer, the Lightning Indexer reads the
+full prefix. Each key/value head selects up to 16 blocks of 128 positions.
+The current block counts toward this limit even when only one row is
+filled. During decode, attention gathers the selected keys, values and
+mask rows before scoring.
+
+Layers 3–59 select four of 128 routed experts per token and run one
+shared expert. The archived BF16 comparisons cover prefill, decode,
+cached chunks and independent attention and index cache handoff.
+The media encoder and speculative decoder have separate interfaces.
+[MiniMax M3 release](https://huggingface.co/MiniMaxAI/MiniMax-M3)
 
 <Code code={model} lang="stir" title="MiniMax-M3.stir" />
 
 ## MiniMax M3.1 Flash
 
-`minimax_m3_1_flash` uses block-sparse attention in all 60 layers. Its
-first three layers keep their dense feed-forward blocks. The remaining
-57 layers use routed and shared experts. Its rotary base is 10,000,000.
+Use `minimax_m3_1_flash<B, Q, DECODE>` with the [same call settings](#usage)
+and shared scalar `past`. Retain an index cache for **all 60 layers**,
+including the first three layers with dense feed-forward blocks.
+For a one-token continuation, set `DECODE=1, Q=1` and pass the committed
+prefix and all caches as in the [handoff example](#carry-the-attention-and-index-caches).
+The rotary base is 10,000,000.
 
-Reduced BF16 verification covers prefill, decode, cached chunks, and
-cache handoff with every attention and feed-forward variant exercised.
-This entry covers the language decoder with synthetic weights. The
-published release stores many weights in MXFP8.
-[MiniMax M3.1 Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash)
-
-<Code code={flash} lang="stir" title="MiniMax-M3.1-Flash.stir" />
+Reduced BF16 verification covers prefill, decode, cached chunks and cache
+handoff with synthetic weights. The published release stores many weights
+in MXFP8. [MiniMax M3.1 Flash release](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash)
 
 <EntryInterfaces usage="minimax-m31-flash" />
 
-## Selected block decoding
-
-Use `minimax_m3_selected` or `minimax_m3_1_flash_selected` for one new
-token per sequence after a prompt. Set the positive batch size `B` at
-elaboration. The wrapper fixes `Q=1`. Pass `token_ids[B]` as int64 IDs and
-`past[]` as the **shared** cached length of every sequence. Each sequence
-must have room for one more token within 1,048,576 positions. The BF16
-binding returns `logits[B, 200064]`.
-
-| Entry | Full attention | Selected blocks | Dense feed-forward layers |
-| --- | --- | --- | --- |
-| `minimax_m3_selected` | Layers 0–2 | Layers 3–59 | 0–2 |
-| `minimax_m3_1_flash_selected` | None | Layers 0–59 | 0–2 |
-
-For example, prefill 256 tokens with the corresponding original decoder.
-Bind the resulting key and value caches under
-`base.decoder.layers[i].block.attention.cache.keys` and
-`base.decoder.layers[i].block.attention.cache.values` in every layer. Each
-has shape `[B, 4, past, 128]`. In selected layers, also bind
-`base.decoder.layers[i].block.attention.indexer.index_cache` with shape
-`[B, 1, past, 128]`. Decode with `past=256`. Carry **all** the next BF16
-caches into the next call with `past=257` and the next IDs.
-
-Each key/value head picks up to 16 blocks of 128 positions. The current
-block counts toward that limit, even when only its first row is filled.
-The decoder gathers the chosen keys, values and mask rows for attention.
-The indexer still reads the full prefix, and every cache grows by one row.
-Use the original decoder for multi-token continuations.
-
-<EntryInterfaces usage="selected-block-decoding" />
+<Code code={flash} lang="stir" title="MiniMax-M3.1-Flash.stir" />
