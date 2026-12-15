@@ -1,56 +1,67 @@
 from llm.glm.flash.glm5_next_decoder import glm5_next_decoder;
+from llm.glm.flash.glm5_flash_decode import glm5_flash_indexed_decode;
 
-module glm5_3_flash<B,Q,CACHED>(in extent past[],in token_ids[B*Q],out logits) {
- static DECODER_PLAN = [
-     {indexed: 0, sparse: 0},
-     {indexed: 0, sparse: 0},
-     {indexed: 0, sparse: 0},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 0, sparse: 1},
-     {indexed: 1, sparse: 1},
-     {indexed: 0, sparse: 1}
- ];
+// The decoder owns the same state in prefill, chunked continuation and single-token decode.
+module glm5_3_flash<B, Q, CACHED>(in extent past[], in token_ids[B * Q], out logits) {
+    static DECODER_PLAN = [
+        {indexed: 0, sparse: 0},
+        {indexed: 0, sparse: 0},
+        {indexed: 0, sparse: 0},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 0, sparse: 1},
+        {indexed: 1, sparse: 1},
+        {indexed: 0, sparse: 1}
+    ];
     decoder = glm5_next_decoder<
         B=B, Q=Q, CACHED=CACHED, D=4096, VOCAB=154880, FFN_DIM=12288, MOE_DIM=2048, EXPERTS=288,
         TOP_K=8, H=64, QR=1536, LR=512, KD=256, VD=256, IH=32, ID=128, POOL=4, INDEX_TOPK=2048,
         LH=64, LD=128, KERNEL=4, CHUNK=64, HC=4, ITERATIONS=20, MAX_T=1048576, PLAN=DECODER_PLAN>(
         past=past, token_ids=token_ids, logits=logits);
+    IF (CACHED == 1) {
+        IF (Q == 1) {
+            FOR (i in 0:floor_div(len(DECODER_PLAN), 4)) {
+                replace decoder.layers[4 * i + 3].block.mixer with glm5_flash_indexed_decode<
+                    H=64, QR=1536, LR=512, KD=256, VD=256, IH=32, ID=128, POOL=4,
+                    INDEX_TOPK=2048, MAX_T=1048576>;
+            }
+        }
+    }
 }

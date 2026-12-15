@@ -6,7 +6,6 @@ description: Prefill text and advance the Kimi Delta Attention and pooled sparse
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
-import serving from '../../../../../src/llm/glm/flash/GLM-5.3-Flash-Serving.stir?raw';
 import model from '../../../../../src/llm/glm/flash/GLM-5.3-Flash-BF16.stir?raw';
 
 This 45-layer text decoder implements the architecture used by
@@ -15,14 +14,14 @@ residual streams. The first three layers combine Kimi Delta Attention (KDA) with
 The later layers use routed experts and a shared expert. Every fourth
 layer uses pooled sparse attention over position-free latent keys.
 
-## Optimized inference
+## Usage
 
-Use `glm5_3_flash_serving<B, Q, CACHED>` for either GLM-5.3-Flash release.
+Call `glm5_3_flash<B, Q, CACHED>` for prefill and all later tokens.
 Set `B` to the unpadded batch size, `Q` to the number of new tokens per
 sequence and the scalar `past` to the uniform committed prefix length.
 Use positive `B` and `Q` with `past + Q <= 1048576`. Pass int64 token IDs
-flattened in batch-major order. Each input row produces one BF16 logit
-vector of length 154,880.
+flattened to `token_ids[B * Q]` in batch-major order. Read BF16
+`logits[B * Q, 154880]` in the same order.
 
 | Phase | Settings | State and computation |
 | --- | --- | --- |
@@ -37,7 +36,11 @@ space and project the weighted latent into each value head. The maximum
 score width is 2,051 positions. The index still examines every complete
 pool. The order of BF16 products can change rounding.
 
-For example, after an eight-token prompt pass all 112 next-state tensors
+<EntryInterfaces />
+
+## Pass the cache
+
+After an eight-token prompt, pass all 112 next-state tensors
 into the next call with `past=8`, `Q=1`, `CACHED=1`. The ninth token forms
 a one-row tail. Carry all states forward and set `past=9` on the next
 call. Keep these tensors separately for each layer.
@@ -47,47 +50,17 @@ call. Keep these tensors separately for each layer.
 | Each of 34 KDA layers | BF16 convolution history `[B, 24576, 4]` and FP32 recurrent matrix `[B, 64, 128, 128]` |
 | Each of 11 indexed layers | BF16 latent keys `[B, 1, past, 512]`, empty rotary values `[B, 1, past, 0]`, and separate BF16 index keys and compression gates of shape `[B, past, 128]` |
 
-<EntryInterfaces usage="optimized-inference" />
-
-<Code code={serving} lang="stir" title="GLM-5.3-Flash-Serving.stir" />
-
-## Usage
-
-The release entry expands the full latent history for attention in every
-phase. It uses the same inputs, outputs and state paths.
-
-<EntryInterfaces />
-
-## Run text prefill and continuation
-
-`glm5_3_flash<B, Q, CACHED>` takes `token_ids[B * Q]` in row-major order
-and one uniform prefix length `past` for the batch. It returns logits
-with shape `[B * Q, 154880]` and 112 next-state tensors. Use unpadded rows
-of equal length in one call.
-
-| Call | `past` | `Q` | `CACHED` |
-| --- | ---: | ---: | ---: |
-| Prefill an eight-token prompt | 0 | 8 | 0 |
-| Continue by one token | 8 | 1 | 1 |
-| Continue with three tokens | 9 | 3 | 1 |
-
-Each call consumes the preceding call's state. A KDA layer keeps its
-convolution history in BF16 and recurrent matrix in FP32. The single-token
-cached provider advances the matrix directly. Prefill and longer chunks
-use the blocked recurrence. Each sparse layer retains latent keys, an
-empty rotary component, indexer keys, and compression gates. Complete
-pools compete for selection, and the visible tail is included directly.
-
 This entry covers text generation. Image and video processing and the
 optional multi-token prediction head have their own boundaries.
 
-For the serving entry, a five-layer synthetic BF16 run checks selected
+## Verification
+
+A five-layer synthetic BF16 run checks selected
 indices, logits and every cache tensor across prefill, two consecutive
 decode steps and a later chunk. A separate attention check covers the
 2,048-token cutoff and invalid slots.
 
-The BF16 release’s archived comparisons cover prefill, single-token
-decode, chunked decode, and cache handoff. GLM-5.3-Flash stores selected
+GLM-5.3-Flash stores selected
 learned weights in block FP8. Its separate verification profile checks
 the text decoder with seeded synthetic BF16 resources. [GLM-5.3-Flash model card](https://huggingface.co/zai-org/GLM-5.3-Flash)
 
