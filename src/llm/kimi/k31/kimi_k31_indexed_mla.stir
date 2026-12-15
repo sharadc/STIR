@@ -94,29 +94,47 @@ module kimi_k31_mla_latents<B, Q, D, QR, LR, SUFFIX>(
     joined = cat<AXIS=2>(a=kv_norm.y, b=low_rank.second, y=kv);
 }
 
-module kimi_k31_sparse_latent<B, Q, H, LR, SUFFIX, TOP>(
+// The internal ranker puts all valid positions first. The separate callable
+// can also receive arbitrary holes, duplicates, or an entirely empty list.
+module kimi_k31_sparse_latent<B, Q, H, LR, SUFFIX, TOP, RANKED>(
     in extent past[], in q[B, Q, H, LR + SUFFIX], in cache[B, past + Q, LR + SUFFIX],
     in selected[B, Q, TOP], out y[B, Q, H, LR]) {
     const excluded[];
     const zero_index[];
     const scale[];
-    absent = lt(a=selected, b=zero_index);
-    bounded = where(condition=absent.y, a=zero_index, b=selected);
     batches = arange<N=B>();
     batch_rows = unsqueeze<AXIS=1>(x=batches.y);
     batch_slots = unsqueeze<AXIS=2>(x=batch_rows.y);
-    picked = index(x=cache, batch=batch_slots.y, indices=bounded.y);
-    key = swap_axis<AXIS0=2, AXIS1=3>(x=picked.y);
-    scores = matmul(a=q, b=key.y);
-    scaled = mul(a=scores.y, b=scale);
-    mask = unsqueeze<AXIS=2>(x=absent.y);
-    masked = where(condition=mask.y, a=excluded, b=scaled.y);
-    probabilities = safe_softmax<AXIS=3>(x=masked.y);
-    values = slice<AXIS=3, START=0, STOP=LR, STEP=1>(x=picked.y);
-    mixed = matmul(a=probabilities.y, b=values.y, y=y);
+    prototype = slice<AXIS=3, START=0, STOP=LR, STEP=1>(x=q);
+    empty = full_like(x=prototype.y, value=0);
+    for queries[t in 0:Q; carry context=empty.y] {
+        row = slice<AXIS=1, START=t, STOP=t + 1, STEP=1>(x=selected);
+        IF (RANKED) {
+            prefix = slice<AXIS=2, START=0, STOP=minimum(past + t + 1, TOP), STEP=1>(x=row.y);
+            ids = prefix.y;
+        }
+        else {
+            ids = row.y;
+        }
+        absent = lt(a=ids, b=zero_index);
+        bounded = where(condition=absent.y, a=zero_index, b=ids);
+        picked = index(x=cache, batch=batch_slots.y, indices=bounded.y);
+        key = swap_axis<AXIS0=2, AXIS1=3>(x=picked.y);
+        query = slice<AXIS=1, START=t, STOP=t + 1, STEP=1>(x=q);
+        scores = matmul(a=query.y, b=key.y);
+        scaled = mul(a=scores.y, b=scale);
+        mask = unsqueeze<AXIS=2>(x=absent.y);
+        masked = where(condition=mask.y, a=excluded, b=scaled.y);
+        probabilities = safe_softmax<AXIS=3>(x=masked.y);
+        values = slice<AXIS=3, START=0, STOP=LR, STEP=1>(x=picked.y);
+        mixed = matmul(a=probabilities.y, b=values.y);
+        write = slice_scatter<AXIS=1, START=t, STOP=t + 1, STEP=1>(x=context, src=mixed.y);
+        next(context) = write.y;
+    }
+    y = context;
 }
 
-module kimi_k31_mla<B, Q, D, H, QR, LR, NOPE, SUFFIX, V, TOP, MAX_T>(
+module kimi_k31_mla<B, Q, D, H, QR, LR, NOPE, SUFFIX, V, TOP, MAX_T, RANKED>(
     in extent past[], in x[B, Q, D], in query_latent[B, Q, QR], in kv[B, Q, LR + SUFFIX],
     in selected[B, Q, TOP], out y[B, Q, D]) {
     const kv_b_weight[H * (NOPE + V), LR];
@@ -140,7 +158,7 @@ module kimi_k31_mla<B, Q, D, H, QR, LR, NOPE, SUFFIX, V, TOP, MAX_T>(
     q = cat<AXIS=3>(a=tokenize.y, b=split_query.second);
 
     updated = cat<AXIS=1>(a=latent_cache, b=kv, y=next(latent_cache));
-    sparse = kimi_k31_sparse_latent<LR=LR, SUFFIX=SUFFIX>(
+    sparse = kimi_k31_sparse_latent<LR=LR, SUFFIX=SUFFIX, RANKED=RANKED>(
         past=past, q=q.y, cache=updated.y, selected=selected);
     context_rows = flatten<AXIS=0>(x=sparse.y);
     head_first = swap_axis<AXIS0=0, AXIS1=1>(x=context_rows.y);
@@ -160,6 +178,6 @@ module kimi_k31_indexed_mla<B, Q, D, H, QR, LR, NOPE, SUFFIX, V, IH, ID, TOP, MA
     latents = kimi_k31_mla_latents<QR=QR, LR=LR, SUFFIX=SUFFIX>(x=x);
     indexer = kimi_k31_indexer<IH=IH, ID=ID, TOP=TOP, MAX_T=MAX_T>(
         past=past, x=x, query_latent=latents.query_latent, selected=selected);
-    mla = kimi_k31_mla<H=H, NOPE=NOPE, SUFFIX=SUFFIX, V=V, MAX_T=MAX_T>(
+    mla = kimi_k31_mla<H=H, NOPE=NOPE, SUFFIX=SUFFIX, V=V, MAX_T=MAX_T, RANKED=1>(
         past=past, x=x, query_latent=latents.query_latent, kv=latents.kv, selected=selected, y=y);
 }

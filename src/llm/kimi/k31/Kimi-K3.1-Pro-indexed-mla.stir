@@ -9,7 +9,7 @@ module kimi_k31_logical_indexer<B, Q>(
 module kimi_k31_sparse_gated_mla<B, Q>(
     in extent past[], in x[B, Q, 7168], in selected[B, Q, 2048], out y[B, Q, 7168]) {
     latents = kimi_k31_mla_latents<QR=1536, LR=512, SUFFIX=64>(x=x);
-    mla = kimi_k31_mla<H=96, NOPE=128, SUFFIX=64, V=128, MAX_T=1048576>(
+    mla = kimi_k31_mla<H=96, NOPE=128, SUFFIX=64, V=128, MAX_T=1048576, RANKED=0>(
         past=past, x=x, query_latent=latents.query_latent, kv=latents.kv, selected=selected, y=y);
 }
 
