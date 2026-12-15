@@ -55,7 +55,7 @@ For example, prefill 600 tokens with `B=1`, `Q=600` and `past=[0]`. Carry all 60
 
 The CPU reference uses the publisher's Step 3.5 eager implementation. Both base releases use that shared implementation with their own pinned geometry and checkpoint descriptor evidence. The ordinary forward uses BF16 activations and KV snapshots, with FP32 router and expert computations. Each weighted expert contribution is cast to BF16 before it is added in expert-index order.
 
-The source-size audit checks 753 ordinary learned tensors and 90 BF16 cache states per release. The numerical BF16 fixture exercises six layers that cover full and sliding attention, dense and routed feed-forward networks, and each enabled clamp. It compares prefill, a one-token decode beyond the reduced sliding window, and a cached chunk. The cache from each implementation's own prefix is passed into its continuation.
+The source-size audit checks 753 checkpoint tensors, including 42 fixed router corrections, and 90 BF16 cache states per release. The numerical BF16 fixture exercises six layers that cover full and sliding attention, dense and routed feed-forward networks, and each enabled clamp. It compares prefill, a one-token decode beyond the reduced sliding window, and a cached chunk. The cache from each implementation's own prefix is passed into its continuation.
 
 For the windowed entries, the reduced decoder checks cover unequal prefix lengths, chunks longer than the window and repeated decode after eviction. A separate Torch FX check compares the local attention output and retained keys and values with vLLM’s Step attention forward using a CPU adapter for its device operations.
 
