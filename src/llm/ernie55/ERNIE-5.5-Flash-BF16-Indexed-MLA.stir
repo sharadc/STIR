@@ -1,14 +1,16 @@
 from "ERNIE-5.5-Flash-BF16-HCA-Compression.stir" import ernie_55_hca_norm, ernie_55_hca_rope;
 from "ERNIE-5.5-Flash-BF16-HCA-Output.stir" import ernie_55_virtual_head_mix;
 from llm.llama.ops import rope_tensors;
-from torch.binary_ops import add, sub, mul, bitwise_and, bitwise_or;
+from torch.binary_ops import add, sub, mul, bitwise_and;
+from torch.creation_ops import arange, full_like;
+from torch.order_ops import sort;
 from torch.layout_primitives import contiguous;
 from torch.linalg_ops import matmul;
 from torch.nn_ops import linear, layer_norm, softmax;
-from torch.selection_ops import topk, where;
-from torch.shape_ops import cat, chunk, expand, flatten, select, slice, split;
+from torch.selection_ops import topk, gather, scatter;
+from torch.shape_ops import cat, chunk, expand, flatten, select, slice, slice_scatter, split;
 from torch.shape_ops import squeeze, swap_axis, unflatten, unsqueeze;
-from torch.unary_ops import bitwise_not, relu, sigmoid;
+from torch.unary_ops import clamp_min, relu, sigmoid;
 
 // Layer 7 of ERNIE 5.5 Flash BF16 Base and Preview. The caller supplies the main
 // RoPE tables and additive causal mask. Cache slots define the local window.
@@ -16,22 +18,21 @@ module ernie_55_flash_indexed_mla<B, Q>(
     in extent past[], in hidden[B, Q, 4096], in rope: rope_tensors<B, Q, 32>,
     in bias[B, 1, Q, past + Q],
     out y[B, Q, 4096], out selected[B, Q, past + Q], out weights[B, 64, Q, past + Q]) {
-    attention = ernie_55_indexed_mla<D=4096, H=64, QR=1024, KR=512, NOPE=192, ROPE=64, V=256,
+    attention = ernie_55_indexed_mla<REPORT=1, D=4096, H=64, QR=1024, KR=512, NOPE=192, ROPE=64, V=256,
         IH=64, ID=128, TOP=2048, WINDOW=128, VIRTUAL=16, MAX_T=1048576>(
         past=past, hidden=hidden, rope=rope, bias=bias, y=y, selected=selected, weights=weights);
 }
 
-module ernie_55_indexed_mla<B, Q, D, H, QR, KR, NOPE, ROPE, V, IH, ID, TOP, WINDOW, VIRTUAL, MAX_T>(
+module ernie_55_indexed_mla<B, Q, REPORT, D, H, QR, KR, NOPE, ROPE, V, IH, ID, TOP, WINDOW, VIRTUAL, MAX_T>(
     in extent past[], in hidden[B, Q, D], in rope: rope_tensors<B, Q, exact_div(ROPE, 2)>,
     in bias[B, 1, Q, past + Q],
-    out y[B, Q, D], out selected[B, Q, past + Q], out weights[B, H, Q, past + Q]) {
+    out y[B, Q, D], out selected[B, Q, (REPORT ? past + Q : 0)], out weights[B, H, Q, (REPORT ? past + Q : 0)]) {
     const query_down[QR, D];
     const query_up[H * (NOPE + ROPE), QR];
     const kv_down[KR + ROPE, D];
     const kv_up[H * (NOPE + V), KR];
     const gate_weight[H * V, QR];
     const output_weight[D, H * V];
-    const masked_value[];
     state latent_keys[B, 1, (past:MAX_T), KR];
     state rotary_keys[B, 1, (past:MAX_T), ROPE];
 
@@ -63,13 +64,22 @@ module ernie_55_indexed_mla<B, Q, D, H, QR, KR, NOPE, ROPE, V, IH, ID, TOP, WIND
 
     remote = ernie_55_dsa_remote<WINDOW=WINDOW>(bias=bias);
     indexer = ernie_55_dsa_indexer<IH=IH, ID=ID, ROPE=ROPE, TOP=TOP, MAX_T=MAX_T>(
-        past=past, hidden=hidden, q_latent=q_norm.y, rope=rope, remote=remote.y, bias=bias, selected=selected);
-    recent = bitwise_not(x=remote.y);
-    retained = bitwise_or(a=selected, b=recent.y);
-    allowed = unsqueeze<AXIS=1>(x=retained.y);
-    sparse_bias = where(condition=allowed.y, a=bias, b=masked_value);
-    attended = ernie_55_dsa_attention(past=past, query=query.y, keys=keys.y, values=key_value.second,
-        bias=sparse_bias.y, weights=weights);
+        past=past, hidden=hidden, q_latent=q_norm.y, rope=rope, remote=remote.y, bias=bias);
+    attended = ernie_55_dsa_attention<TOP=TOP, WINDOW=WINDOW, REPORT=REPORT>(
+        past=past, query=query.y, keys=keys.y, values=key_value.second, indices=indexer.indices,
+        bias=bias, weights=weights);
+
+    // Only the standalone components expose dense diagnostics.
+    IF (REPORT == 1) {
+        prototype = squeeze<AXIS=1>(x=bias);
+        included = ernie_55_dsa_scatter_true(prototype=prototype.y, indices=indexer.indices);
+        selected_remote = bitwise_and(a=included.y, b=remote.y, y=selected);
+    }
+    else {
+        empty = slice<AXIS=1, START=0, STOP=0, STEP=1>(x=remote.y);
+        one_batch = unsqueeze<AXIS=0>(x=empty.y);
+        omitted = expand<AXIS=0, SIZE=B>(x=one_batch.y, y=selected);
+    }
     mixed = ernie_55_virtual_head_mix<VIRTUAL=VIRTUAL>(x=attended.y);
     channels = flatten<AXIS=2>(x=mixed.y);
     gate_projection = linear(x=q_norm.y, weight=gate_weight);
@@ -81,7 +91,7 @@ module ernie_55_indexed_mla<B, Q, D, H, QR, KR, NOPE, ROPE, V, IH, ID, TOP, WIND
 module ernie_55_dsa_indexer<B, Q, D, QR, ROPE, IH, ID, TOP, MAX_T>(
     in extent past[], in hidden[B, Q, D], in q_latent[B, Q, QR],
     in rope: rope_tensors<B, Q, exact_div(ROPE, 2)>, in remote[Q, past + Q],
-    in bias[B, 1, Q, past + Q], out selected[B, Q, past + Q]) {
+    in bias[B, 1, Q, past + Q], out indices[B, Q, minimum(past + Q, TOP)]) {
     const q_weight[IH * ID, QR];
     const k_weight[ID, D];
     const k_norm_weight[ID];
@@ -115,9 +125,7 @@ module ernie_55_dsa_indexer<B, Q, D, QR, ROPE, IH, ID, TOP, MAX_T>(
     mask = select<AXIS=1, INDEX=0>(x=bias);
     causal = add(a=index_scores.y, b=mask.y);
     candidates = ernie_55_dsa_exclude_remote(scores=causal.y, remote=remote);
-    picked = topk<AXIS=2, K=minimum(past + Q, TOP), SORTED=1>(x=candidates.y);
-    included = ernie_55_dsa_scatter_true(prototype=candidates.y, indices=picked.indices);
-    selected_remote = bitwise_and(a=included.y, b=remote, y=selected);
+    picked = topk<AXIS=2, K=minimum(past + Q, TOP), SORTED=1>(x=candidates.y, indices=indices);
 }
 
 module ernie_55_dsa_prefix_rope<B, Q, H, D, ROPE>(
@@ -137,29 +145,84 @@ module ernie_55_dsa_prefix_rope<B, Q, H, D, ROPE>(
     joined = cat<AXIS=3>(a=rotated.y, b=suffix.y, y=y);
 }
 
-module ernie_55_dsa_attention<B, H, Q, HD, V>(
+// Sorted top-k puts the visible remote keys first. Keep exactly that many,
+// arrange them in cache order and append the disjoint, causal local window.
+// Future rows and filler top-k IDs never reach an attention product.
+module ernie_55_dsa_rows<B, Q, TOP, WINDOW>(
+    in extent past[], in extent t[], in indices[B, Q, minimum(past + Q, TOP)],
+    out ids[B, 1, minimum(past + t + 1, TOP + WINDOW)]) {
+    row = slice<AXIS=1, START=t, STOP=t + 1, STEP=1>(x=indices);
+    remote = slice<AXIS=2, START=0, STEP=1,
+        STOP=minimum(past + t + 1, TOP + WINDOW) - minimum(past + t + 1, WINDOW)>(x=row.y);
+    ordered = sort<AXIS=2, DESCENDING=0>(x=remote.y);
+    offsets = arange<N=minimum(past + t + 1, WINDOW)>();
+    position = add(a=past, b=t);
+    candidate = sub(a=position.y, b=WINDOW - 1);
+    start = clamp_min(x=candidate.y, minimum=0);
+    recent = add(a=offsets.y, b=start.y);
+    recent_row = unsqueeze<AXIS=0>(x=recent.y);
+    recent_batch = unsqueeze<AXIS=0>(x=recent_row.y);
+    local = expand<AXIS=0, SIZE=B>(x=recent_batch.y);
+    union = cat<AXIS=2>(a=ordered.values, b=local.y, y=ids);
+}
+
+// Project the history once for the chunk. Gather and score one query's
+// selected KV rows at a time, sharing the row IDs across every head.
+module ernie_55_dsa_attention<B, H, Q, HD, V, TOP, WINDOW, REPORT>(
     in extent past[], in query[B, H, Q, HD], in keys[B, H, past + Q, HD],
-    in values[B, H, past + Q, V], in bias[B, 1, Q, past + Q],
-    out y[B, Q, H, V], out weights[B, H, Q, past + Q]) {
+    in values[B, H, past + Q, V], in indices[B, Q, minimum(past + Q, TOP)],
+    in bias[B, 1, Q, past + Q], out y[B, Q, H, V], out weights[B, H, Q, (REPORT ? past + Q : 0)]) {
     const scale[];
     const sink[H];
-    key_cols = swap_axis<AXIS0=2, AXIS1=3>(x=keys);
-    score = matmul(a=query, b=key_cols.y);
-    scaled = mul(a=score.y, b=scale);
-    masked = add(a=scaled.y, b=bias);
     sink_batch = unsqueeze<AXIS=0>(x=sink);
     sink_query = unsqueeze<AXIS=2>(x=sink_batch.y);
     sink_col = unsqueeze<AXIS=3>(x=sink_query.y);
     batched = expand<AXIS=0, SIZE=B>(x=sink_col.y);
-    expanded = expand<AXIS=2, SIZE=Q>(x=batched.y);
-    combined = cat<AXIS=3>(a=masked.y, b=expanded.y);
-    maximum = ernie_55_dsa_row_max(x=combined.y);
-    stabilized = sub(a=combined.y, b=maximum.y);
-    probabilities = softmax<AXIS=3>(x=stabilized.y);
-    no_sink = slice<AXIS=3, START=0, STOP=past + Q, STEP=1>(x=probabilities.y);
-    narrowed = ernie_55_dsa_bf16(x=no_sink.y, y=weights);
-    output = matmul(a=weights, b=values);
-    token_order = swap_axis<AXIS0=1, AXIS1=2>(x=output.y);
+    prototype = slice<AXIS=3, START=0, STOP=1, STEP=1>(x=query);
+    shape = expand<AXIS=3, SIZE=V>(x=prototype.y);
+    blank = full_like(x=shape.y, value=0);
+    report = slice<AXIS=3, START=0, STOP=(REPORT ? past + Q : 0), STEP=1>(x=bias);
+    all_heads = expand<AXIS=1, SIZE=H>(x=report.y);
+    zeros = full_like(x=all_heads.y, value=0);
+    for queries[t in 0:Q; carry context=blank.y, diagnostics=zeros.y] {
+        rows = ernie_55_dsa_rows<Q=Q, TOP=TOP, WINDOW=WINDOW>(
+            past=past, t=t, indices=indices);
+        column = unsqueeze<AXIS=3>(x=rows.ids);
+        heads = expand<AXIS=1, SIZE=H>(x=column.y);
+        key_ids = expand<AXIS=3, SIZE=HD>(x=heads.y);
+        value_ids = expand<AXIS=3, SIZE=V>(x=heads.y);
+        picked_keys = gather<AXIS=2>(x=keys, indices=key_ids.y);
+        picked_values = gather<AXIS=2>(x=values, indices=value_ids.y);
+        slots = unsqueeze<AXIS=2>(x=rows.ids);
+        row_bias = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=bias);
+        picked_bias = gather<AXIS=3>(x=row_bias.y, indices=slots.y);
+        q = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=query);
+        key_cols = swap_axis<AXIS0=2, AXIS1=3>(x=picked_keys.y);
+        score = matmul(a=q.y, b=key_cols.y);
+        scaled = mul(a=score.y, b=scale);
+        masked = add(a=scaled.y, b=picked_bias.y);
+        combined = cat<AXIS=3>(a=masked.y, b=batched.y);
+        maximum = ernie_55_dsa_row_max(x=combined.y);
+        stabilized = sub(a=combined.y, b=maximum.y);
+        probabilities = softmax<AXIS=3>(x=stabilized.y);
+        no_sink = slice<AXIS=3, START=0, STOP=minimum(past + t + 1, TOP + WINDOW), STEP=1>(x=probabilities.y);
+        narrowed = ernie_55_dsa_bf16(x=no_sink.y);
+        output = matmul(a=narrowed.y, b=picked_values.y);
+        write = slice_scatter<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=context, src=output.y);
+        next(context) = write.y;
+        IF (REPORT == 1) {
+            empty_row = slice<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=zeros.y);
+            targets = expand<AXIS=1, SIZE=H>(x=slots.y);
+            restored = scatter<AXIS=3>(x=empty_row.y, indices=targets.y, values=narrowed.y);
+            report_row = slice_scatter<AXIS=2, START=t, STOP=t + 1, STEP=1>(x=diagnostics, src=restored.y);
+            next(diagnostics) = report_row.y;
+        }
+        else {
+            next(diagnostics) = diagnostics;
+        }
+    }
+    weights = diagnostics;
+    token_order = swap_axis<AXIS0=1, AXIS1=2>(x=context);
     tokens = contiguous(x=token_order.y, y=y);
 }
 

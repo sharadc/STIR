@@ -9,12 +9,16 @@ Use `DECODE=0` for prefill and chunks, then `DECODE=1` for one token
 after a committed prefix. At the start of each call, set
 `LOCAL=min(past, 127)`, `PENDING=past % 128` and `HISTORY=floor(past / 128)`.
 
-In single-token decode, each indexed layer scans the index keys and
-combines up to 2,048 remote positions with the latest 128 positions,
-including the new token. It gathers those latent and rotary rows in cache
-order. It applies the key projection to the query, normalizes scores with
-the learned sink and projects the weighted latent once per head. This
-changes BF16 rounding. The full indexed cache remains available for
+In every phase each indexed layer scans the index keys and combines
+up to 2,048 remote positions with the latest 128 positions through the
+current token. During prefill and chunk continuation it projects each
+history row once and gathers the selected keys and values separately for
+each query. Only those rows participate in the attention products.
+
+In single-token decode the layer gathers the selected latent and rotary
+rows in cache order. It applies the key projection to the query, normalizes
+scores with the learned sink and projects the weighted latent once per
+head. This changes BF16 rounding. The full indexed cache remains available for
 future queries. The 37 compressed-attention layers keep their original
 windowing and pooling.
 

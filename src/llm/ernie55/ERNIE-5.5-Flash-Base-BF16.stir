@@ -73,7 +73,7 @@ module ernie_55_text_cached<B, Q, LAYERS, D, HC, ITERATIONS, VOCAB, H, LATENT, H
     FOR layers[i in 0:LAYERS] {
         static indexed_layer = i == 0 ? 0 : (i % 7 == 0 ? 1 : 0);
         IF (indexed_layer == 1) {
-            indexed = ernie_55_layer7<ITERATIONS=ITERATIONS, H=H, QR=LATENT, KR=KR, NOPE=NOPE,
+            indexed = ernie_55_layer7<REPORT=0, ITERATIONS=ITERATIONS, H=H, QR=LATENT, KR=KR, NOPE=NOPE,
                 ROPE=ROPE, V=VALUE, IH=IH, ID=ID, INDEX_TOP=INDEX_TOP, WINDOW=WINDOW, VIRTUAL=VIRTUAL,
                 MAX_T=MAX_T, L=L, F=F, EXPERTS=EXPERTS, EXPERT_TOP=EXPERT_TOP, SHARED=SHARED>(
                 past=past, streams=layers[i - 1].updated, rope=attention_rope,

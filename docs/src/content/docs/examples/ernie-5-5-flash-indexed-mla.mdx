@@ -12,12 +12,22 @@ import branch from '../../../../../src/llm/ernie55/ERNIE-5.5-Flash-BF16-Layer-7-
 `ernie_55_flash_indexed_mla<B, Q>` runs the layer-seven attention in the
 Base and Preview BF16 releases. Supply normalized BF16 hidden rows, main
 rotary cosine and sine tables `[B, Q, 32]`, and the additive causal bias
-`[B, 1, Q, past + Q]`.
+`[B, 1, Q, past + Q]`. Use zero for visible keys and the BF16 finite
+minimum for future keys and left padding.
 
-The indexer scores older keys and selects up to 2,048 per query. The MLA
-attention combines those selected keys with the local 128-token window,
-then applies virtual-head mixing and the query gate. `selected` marks the
-remote picks and `weights` reports attention over the combined history.
+For each zero-based query `t`, the indexer selects up to 2,048 keys older
+than the latest 128 positions. The attention layer gathers the selected
+keys and values in cache order, followed by the local window through
+the current token. It scores `min(past + t + 1, 2176)` positions per head.
+The learned sink participates in normalization. Virtual-head mixing and
+the query gate produce `y[B, Q, 4096]`.
+
+The component reports the remote picks as a Boolean
+`selected[B, Q, past + Q]` and the BF16 probabilities as
+`weights[B, 64, Q, past + Q]`. These probabilities include the local
+positions, with zeros at unselected and masked positions. Their sum can
+be below one because the sink has no output column. The full decoders
+skip reconstruction of both diagnostic tensors.
 
 Start with empty latent, rotary, and index caches and `past=0`. Carry all
 three returned states forward and advance `past` by `Q` on each call.
