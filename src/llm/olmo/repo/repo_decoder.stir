@@ -1,0 +1,116 @@
+from llm.llama.ops import embedding, rope_tables, qk_scores;
+from llm.olmo.olmo3_decoder import olmo3_block;
+from llm.qwen3_5.ops import fc, ffn;
+from llm.granite.ops import norm;
+from llm.cohere_dense.ops import attention_mask;
+from torch.binary_ops import add, mul;
+from torch.unary_ops import silu, cos, sin, neg;
+from torch.nn_ops import softmax;
+from torch.linalg_ops import matmul;
+from torch.shape_ops import unflatten, flatten, swap_axis, cat, chunk, unsqueeze;
+
+bundle repo_tables<B, H, Q, HD> {
+    cosine[B, H, Q, HD];
+    sine[B, H, Q, HD];
+}
+
+bundle cache_tensors<B, H, T, MAX_T, HD> {
+    keys[B, H, (T:MAX_T), HD];
+    values[B, H, (T:MAX_T), HD];
+}
+
+module repo_decoder<B, Q, D, FFN_DIM, H, HD, LAYERS, START, VOCAB, MAX_T>(
+    in extent past[B], in token_ids[B * Q], out logits[B * Q, VOCAB]) {
+    const inv_freq[exact_div(HD, 2)];
+    embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
+    tables = rope_tables<Q=Q, D=HD>(past=past, inv_freq=inv_freq);
+    extent total = add(a=past, b=Q);
+    FOR layers[i in 0:LAYERS] {
+        IF (i < START) {
+            block = olmo3_block<
+                FFN_DIM=FFN_DIM, H=H, KV=H, HD=HD, WINDOW=MAX_T, LOCAL=0, MAX_T=MAX_T>(
+                past=past, total=total.y, keep=total.y, rope=tables.rope,
+                x=((i == 0) ? rows.y : layers[i - 1].block.y));
+        }
+        else {
+            block = repo_block<FFN_DIM=FFN_DIM, H=H, HD=HD, MAX_T=MAX_T>(
+                past=past, total=total.y, inv_freq=inv_freq, x=layers[i - 1].block.y);
+        }
+    }
+    final_norm = norm(x=layers[LAYERS - 1].block.y);
+    vocabulary = fc<OUTPUT_DIM=VOCAB>(x=final_norm.y);
+    flat = flatten<AXIS=0>(x=vocabulary.y, y=logits);
+}
+
+module repo_block<B, Q, D, FFN_DIM, H, HD, MAX_T>(
+    in extent past[B], in extent total[B], in inv_freq[exact_div(HD, 2)],
+    in x[B, Q, D], out y[B, Q, D]) {
+    attention = repo_attention<H=H, HD=HD, MAX_T=MAX_T>(
+        past=past, total=total, inv_freq=inv_freq, x=x);
+    attention_output_norm = norm(x=attention.y);
+    residual = add(a=x, b=attention_output_norm.y);
+    ffn = ffn<FFN_DIM=FFN_DIM>(x=residual.y);
+    ffn_output_norm = norm(x=ffn.y);
+    result = add(a=residual.y, b=ffn_output_norm.y, y=y);
+}
+
+module repo_positions<B, Q, D, H, HD>(
+    in x[B, Q, D], in inv_freq[exact_div(HD, 2)], out rope: repo_tables<B, H, Q, HD>) {
+    const attention_factor[];
+    gate = fc<OUTPUT_DIM=exact_div(D, 8)>(x=x);
+    content = fc<OUTPUT_DIM=exact_div(D, 8)>(x=x);
+    activated = silu(x=gate.y);
+    product = mul(a=activated.y, b=content.y);
+    final = fc<OUTPUT_DIM=H>(x=product.y);
+    positions = swap_axis<AXIS0=1, AXIS1=2>(x=final.y);
+    columns = unsqueeze<AXIS=3>(x=positions.y);
+    angles = mul(a=columns.y, b=inv_freq);
+    repeated = cat<AXIS=3>(a=angles.y, b=angles.y);
+    cosines = cos(x=repeated.y);
+    sines = sin(x=repeated.y);
+    scaled_cosine = mul(a=cosines.y, b=attention_factor, y=rope.cosine);
+    scaled_sine = mul(a=sines.y, b=attention_factor, y=rope.sine);
+}
+
+module repo_rotate<B, H, Q, HD>(
+    in x[B, H, Q, HD], in rope: repo_tables<B, H, Q, HD>, out y[B, H, Q, HD]) {
+    halves = chunk<AXIS=3>(x=x);
+    negative_right = neg(x=halves.right);
+    rotated_half = cat<AXIS=3>(a=negative_right.y, b=halves.left);
+    original_cosine = mul(a=x, b=rope.cosine);
+    rotated_sine = mul(a=rotated_half.y, b=rope.sine);
+    rotated = add(a=original_cosine.y, b=rotated_sine.y, y=y);
+}
+
+module repo_attention<B, Q, D, H, HD, MAX_T>(
+    in extent past[B], in extent total[B], in inv_freq[exact_div(HD, 2)],
+    in x[B, Q, D], out y[B, Q, D]) {
+    state cache: cache_tensors<B, H, jagged(past), MAX_T, HD>;
+
+    q_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    k_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    v_projection = fc<OUTPUT_DIM=H * HD>(x=x);
+    q_norm = norm(x=q_projection.y);
+    k_norm = norm(x=k_projection.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_norm.y);
+    k_heads = unflatten<AXIS=2, FACTOR=H>(x=k_norm.y);
+    v_heads = unflatten<AXIS=2, FACTOR=H>(x=v_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    k = swap_axis<AXIS0=1, AXIS1=2>(x=k_heads.y);
+    v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
+    positions = repo_positions<H=H, HD=HD>(x=x, inv_freq=inv_freq);
+    q_rotary = repo_rotate(x=q.y, rope=positions.rope);
+    k_rotary = repo_rotate(x=k.y, rope=positions.rope);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_rotary.y);
+    append_v = cat<AXIS=2>(a=cache.values, b=v.y);
+    next(cache.keys) = append_k.y;
+    next(cache.values) = append_v.y;
+    scores = qk_scores(total=total, q=q_rotary.y, k=append_k.y);
+    masked = attention_mask<WINDOW=MAX_T, SLIDING=0>(past=past, total=total, x=scores.scores);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    context = matmul(a=probabilities.y, b=append_v.y);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}

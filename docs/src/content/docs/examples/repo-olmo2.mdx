@@ -1,0 +1,53 @@
+---
+title: RePo-OLMo2
+description: Run Sakana AI’s RePo decoder with a prompt, a cached chunk or a single new token.
+---
+
+import EntryInterfaces from '../../../components/EntryInterfaces.astro';
+
+## Usage
+
+Call `repo_olmo2_7b_stage2_l10` for Sakana AI’s RePo-OLMo2-7B-stage2-L10.
+Set `B` to the number of sequences and `Q` to the number of new tokens per
+sequence at elaboration. Both are positive integers. All rows in a call
+take the same number of new tokens. Each row can have a different prefix
+length `past[b]`, with `0 ≤ past[b] ≤ 65,536 − Q`.
+
+Pass integer `past[B]` and `token_ids[B * Q]` in batch-major order. The
+token at offset `b * Q + j` belongs to sequence `b` at position
+`past[b] + j`. Token IDs range from 0 to 100,351. The module builds its
+causal mask internally and returns raw `logits[B * Q, 100352]` in the same
+row order. To sample the next token for sequence `b`, use row
+`b * Q + Q - 1`. The BF16 binding uses 64-bit integer inputs and BF16
+logits and cache tensors.
+
+| Call | Set at elaboration | Supply | State after the call |
+| --- | --- | --- | --- |
+| Prefill | `Q` = prompt length | All-zero `past`, empty K/V and prompt IDs | `Q` rows per sequence in each cache |
+| Cached chunk | `Q > 1` | Prefix lengths, matching K/V and only the new IDs | Append `Q` rows per sequence |
+| Decode | `Q = 1` | Prefix lengths, matching K/V and one new ID per sequence | Append one row per sequence |
+
+### Carry the cache forward
+
+Each of the 32 layers updates `decoder.layers[i].block.attention.cache.keys`
+and `decoder.layers[i].block.attention.cache.values`. The logical layout
+for each sequence is 32 heads × prefix length × 128 channels. Keep the
+rotated keys and unrotated values together, in the same batch order.
+
+1. With `B = 2`, `Q = 3`, start at `past = [0, 0]` and pass six prompt IDs.
+   Save all 32 pairs of `next(cache.keys)` and `next(cache.values)`. Use
+   logits rows 2 and 5 to select the two continuation IDs.
+2. With `B = 2`, `Q = 1`, restore those pairs, set `past = [3, 3]` and
+   pass just the two selected IDs. Save the new pairs and advance to
+   `past = [4, 4]` for another decode.
+
+### What changes with RePo
+
+Layers 0–9 use ordinary rotary positions. In layers 10–31, each head
+predicts a continuous rotary position from the current hidden state
+using learned gate, content and output projections. These positions
+affect queries and keys. The causal mask still follows token order.
+The caller supplies no position tensor or additional recurrent state.
+Start with an empty cache when switching from an ordinary OLMo 2 decoder.
+
+<EntryInterfaces />

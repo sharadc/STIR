@@ -1,0 +1,8 @@
+from repo_decoder import repo_decoder;
+
+module repo_olmo2_7b_stage2_l10<B, Q>(in extent past[B], in token_ids[B * Q],
+    out logits[B * Q, 100352]) {
+    decoder = repo_decoder<
+        D=4096, FFN_DIM=11008, H=32, HD=128, LAYERS=32, START=10, VOCAB=100352, MAX_T=65536>(
+        past=past, token_ids=token_ids, logits=logits);
+}
