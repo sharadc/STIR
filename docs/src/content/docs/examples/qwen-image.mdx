@@ -119,3 +119,46 @@ at `max(h // 2, w // 2)`, and the last text index must be below 4,096.
    latent normalization before decoding.
 
 <EntryInterfaces usage="denoise-a-packed-image" />
+
+## Edit a target image
+
+Run one denoising step with a noisy target and clean reference images.
+The caller supplies the encoded prompt, normalized VAE latents and
+rotary tables. Choose the module by checkpoint.
+
+| Checkpoint | Entry | References | Timestep for reference rows |
+| --- | --- | --- | --- |
+| Qwen-Image-Edit | `qwen_image_edit` | One | Current |
+| Qwen-Image-Edit-2509 | `qwen_image_edit` | One or more | Current |
+| Qwen-Image-Edit-2511 | `qwen_image_edit_2511` | One or more | Zero, set internally |
+
+Set positive `B` (batch), `N` (target positions), `R` (total reference
+positions) and `S` (padded prompt length) at elaboration. Each row in
+the batch uses the same ordered grids. For each image, divide the
+prepared pixel height and width by 16 to get its packed grid. For
+example, a 32 by 32 target grid and two 16 by 16 reference grids give
+`N=1024` and `R=512` on 2509 or 2511.
+
+| Port | What to pass or read |
+| --- | --- |
+| `target[B,N,64]` | BF16 packed noise or the latest scheduler sample. Flatten 2 by 2 latent cells in row order. Inside each cell, flatten channel, row, then column. |
+| `references[B,R,64]` | BF16 clean VAE encodings. Subtract the per-channel VAE mean and divide by the standard deviation before packing. Concatenate in prompt order. |
+| `text[B,S,3584]` | BF16 final Qwen2.5-VL states for the images and edit instruction. Use the checkpoint's edit template. Remove padding and the first 64 template positions per row, then right-pad to `S`. |
+| `valid[B,S]` | Boolean true for visible prompt keys. Every image key is visible. |
+| `timestep[B]` | BF16 current scheduler timestep divided by 1,000. Supply a single value per example even for 2511. |
+| `image_rope[N+R,64,2]`, `text_rope[S,64,2]` | FP32 real and imaginary parts of the two rotary tables. **Target first**, then references. |
+| `velocity[B,N,64]` | BF16 prediction for the target only, in the same packing as `target`. |
+
+For the example above, call the transformer's `pos_embed` with
+`[[(1,32,32), (1,16,16), (1,16,16)]] * B`, `max_txt_seq_len=S` and
+the target device. Apply `torch.view_as_real` to each table. Preserve
+the individual grids even when two references have the same size.
+
+1. Call with the initial target noise at the first timestep. Combine
+   prompt predictions if using guidance and give the target and
+   velocity to the scheduler.
+2. Pass the updated target at the next timestep. Keep the references,
+   encoded prompt, validity mask and position tables fixed. The
+   scheduler owns its history. The entry carries no hidden state.
+
+<EntryInterfaces usage="edit-a-target-image" />
