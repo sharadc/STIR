@@ -7,32 +7,19 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/hunyuan/base/Hy4-base-text.stir?raw';
-import serving from '../../../../../src/llm/hunyuan/base/Hy4-base-text-Serving.stir?raw';
-
-## Optimized inference
-
-Call `hy4_base_text_serving<B, Q, LAST_ONLY, DECODE>` with unpadded integer IDs `[B, Q]`.
-All `B` sequences must have the same committed length `past`. The limit is `past + Q <= 1048576`.
-Use `LAST_ONLY=0` for FP32 logits `[B, Q, 120832]` or `LAST_ONLY=1` for `[B, 1, 120832]`.
-Both settings update the cache for all `Q` new tokens.
-
-Start with empty state, `DECODE=0, Q=3` and `past=0`. For the next token, set `DECODE=1, Q=1`,
-pass `past=3` and carry the [177 BF16 cache tensors](#carry-the-compressed-cache) returned by prefill.
-Each layer gathers up to 2,048 selected positions from its own latent and rotary histories. The query
-is projected into latent space and the weighted context is projected back to the value channels.
-
-After that call, use `past=4` and the updated state. Use `DECODE=0` for cold starts and cached chunks.
-Multi-token queries always run the expanded path.
-
-<EntryInterfaces usage="optimized-inference" />
-
-<Code code={serving} lang="stir" title="Hy4-base-text-Serving.stir" />
 
 ## Usage
 
-The entry below keeps the expanded attention calculation for comparison.
+Call `hy4_base_text<B, Q, LAST_ONLY, DECODE>` with unpadded integer IDs
+`[B, Q]`. All `B` sequences must have the same committed length `past`.
+Keep `past + Q <= 1048576`. Set `LAST_ONLY=0` for FP32 logits
+`[B, Q, 120832]` or `LAST_ONLY=1` for `[B, 1, 120832]`. Both update
+the cache for all `Q` new tokens. [Pinned Tencent release](https://huggingface.co/tencent/Hy4-base/tree/675c0473ce606f8f8f1e9c079de1caa79eb1db40)
 
-The `hy4_base_text<B, Q, LAST_ONLY>` entry accepts unpadded token IDs `[B, Q]` and a uniform prefix length `past`. It returns FP32 logits for a 120,832-token vocabulary. Set `LAST_ONLY=1` to project only the final query row. The text context supports up to 1,048,576 positions. [Pinned Tencent release](https://huggingface.co/tencent/Hy4-base/tree/675c0473ce606f8f8f1e9c079de1caa79eb1db40)
+Use `DECODE=0` for a fresh prompt or cached chunk. For one new token per
+sequence after prefill, set `DECODE=1, Q=1`. Each layer scores selected
+rows in latent space and projects the weighted context into the value
+channels. Multi-token calls use expanded keys and values.
 
 <EntryInterfaces />
 
@@ -44,7 +31,7 @@ The decoder keeps four residual streams. Its first feed-forward layer is dense. 
 
 ## Carry the compressed cache
 
-For a fresh sequence, set `past=0` and supply empty state. A three-token prefill followed by a one-token decode uses `Q=3` on the first call and `past=3, Q=1` on the next. Carry every updated tensor into the next call.
+For a fresh sequence, set `past=0` and supply empty state. A three-token prefill followed by a one-token decode uses `DECODE=0, Q=3` on the first call and `DECODE=1, past=3, Q=1` on the next. Carry every updated tensor into the next call.
 
 | State | Shape after a call | Count |
 | --- | --- | ---: |

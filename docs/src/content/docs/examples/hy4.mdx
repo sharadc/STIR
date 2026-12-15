@@ -7,55 +7,38 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/llm/hunyuan/Hy4-preview.stir?raw';
-import serving from '../../../../../src/llm/hunyuan/Hy4-preview-Serving.stir?raw';
-
-## Optimized inference
-
-Use `hy4_preview_serving<B, Q, DECODE>` for unpadded text. Flatten the integer token IDs for `B` sequences
-of `Q` new tokens in batch-major order. The BF16 logits have shape `[B * Q, 120832]` in the same order.
-Each element of `past[B]` counts the tokens already committed for that sequence. Keep each length plus
-`Q` at or below 1,048,576.
-
-For a five-token prompt, set `B=1, Q=5, DECODE=0`, pass `past=[0]` and start with empty state.
-Then set `Q=1, DECODE=1`, pass `past=[5]` and the next token ID, and carry forward all 78 latent and rotary
-cache pairs and the 21 index-key caches. After this step the next prefix length is six.
-[Reuse the same BF16 snapshots](#reuse-indexed-attention-state) in either mode.
-
-Use `DECODE=1` only for one new token per sequence with a populated prefix in every row.
-Each layer gathers up to 2,048 selected latent and rotary rows, scores in latent space and projects
-the weighted result once. A shared layer reuses the selection, with its own cached values.
-Set `DECODE=0` for a cold start, even with one token. Multi-token chunks use the expanded path.
-
-<EntryInterfaces usage="optimized-inference" />
-
-<Code code={serving} lang="stir" title="Hy4-preview-Serving.stir" />
 
 ## Usage
 
-The entry below keeps the expanded attention calculation for comparison.
+Call `hy4_preview<B, Q, DECODE>` with `B` unpadded sequences of `Q` new tokens.
+Flatten the integer IDs in batch-major order. The BF16 logits have shape
+`[B * Q, 120832]` in the same order. Each value in `past[B]` counts the committed
+tokens for that sequence. Keep each length plus `Q` at or below 1,048,576.
+[Hy4 Preview model card](https://huggingface.co/tencent/Hy4-preview)
 
-Hy4 carries four residual streams within each decoder call. Independent
-hyper-connections gate the streams before and after attention and
-feed-forward layers. After the first dense block, each layer combines
-one shared expert with eight selected experts from a bank of 256.
-[Hy4 model card](https://huggingface.co/tencent/Hy4-preview)
-
-Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
-
-Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+Use `DECODE=0` for a fresh prompt or a cached chunk. Start a five-token prompt
+with `B=1, Q=5, past=[0]` and empty state. For the next token, set
+`DECODE=1, Q=1, past=[5]` and supply the updated caches from prefill.
+After that call, use `past=[6]` with the latest snapshots.
+[Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
 
 <EntryInterfaces />
 
 ## Reuse indexed attention state
 
-All 78 layers store a compressed attention latent and rotary keys. The
-21 full-selector layers also store index keys. Each shared-selector layer
-receives the selected positions from the most recent full-selector layer
-within the same call. This layout has 177 persistent tensors.
+All 78 layers store BF16 latent and rotary keys. The 21 layers that compute
+a fresh selection also store index keys. Carry all 177 tensors into each
+new call. The other layers reuse the latest selected positions within the
+call, each reading its own latent and rotary rows.
 
-Pass batch-major token IDs and the absolute prefix length with each
-invocation. Start with empty state. Carry all updated latents, rotary keys,
-and index keys into the next call. The reference entry expands keys and values for all phases.
-The serving entry keeps them compressed during single-token decode.
+Set `DECODE=1` only for a single new token per sequence when every prefix
+is populated. Each layer scores up to 2,048 selected positions in latent
+space and projects the weighted result into the value channels.
+Multi-token calls use expanded keys and values.
+
+Hy4 carries four residual streams within each call. Independent
+hyper-connections gate the streams around attention and feed-forward
+layers. After the first dense layer, each layer combines one shared
+expert with eight selected experts from a bank of 256.
 
 <Code code={model} lang="stir" title="Hy4-preview.stir" />

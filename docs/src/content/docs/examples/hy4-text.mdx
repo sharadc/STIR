@@ -7,52 +7,29 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
 import source from '../../../../../src/llm/hunyuan/base/Hy4-base-text.stir?raw';
-import serving from '../../../../../src/llm/hunyuan/base/Hy4-base-text-Serving.stir?raw';
-
-## Optimized inference
-
-Bind the tuned checkpoint to `hy4_base_text_serving<B, Q, LAST_ONLY, DECODE>` and use its chat template.
-Pass unpadded integer IDs `[B, Q]` and a scalar `past` shared by the batch. Keep `past + Q <= 1048576`.
-The output is FP32 logits `[B, Q, 120832]` for `LAST_ONLY=0` or `[B, 1, 120832]` for `LAST_ONLY=1`.
-
-With an empty cache, prefill three tokens using `DECODE=0, Q=3, past=0`. Pass the 78 BF16 latent
-and rotary cache pairs and 21 index-key histories into the next call with one ID per row and
-`DECODE=1, Q=1, past=3`. This call scores up to 2,048 selected positions directly in latent space.
-Use the returned [cache layout](../hy4-base-text/#carry-the-compressed-cache) with `past=4` for
-the next step. Set `DECODE=0` for cold starts and cached chunks. Multi-token queries always
-run the expanded path.
-
-For prompts containing image or video placeholders, first [prepare the media inputs](#call-hy4_prepared_media).
-
-<EntryInterfaces usage="optimized-inference" />
-
-<Code code={serving} lang="stir" title="Hy4-base-text-Serving.stir" />
 
 ## Usage
 
-The entry below keeps the expanded attention calculation for comparison.
+Bind the tuned checkpoint to `hy4_base_text<B, Q, LAST_ONLY, DECODE>`
+and prepare the prompt with its tokenizer and chat template. Pass
+unpadded integer IDs `[B, Q]` for `B` sequences of `Q` new tokens and a
+scalar `past` shared by the batch. Keep `past + Q <= 1048576`.
 
-`tencent/Hy4` uses the shared `hy4_base_text<B, Q, LAST_ONLY>` entry for ordinary
-text generation. Bind the tuned checkpoint, and prepare the prompt with
-its tokenizer and chat template. Supply unpadded token IDs for `B`
-sequences of `Q` new tokens and the retained prefix length `past`.
+Use `LAST_ONLY=0` for FP32 logits `[B, Q, 120832]` or `LAST_ONLY=1` for
+`[B, 1, 120832]`. The checkpoint stores the head in BF16, and inference
+projects with FP32 weights. The caller handles sampling.
 
-Begin with `past = 0` and empty state. The 78 decoder layers maintain
-compressed BF16 KV states. Twenty-one layers own the token selection and
-its indexer cache. The other 57 consume the latest selection. Feed the
-returned state into the next call and advance `past` by `Q`.
+Start with `DECODE=0, Q=3, past=0` and empty cache state. Pass the 78 BF16
+latent and rotary cache pairs and 21 index-key histories into the next
+call with one token per row and `DECODE=1, Q=1, past=3`. This step scores
+up to 2,048 selected positions in latent space. Use the returned
+[cache layout](../hy4-base-text/#carry-the-compressed-cache) with `past=4`
+for the next step. Set `DECODE=0` for a cold start or a cached chunk.
+Multi-token queries use expanded keys and values.
 
-Use `LAST_ONLY=0` for logits over all current rows or `LAST_ONLY=1` for the last row
-of each sequence. The vocabulary projection returns FP32 logits with
-120,832 entries per row. The checkpoint stores the head in BF16, and
-inference projects with FP32 weights.
-
-The checks compare the tuned release's nested Transformers 5.25 text
-configuration with the flat Base configuration. Their decoder dimensions
-and layer plans match. Prefill, cached chunk, one-token continuation, and
-last-token readout have independent BF16 cache checks. The caller handles
-sampling and the separate DFly draft stack. Use the multimodal entry for
-a prepared prompt with image or video placeholders. [Hy4 multimodal prefill](../hy4-prepared-media/)
+Use [prepared media](#call-hy4_prepared_media) for prompts containing
+image or video placeholders. The separate DFly draft stack runs outside
+this text entry.
 
 [Pinned Hy4 release](https://huggingface.co/tencent/Hy4/tree/d5189e504c89ca3bcf58a2d1b58e5a9f2ecdbe3d), [Pinned Hy4 Base release](https://huggingface.co/tencent/Hy4-base/tree/675c0473ce606f8f8f1e9c079de1caa79eb1db40), [Pinned Transformers text implementation](https://github.com/huggingface/transformers/blob/100a003cfc8854ef2d743c259304ae05d4b97b1e/src/transformers/models/hy_v4_vl/modeling_hy_v4_vl.py)
 
