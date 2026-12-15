@@ -16,7 +16,22 @@ The `bienenelfe_1_1` entry accepts unpadded token IDs shaped `[B, Q]` and a scal
 
 ## Sparse and sliding attention
 
-The 50-layer decoder uses four sliding layers for every indexed layer. Sliding attention applies rotary embeddings and sees up to 513 tokens including the current query. Indexed attention uses unrotated queries and keys. Its indexers score the first 12 query heads against key head zero with NVFP4 activation rounding. At long prefixes, each indexer ranks groups of 16 keys to keep a pool of up to 16,384 keys. Each indexed layer then chooses up to 2,048 keys from that pool and also keeps the first eight and latest 128 visible keys. Earlier positions win ties.
+The 50-layer decoder uses four sliding layers for every indexed layer.
+Sliding attention applies rotary embeddings and sees up to 513 tokens,
+including the current query. Indexed attention uses unrotated queries and
+keys. For query `i` in a chunk, count `t = past + i + 1` visible positions,
+starting with `i = 0`.
+
+| Visible positions | How the indexed layer chooses keys |
+| --- | --- |
+| Up to 2,184 | Attend to the entire visible prefix. |
+| 2,185 through 16,384 | Keep the first eight positions and the latest 128. Select 2,048 more from the middle. |
+| Above 16,384 | A pool owner ranks groups of 16 and shares up to 16,384 candidate positions. Each indexed layer selects up to 2,048 middle positions from that pool. It always includes the first eight and latest 128 positions, even outside the pool. |
+
+Both rankings use the first 12 query heads and key head zero with NVFP4
+rounding. A partially visible group competes at score zero. Earlier
+positions win ties. The layer gathers the selected keys and values
+before rounding them for attention.
 
 Layers share candidate pools and key/value tensors through separate links. For example, layer 14 reads keys and values from layer 4 and computes a new pool. Layer 24 computes its own keys and values and reads the pool from layer 19. The first two layers use dense SwiGLU. Each remaining layer has a shared expert and selects six of 384 routed experts. [Pinned Transformers source](https://github.com/huggingface/transformers/blob/100a003cfc8854ef2d743c259304ae05d4b97b1e/src/transformers/models/kolibri1_1/modeling_kolibri1_1.py)
 

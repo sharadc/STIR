@@ -24,7 +24,10 @@ height and width for rescaling the predictions. Convert each image to
 RGB, resize the whole image to 640 × 640 with bilinear interpolation
 and divide the 8-bit channels by 255. Skip mean subtraction and padding.
 Pass the batch in channel-first order as BF16 `pixels[B,3,640,640]`.
-The fixed grid determines the position and anchor tables.
+The fixed grid determines the position and anchor tables. The detector
+ranks 8,400 spatial locations by each location's highest class score.
+It gathers the features and anchors for the top 300 locations and
+predicts initial boxes only for those rows.
 
 | BF16 output | How to use it |
 | --- | --- |

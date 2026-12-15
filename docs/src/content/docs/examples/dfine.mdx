@@ -25,6 +25,10 @@ image to 640 × 640 with bilinear interpolation and divide 8-bit values
 by 255. Skip padding and mean subtraction. Pass BF16 `pixels[B,3,640,640]`
 with channels first. Each batch is independent and carries no state.
 
+Nano ranks 2,000 spatial locations per image. The other sizes rank
+8,400. The highest class score at each location determines which 300
+feature rows and matching anchors enter the initial box prediction.
+
 | BF16 output | Interpretation |
 | --- | --- |
 | `logits[B,300,80]` | Final scores for 80 classes per query. Apply sigmoid independently to each score. |

@@ -44,6 +44,10 @@ are 0.05, 0.1, 0.2 and 0.4 from finest to coarsest. The binding stores
 their log-odds and masks anchors with any coordinate outside the open
 interval `(0.01, 0.99)`.
 
+The detector ranks each spatial row by its highest score over the
+prompt tokens. It gathers the 900 winning rows with their matching
+anchors, then predicts the initial boxes for the decoder.
+
 Read BF16 `scores[B, 900, T]` and `boxes[B, 900, 4]`. For a given query
 index, the box and its token scores belong together. The scores are raw
 logits over the live prompt positions. Apply sigmoid before thresholding
