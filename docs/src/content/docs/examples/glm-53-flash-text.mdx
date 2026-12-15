@@ -31,10 +31,10 @@ flattened to `token_ids[B * Q]` in batch-major order. Read BF16
 
 In every phase, the 11 indexed layers rank complete four-token pools.
 Each query attends to up to 512 winning pools plus its own unfinished
-tail of zero to three tokens. For example, a chunk starting at `past=9`
-has two complete pools and a two-token tail for its first query.
-Its third query can use all three complete pools. The maximum score
-width is 2,051 positions.
+tail of zero to three tokens. With `past=2048` and `Q=4`, successive
+queries score 2,049, 2,050, 2,051 and 2,048 positions. The fourth query
+closes a new pool, which competes with the other 512 for selection.
+Keep the full history so later queries can choose different pools.
 
 Prefill and cached chunks expand the keys and values once per layer
 and gather just the rows for the current query. Single-token continuation

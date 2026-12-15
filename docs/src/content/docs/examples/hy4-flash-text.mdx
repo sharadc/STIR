@@ -33,7 +33,12 @@ window or selected groups.
 
 ## Sliding and indexed attention
 
-The 42-layer decoder has 30 sliding layers with 64 query heads and 12 indexed layers with 32 query heads. Both use gated multi-head latent attention. Sliding layers attend over 512 recent positions including the current token. Indexed layers use all visible positions for the first 2,048 tokens. Each later query keeps the visible part of its own four-token group and selects 511 earlier complete groups using FP32 pooled keys. For example, at `past=2048, Q=1`, the current group contains one token. The 511 earlier groups and this token contribute exactly 2,045 positions.
+The 42-layer decoder has 30 sliding layers with 64 query heads and 12 indexed layers with 32 query heads. Both use gated multi-head latent attention. Sliding layers attend over 512 recent positions including the current token. Indexed layers use all visible positions for the first 2,048 tokens. Each later query keeps the visible part of its own four-token group and selects 511 earlier complete groups using FP32 pooled keys.
+
+For example, at `past=2048, Q=4`, successive queries gather 2,045,
+2,046, 2,047 and 2,048 rows. Each uses 511 earlier groups plus one
+through four rows of the current group. The fourth query still includes
+its own group when it fills.
 
 The decoder keeps four residual streams. Engram layers at one-based positions 2, 12, 22, and 32 hash the current token with up to two earlier tokens and use the resulting memory to update those streams. After the first dense layer, each feed-forward block selects 16 of 512 routed experts and combines them with a shared expert. [Pinned reference source](https://github.com/ManaEstras/transformers/blob/0522432a32b2e89b0020fe28e8ffed350992b561/src/transformers/models/hy_v4_flash/modeling_hy_v4_flash.py)
 

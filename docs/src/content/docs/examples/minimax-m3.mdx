@@ -53,10 +53,15 @@ The first row of the next 128-token block is now filled. Keep all
 Both decoders use a hidden width of 6,144, 64 query heads, four key/value
 heads and a head width of 128. Rotary position embedding covers 64
 channels per head. In each sparse layer, the Lightning Indexer reads the
-full prefix. Each key/value head selects up to 16 blocks of 128 positions.
-The current block counts toward this limit even when only one row is
-filled. During decode, attention gathers the selected keys, values and
-mask rows before scoring.
+full prefix. During prefill, cached chunks and decode, each key/value
+head gathers its own selected rows and their position masks for the
+16 query heads it serves.
+
+The current block counts toward the limit of 16 blocks of 128 positions.
+Only its visible rows are used. For example, with `past=2047` and `Q=2`,
+the first query sees 2,048 positions. The next query sees 15 complete
+blocks and one new row, or 1,921 positions. Keep the full key, value and
+index histories for subsequent calls.
 
 Layers 3–59 select four of 128 routed experts per token and run one
 shared expert. The archived BF16 comparisons cover prefill, decode,

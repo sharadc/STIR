@@ -45,15 +45,19 @@ and increment each `past[b]` by `Q`.
 
 ## Sparse attention and routing
 
-Each indexer selects up to 2,048 positions per query. In GLM-5.2 and
-GLM-5.3, the 57 sharing layers use their configured owner's row IDs with
-their own latent and rotary caches. The selection lasts for one call.
-Keep the entire history for the next query.
+Each query gathers up to 2,048 positions from its own sequence.
+For zero-based query `t` in a chunk, the visible length is
+`past[b] + t + 1`. During prefill and cached chunks, each layer expands
+the keys and values once and scores only the selected rows.
+Single-token decode applies the key projection to the query and the
+value projection to the weighted latent. This can affect BF16 rounding.
 
-During single-token decode, attention gathers the selected rows before
-scoring. It applies the key projection to the query and the value
-projection to the weighted latent. The changed order can affect BF16
-rounding. The first three blocks use dense feed-forward layers. Each
+In the GLM-5.2 and GLM-5.3 families, including the Macaron checkpoints
+above, 57 layers reuse row IDs from one of the 21 indexers. Each layer
+reads its own latent and rotary caches. Carry the full histories forward.
+The row selection lasts for one call.
+
+The first three blocks use dense feed-forward layers. Each
 of the other 75 blocks selects eight of 256 routed experts and runs one
 shared expert.
 

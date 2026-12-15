@@ -8,11 +8,12 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/multimodal/qwen4/Qwen3.8-Flash-Next.stir?raw';
 
-Flash-Next alternates Gated DeltaNet and indexed attention across 48 decoder
-layers. Each layer selects 10 of 512 routed experts. The shared vision tower
-processes both image patches and video frames. The model keeps the original
-token IDs through media embedding replacement so its lexical path can
-look up token n-grams.
+Qwen3.8 Flash-Next and Darwin-180B-RSI-R3 use the same 48-layer
+schedule. Every fourth layer uses Qwen Sparse Attention (QSA), and the
+other 36 use Gated DeltaNet. Each layer selects 10 of 512 routed experts.
+The shared vision tower processes both image patches and video frames.
+The model keeps the original token IDs through media embedding replacement
+so its lexical path can look up token n-grams.
 [Qwen model card](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/de4b8e4d43b917e7706784d8bb445c9af86a3540)
 
 ## Choose an entry
@@ -54,9 +55,12 @@ to 22 entries. Then use `P=22, past=22, Q=3, queries=3` for a chunk.
 Continue to use the original media offset.
 
 Gated DeltaNet states include convolution history and a recurrent matrix.
-Indexed layers carry keys, values and raw index keys. The lexical path
-carries token and convolution history. The position history is needed
-to compute rotary phases when the indexer pools earlier key blocks.
+Keep the indexed layers’ keys, values and raw index keys, along with
+the lexical path’s token and convolution history. Each query uses the
+saved positions to rank complete four-token blocks. It gathers up to
+512 winning blocks plus the unfinished tail. The
+[QSA chunk example](../qwen4-35b-text/#sparse-attention-and-routing)
+shows how the count changes when the tail becomes a complete block.
 
 <Code code={model} lang="stir" title="Qwen3.8-Flash-Next.stir" />
 

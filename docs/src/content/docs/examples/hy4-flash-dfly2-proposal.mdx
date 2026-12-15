@@ -20,12 +20,15 @@ into the same call.
 | `cosine`, `sine` | FP32 `[B, G × 6, 64]` split-layout M-RoPE tables for the draft slots. |
 | `target_head` | BF16 `[120832, 3072]` copy of the caller-owned Hy4-flash vocabulary projection in vocabulary-by-hidden order. |
 
-The correction combines a residual SwiGLU update with two attention
-reads. The target read uses the listed context keys. The gated block
-read sees the current slot and its earlier slots in the same block.
-Both reads use the released FP32 sinks and the block read uses learned
-relative and gate biases. Empty target context still permits the block
-read.
+For each slot, list committed target IDs from `0` through `C - 1`.
+The target read gathers at most `min(C, K)` positions. With `C=3` and
+`K=4`, the list `[2, -1, 2, 0]` selects rows 0 and 2.
+
+The correction combines a residual SwiGLU update with the target read
+and a gated block read. Even when the target list is all `-1`, the
+block read sees the current and earlier slots in the same six-slot block.
+Both reads use FP32 sinks. The block read uses learned relative and gate
+biases.
 
 `corrected` contains BF16 `[B, G × 6, 3072]` hidden states, and `logits`
 contains BF16 `[B, G × 6, 120832]` vocabulary scores from the supplied

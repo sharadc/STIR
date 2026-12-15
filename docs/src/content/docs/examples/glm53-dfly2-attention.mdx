@@ -26,6 +26,8 @@ Pass the six draft hidden rows as `x[B, 6, 4096]` and the `C` committed
 target latents as `target_latent[B, C, 512]`. Each `indices[B, 6, K]` row
 addresses the `C` target latents followed by the six current draft
 latents. Use `-1` for unused entries. A row filled with `-1` returns zero.
+Each occurrence of an ID contributes to attention, so list each ID once
+unless you intend to give it extra weight.
 
 For `C=32`, the first draft slot can read a target position such as `11`
 and its own draft position `32`. Keeping later draft positions out of
@@ -48,7 +50,14 @@ fusion at slot zero. The other five rows are zero.
 
 `glm53_flash_dfly2_b6_correction<B, G, C>` takes `G` consecutive six-slot draft blocks per batch row. Supply the backbone hidden states and the preceding token embeddings, both shaped `[B, G * 6, 4096]`. The entry returns corrected hidden states with the same shape and BF16 precision.
 
-Pass the prepared `context_latent[B, C, 512]` from the drafter's final target tap, zero-based layer 43, with at least one target row. Each `context_indices[B, G * 6, 2048]` row addresses those `C` target rows. Use `-1` for unused entries. Repeated IDs refer to the same row in the attention mask.
+Pass the prepared `context_latent[B, C, 512]` from target layer 43
+(zero-based), with `C >= 1`. Each `context_indices[B, G * 6, 2048]` row
+addresses only those committed target rows. Supply IDs from `0` through
+`C - 1` and `-1` for unused slots.
+
+Correction counts each target ID once, even if it occurs several times.
+Each slot scores at most `min(C, 2048)` positions. For example, with
+`C=3`, the IDs `2, 2, -1, 0` followed by padding select rows 0 and 2.
 
 The correction adds a SwiGLU update and an attentive read. Each slot can read its selected context and the current and preceding slots of its own block. The block read has a per-head sink, a relative-distance bias and a learned gate. A fully masked context row gets its attention contribution from the gated block read. [Pinned AngelSpec attentive correction](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/attentive_correction.py)
 

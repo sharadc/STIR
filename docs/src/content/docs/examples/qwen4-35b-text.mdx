@@ -32,11 +32,17 @@ including the prefix. [Qwen4 release](https://huggingface.co/blog/qwen4)
 ## Sparse attention and routing
 
 The 40 decoder layers repeat three Gated DeltaNet layers followed by
-one Qwen Sparse Attention (QSA) layer. Each QSA query selects up to 512
-complete blocks of four visible tokens and includes any visible tokens
-from the current incomplete block. The decoder has four gated residual
-streams, a hashed trigram embedding in the second layer, and 256 routed
-experts with eight selected per token.
+one Qwen Sparse Attention (QSA) layer. Each query ranks the complete
+four-token blocks in its visible prefix. It gathers up to 512 of those
+blocks plus all tokens in the unfinished block.
+
+For example, a chunk with `past=2048` and `queries=4` attends to 2,049,
+2,050, 2,051, then 2,048 positions. The fourth token completes a block,
+so that block now competes for one of the 512 slots. Retain the full
+history because the next query can choose different blocks.
+
+The decoder has four gated residual streams, a hashed trigram embedding
+in the second layer, and 256 routed experts with eight selected per token.
 
 ## Carry state between calls
 

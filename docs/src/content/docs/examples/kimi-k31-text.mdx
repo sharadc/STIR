@@ -19,7 +19,7 @@ The Kimi K3.1 Pro text entry accepts a contiguous, unpadded batch of token IDs a
 
 ## Layer structure
 
-The decoder uses 69 Kimi Delta Attention layers and 24 indexed MLA layers. Indexed MLA appears in every fourth layer and in layer 93. Each indexed layer selects its own 2,048 causal key positions. The selector uses the retained NoPE suffix and two cache tensors. [Indexed MLA guide]({base + '/examples/kimi-k31-indexed-mla/'})
+The decoder uses 69 Kimi Delta Attention layers and 24 indexed MLA layers. Indexed MLA appears in every fourth layer and in layer 93. Each indexed layer selects up to 2,048 visible positions per query. It gathers those latent rows, including the unrotated suffix, and keeps the full history for later calls. [Indexed MLA guide]({base + '/examples/kimi-k31-indexed-mla/'})
 
 The first layer uses a dense feed-forward network. The remaining 92 layers route each token to 16 of 896 experts in the 3,584-wide latent space. The routed result is reduced before its RMS normalization and expansion. The shared experts process the original hidden width. Attention residuals read the current running prefix and the completed block snapshots at each attention and feed-forward boundary. The text stack saves one snapshot per 12 layers, including the embedding at the first boundary.
 

@@ -28,10 +28,11 @@ where present. Feed them back at the same paths with the next token and
 `B=1, Q=1, DECODE=1, past=[5]`. The next call starts at `past=[6]` with
 the newly returned histories.
 
-On single-token decode, each active indexer scans the full prefix and
-the current row. Attention gathers at most 2,048 selected latent rows
-and their rotary channels where present. It applies the key projection
-to the scaled query and the value projection to the reduced context.
+Each active indexer ranks the visible prefix through the current token.
+Prefill and cached chunks gather up to 2,048 expanded key and value rows
+per query. Single-token decode gathers the selected latent rows and
+their rotary channels where present, applies the key projection to the
+scaled query, then projects the weighted latent into value channels.
 Keep the full histories because the next query can select different rows.
 
 [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)

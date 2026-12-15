@@ -13,7 +13,11 @@ in 24 Kimi-K3.1 Pro decoder layers. Pass BF16 text activations
 `x[B, Q, 7168]` and an integer `past` shared across the batch. Each
 query returns up to 2,048 visible key positions in
 `selected[B, Q, 2048]` and a BF16 activation in `y[B, Q, 7168]`.
-The index output uses int32 and fills unused slots with `-1`.
+The index output uses int32 and fills unused slots with `-1`. The combined
+entry scores only the valid prefix of each selection. For example,
+`past=2, Q=3` produces three, four and five valid positions for the
+successive queries. Carry both updated caches into the next call with
+`past=5`.
 [Kimi K3.1 Pro text decoder]({base + '/examples/kimi-k31-text/'})
 
 ## Use the indexer and attention separately
@@ -24,6 +28,12 @@ The index output uses int32 and fills unused slots with `-1`.
 ReLU scores. `kimi_k31_sparse_gated_mla` takes prepared positions
 together with the original activations. The 96 MLA heads attend
 only to the selected latents, then apply the per-token output gate.
+
+When supplying `selected` yourself, use positions from `0` through
+`past + t` for zero-based query `t`. The standalone attention entry
+checks all 2,048 slots, so `-1` can occur anywhere. A repeated position
+contributes once per occurrence. Use distinct IDs to match the indexer.
+An all-`-1` row contributes zero attention context.
 
 The 64 learned suffix channels in the MLA latent pass through
 without a positional transform. The indexer also uses unrotated
