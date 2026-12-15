@@ -1,3 +1,4 @@
+from deepseek_v2_absorbed_attention import deepseek_v2_absorbed_attention;
 from deepseek_decoder import deepseek_decoder;
 from ops import routing_tensors;
 from llm.llama.ops import fc, rms_norm;
@@ -9,7 +10,7 @@ from torch.selection_ops import scatter, topk, where;
 from torch.shape_ops import expand, flatten, unflatten, unsqueeze;
 from torch.unary_ops import bitwise_not;
 
-module deepseek_coder_v2<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 102400]) {
+module deepseek_coder_v2<B, Q, DECODE>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 102400]) {
     static PLAN = [
         {sparse_ffn: 0},
         {sparse_ffn: 1},
@@ -83,6 +84,15 @@ module deepseek_coder_v2<B, Q>(in extent past[B], in token_ids[B * Q], out logit
         IF (PLAN[i].sparse_ffn) {
             replace decoder.layers[i].block.ffn.router with v2_group_limited_router<
                 EXPERTS=160, TOP_K=6, GROUPS=8, TOP_GROUPS=3>;
+        }
+    }
+    IF (DECODE == 1) {
+        IF (Q == 1) {
+            FOR (i in 0:60) {
+                replace decoder.layers[i].block.attention with deepseek_v2_absorbed_attention<
+                    QUERY_HEADS=128, LATENT_DIM=512, NOPE_DIM=128, ROPE_DIM=64, VALUE_DIM=128,
+                    MAX_T=163840>;
+            }
         }
     }
 }

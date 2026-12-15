@@ -1,7 +1,8 @@
+from m3_selected import m3_selected_attention;
 from m3_decoder import m3_decoder;
 from m3_ops import dense_ffn;
 
-module minimax_m3_1_flash<B, Q>(in extent past[], in token_ids[B * Q], out logits) {
+module minimax_m3_1_flash<B, Q, DECODE>(in extent past[], in token_ids[B * Q], out logits) {
     static DECODER_PLAN = [
         {sparse: 1},
         {sparse: 1},
@@ -71,5 +72,14 @@ module minimax_m3_1_flash<B, Q>(in extent past[], in token_ids[B * Q], out logit
         past=past, token_ids=token_ids, logits=logits);
     FOR (i in 0:3) {
         replace decoder.layers[i].block.ffn with dense_ffn<FFN_DIM=12288>;
+    }
+    IF (DECODE == 1) {
+        IF (Q == 1) {
+            FOR (i in 0:60) {
+                replace decoder.layers[i].block.attention with m3_selected_attention<
+                    H=64, KV=4, HD=128, ROTARY=64, IH=4, ID=128, BLOCK=128, INDEX_TOPK=16, LOCAL_BLOCKS=1,
+                    MAX_T=1048576>;
+            }
+        }
     }
 }

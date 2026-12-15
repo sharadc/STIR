@@ -1,6 +1,7 @@
+from kimi_absorbed_attention import kimi_absorbed_attention;
 from kimi_decoder import kimi_decoder;
 
-module kimi_k2_6<B,Q>(in extent past[B],in token_ids[B*Q],out logits) {
+module kimi_k2_6<B, Q, DECODE>(in extent past[B],in token_ids[B*Q],out logits) {
  static DECODER_PLAN = [
      {dense_ffn: 1},
      {dense_ffn: 0},
@@ -69,4 +70,12 @@ module kimi_k2_6<B,Q>(in extent past[B],in token_ids[B*Q],out logits) {
         MOE_DIM=2048, SHARED=1, EXPERTS=384, TOP_K=8, GROUPS=1, TOP_GROUPS=1, MAX_T=262144,
         PLAN=DECODER_PLAN>(
         past=past, token_ids=token_ids, logits=logits);
+    IF (DECODE == 1) {
+        IF (Q == 1) {
+            FOR (i in 0:61) {
+                replace decoder.stack.layers[i].block.attention with kimi_absorbed_attention<
+                    H=64, LATENT=512, QRANK=1536, NOPE=128, R=64, V=128, MAX_T=262144>;
+            }
+        }
+    }
 }

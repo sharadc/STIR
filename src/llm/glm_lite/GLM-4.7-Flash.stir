@@ -1,6 +1,7 @@
+from llm.youtu.youtu_absorbed_attention import youtu_absorbed_attention;
 from glm_lite_decoder import glm_lite_decoder;
 
-module glm4_7_flash<B,Q>(in extent past[B],in token_ids[B*Q],out logits) {
+module glm4_7_flash<B, Q, DECODE>(in extent past[B],in token_ids[B*Q],out logits) {
  static DECODER_PLAN = [
      {sparse_ffn: 0},
      {sparse_ffn: 1},
@@ -55,4 +56,12 @@ module glm4_7_flash<B,Q>(in extent past[B],in token_ids[B*Q],out logits) {
         MAX_T=202752, MOE_DIM=1536, SHARED=1, EXPERTS=64, TOP_K=4, GROUPS=1, TOP_GROUPS=1,
         PLAN=DECODER_PLAN>(
         past=past, token_ids=token_ids, logits=logits);
+    IF (DECODE == 1) {
+        IF (Q == 1) {
+            FOR (i in 0:47) {
+                replace decoder.trunk.layers[i].block.attention with youtu_absorbed_attention<
+                    H=20, LATENT=512, QRANK=768, NOPE=192, R=64, V=256, MAX_T=202752>;
+            }
+        }
+    }
 }

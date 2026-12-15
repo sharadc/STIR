@@ -1,6 +1,7 @@
+from glm_indexed_decode import glm_indexed_attention;
 from glm_decoder import glm_decoder;
 
-module glm_5<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+module glm_5<B, Q, DECODE>(in extent past[B], in token_ids[B * Q], out logits) {
 static DECODER_PLAN = [
     {sparse_ffn: 0},
     {sparse_ffn: 0},
@@ -86,4 +87,13 @@ static DECODER_PLAN = [
         IH=32, ID=128, INDEX_TOPK=2048, MAX_T=202752, MOE_DIM=2048, SHARED=1, EXPERTS=256, TOP_K=8,
         GROUPS=1, TOP_GROUPS=1, PLAN=DECODER_PLAN>(
         past=past, token_ids=token_ids, logits=logits);
+    IF (DECODE == 1) {
+        IF (Q == 1) {
+            FOR (i in 0:78) {
+                replace decoder.layers[i].block.attention with glm_indexed_attention<
+                    H=64, LATENT=512, QRANK=2048, NOPE=192, R=64, V=256, IH=32, ID=128, INDEX_TOPK=2048,
+                    MAX_T=202752>;
+            }
+        }
+    }
 }

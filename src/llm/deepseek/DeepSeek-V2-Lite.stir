@@ -1,8 +1,9 @@
 // DeepSeek V2-Lite: compressed latent attention, YaRN, and routed/shared experts.
 
+from deepseek_v2_absorbed_attention import deepseek_v2_absorbed_attention;
 from deepseek_decoder import deepseek_decoder;
 
-module deepseek_v2_lite<B, Q>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 102400])
+module deepseek_v2_lite<B, Q, DECODE>(in extent past[B], in token_ids[B * Q], out logits[B * Q, 102400])
 {
     static DECODER_PLAN = [
         {sparse_ffn: 0},
@@ -38,4 +39,12 @@ module deepseek_v2_lite<B, Q>(in extent past[B], in token_ids[B * Q], out logits
         ROPE_DIM=64, VALUE_DIM=128, EXPERTS=64, TOP_K=6, SHARED=2, VOCAB=102400, MAX_T=163840,
         PLAN=DECODER_PLAN>(
         past=past, token_ids=token_ids, logits=logits);
+    IF (DECODE == 1) {
+        IF (Q == 1) {
+            FOR (i in 0:27) {
+                replace decoder.layers[i].block.attention with deepseek_v2_absorbed_attention<
+                    QUERY_HEADS=16, LATENT_DIM=512, NOPE_DIM=128, ROPE_DIM=64, VALUE_DIM=128, MAX_T=163840>;
+            }
+        }
+    }
 }
