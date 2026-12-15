@@ -1,0 +1,75 @@
+from llm.glm.flash.ops import cache_tensors;
+from llm.glm.flash.pooled_indexer import pooled_indexer;
+from llm.qwen3_5.ops import fc;
+from llm.deepseek.v4_ops import norm;
+from torch.binary_ops import add, sub, mul, ge, lt, bitwise_and;
+from torch.unary_ops import clamp;
+from torch.shape_ops import cat, unflatten, flatten, swap_axis, unsqueeze, slice, split, expand;
+from torch.selection_ops import gather, where;
+from torch.linalg_ops import matmul;
+from torch.nn_ops import softmax;
+
+// The unpadded batch has a uniform past. Retain all winning complete pools
+// plus every token in the current incomplete pool, without the -1 padding.
+paramfn glm5_flash_rows(total, top, pool) = minimum(total, top + total - floor_div(total, pool) * pool);
+
+module glm5_flash_indexed_decode<B, D, H, QR, LR, KD, VD, IH, ID, POOL, INDEX_TOPK, MAX_T>(
+    in extent past[], in x[B, 1, D], out y[B, 1, D]) {
+    extent total = add(a=past, b=1);
+    state cache: cache_tensors<B, past, MAX_T, LR>;
+
+    q_a_projection = fc<OUTPUT_DIM=QR>(x=x);
+    q_a_norm = norm(x=q_a_projection.y);
+    q_b_projection = fc<OUTPUT_DIM=H * KD>(x=q_a_norm.y);
+    q_heads = unflatten<AXIS=2, FACTOR=H>(x=q_b_projection.y);
+    q = swap_axis<AXIS0=1, AXIS1=2>(x=q_heads.y);
+    kv_a_projection = fc<OUTPUT_DIM=LR>(x=x);
+    kv_norm = norm(x=kv_a_projection.y);
+    k_latent = unsqueeze<AXIS=1>(x=kv_norm.y);
+    empty = slice<AXIS=2, START=LR, STOP=LR, STEP=1>(x=kv_a_projection.y);
+    empty_head = unsqueeze<AXIS=1>(x=empty.y);
+    append_k = cat<AXIS=2>(a=cache.keys, b=k_latent.y, y=next(cache.keys));
+    append_v = cat<AXIS=2>(a=cache.values, b=empty_head.y, y=next(cache.values));
+    indexer = pooled_indexer<IH=IH, ID=ID, POOL=POOL, INDEX_TOPK=INDEX_TOPK, MAX_T=MAX_T>(
+        past=past, total=total.y, x=x, q_residual=q_a_norm.y);
+
+    attended = glm5_flash_absorbed<VD=VD, INDEX_TOPK=INDEX_TOPK, POOL=POOL>(
+        total=total.y, query=q.y, latent=next(cache.keys), indices=indexer.indices);
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=attended.y);
+    merged = flatten<AXIS=2>(x=tokens.y);
+    output_projection = fc<OUTPUT_DIM=D>(x=merged.y, y=y);
+}
+
+// Apply each key matrix to one query and each value matrix to one
+// weighted latent. Scaling still uses the original per-head key width.
+module glm5_flash_absorbed<B, H, LR, KD, VD, INDEX_TOPK, POOL>(
+    in extent total[], in query[B, H, 1, KD],
+    in latent[B, 1, total, LR], in indices[B, 1, INDEX_TOPK + POOL - 1], out y[B, H, 1, VD]) {
+    const weight[H * (KD + VD), LR];
+    const scale[];
+    const minimum[];
+
+    selected = slice<AXIS=2, START=0, STOP=glm5_flash_rows(total, INDEX_TOPK, POOL), STEP=1>(
+        x=indices);
+    nonnegative = ge(a=selected.y, b=0);
+    within_cache = lt(a=selected.y, b=total);
+    valid = bitwise_and(a=nonnegative.y, b=within_cache.y);
+    extent last = sub(a=total, b=1);
+    safe = clamp(x=selected.y, minimum=0, maximum=last.y);
+    column = unsqueeze<AXIS=3>(x=safe.y);
+    ids = expand<AXIS=3, SIZE=LR>(x=column.y);
+    picked_latent = gather<AXIS=2>(x=latent, indices=ids.y);
+
+    matrices = unflatten<AXIS=0, FACTOR=H>(x=weight);
+    parts = split<AXIS=1, FIRST=KD>(x=matrices.y);
+    absorbed = matmul(a=query, b=parts.first);
+    columns = swap_axis<AXIS0=2, AXIS1=3>(x=picked_latent.y);
+    scores = matmul(a=absorbed.y, b=columns.y);
+    scaled = mul(a=scores.y, b=scale);
+    visible = unsqueeze<AXIS=1>(x=valid.y);
+    masked = where(condition=visible.y, a=scaled.y, b=minimum);
+    probabilities = softmax<AXIS=3>(x=masked.y);
+    latent_context = matmul(a=probabilities.y, b=picked_latent.y);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=parts.second);
+    context = matmul(a=latent_context.y, b=values.y, y=y);
+}
