@@ -66,42 +66,49 @@ module query_rotary<B, IH, ID, RD>(
     joined = cat<AXIS=3>(a=position.y, b=parts.second, y=y);
 }
 
-module complete_blocks<IH, ID, RD, BUDGET, POOL>(
+// A completed block no longer changes. Pool and rotate it once, even if
+// many queries in this call can see it. The caller handles the empty prefix.
+module pooled_keys<ID, RD, POOL>(
     in extent size[],
-    in extent size1[],
     in raw_keys[size, ID],
-    in query[IH, ID],
     in rope: rope_tensors_2<size, RD>,
-    in k_weight[ID],
-    in epsilon[],
-    in one[],
-    in scale[],
-    out y[(minimum(exact_div(BUDGET, POOL), floor_div(size1, POOL)) * POOL)]
+    in k_weight[ID], in epsilon[], in one[],
+    out y[floor_div(size, POOL), ID]
 ) {
     offset_weight = add(a=k_weight, b=one);
-    pool_input = index_select<AXIS=0>(x=raw_keys, indices=positions.y);
-    key_row = unsqueeze<AXIS=0>(x=pool_input.y);
+    complete = slice<AXIS=0, START=0, STOP=floor_div(size, POOL) * POOL, STEP=1>(x=raw_keys);
+    key_row = unsqueeze<AXIS=0>(x=complete.y);
     groups = reshape<BLOCK=POOL>(x=key_row.y);
     pooled = mean<AXIS=2, KEEPDIM=0>(x=groups.y);
     normalized = rms_norm(x=pooled.y, epsilon=epsilon);
     weighted = mul(a=normalized.y, b=offset_weight.y);
     keys = squeeze<AXIS=0>(x=weighted.y);
-    positions = arange<N=(floor_div(size1, POOL) * POOL)>();
-    grid = unflatten<AXIS=0, FACTOR=floor_div(size1, POOL)>(x=positions.y);
-    starts = select<AXIS=1, INDEX=0>(x=grid.y);
+    blocks = arange<N=floor_div(size, POOL)>();
+    starts = mul(a=blocks.y, b=POOL);
     selected_cosine = index_select<AXIS=0>(x=rope.cosine, indices=starts.y);
     selected_sine = index_select<AXIS=0>(x=rope.sine, indices=starts.y);
-    extent extent_value_0 = extent_floor_divide(a=size1, b=POOL);
+    extent count = extent_floor_divide(a=size, b=POOL);
     rotated = pool_rotary(
-        size=extent_value_0.y, x=keys.y, rope.cosine=selected_cosine.y, rope.sine=selected_sine.y);
-    key_columns = swap_axis<AXIS0=0, AXIS1=1>(x=rotated.y);
+        size=count.y, x=keys.y, rope.cosine=selected_cosine.y, rope.sine=selected_sine.y, y=y);
+}
+
+module complete_blocks<IH, ID, BUDGET, POOL>(
+    in extent size[], in extent visible[],
+    in keys[floor_div(size, POOL), ID], in query[IH, ID], in scale[],
+    out y[minimum(exact_div(BUDGET, POOL), floor_div(visible, POOL)) * POOL]
+) {
+    prefix = slice<AXIS=0, START=0, STOP=floor_div(visible, POOL), STEP=1>(x=keys);
+    key_columns = swap_axis<AXIS0=0, AXIS1=1>(x=prefix.y);
     scores = matmul(a=query, b=key_columns.y);
     candidates = swap_axis<AXIS0=0, AXIS1=1>(x=scores.y);
     positive = relu(x=candidates.y);
     combined = sum<AXIS=1, KEEPDIM=0>(x=positive.y);
     scaled = div(a=combined.y, b=scale);
-    chosen = topk<K=minimum(exact_div(BUDGET, POOL), floor_div(size1, POOL)), SORTED=1>(x=scaled.y);
-    selected_blocks = index_select<AXIS=0>(x=grid.y, indices=chosen.indices);
+    chosen = topk<K=minimum(exact_div(BUDGET, POOL), floor_div(visible, POOL)), SORTED=1>(x=scaled.y);
+    first = mul(a=chosen.indices, b=POOL);
+    column = unsqueeze<AXIS=1>(x=first.y);
+    offsets = arange<N=POOL>();
+    selected_blocks = add(a=column.y, b=offsets.y);
     tokens = flatten<AXIS=0>(x=selected_blocks.y, y=y);
 }
 
@@ -144,17 +151,25 @@ module qsa_indexer<B, H, KV, HD, D, IH, ID, RD, BUDGET, POOL, MAX_T>(
         k = select<AXIS=0, INDEX=b>(x=keys);
         v = select<AXIS=0, INDEX=b>(x=values);
         initial = select<AXIS=0, INDEX=b>(x=batch_result);
+        extent total = extent_add(a=size1, b=size);
+        if (size1 + size >= POOL) {
+            projected = pooled_keys<POOL=POOL>(
+                size=total.y, raw_keys=raw_keys.y, rope.cosine=batch_cosine.y,
+                rope.sine=batch_sine.y, k_weight=k_weight, epsilon=epsilon, one=one);
+            prepared = projected.y;
+        }
+        else {
+            empty_keys = slice<AXIS=0, START=0, STOP=floor_div(size1 + size, POOL), STEP=1>(x=raw_keys.y);
+            prepared = empty_keys.y;
+        }
         for queries[t in 0:size; carry context=initial.y] {
             extent position = extent_add(a=size1, b=t);
             extent visible = extent_add(a=position.y, b=1);
             extent blocks = extent_floor_divide(a=visible.y, b=POOL);
             if (floor_div(size1 + t + 1, POOL) > 0) {
                 query = select<AXIS=0, INDEX=t>(x=query_values.y);
-                extent total = extent_add(a=size1, b=size);
                 complete = complete_blocks<BUDGET=BUDGET, POOL=POOL>(
-                    size=total.y, size1=visible.y, raw_keys=raw_keys.y,
-                    query=query.y, rope.cosine=batch_cosine.y,
-                    rope.sine=batch_sine.y, k_weight=k_weight, epsilon=epsilon, one=one,
+                    size=total.y, visible=visible.y, keys=prepared, query=query.y,
                     scale=scale, y=complete_tokens);
             }
             else {
