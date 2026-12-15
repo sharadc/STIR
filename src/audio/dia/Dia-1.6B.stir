@@ -1,0 +1,26 @@
+from dia_native import dia_native_prefill, dia_native_step;
+
+static TEXT = {T: 1024, V: 256, D: 1024, L: 12, F: 4096, H: 16, P: 128};
+static AUDIO = {D: 2048, V: 1028, L: 18, F: 8192, H: 16, KV: 4, P: 128, C: 9};
+
+// The batch axis alternates unconditional and conditional rows.
+module dia_1_6b_prefill<B, Q>(
+    in ids[B, 1024], in codes[B, Q, 9], out logits[2 * B, Q, 9, 1028],
+    out keys[18, 2 * B, 4, Q, 128], out values[18, 2 * B, 4, Q, 128],
+    out cross_keys[18, 2 * B, 16, 1024, 128], out cross_values[18, 2 * B, 16, 1024, 128],
+    out visible[2 * B, 1, 1, 1024]) {
+    model = dia_native_prefill<TEXT=TEXT, AUDIO=AUDIO>(
+        ids=ids, codes=codes, logits=logits, keys=keys, values=values,
+        cross_keys=cross_keys, cross_values=cross_values, visible=visible);
+}
+
+module dia_1_6b_step<B, P>(
+    in codes[B, 1, 9], in visible[2 * B, 1, 1, 1024],
+    in past_keys[18, 2 * B, 4, P, 128], in past_values[18, 2 * B, 4, P, 128],
+    in cross_keys[18, 2 * B, 16, 1024, 128], in cross_values[18, 2 * B, 16, 1024, 128],
+    out logits[2 * B, 1, 9, 1028],
+    out keys[18, 2 * B, 4, P + 1, 128], out values[18, 2 * B, 4, P + 1, 128]) {
+    model = dia_native_step<AUDIO=AUDIO>(codes=codes, visible=visible,
+        past_keys=past_keys, past_values=past_values, cross_keys=cross_keys, cross_values=cross_values,
+        logits=logits, keys=keys, values=values);
+}

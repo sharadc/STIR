@@ -6,6 +6,15 @@ description: Predict nine delayed audio codebooks from a dialogue and continue g
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 import { Code } from '@astrojs/starlight/components';
 import model from '../../../../../src/audio/dia/Dia-1.6B-0626.stir?raw';
+import original from '../../../../../src/audio/dia/Dia-1.6B.stir?raw';
+
+Choose both calls from the same release. The two checkpoints package
+their guidance rows and prediction scores differently.
+
+| Checkpoint | Start | Continue | Output layout |
+| --- | --- | --- | --- |
+| Dia-1.6B-0626 | [Audio prefix](#start-an-audio-prefix) | [One or more rows](#continue-with-cached-attention) | Separate row per codebook |
+| Dia-1.6B | [Paired audio prefix](#start-the-original-dia-model) | [One row](#append-one-original-dia-row) | Two guidance rows per dialogue |
 
 `nari-labs/Dia-1.6B-0626` takes a dialogue script and predicts the
 next row of audio codes. Use the release's tokenizer and delay pattern
@@ -75,3 +84,50 @@ tensors into the next call with `B=2, S=32, P=4, Q=1` and a
 <EntryInterfaces usage="continue-with-cached-attention" />
 
 <Code code={model} lang="stir" title="Dia-1.6B-0626.stir" />
+
+## Start the original Dia model
+
+Use `dia_1_6b_prefill` for `nari-labs/Dia-1.6B` (v0.1). Set `B ≥ 1`
+to the number of dialogues and `1 ≤ Q ≤ 3072` to the length of a
+complete, equally long audio prefix for each dialogue.
+
+- Pass int64 `ids[B, 1024]`. Encode the script as UTF-8 bytes, replace
+  `[S1]` and `[S2]` with byte IDs 1 and 2, truncate to 1,024 positions
+  and pad on the right with zero. The entry builds the unconditional
+  rows and derives both masks from the conditional script.
+- Pass int64 `codes[B, Q, 9]`. Apply the codebook delays
+  `[0, 8, 9, 10, 11, 12, 13, 14, 15]`. Code IDs run from 0 to 1023.
+  End is 1024, padding is 1025 and start is 1026. To begin without an
+  audio prompt, set `Q=1` and fill the first row with 1026.
+
+Read FP32 `logits[2 * B, Q, 9, 1028]`. The last prefix position gives
+next-row scores. For dialogue `b`, row `2 * b` is unconditional and
+row `2 * b + 1` is conditional. Apply guidance and sampling on the
+host. Feed back **one** delayed row per dialogue.
+
+| Save from prefill | Shape | Next use |
+| --- | --- | --- |
+| BF16 `keys`, `values` | `[18, 2 * B, 4, Q, 128]` each | Supply as `past_keys`, `past_values` |
+| BF16 `cross_keys`, `cross_values` | `[18, 2 * B, 16, 1024, 128]` each | Reuse unchanged for this script |
+| Boolean `visible` | `[2 * B, 1, 1, 1024]` | True marks a visible text key in either guidance row |
+
+<EntryInterfaces usage="start-the-original-dia-model" />
+
+## Append one original Dia row
+
+Call `dia_1_6b_step` with the same `B`. Set `P` to the number of audio
+rows in the cache, from 1 through 3071. Pass int64 `codes[B, 1, 9]`
+and the five tensors above. Keep the layer, paired batch, head, time
+and feature axes in that order. Each self-attention input has time
+length `P`. Each returned `keys` and `values` tensor has length `P + 1`.
+The FP32 `logits[2 * B, 1, 9, 1028]` use the same guidance order.
+
+For example, prefill with `B=1, Q=16`. Use `B=1, P=16` for the sampled
+row. For your next step, set `P=17`, pass the new self-attention pair
+and keep the original cross-attention pair and `visible`. Start over
+with prefill when the dialogue changes. Undo the delays and decode the
+audio codes with DAC outside these calls.
+
+<EntryInterfaces usage="append-one-original-dia-row" />
+
+<Code code={original} lang="stir" title="Dia-1.6B.stir" />

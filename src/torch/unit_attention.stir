@@ -1,0 +1,15 @@
+// True keys are visible. One mask row can serve every query.
+// These operators use unit scale instead of dividing scores by sqrt(D).
+primitive module unit_masked_sdpa<B, H, Q, K, R, D>(
+    in query[B, H, Q, D], in key[B, H, K, D], in value[B, H, K, D],
+    in visible[B, 1, R, K], out y[B, H, Q, D]);
+
+// Consecutive groups of query heads share one key and one value head.
+primitive module unit_grouped_causal_sdpa<B, KV, GROUP, Q, D>(
+    in query[B, KV * GROUP, Q, D], in key[B, KV, Q, D], in value[B, KV, Q, D],
+    out y[B, KV * GROUP, Q, D]);
+
+// A single query attending to retained keys and its own key.
+primitive module unit_grouped_masked_sdpa<B, KV, GROUP, K, D>(
+    in query[B, KV * GROUP, 1, D], in key[B, KV, K, D], in value[B, KV, K, D],
+    in visible[1, 1, 1, K], out y[B, KV * GROUP, 1, D]);

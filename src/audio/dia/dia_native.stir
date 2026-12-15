@@ -1,0 +1,263 @@
+from torch.binary_ops import add, bitwise_and, bitwise_or, div, mul, ne, sub;
+from torch.layout_primitives import contiguous;
+from torch.linalg_ops import matmul;
+from torch.masked_selection import masked_fill;
+from torch.nn_ops import embedding, rms_norm;
+from torch.patch_sequence_ops import zeros_like;
+from torch.region_tensor_ops import ones_matrix;
+from torch.scalar_creation import arange_interval;
+from torch.shape_ops import cat, chunk, flatten, repeat_interleave, select, swap_axis, unflatten, unsqueeze;
+from torch.unary_ops import bitwise_not, cos, silu, sin;
+from torch.unit_attention import unit_grouped_causal_sdpa, unit_grouped_masked_sdpa, unit_masked_sdpa;
+
+// The v0.1 release stores input axes first, then the output axes.
+module dia_native_split<B, T, D, H, P>(in x[B, T, D], out y[B, T, H, P]) {
+    const weight[D, H, P];
+    inputs = flatten<AXIS=0>(x=x);
+    kernel = flatten<AXIS=1>(x=weight);
+    projected = matmul(a=inputs.y, b=kernel.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=projected.y);
+    output = unflatten<AXIS=2, FACTOR=H>(x=rows.y, y=y);
+}
+
+module dia_native_merge<B, T, D, H, P>(in x[B, H, T, P], out y[B, T, D]) {
+    const weight[H, P, D];
+    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=x);
+    layout = contiguous(x=tokens.y);
+    heads = flatten<AXIS=2>(x=layout.y);
+    inputs = flatten<AXIS=0>(x=heads.y);
+    kernel = flatten<AXIS=0>(x=weight);
+    projected = matmul(a=inputs.y, b=kernel.y);
+    rows = unflatten<AXIS=0, FACTOR=B>(x=projected.y, y=y);
+}
+
+module dia_native_norm<B, T, D>(in x[B, T, D], out y[B, T, D]) {
+    const weight[D];
+    const epsilon[];
+    normalized = rms_norm(x=x, weight=weight, epsilon=epsilon, y=y);
+}
+
+module dia_native_mlp<B, T, D, F>(in x[B, T, D], out y[B, T, D]) {
+    const weight[F, D];
+    norm = dia_native_norm(x=x);
+    fused = dia_native_split<H=2, P=F>(x=norm.y);
+    gate = select<AXIS=2, INDEX=0>(x=fused.y);
+    up = select<AXIS=2, INDEX=1>(x=fused.y);
+    active = silu(x=gate.y);
+    hidden = mul(a=active.y, b=up.y);
+    rows = flatten<AXIS=0>(x=hidden.y);
+    result = matmul(a=rows.y, b=weight);
+    projected = unflatten<AXIS=0, FACTOR=B>(x=result.y);
+    residual = add(a=x, b=projected.y, y=y);
+}
+
+module dia_native_angles<T, P>(in positions[T],
+    out cosine[1, T, 1, exact_div(P, 2)], out sine[1, T, 1, exact_div(P, 2)]) {
+    const timescale[exact_div(P, 2)];
+    row = unsqueeze<AXIS=0>(x=positions);
+    heads = unsqueeze<AXIS=2>(x=row.y);
+    dims = unsqueeze<AXIS=3>(x=heads.y);
+    angles = div(a=dims.y, b=timescale);
+    c = cos(x=angles.y, y=cosine);
+    s = sin(x=angles.y, y=sine);
+}
+
+module dia_native_rope<B, T, H, P>(in x[B, T, H, P],
+    in cosine[1, T, 1, exact_div(P, 2)], in sine[1, T, 1, exact_div(P, 2)], out y[B, H, T, P]) {
+    parts = chunk<AXIS=3>(x=x);
+    ac = mul(a=parts.left, b=cosine);
+    bs = mul(a=parts.right, b=sine);
+    bc = mul(a=parts.right, b=cosine);
+    asine = mul(a=parts.left, b=sine);
+    first = sub(a=ac.y, b=bs.y);
+    second = add(a=bc.y, b=asine.y);
+    rotated = cat<AXIS=3>(a=first.y, b=second.y);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=rotated.y, y=y);
+}
+
+module dia_native_qkv<B, T, D, H, KV, P>(in x[B, T, D], in positions[T],
+    out q[B, H, T, P], out k[B, KV, T, P], out v[B, KV, T, P]) {
+    norm = dia_native_norm(x=x);
+    query = dia_native_split<H=H, P=P>(x=norm.y);
+    key = dia_native_split<H=KV, P=P>(x=norm.y);
+    value = dia_native_split<H=KV, P=P>(x=norm.y);
+    angles = dia_native_angles<P=P>(positions=positions);
+    qpos = dia_native_rope(x=query.y, cosine=angles.cosine, sine=angles.sine, y=q);
+    kpos = dia_native_rope(x=key.y, cosine=angles.cosine, sine=angles.sine, y=k);
+    values = swap_axis<AXIS0=1, AXIS1=2>(x=value.y, y=v);
+}
+
+
+// Every example contributes two consecutive rows. Both rows use the
+// conditional sequence's padding even when the token IDs are all zero.
+module dia_native_text<B, static TEXT>(in ids[B, TEXT.T],
+    out encoded[2 * B, TEXT.T, TEXT.D], out visible[2 * B, 1, 1, TEXT.T]) {
+    const weight[TEXT.V, TEXT.D];
+    const pad[];
+    blank = zeros_like(x=ids);
+    empty = unsqueeze<AXIS=1>(x=blank.y);
+    script = unsqueeze<AXIS=1>(x=ids);
+    pair = cat<AXIS=1>(a=empty.y, b=script.y);
+    rows = flatten<AXIS=0>(x=pair.y);
+    input = embedding(indices=rows.y, weight=weight);
+    positions = arange_interval<START=0, N=TEXT.T, STEP=1>();
+    live = ne(a=ids, b=pad);
+    both = repeat_interleave<AXIS=0, REPEATS=2>(x=live.y);
+    q = unsqueeze<AXIS=2>(x=both.y);
+    k = unsqueeze<AXIS=1>(x=both.y);
+    normal = bitwise_and(a=q.y, b=k.y);
+    qpad = bitwise_not(x=q.y);
+    kpad = bitwise_not(x=k.y);
+    padded = bitwise_and(a=qpad.y, b=kpad.y);
+    allowed = bitwise_or(a=normal.y, b=padded.y);
+    mask = unsqueeze<AXIS=1>(x=allowed.y);
+    cross = unsqueeze<AXIS=1>(x=k.y, y=visible);
+    FOR layers[i in 0:TEXT.L] {
+        x = i == 0 ? input.y : layers[i - 1].mlp.y;
+        heads = dia_native_qkv<H=TEXT.H, KV=TEXT.H, P=TEXT.P>(x=x, positions=positions.y);
+        attended = unit_masked_sdpa(query=heads.q, key=heads.k, value=heads.v, visible=mask.y);
+        output = dia_native_merge<D=TEXT.D>(x=attended.y);
+        residual = add(a=x, b=output.y);
+        mlp = dia_native_mlp<F=TEXT.F>(x=residual.y);
+    }
+    final = dia_native_norm(x=layers[TEXT.L - 1].mlp.y, y=encoded);
+}
+
+module dia_native_cross_memory<B, S, D, H, P>(in text[B, S, D], in visible[B, 1, 1, S],
+    out k[B, H, S, P], out v[B, H, S, P]) {
+    const zero[];
+    positions = arange_interval<START=0, N=S, STEP=1>();
+    angles = dia_native_angles<P=P>(positions=positions.y);
+    key = dia_native_split<H=H, P=P>(x=text);
+    value = dia_native_split<H=H, P=P>(x=text);
+    rotated = dia_native_rope(x=key.y, cosine=angles.cosine, sine=angles.sine);
+    rows = swap_axis<AXIS0=2, AXIS1=3>(x=visible);
+    padding = bitwise_not(x=rows.y);
+    masked = masked_fill(x=rotated.y, mask=padding.y, value=zero, y=k);
+    heads = swap_axis<AXIS0=1, AXIS1=2>(x=value.y, y=v);
+}
+
+module dia_native_codes<B, Q, static AUDIO>(
+    in codes[B, Q, AUDIO.C], out y[2 * B, Q, AUDIO.D]) {
+    inputs = repeat_interleave<AXIS=0, REPEATS=2>(x=codes);
+    FOR channels[i in 0:AUDIO.C] {
+        const weight[AUDIO.V, AUDIO.D];
+        ids = select<AXIS=2, INDEX=i>(x=inputs.y);
+        emb = embedding(indices=ids.y, weight=weight);
+        IF (i == 0) {
+            total = emb.y;
+        }
+        else {
+            accumulate = add(a=channels[i - 1].total, b=emb.y, y=total);
+        }
+    }
+    y = channels[AUDIO.C - 1].total;
+}
+
+module dia_native_finish<B, Q, S, static AUDIO>(
+    in x[B, Q, AUDIO.D], in self_mix[B, AUDIO.H, Q, AUDIO.P],
+    in text_k[B, AUDIO.H, S, AUDIO.P], in text_v[B, AUDIO.H, S, AUDIO.P],
+    in visible[B, 1, 1, S], in positions[Q], out y[B, Q, AUDIO.D]) {
+    output = dia_native_merge<D=AUDIO.D>(x=self_mix);
+    residual = add(a=x, b=output.y);
+    norm = dia_native_norm(x=residual.y);
+    query = dia_native_split<H=AUDIO.H, P=AUDIO.P>(x=norm.y);
+    angles = dia_native_angles<P=AUDIO.P>(positions=positions);
+    rotated = dia_native_rope(x=query.y, cosine=angles.cosine, sine=angles.sine);
+    cross = unit_masked_sdpa(query=rotated.y, key=text_k, value=text_v, visible=visible);
+    project = dia_native_merge<D=AUDIO.D>(x=cross.y);
+    conditioned = add(a=residual.y, b=project.y);
+    mlp = dia_native_mlp<F=AUDIO.F>(x=conditioned.y, y=y);
+}
+
+module dia_native_scores<B, Q, static AUDIO>(
+    in x[B, Q, AUDIO.D], out logits[B, Q, AUDIO.C, AUDIO.V]) {
+    norm = dia_native_norm(x=x);
+    head = dia_native_split<H=AUDIO.C, P=AUDIO.V>(x=norm.y, y=logits);
+}
+
+
+module dia_native_prefill<B, Q, static TEXT, static AUDIO>(
+    in ids[B, TEXT.T], in codes[B, Q, AUDIO.C], out visible[2 * B, 1, 1, TEXT.T],
+    out cross_keys[AUDIO.L, 2 * B, AUDIO.H, TEXT.T, AUDIO.P],
+    out cross_values[AUDIO.L, 2 * B, AUDIO.H, TEXT.T, AUDIO.P],
+    out logits[2 * B, Q, AUDIO.C, AUDIO.V],
+    out keys[AUDIO.L, 2 * B, AUDIO.KV, Q, AUDIO.P],
+    out values[AUDIO.L, 2 * B, AUDIO.KV, Q, AUDIO.P]) {
+    prefix = dia_native_codes<AUDIO=AUDIO>(codes=codes);
+    positions = arange_interval<START=0, N=Q, STEP=1>();
+    text = dia_native_text<TEXT=TEXT>(ids=ids, visible=visible);
+    FOR layers[i in 0:AUDIO.L] {
+        x = i == 0 ? prefix.y : layers[i - 1].finish.y;
+        heads = dia_native_qkv<H=AUDIO.H, KV=AUDIO.KV, P=AUDIO.P>(x=x, positions=positions.y);
+        memory = dia_native_cross_memory<H=AUDIO.H, P=AUDIO.P>(text=text.encoded, visible=text.visible);
+        self_mix = unit_grouped_causal_sdpa<GROUP=exact_div(AUDIO.H, AUDIO.KV)>(
+            query=heads.q, key=heads.k, value=heads.v);
+        finish = dia_native_finish<AUDIO=AUDIO>(x=x, self_mix=self_mix.y, positions=positions.y,
+            text_k=memory.k, text_v=memory.v, visible=text.visible);
+        row_keys = unsqueeze<AXIS=0>(x=heads.k);
+        row_values = unsqueeze<AXIS=0>(x=heads.v);
+        row_cross_keys = unsqueeze<AXIS=0>(x=memory.k);
+        row_cross_values = unsqueeze<AXIS=0>(x=memory.v);
+        IF (i == 0) {
+            all_keys = row_keys.y;
+            all_values = row_values.y;
+            all_cross_keys = row_cross_keys.y;
+            all_cross_values = row_cross_values.y;
+        }
+        else {
+            cat_keys = cat<AXIS=0>(a=layers[i - 1].all_keys, b=row_keys.y, y=all_keys);
+            cat_values = cat<AXIS=0>(a=layers[i - 1].all_values, b=row_values.y, y=all_values);
+            cat_cross_keys = cat<AXIS=0>(a=layers[i - 1].all_cross_keys, b=row_cross_keys.y, y=all_cross_keys);
+            cat_cross_values = cat<AXIS=0>(a=layers[i - 1].all_cross_values, b=row_cross_values.y, y=all_cross_values);
+        }
+    }
+    output = dia_native_scores<AUDIO=AUDIO>(x=layers[AUDIO.L - 1].finish.y, logits=logits);
+    keys = layers[AUDIO.L - 1].all_keys;
+    values = layers[AUDIO.L - 1].all_values;
+    cross_keys = layers[AUDIO.L - 1].all_cross_keys;
+    cross_values = layers[AUDIO.L - 1].all_cross_values;
+}
+
+module dia_native_step<B, S, P, static AUDIO>(
+    in codes[B, 1, AUDIO.C], in visible[2 * B, 1, 1, S],
+    in past_keys[AUDIO.L, 2 * B, AUDIO.KV, P, AUDIO.P],
+    in past_values[AUDIO.L, 2 * B, AUDIO.KV, P, AUDIO.P],
+    in cross_keys[AUDIO.L, 2 * B, AUDIO.H, S, AUDIO.P],
+    in cross_values[AUDIO.L, 2 * B, AUDIO.H, S, AUDIO.P],
+    out logits[2 * B, 1, AUDIO.C, AUDIO.V],
+    out keys[AUDIO.L, 2 * B, AUDIO.KV, P + 1, AUDIO.P],
+    out values[AUDIO.L, 2 * B, AUDIO.KV, P + 1, AUDIO.P]) {
+    prefix = dia_native_codes<AUDIO=AUDIO>(codes=codes);
+    positions = arange_interval<START=P, N=1, STEP=1>();
+    mask = ones_matrix<H=1, W=P + 1>();
+    planes = unsqueeze<AXIS=0>(x=mask.y);
+    all = unsqueeze<AXIS=0>(x=planes.y);
+    FOR layers[i in 0:AUDIO.L] {
+        x = i == 0 ? prefix.y : layers[i - 1].finish.y;
+        heads = dia_native_qkv<H=AUDIO.H, KV=AUDIO.KV, P=AUDIO.P>(x=x, positions=positions.y);
+        old_k = select<AXIS=0, INDEX=i>(x=past_keys);
+        old_v = select<AXIS=0, INDEX=i>(x=past_values);
+        longer_k = cat<AXIS=2>(a=old_k.y, b=heads.k);
+        longer_v = cat<AXIS=2>(a=old_v.y, b=heads.v);
+        text_k = select<AXIS=0, INDEX=i>(x=cross_keys);
+        text_v = select<AXIS=0, INDEX=i>(x=cross_values);
+        self_mix = unit_grouped_masked_sdpa<GROUP=exact_div(AUDIO.H, AUDIO.KV)>(
+            query=heads.q, key=longer_k.y, value=longer_v.y, visible=all.y);
+        finish = dia_native_finish<AUDIO=AUDIO>(x=x, self_mix=self_mix.y, positions=positions.y,
+            text_k=text_k.y, text_v=text_v.y, visible=visible);
+        row_keys = unsqueeze<AXIS=0>(x=longer_k.y);
+        row_values = unsqueeze<AXIS=0>(x=longer_v.y);
+        IF (i == 0) {
+            all_keys = row_keys.y;
+            all_values = row_values.y;
+        }
+        else {
+            cat_keys = cat<AXIS=0>(a=layers[i - 1].all_keys, b=row_keys.y, y=all_keys);
+            cat_values = cat<AXIS=0>(a=layers[i - 1].all_values, b=row_values.y, y=all_values);
+        }
+    }
+    output = dia_native_scores<AUDIO=AUDIO>(x=layers[AUDIO.L - 1].finish.y, logits=logits);
+    keys = layers[AUDIO.L - 1].all_keys;
+    values = layers[AUDIO.L - 1].all_values;
+}
