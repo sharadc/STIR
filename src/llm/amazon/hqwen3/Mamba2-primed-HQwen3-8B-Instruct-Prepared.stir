@@ -74,18 +74,10 @@ module hqwen3_mamba2_prepared<B, Q, D, H, KV, HD, KERNEL, STEP>(
     signed = neg(x=magnitude.y, y=a);
 }
 
-module amazon_hqwen3_8b_mamba2_prepare_prompt<B, Q>(
+module amazon_hqwen3_8b_mamba2_prepare<B, Q, DECODE>(
     in hidden[B, Q, 4096], out gate[B, Q, 4096], out x[B, Q, 1024],
     out key[B, Q, 1024], out readout[B, Q, 4096], out dt[B, Q, 32], out a[32])
 {
-    mixer = hqwen3_mamba2_prepared<D=4096, H=32, KV=8, HD=128, KERNEL=4, STEP=0>(
-        hidden=hidden, gate=gate, x=x, key=key, readout=readout, dt=dt, a=a);
-}
-
-module amazon_hqwen3_8b_mamba2_prepare_token<B>(
-    in hidden[B, 1, 4096], out gate[B, 1, 4096], out x[B, 1, 1024],
-    out key[B, 1, 1024], out readout[B, 1, 4096], out dt[B, 1, 32], out a[32])
-{
-    mixer = hqwen3_mamba2_prepared<Q=1, D=4096, H=32, KV=8, HD=128, KERNEL=4, STEP=1>(
+    mixer = hqwen3_mamba2_prepared<D=4096, H=32, KV=8, HD=128, KERNEL=4, STEP=(Q == 1 ? DECODE : 0)>(
         hidden=hidden, gate=gate, x=x, key=key, readout=readout, dt=dt, a=a);
 }

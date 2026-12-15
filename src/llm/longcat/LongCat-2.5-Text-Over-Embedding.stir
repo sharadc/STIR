@@ -10,14 +10,10 @@ from torch.tensor_primitives import to_index;
 
 // Single-request text over-embedding. Seed the four history entries with -1.
 // Use IDs in the text vocabulary. The returned IDs refer to the fused n-gram table.
-module longcat_2_5_text_over_embedding<T>(in token_ids[T], out y[T, 8192], out bucket_ids[T, 16]) {
-    embed = longcat_text_over_embedding<V=163840, D=8192, N=5, G=16, K=512, R=263630720, PREFILL=1>(
-        token_ids=token_ids, y=y, bucket_ids=bucket_ids);
-}
-
-// Sampled decode tokens are already written raw by the publisher's sampling path.
-module longcat_2_5_text_over_embedding_decode(in token_ids[1], out y[1, 8192], out bucket_ids[1, 16]) {
-    embed = longcat_text_over_embedding<V=163840, D=8192, N=5, G=16, K=512, R=263630720, PREFILL=0>(
+// A sampled continuation token enters history without the prompt marker filter.
+module longcat_2_5_text_over_embedding<T, DECODE>(in token_ids[T], out y[T, 8192], out bucket_ids[T, 16]) {
+    embed = longcat_text_over_embedding<V=163840, D=8192, N=5, G=16, K=512, R=263630720,
+        PREFILL=(T == 1 ? (DECODE ? 0 : 1) : 1)>(
         token_ids=token_ids, y=y, bucket_ids=bucket_ids);
 }
 

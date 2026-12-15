@@ -10,18 +10,25 @@ import model from '../../../../../src/llm/longcat/LongCat-2.5-Text-Over-Embeddin
 
 ## Usage
 
-Use `longcat_2_5_text_over_embedding` for a prompt or prompt chunk. Seed the four
-`previous_tokens` entries with `-1` for a new request and carry the returned
-state into later chunks. Use `longcat_2_5_text_over_embedding_decode` for one
-sampled continuation token. Both entries take token IDs in the 163,840-entry
-text vocabulary and return 8,192-feature embeddings and sixteen n-gram table
-indices per token.
+Call `longcat_2_5_text_over_embedding<T, DECODE>` with `T` integer token IDs
+for one request. Use IDs from the 163,840-entry text vocabulary.
+The results are BF16 embeddings `y[T, 8192]` and n-gram table indices
+`bucket_ids[T, 16]`.
 
-LongCat hashes two- through five-token sequences into four table partitions per
-sequence length. Earlier EOS and negative history entries stop the hash at a
-boundary. Prompt tokens 199 through 223 are written as `-1` in the history.
-The decode entry keeps sampled token IDs in the history. In either mode, a
-marker receives its original word embedding.
+| Mode | Parameters | History update |
+| --- | --- | --- |
+| Prompt or prompt chunk | `DECODE=0`, positive `T` | Replace IDs 199 through 223 with `-1` in history. |
+| Sampled continuation | `DECODE=1, T=1` | Write the sampled ID directly to history. |
+
+For a fresh prompt, set the four `previous_tokens` entries to `-1`.
+Pass five tokens with `T=5, DECODE=0`. Supply the returned four entries
+with the next sampled token at `T=1, DECODE=1`. Keep the updated state
+after each call. If the next token belongs to a prompt chunk instead,
+use `T=1, DECODE=0` to apply the prompt marker filter.
+
+LongCat hashes two- through five-token sequences into four table partitions
+per sequence length. Earlier EOS and negative history entries stop the hash
+at a boundary. In either mode, a marker receives its original word embedding.
 
 The sixteen learned projection matrices map the n-gram vectors from 512 to
 8,192 features. The publisher transposes the matrices and divides them by 17
@@ -42,7 +49,3 @@ ends at the embedding output.
 ## Call `longcat_2_5_over_encoding`
 
 <EntryInterfaces usage="call-longcat_2_5_over_encoding" />
-
-## Call `longcat_2_5_text_over_embedding_decode`
-
-<EntryInterfaces usage="call-longcat_2_5_text_over_embedding_decode" />

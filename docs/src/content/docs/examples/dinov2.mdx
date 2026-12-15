@@ -17,7 +17,9 @@ four register tokens, then the patch tokens in row order.
 The classification head combines the normalized class token with
 the mean of the normalized patch tokens. When the input grid differs
 from the source grid, the model resizes the spatial position embeddings
-with bicubic interpolation and retains the class position.
+with bicubic interpolation and retains the class position. For example,
+set `H=224, W=336` on the same entry for a 16 × 24 patch grid. Supply
+`mask[B, 384]` and expect `features[B, 389, 384]`.
 
 <EntryInterfaces />
 
@@ -44,10 +46,6 @@ the first row on all others. Reshape the remaining patch tokens to
 the grid in row-major order.
 
 <EntryInterfaces usage="timm-image-features" />
-
-## Call `dino_registers_small_resized`
-
-<EntryInterfaces usage="call-dino_registers_small_resized" />
 
 ## Extract image features
 

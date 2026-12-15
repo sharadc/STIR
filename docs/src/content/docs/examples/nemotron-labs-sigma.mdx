@@ -10,65 +10,71 @@ import model from '../../../../../src/llm/nemotron/sigma/Nemotron-Labs-Sigma-dis
 
 ## Usage
 
-Nemotron Labs Sigma 3B nfe4 uses a shared 26-layer Transformer for causal
-clean-token encoding and continuous block denoising. The denoiser reads
-the full clean prefix while its 32 current tokens attend to each other.
-The continuous token embeddings have 16 dimensions.
+Nemotron Labs Sigma generates 32-token blocks. Each release shares
+a Transformer between causal clean-token encoding and continuous
+block denoising. The 3B checkpoints have 26 layers and width 3,072.
+The 8B checkpoints have 34 layers and width 4,096.
 [NVIDIA model card](https://huggingface.co/nvidia/Nemotron-Labs-Sigma-distill-3B-nfe4)
 
-Use `nemotron_labs_sigma_prefill` with token IDs, an empty cache and a prefix
-length of zero to encode the prompt. Then pass the resulting key and value
-snapshots and absolute prefix length to `nemotron_labs_sigma_nfe4_sample`.
-
-For each block, provide an initial Gaussian noise tensor and four additional
-noise tensors for the transitions. The sampler uses a log-SNR grid over
-the learned endpoints. It starts without self-conditioning and then uses
-each step’s raw conditional embedding estimate for the next step. Four
-fresh-noise updates precede the fifth denoiser call, which returns final
-logits and greedy token IDs.
-
-Check the stop condition and remaining token budget after each sampled block.
-If another block will run, pass the 32 sampled IDs, the cache and the current
-`past` to `nemotron_labs_sigma_prefill`. Use its updated snapshots and add 32
-to `past` for the next sample. Return the sampled IDs up to the requested
-token budget. Supply equal-length, unpadded batch rows and count every full
-sampled block toward the 4,096-position limit.
-
-For a seven-token prompt and a 64-token budget, sample the first block with
-`past=7`. If generation continues, encode that block at `past=7` and sample
-the second with the updated cache and `past=39`. The BF16 review uses
-synthetic weights with batch sizes one and two. The noise and schedule use
-FP64, and the final logits use FP32.
-
-The fused `nemotron_labs_sigma_nfe4<B, COMMIT>` entry supports a caller that
-selects the cache update before sampling.
-
-<Code code={model} lang="stir" title="Nemotron-Labs-Sigma-distill-3B-nfe4.stir" />
-
+For fixed-step releases, [prefill the prompt](#prefill-the-clean-prefix)
+and [sample each block](#choose-when-to-commit). Use equal-length,
+unpadded batch rows and reserve space for each full 32-token block
+within the 4,096-position context. The self-speculative releases have
+a [separate draft and verification sequence](#self-speculative-decoding).
 
 ## Fixed-step release entries
 
-The catalogue has separate entries for each distilled evaluation schedule.
-The 3B checkpoint has 26 layers and width 3,072. The 8B checkpoint has 34 layers
-and width 4,096. Both generate 32-token blocks from 16-dimensional continuous
-embeddings with a 4,096-position total budget.
+Use `nemotron_labs_sigma_<size>_nfe<steps>` for sampling and append
+`_prefill` for clean-prefix encoding. The 3B nfe4 release uses the shorter
+names `nemotron_labs_sigma_nfe4` and `nemotron_labs_sigma_prefill`.
 
-The fixed-step wrappers use an entry name of the form
-`nemotron_labs_sigma_<size>_nfe<steps>_prefill`, with matching `_commit` and
-`_final` entries. The 3B nfe4 example above uses its own entry names.
+The sampler reads the clean prefix while the 32 new tokens attend to
+each other. It starts without self-conditioning and passes the raw
+conditional embedding estimate from each step to the next. The number
+of fresh-noise transitions is fixed by the checkpoint. For example,
+nfe4 performs four transitions followed by one final denoiser call.
 
-1. Pass `token_ids[B,Q]` and `past=0` to `_prefill` with empty state. Keep the
-   updated cache and advance `past` by `Q`.
-2. For each block, pass `initial_noise[B,32,16]` and
-   `transition_noise[steps,B,32,16]`. Each transition uses one new noise tensor
-   and the block finishes with one more denoiser call.
-3. Call `_commit` when another block follows. Carry its updated cache and
-   advance `past` by 32. Use `_final` for the last block to leave the prefix
-   state as it was.
+<Code code={model} lang="stir" title="Nemotron-Labs-Sigma-distill-3B-nfe4.stir" />
 
-Each wrapper returns FP32 vocabulary logits and greedy token IDs. The BF16
-checks compare prefill, commit, final and cache handoff using synthetic
-weights, including generation with one and two batch rows.
+## Prefill the clean prefix
+
+Set `B` to the batch size and `Q` to the number of unpadded token IDs
+per row. Pass the shared scalar prefix length `past` and
+`token_ids[B, Q]`. Start a prompt with `past=0` and empty cache.
+Keep each layer’s next keys and values and advance `past` by `Q`.
+For a seven-token prompt this produces the state for a sampler call
+with `past=7`. The readout `hidden[B, Q, D]` uses the checkpoint width.
+
+<EntryInterfaces usage="prefill-the-clean-prefix" />
+
+## Choose when to commit
+
+Set `B` to the number of sequences. Supply the clean-prefix keys and
+values, scalar `past`, and fresh FP64 Gaussian noise tensors
+`initial_noise[B, 32, 16]` and `transition_noise[NFE, B, 32, 16]`.
+The sampler returns greedy `token_ids[B, 32]` and FP32
+`final_logits[B, 32, 131072]`.
+
+Choose `COMMIT` at elaboration based on what the caller knows before sampling.
+
+| Situation | Setting | State after sampling |
+| --- | --- | --- |
+| Last block or stopping decision still pending | `COMMIT=0` | The prefix keys and values stay unchanged. Keep the current `past`. |
+| Another block will definitely follow | `COMMIT=1` | The sampler encodes the new block and appends its keys and values. Advance `past` by 32. |
+
+When stopping depends on the sampled IDs, use `COMMIT=0`. Check the
+stop condition and remaining token budget first. If generation stops,
+return the requested IDs and leave the cache unchanged. Only if another
+block is needed, [prefill the 32 sampled IDs](#prefill-the-clean-prefix)
+with `Q=32`, the original cache and the same `past`. Carry the resulting
+cache into the next sampler call and advance `past` by 32.
+
+For example, after a seven-token prompt, sample with `past=7`. If the
+caller chooses to continue, encode the sampled block at `past=7` and
+sample again at `past=39`. With `COMMIT=1` the first call already
+performs that encoding, so reuse its updated cache directly.
+
+<EntryInterfaces usage="choose-when-to-commit" />
 
 ## Self-speculative decoding
 
@@ -93,51 +99,6 @@ Reserve room for all 32 provisional positions within the 4,096-position
 context before each verifier call. The BF16 reviews cover zero, partial
 and full acceptance, token-budget truncation and the persistent cache.
 [NVIDIA self-speculative releases](https://huggingface.co/collections/nvidia/nemotron-labs-sigma)
-
-## Prefill the clean prefix
-
-Set `B` to the batch size and `Q` to the number of unpadded token IDs
-per row. Pass the shared scalar prefix length `past` and
-`token_ids[B, Q]`. Start a prompt with `past=0` and empty cache.
-Keep each layer’s next keys and values and advance `past` by `Q`.
-For a seven-token prompt this produces the state for a sampler call
-with `past=7`. The readout `hidden[B, Q, D]` uses the checkpoint width.
-
-<EntryInterfaces usage="prefill-the-clean-prefix" />
-
-## Sample and commit
-
-Select the checkpoint and its fixed number of diffusion transitions.
-Supply scalar `past`, `initial_noise[B, 32, 16]`, and
-`transition_noise[NFE, B, 32, 16]` in FP64. It returns greedy
-`token_ids[B, 32]` and FP32 `final_logits[B, 32, 131072]`.
-
-For example, sample with `past=7` and the prefill’s keys and values.
-Carry the sampler’s next keys and values into a second sampler call
-with `past=39` and fresh noise.
-
-<EntryInterfaces usage="sample-and-commit" />
-
-## Sample a final block
-
-Use the same noises and prefix lengths as for [sample and commit](#sample-and-commit).
-This phase reads the prefix cache and returns the sampled tokens and
-logits. If the caller decides to continue, encode those tokens with the
-[prefill entry](#prefill-the-clean-prefix) before sampling another block.
-
-<EntryInterfaces usage="sample-a-final-block" />
-
-## Choose when to commit
-
-The fused nfe4 entry elaborates the commit choice with `COMMIT`. It
-uses the same noise inputs and readout as the other nfe4 sampler.
-
-| Setting | Prefix behavior |
-| --- | --- |
-| `COMMIT=0` | Read the prefix while sampling the block |
-| `COMMIT=1` | Sample and append the block's keys and values |
-
-<EntryInterfaces usage="choose-when-to-commit" />
 
 ## Prefill for speculation
 

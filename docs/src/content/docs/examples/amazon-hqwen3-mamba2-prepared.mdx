@@ -7,12 +7,23 @@ import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 ## Usage
 
-The Mamba2 mixer projects the input into the gate, convolution channels and time-step values. It normalizes the B and C channels before applying a four-tap depthwise causal convolution. The token entry shifts the retained history and writes the current row before applying that filter.
+Call `amazon_hqwen3_8b_mamba2_prepare<B, Q, DECODE>` with unpadded BF16
+`hidden[B, Q, 4096]`. Set `B` to the batch size and `Q` to the number
+of new rows per sequence. The mixer normalizes the B and C channels
+before applying a four-tap depthwise causal convolution.
 
-The BF16 review covers short and long prompts and a one-token continuation using the history produced independently by each implementation. The prepared entries return the state-space inputs for a following scan or state update.
+| Mode | Parameters | Convolution history |
+| --- | --- | --- |
+| Fresh prompt | `DECODE=0`, positive `Q` | Save the last four projected rows, padding on the left with zeros when `Q < 4`. |
+| One-token continuation | `DECODE=1, Q=1` | Shift the saved history left, write the new row and retain the updated window. |
+
+For a three-token prompt, start with `DECODE=0, Q=3` and zero BF16
+`conv_history[B, 6144, 4]`. Pass the returned history with one new
+hidden row at `DECODE=1, Q=1`. Keep the updated history for every
+subsequent token. A one-token prompt still uses `DECODE=0`.
+Multi-row inputs start a fresh convolution window.
+
+Use `gate`, `x`, `key`, `readout`, `dt` and `a` as inputs to the
+following state-space scan or token update.
 
 <EntryInterfaces />
-
-## Call `amazon_hqwen3_8b_mamba2_prepare_token`
-
-<EntryInterfaces usage="call-amazon_hqwen3_8b_mamba2_prepare_token" />
