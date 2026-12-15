@@ -1,6 +1,8 @@
 from mistral_large4_text import mistral_large4_text;
+from indexed_attention import large4_selected_attention;
 
-module mistral_large4_1t_a52b_text<B, Q>(in extent past[B], in token_ids[B * Q], out logits) {
+module mistral_large4_1t_a52b_text<B, Q, DECODE>(
+    in extent past[B], in token_ids[B * Q], out logits) {
     static DECODER_PLAN = [
         {rotary: 1, kv_source: 0, index_source: 0, sparse: 0},
         {rotary: 1, kv_source: 1, index_source: 1, sparse: 1},
@@ -79,4 +81,10 @@ module mistral_large4_1t_a52b_text<B, Q>(in extent past[B], in token_ids[B * Q],
         D=6144, FFN_DIM=24576, MOE_DIM=6144, H=64, LATENT=512, NOPE=64, R=64, V=128,
         IH=32, ID=128, LIMIT=2048, SHARED=1, EXPERTS=128, TOP_K=4, GROUPS=1, TOP_GROUPS=1,
         VOCAB=204800, MAX_T=1048576, PLAN=DECODER_PLAN>(past=past, token_ids=token_ids, logits=logits);
+    IF (DECODE == 1) {
+        IF (Q == 1) {
+            replace decoder.layers[*].self_attention with large4_selected_attention<
+                H=64, NOPE=64, V=128, LIMIT=2048>;
+        }
+    }
 }

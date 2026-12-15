@@ -6,12 +6,11 @@ description: Use the Mistral Large 4 decoder with sparse attention and separate 
 import EntryInterfaces from '../../../components/EntryInterfaces.astro';
 
 import { Code } from '@astrojs/starlight/components';
-import serving from '../../../../../src/llm/mistral/large4/Mistral-Large-4-1T-A52B-text-Serving.stir?raw';
 import source from '../../../../../src/llm/mistral/large4/Mistral-Large-4-1T-A52B-text.stir?raw';
 
-## Optimized inference
+## Usage
 
-Call `mistral_large4_1t_a52b_text_serving<B, Q, DECODE>` with `B` sequences
+Call `mistral_large4_1t_a52b_text<B, Q, DECODE>` with `B` sequences
 of `Q` new tokens each. Flatten the checkpoint’s token IDs in batch-major
 order into `token_ids[B * Q]`. Pass each sequence’s cached prefix length
 in `past[B]`. The result is `logits[B * Q, 204800]` with a soft cap of
@@ -35,20 +34,7 @@ and their rotary channels where present. It applies the key projection
 to the scaled query and the value projection to the reduced context.
 Keep the full histories because the next query can select different rows.
 
-<EntryInterfaces usage="optimized-inference" />
-
-<Code code={serving} lang="stir" title="Mistral-Large-4-1T-A52B-text-Serving.stir" />
-
-## Usage
-
-`mistral_large4_1t_a52b_text` accepts batch-major `token_ids[B * Q]` and
-cached prefix lengths `past[B]`. It returns 204,800 logits, bounded by a
-soft cap of 30, for each input token. Each sequence supports up to
-1,048,576 positions across its cached prefix and current query.
-
-Choose `B` and `Q` as the batch size and the number of new tokens per sequence. Use the checkpoint tokenizer and the layout in the port table. `past[B]` counts the full prefix for each sequence.
-
-Prefill five tokens with `B=1, Q=5, past=[0]` and empty history. For the next token, set `Q=1, past=[5]` and bind the first call’s next state to the corresponding layer resources below. Each call produces logits and new snapshots. [Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
+[Cached decoder calling convention](../../reference/state-and-bindings/#call-a-cached-text-decoder)
 
 <EntryInterfaces />
 
