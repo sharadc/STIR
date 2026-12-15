@@ -6,6 +6,7 @@ export type ModelEntries = EntryLink & { guide: string; secondaryEntries?: Entry
 type PublicModel = (typeof modelData)[number] & ModelEntries & {
   source: string;
   primaryOnlyAliases?: string[];
+  catalogueNote?: string;
 };
 export const models: PublicModel[] = modelData;
 
@@ -48,6 +49,7 @@ const developerLabel = (name: string) => developerLabels.get(name.toLowerCase())
 
 type QuantizedRelease = { id: string; base: string; format: string; formats?: string[]; component?: string };
 type HuggingFaceMapping = Pick<PublicModel, 'id' | 'source' | 'family'> & ModelEntries & {
+  catalogueNote?: string;
   kind: 'direct' | 'alias' | 'quantized';
   provider: string;
   repoType?: 'dataset';
@@ -58,11 +60,12 @@ const publisher = (id: string) => id.split('/')[0];
 const providerLabels = new Map(models.map(({ id, developer }) => [publisher(id), developerLabel(developer)]));
 const providerOf = (id: string) => providerLabels.get(publisher(id)) ?? publisher(id);
 const directAndAliased = models.flatMap(
-  ({ id, aliases, entry, source, family, repoType, guide, usage, secondaryEntries, primaryOnlyAliases }) =>
+  ({ id, aliases, entry, source, family, repoType, guide, usage, secondaryEntries, primaryOnlyAliases, catalogueNote }) =>
   [id, ...(aliases ?? [])].map((modelId): HuggingFaceMapping => ({
     id: modelId, entry, source, family, guide, usage,
     secondaryEntries: primaryOnlyAliases?.includes(modelId) ? undefined : secondaryEntries,
     kind: modelId === id ? 'direct' : 'alias',
+    catalogueNote: modelId === id ? catalogueNote : undefined,
     provider: providerOf(modelId),
     repoType: modelId === id && repoType === 'dataset' ? repoType : undefined,
   })),
