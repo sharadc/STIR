@@ -1,17 +1,25 @@
 from torch.binary_ops import add, mul;
 from torch.nn_ops import conv1d, layer_norm, linear;
 from torch.series_primitives import batch_norm;
-from torch.shape_ops import flatten, slice, swap_axis, unflatten;
+from torch.shape_ops import chunk, flatten, slice, split, swap_axis, unflatten;
 from torch.unary_ops import gelu, silu;
 from torch.vae_primitives import sdpa;
 from vision.common.transformer_ops import biased_fc, vision_norm;
 
-primitive module lewm_chunk3<B, T, D>(
-    in x[B, T, 3 * D], out first[B, T, D], out second[B, T, D], out third[B, T, D]);
+module lewm_chunk3<B, T, D>(
+    in x[B, T, 3 * D], out first[B, T, D], out second[B, T, D], out third[B, T, D]) {
+    prefix = split<AXIS=2, FIRST=D>(x=x, first=first);
+    pair = chunk<AXIS=2>(x=prefix.second, left=second, right=third);
+}
 
-primitive module lewm_chunk6<B, T, D>(
+module lewm_chunk6<B, T, D>(
     in x[B, T, 6 * D], out shift_attention[B, T, D], out scale_attention[B, T, D],
-    out gate_attention[B, T, D], out shift_mlp[B, T, D], out scale_mlp[B, T, D], out gate_mlp[B, T, D]);
+    out gate_attention[B, T, D], out shift_mlp[B, T, D], out scale_mlp[B, T, D], out gate_mlp[B, T, D]) {
+    groups = chunk<AXIS=2>(x=x);
+    attention = lewm_chunk3<D=D>(x=groups.left,
+        first=shift_attention, second=scale_attention, third=gate_attention);
+    mlp = lewm_chunk3<D=D>(x=groups.right, first=shift_mlp, second=scale_mlp, third=gate_mlp);
+}
 
 module lewm_action_embedding<B, T, A, D>(in actions[B, T, A], out y[B, T, D]) {
     const weight[10, A, 1];
