@@ -31,6 +31,7 @@ export default defineConfig({
           items: [
             { slug: 'reference/modules' },
             { slug: 'reference/primitives' },
+            { slug: 'reference/model-primitives' },
             { slug: 'reference/bundles' },
             { slug: 'reference/shapes' },
             { slug: 'reference/shape-functions' },

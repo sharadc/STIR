@@ -27,6 +27,8 @@ Use a shared primitive when the operation, axes, and numerical behavior match. C
 
 When a specialized primitive is necessary, specify the formula or reference operation, input and output layouts, axes, parameter meanings and numerical edge cases. For example, unweighted RMS normalization over the last axis computes `x / sqrt(mean(x * x, axis=-1, keepdim=true) + epsilon)`. It preserves shape and leaves the mean of `x` in place. State whether the implementation accumulates in higher precision.
 
+See [Model primitives](../model-primitives/) for the operations defined in individual families.
+
 Use [scalar initializers](../state-and-bindings/#give-a-scalar-a-fixed-value) for fixed fills. An attention mask also needs a polarity and a rule for rows with no valid keys.
 
 ## Use a generic primitive
