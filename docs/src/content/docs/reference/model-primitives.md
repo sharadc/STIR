@@ -51,7 +51,6 @@ Scaled dot-product attention computes `softmax(scale * Q @ transpose(K) + bias) 
 | [`log10`](https://github.com/sharadc/STIR/blob/main/src/audio/aurora_tts/aurora_tts_ops.stir#L3) | Apply log10 to every element and preserve shape. For real inputs, zero gives negative infinity and negative values give NaN. |
 | [`mish`](https://github.com/sharadc/STIR/blob/main/src/world/tdmpc2/tdmpc2.stir#L5) | Compute x\*tanh(softplus(x)) elementwise over [B,D], using the Torch Mish activation. |
 | [`rotary_angles`](https://github.com/sharadc/STIR/blob/main/src/vision/vjepa21/vjepa21_ops.stir#L6) | Multiply each position[B,H,N] by every frequency[F] without reduction, returning [B,H,N,F]. |
-| [`vits_ceil`](https://github.com/sharadc/STIR/blob/main/src/audio/vits/vits_duration.stir#L17) | Round nonnegative frame lengths toward positive infinity in the input dtype, preserving exact integers. |
 
 ## Fill
 
@@ -130,7 +129,6 @@ Scaled dot-product attention computes `softmax(scale * Q @ transpose(K) + bias) 
 | --- | --- |
 | [`modernbert_biasless_layer_norm`](https://github.com/sharadc/STIR/blob/main/src/llm/granite/embedding/modernbert_encoder.stir#L13) (modernbert encoder, line 13) | Normalize each last-axis row of D features using its mean and population variance. Multiply by weight[D] after dividing centered values by sqrt(variance+epsilon). There is no additive bias. |
 | [`modernbert_biasless_layer_norm`](https://github.com/sharadc/STIR/blob/main/src/llm/modernbert/modernbert_sequence_classifier.stir#L8) (modernbert sequence classifier, line 8) | Normalize each last-axis row of D features using its mean and population variance. Multiply by weight[D] after dividing centered values by sqrt(variance+epsilon). There is no additive bias. |
-| [`recurloop_feedback_norm`](https://github.com/sharadc/STIR/blob/main/src/llm/recurloop/recurloop_decoder.stir#L10) | Normalize each last-axis row of [B,Q,D] as x/sqrt(mean(x\*x)+epsilon), with the supplied epsilon and no weight, bias or mean subtraction. |
 | [`recurloop_head_norm`](https://github.com/sharadc/STIR/blob/main/src/llm/recurloop/recurloop_block.stir#L32) | Apply unweighted RMS normalization to each last-axis vector of 128 rotated features in [B,Q,H,128]. Use Torch RMSNorm's default epsilon for the computation dtype. Do not subtract a mean. |
 
 ## Reduction
@@ -165,7 +163,7 @@ Scaled dot-product attention computes `softmax(scale * Q @ transpose(K) + bias) 
 
 | Declaration | Operation |
 | --- | --- |
-| [`rational_quadratic_spline_inverse`](https://github.com/sharadc/STIR/blob/main/src/audio/vits/vits_duration.stir#L12) | Independently invert a monotone rational quadratic spline for each [batch,channel,token]. Softmax each set of BINS width and height logits, applying a minimum fraction of 0.001 per bin, then scale to [-tail_bound,tail_bound]. Interior slopes are softplus(derivatives)+0.001 and endpoint slopes are 1. Locate x in the height intervals, solve the bin quadratic for its root in [0,1], and map that fraction onto the width interval. Return x outside the interval. Endpoints are fixed. |
+| [`rational_quadratic_spline_inverse`](https://github.com/sharadc/STIR/blob/main/src/audio/vits/vits_duration.stir#L16) | Independently invert a monotone rational quadratic spline for each [batch,channel,token]. Softmax each set of BINS width and height logits, applying a minimum fraction of 0.001 per bin, then scale to [-tail_bound,tail_bound]. Interior slopes are softplus(derivatives)+0.001 and endpoint slopes are 1. Locate x in the height intervals, solve the bin quadratic for its root in [0,1], and map that fraction onto the width interval. Return x outside the interval. Endpoints are fixed. |
 
 ## Split
 
@@ -173,8 +171,6 @@ Scaled dot-product attention computes `softmax(scale * Q @ transpose(K) + bias) 
 | --- | --- |
 | [`jepa_adaln_chunks`](https://github.com/sharadc/STIR/blob/main/src/world/jepa_wms/jepa_pointmaze.stir#L9) | Split the last dimension into six adjacent D-wide views. Use shift, scale and gate for attention first, then shift, scale and gate for the MLP. |
 | [`jepa_unbind_pairs`](https://github.com/sharadc/STIR/blob/main/src/world/jepa_wms/jepa_rope.stir#L11) | Unbind the final axis of length two into the even and odd components at each [B,H,N,P] position, in order. |
-| [`lewm_chunk3`](https://github.com/sharadc/STIR/blob/main/src/world/lewm/lewm.stir#L9) | Take consecutive D-wide views of the last axis of x[B,T,3\*D] as first, second and third. |
-| [`lewm_chunk6`](https://github.com/sharadc/STIR/blob/main/src/world/lewm/lewm.stir#L12) | Split the last dimension into six consecutive D-wide views. Return shift, scale and gate for attention followed by shift, scale and gate for the MLP. |
 | [`unbind_qkv`](https://github.com/sharadc/STIR/blob/main/src/world/genie_v0/genie_v0.stir#L9) | Unbind axis 2 of [B,N,3,HEADS,HD] into query, key and value, in that order. Preserve the head layout. |
 
 ## Stack
