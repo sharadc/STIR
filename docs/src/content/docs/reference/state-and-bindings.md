@@ -9,6 +9,33 @@ A `const` declares an immutable resource owned by a module instance. The declara
 
 A static integer literal, parameter expression, or parameter-function call used as a tensor input becomes a read-only rank-zero constant. For example, `scaled = mul(a=x, b=FACTOR);` passes the static integer `FACTOR` as a scalar tensor. It retains its expression and lexical parameter provenance, and is eligible as an extent. Use connected operations to compute tensor values from runtime data.
 
+### Give a scalar a fixed value
+
+Write an initializer when the algorithm fixes the scalar's value. Keep the declaration open when a binding provides a checkpoint value such as a normalization epsilon.
+
+```stir
+from torch.selection_ops import where;
+
+module attention_bias<B, Q, K>(in blocked[B, Q, K], out bias) {
+    const zero[] = 0;
+    const minimum[] = finfo_min;
+    masked = where(condition=blocked, a=minimum, b=zero, y=bias);
+}
+```
+
+Pass a Boolean mask with `true` for blocked positions. Bind both scalars to the attention bias dtype. The result has shape `[B, Q, K]`. A blocked position gets that dtype's lowest finite value and a visible position gets zero.
+
+| Declaration | Value after binding |
+| --- | --- |
+| `const one[] = 1;` | The exact integer 1 in the bound dtype. Zero, negative integers and an explicit `+` sign are also valid. |
+| `const minimum[] = finfo_min;` | The most negative **finite** value of the bound floating-point dtype. |
+| `const negative_infinity[] = -inf;` | Negative infinity in a floating-point dtype that supports it. |
+| `const epsilon[];` | The binding supplies both the value and the dtype. |
+
+Only a scalar `const` with explicit `[]` accepts an initializer. Its value is data. Use an integer parameter or an extent port for a dimension. The binding must represent the literal exactly and any supplied value must agree with it. Scalar initializers do not accept decimal fractions, expressions, or names of other resources.
+
+Choose the fill that the operation specifies. For example, a row filled with the same finite value has a uniform ordinary softmax, while a row of negative infinities can yield NaNs. Either fill still leaves a full-width product at full cost. Use a gather before the product to express computation on selected rows.
+
 ### Bind a weight and a scalar factor
 
 ```stir

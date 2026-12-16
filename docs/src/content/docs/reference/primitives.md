@@ -21,6 +21,14 @@ The input shape determines `B=2` and `D=4`. The call supplies `H=3` because `H` 
 
 Write an explicit shape for each tensor port. A primitive with no constants can end in a semicolon. A body can declare `const` resources and select declarations with structural `IF` blocks. Use an `abstract module` when a caller needs to select a provider during elaboration. [Modules and connections](../modules/)
 
+## Describe the operation
+
+Use a shared primitive when the operation, axes, and numerical behavior match. Combine existing operations for a fixed sequence of transformations. For example, a split at `D` followed by two equal chunks of the remainder divides `[B, T, 3 * D]` into three `[B, T, D]` views in feature order.
+
+When a specialized primitive is necessary, specify the formula or reference operation, input and output layouts, axes, parameter meanings and numerical edge cases. For example, unweighted RMS normalization over the last axis computes `x / sqrt(mean(x * x, axis=-1, keepdim=true) + epsilon)`. It preserves shape and leaves the mean of `x` in place. State whether the implementation accumulates in higher precision.
+
+Use [scalar initializers](../state-and-bindings/#give-a-scalar-a-fixed-value) for fixed fills. An attention mask also needs a polarity and a rule for rows with no valid keys.
+
 ## Use a generic primitive
 
 A `generic primitive module` can use `in x&` to capture the whole shape of an input. Within the contract, `x.dim` gives its dimensions, bounds, and any jagged descriptor. Write `out y&expression` for a complete output shape. Each instance has fixed ranks after elaboration.
