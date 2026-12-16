@@ -34,7 +34,8 @@ Each query attends to up to 512 winning pools plus its own unfinished
 tail of zero to three tokens. With `past=2048` and `Q=4`, successive
 queries score 2,049, 2,050, 2,051 and 2,048 positions. The fourth query
 closes a new pool, which competes with the other 512 for selection.
-Keep the full history so later queries can choose different pools.
+Keep every latent token and one index key for every completed pool so
+later queries can choose different pools.
 
 Prefill and cached chunks expand the keys and values once per layer
 and gather just the rows for the current query. Single-token continuation
@@ -47,23 +48,38 @@ into each value head. The order of BF16 products can change rounding.
 
 After an eight-token prompt, pass all 112 next-state tensors
 into the next call with `past=8`, `Q=1`, `CACHED=1`. The ninth token forms
-a one-row tail. Carry all states forward and set `past=9` on the next
-call. Keep these tensors separately for each layer.
+a one-row tail. A three-token continuation with `past=9`, `Q=3` and
+`CACHED=1` completes the third pool. Its first two queries still attend
+to their own unfinished tails. The third query can rank the new pool.
+Carry the returned states forward with `past=12`.
 
 | Layer | State to carry |
 | --- | --- |
 | Each of 34 KDA layers | BF16 convolution history `[B, 24576, 4]` and FP32 recurrent matrix `[B, 64, 128, 128]` |
-| Each of 11 indexed layers | BF16 latent keys `[B, 1, past, 512]`, empty rotary values `[B, 1, past, 0]`, and separate BF16 index keys and compression gates of shape `[B, past, 128]` |
+| Each of 11 indexed layers | BF16 latent keys `[B, 1, past, 512]`, empty rotary values `[B, 1, past, 0]`, BF16 `pooled_keys[B, floor(past / 4), 128]` and BF16 `pending_fields[B, past % 4, 256]` |
+
+Each pending row holds the normalized 128-element index key followed by
+its 128 gate scores. When a group reaches four rows, the indexer adds the
+learned position bias to the gates and applies a softmax across the four
+tokens for each channel. It stores the weighted sum of their keys once
+and drops those rows from the pending state. At a pool boundary the
+pending tensor has zero rows. For example, at `past=2048` the 512 pooled
+keys occupy 128 KiB per sequence per indexed layer. The latent keys use
+another 2 MiB.
+
+To resume a full-length key and gate snapshot, pool each complete group
+with the layer's bias and pack the remaining rows in `pending_fields`.
+You can also rebuild the state by running prefill again.
 
 This entry covers text generation. Image and video processing and the
 optional multi-token prediction head have their own boundaries.
 
 ## Verification
 
-A five-layer synthetic BF16 run checks selected
-indices, logits and every cache tensor across prefill, two consecutive
-decode steps and a later chunk. A separate attention check covers the
-2,048-token cutoff and invalid slots.
+Synthetic BF16 checks compare the selected token IDs, attention outputs
+and index state with full-history pooling across prefill, consecutive
+decode steps and later chunks. They cover all four tail lengths, invalid
+slots and the 2,048-token selection limit.
 
 GLM-5.3-Flash stores selected
 learned weights in block FP8. Its separate verification profile checks
