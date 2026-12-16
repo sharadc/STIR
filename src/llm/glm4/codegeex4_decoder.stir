@@ -92,8 +92,8 @@ module codegeex4_decoder<B, Q, D, H, KV, HD, R, FFN, LAYERS, VOCAB, MAX_T, LAST_
     out logits[B, (LAST_ONLY ? 1 : Q), VOCAB]) {
     const token_weight[VOCAB, D];
     const rotary_table[MAX_T, exact_div(R, 2), 2];
-    const zero[];
-    const negative_infinity[];
+    const zero[] = 0;
+    const negative_infinity[] = -inf;
     words = embedding(indices=token_ids, weight=token_weight);
     extent total = add(a=past, b=Q);
     rotary_rows = slice<AXIS=0, START=past, STOP=total.y, STEP=1>(x=rotary_table);
