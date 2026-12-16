@@ -2,19 +2,20 @@ from vits_layers import vits_convolution;
 from vits_text import vits_text_prior;
 from torch.audio_primitives import flip;
 from torch.binary_ops import add, div, mul, sub;
+from torch.relative_position_ops import ceil;
 from torch.shape_ops import cat, slice, split, swap_axis, unflatten, permute;
 from torch.unary_ops import exp, gelu, neg;
 from vision.common.transformer_ops import vision_norm;
 
 static DUR_DILATIONS = [{dilation:1}, {dilation:3}, {dilation:9}];
 
-// Invert the duration flow's monotone spline with identity tails.
+// Invert one monotone rational quadratic spline per [batch, channel, token].
+// Width and height logits use a softmax over BINS with minimum fraction 0.001.
+// Interior slopes are softplus(derivatives) + 0.001. Unit endpoint slopes
+// connect the spline on [-tail_bound, tail_bound] to identity tails.
 primitive module rational_quadratic_spline_inverse<B, C, N, BINS>(
     in x[B, C, N], in widths[B, C, N, BINS], in heights[B, C, N, BINS],
     in derivatives[B, C, N, BINS - 1], in tail_bound[], out y[B, C, N]);
-
-// Round the positive frame counts upward in their input floating-point format.
-generic primitive module vits_ceil(in x&, out y&x.dim);
 
 module vits_duration_convolutions<B, N>(in x[B, 192, N], in valid[B, 1, N], out y[B, 192, N]) {
     FOR layers[i in 0:len(DUR_DILATIONS)] {
@@ -83,7 +84,7 @@ module vits_predict_durations<B, N>(in x[B, 192, N], in valid[B, 1, N],
     lengths = exp(x=channels.first);
     valid_lengths = mul(a=lengths.y, b=valid);
     scaled_lengths = mul(a=valid_lengths.y, b=duration_scale);
-    rounded = vits_ceil(x=scaled_lengths.y, y=durations);
+    rounded = ceil(x=scaled_lengths.y, y=durations);
 }
 
 module vits_prepare_mms<B, N, VOCAB>(in ids[B, N], in mask[B, N], in duration_noise[B, 2, N], in duration_scale[],
