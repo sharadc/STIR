@@ -7,17 +7,15 @@ from torch.selection_ops import where;
 from torch.shape_ops import cat, pad, select, slice, swap_axis, unsqueeze;
 from torch.unary_ops import exp, neg, sigmoid, softplus, sqrt;
 
-primitive module recurloop_feedback_norm<B, Q, D>(in x[B, Q, D], in epsilon[], out y[B, Q, D]);
-
 module recurloop_feedback<B, Q, D>(
     in embedded[B, Q, D], in previous[B, Q, D], in boundary[B, Q],
     in u[D, D], in g[D, D], in epsilon[], in strength[], in zero[], out y[B, Q, D]) {
-    normalized = recurloop_feedback_norm(x=embedded, epsilon=epsilon);
+    normalized = rms_norm(x=embedded, epsilon=epsilon);
     gate_projection = linear(x=normalized.y, weight=g);
     gate = sigmoid(x=gate_projection.y);
     transfer = linear(x=previous, weight=u);
     filtered = mul(a=transfer.y, b=gate.y);
-    direction = recurloop_feedback_norm(x=filtered.y, epsilon=epsilon);
+    direction = rms_norm(x=filtered.y, epsilon=epsilon);
     energy = pow(a=embedded, b=2);
     variance = mean<AXIS=2, KEEPDIM=1>(x=energy.y);
     stabilized = add(a=variance.y, b=epsilon);
