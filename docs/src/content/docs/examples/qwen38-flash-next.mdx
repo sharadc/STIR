@@ -46,19 +46,31 @@ original placeholder IDs and rotary position planes.
 
 ## Continue with retained state
 
-Carry the decoder snapshots forward with the full indexed position history
-and the returned rotary offset. Elaborate `P` as the length of that
-history and `Q` as the number of new tokens per row. Supply the same
-values in the scalar extents `past` and `queries`. For a 21-token mixed
-prompt, use `P=21, past=21, Q=1, queries=1`. The position history grows
-to 22 entries. Then use `P=22, past=22, Q=3, queries=3` for a chunk.
-Continue to use the original media offset.
+Set `P` to the total number of committed tokens per row, including media
+placeholders, and `Q` to the number of new tokens. Supply the same values
+in the scalar extents `past` and `queries`. Carry the decoder snapshots,
+the unfinished block's coordinates `indexer_positions[3, B, past % 4]`
+and the original rotary offset `rope_delta[B, 1]`. The model builds
+rotary tables for just those coordinates and the new tokens.
+
+For a 21-token mixed prompt, one position remains in the unfinished block.
+Use `P=21, past=21, Q=1, queries=1` and carry the two returned positions.
+Then use `P=22, past=22, Q=3, queries=3` for a chunk. The chunk completes
+one block and leaves one position for the next call.
 
 Gated DeltaNet states include convolution history and a recurrent matrix.
-Keep the indexed layers’ keys, values and raw index keys, along with
-the lexical path’s token and convolution history. Each query uses the
-saved positions to rank complete four-token blocks. It gathers up to
-512 winning blocks plus the unfinished tail. The
+Also keep the lexical path’s token and convolution history. Each indexed
+layer retains all attention keys and values. Carry its BF16 index tensors
+`pooled_cache[B, floor_div(past, 4), 128]` and
+`tail_cache[B, past % 4, 128]` for both text and media. The tail holds
+the unfinished block's projected keys. Each completed block contributes
+one normalized key rotated at its first token's position. Text-only calls
+reconstruct the tail's positions from `past - (past % 4)`. To resume an
+older session with full index projections, run prefill again or follow
+the [QSA cache conversion steps](../qwen4-35b-text/#carry-state-between-calls).
+
+Each query ranks the complete four-token blocks in its visible prefix
+and gathers up to 512 winning blocks plus the unfinished tail. The
 [QSA chunk example](../qwen4-35b-text/#sparse-attention-and-routing)
 shows how the count changes when the tail becomes a complete block.
 

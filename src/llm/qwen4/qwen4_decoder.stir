@@ -3,7 +3,7 @@ from qsa import attention;
 from ple import ple;
 from llm.llama.ops import embedding, default_rope_frequencies;
 from llm.qwen3_5.ops import fc, gated_delta, qwen3_5_moe, qwen_rope_tables;
-from torch.binary_ops import add;
+from torch.binary_ops import add, remainder, sub;
 from torch.creation_ops import arange, full_like;
 from torch.shape_ops import unflatten, flatten, repeat;
 from torch.binary_ops import add as extent_add, mul as extent_mul;
@@ -13,22 +13,33 @@ bundle rope_tensors<B, T, RD> {
     sine[B, T, RD];
 }
 
+// The first unfinished block may have begun before this call. Older
+// blocks have already been rotated and their positions are no longer needed.
+module qwen4_text_rope<B, RD, POOL, H_SECTION, W_SECTION>(
+    in extent past[], in extent size[], in inv_freq[exact_div(RD, 2)],
+    out rope: rope_tensors<B, past % POOL + size, RD>
+) {
+    extent tail = remainder(a=past, b=POOL);
+    extent first = sub(a=past, b=tail.y);
+    extent width = extent_add(a=tail.y, b=size);
+    extent batch_indices = arange<N=B>();
+    extent starts = full_like(x=batch_indices.y, value=first.y);
+    tables = qwen_rope_tables<D=RD, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        size=width.y, past=starts.y, inv_freq=inv_freq, rope=rope);
+}
 
 module qwen4_decoder<B, Q, P, CACHED, D, H, KV, HD, RD, KH, VH, KD, VD, KERNEL, CHUNK, VOCAB,
     MAX_T, MOE_DIM, SHARED_DIM, EXPERTS, TOP_K, HC, RANK, PLE_DIM, NGRAM_HEADS, TABLE_ROWS,
     PLE_KERNEL, IH, ID, BUDGET, POOL, H_SECTION, W_SECTION, static PLAN>(
     in extent past[], in token_ids[B * Q], out logits) {
     static LAYERS = len(PLAN);
-    const extent zero[];
     embedded = embedding<ROWS=VOCAB, D=D>(indices=token_ids);
     rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
     token_rows = unflatten<AXIS=0, FACTOR=B>(x=token_ids);
     streams = repeat<REPEATS=(1, 1, HC)>(x=rows.y);
     frequencies = default_rope_frequencies<D=RD>();
-    extent batch_indices = arange<N=B>();
-    extent starts = full_like(x=batch_indices.y, value=zero);
-    tables = qwen_rope_tables<Q=P + Q, D=RD, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
-        past=starts.y, inv_freq=frequencies.inv_freq);
+    tables = qwen4_text_rope<B=B, RD=RD, POOL=POOL, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        past=past, size=Q, inv_freq=frequencies.inv_freq);
     FOR layers[i in 0:len(PLAN)] {
         static CFG = PLAN[i];
         block = qwen4_block<
@@ -51,7 +62,7 @@ module qwen4_block<B, Q, P, CACHED, D, H, KV, HD, RD, KH, VH, KD, VD, KERNEL, CH
     in extent past[],
     in x[B, Q, (HC * D)],
     in token_ids[B, Q],
-    in rope: rope_tensors<B, (P + Q), RD>,
+    in rope: rope_tensors<B, P % POOL + Q, RD>,
     out y[B, Q, (HC * D)]
 ) {
     IF (PLE > 0) {
@@ -67,7 +78,7 @@ module qwen4_block<B, Q, P, CACHED, D, H, KV, HD, RD, KH, VH, KD, VD, KERNEL, CH
     attention_mix = gated_residual<D=D, HC=HC, RANK=RANK>(x=branch_input);
     IF (INDEXED > 0) {
         attention = attention<
-            H=H, KV=KV, HD=HD, RD=RD, IH=IH, ID=ID, BUDGET=BUDGET, POOL=POOL, MAX_T=MAX_T>(
+            P=P, H=H, KV=KV, HD=HD, RD=RD, IH=IH, ID=ID, BUDGET=BUDGET, POOL=POOL, MAX_T=MAX_T>(
             past=past, x=attention_mix.y, rope=rope, y=mixed);
     }
     else {
@@ -90,18 +101,14 @@ module qwen4_decoder<B, D, H, KV, HD, RD, KH, VH, KD, VD, KERNEL, CHUNK, VOCAB, 
     BUDGET, POOL, H_SECTION, W_SECTION, static PLAN>(in extent size[], in extent size1[],
     in extent size2[], in extent past[], in token_ids[(B * size)], out logits) {
     static LAYERS = len(PLAN);
-    const extent zero[];
     extent extent_value_0 = extent_mul(a=B, b=size);
     embedded = embedding<ROWS=VOCAB, D=D>(size=extent_value_0.y, indices=token_ids);
     rows = unflatten<AXIS=0, FACTOR=B>(x=embedded.y);
     token_rows = unflatten<AXIS=0, FACTOR=B>(x=token_ids);
     streams = repeat<REPEATS=(1, 1, HC)>(x=rows.y);
     frequencies = default_rope_frequencies<D=RD>();
-    extent batch_indices = arange<N=B>();
-    extent starts = full_like(x=batch_indices.y, value=zero);
-    extent extent_value_1 = extent_add(a=size1, b=size);
-    tables = qwen_rope_tables<D=RD, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
-        size=extent_value_1.y, past=starts.y, inv_freq=frequencies.inv_freq);
+    tables = qwen4_text_rope<B=B, RD=RD, POOL=POOL, H_SECTION=H_SECTION, W_SECTION=W_SECTION>(
+        past=size1, size=size, inv_freq=frequencies.inv_freq);
     FOR layers[i in 0:len(PLAN)] {
         static CFG = PLAN[i];
         block = qwen4_block<
@@ -127,7 +134,7 @@ module qwen4_block<B, D, H, KV, HD, RD, KH, VH, KD, VD, KERNEL, CHUNK, MAX_T, MO
     in extent past[],
     in x[B, size, (HC * D)],
     in token_ids[B, size],
-    in rope: rope_tensors<B, (size1 + size), RD>,
+    in rope: rope_tensors<B, size1 % POOL + size, RD>,
     out y[B, size, (HC * D)]
 ) {
     IF ((PLE > 0)) {

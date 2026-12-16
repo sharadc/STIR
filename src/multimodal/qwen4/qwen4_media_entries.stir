@@ -16,7 +16,7 @@ module image_prefill<B, Q, NIMAGE, static TEXT, static VISION, static PLAN>(
         segments=image_segments, boundaries=image_boundaries, pixels=image_pixels,
         vision_positions=image_positions, interp_indices=image_indices,
         interp_weights=image_weights, ids=ids, x=embedded.y);
-    position_memory = qwen4_prefill_positions<MAX_T=TEXT.MAX_T>(
+    position_memory = qwen4_prefill_positions<POOL=TEXT.POOL>(
         past=past, prompt_positions=prompt_positions);
     decoder = qwen4_decode_media<P=0, TEXT=TEXT, PLAN=PLAN>(
         queries=queries, past=past, ids=ids, x=image.y,
@@ -36,7 +36,7 @@ module video_prefill<B, Q, NVIDEO, static TEXT, static VISION, static PLAN>(
         segments=video_segments, boundaries=video_boundaries, pixels=video_pixels,
         vision_positions=video_positions, interp_indices=video_indices,
         interp_weights=video_weights, ids=ids, x=embedded.y);
-    position_memory = qwen4_prefill_positions<MAX_T=TEXT.MAX_T>(
+    position_memory = qwen4_prefill_positions<POOL=TEXT.POOL>(
         past=past, prompt_positions=prompt_positions);
     decoder = qwen4_decode_media<P=0, TEXT=TEXT, PLAN=PLAN>(
         queries=queries, past=past, ids=ids, x=video.y,
@@ -65,7 +65,7 @@ module mixed_prefill<B, Q, NIMAGE, NVIDEO, static TEXT, static VISION, static PL
         segments=video_segments, boundaries=video_boundaries, pixels=video_pixels,
         vision_positions=video_positions, interp_indices=video_indices,
         interp_weights=video_weights, ids=ids, x=image.y);
-    position_memory = qwen4_prefill_positions<MAX_T=TEXT.MAX_T>(
+    position_memory = qwen4_prefill_positions<POOL=TEXT.POOL>(
         past=past, prompt_positions=prompt_positions);
     decoder = qwen4_decode_media<P=0, TEXT=TEXT, PLAN=PLAN>(
         queries=queries, past=past, ids=ids, x=video.y,
@@ -75,7 +75,7 @@ module mixed_prefill<B, Q, NIMAGE, NVIDEO, static TEXT, static VISION, static PL
 module continue_media<B, Q, P, static TEXT, static PLAN>(
     in extent queries[], in extent past[], in ids[B, Q], out logits[B, Q, TEXT.VOCAB]) {
     embedded = qwen35_embeddings<VOCAB=TEXT.VOCAB, D=TEXT.D>(ids=ids);
-    position_memory = qwen4_continue_positions<B=B, Q=Q, P=P, MAX_T=TEXT.MAX_T>(past=past);
+    position_memory = qwen4_continue_positions<B=B, Q=Q, P=P, POOL=TEXT.POOL>(past=past);
     decoder = qwen4_decode_media<P=P, TEXT=TEXT, PLAN=PLAN>(
         queries=queries, past=past, ids=ids, x=embedded.y,
         positions=position_memory.positions, logits=logits);

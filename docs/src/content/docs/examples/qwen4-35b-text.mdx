@@ -32,15 +32,16 @@ including the prefix. [Qwen4 release](https://huggingface.co/blog/qwen4)
 ## Sparse attention and routing
 
 The 40 decoder layers repeat three Gated DeltaNet layers followed by
-one Qwen Sparse Attention (QSA) layer. Each QSA layer pools, normalizes
-and rotates a key for each completed four-token block once per sequence
-per call. Each query ranks only the blocks in its visible prefix. It gathers
-up to 512 of those blocks plus all tokens in the unfinished block.
+one Qwen Sparse Attention (QSA) layer. When a fourth token completes a
+block, QSA averages its four projected index keys, normalizes the result
+and rotates it at the first token's position. Later calls reuse that key.
+Each query ranks only the blocks in its visible prefix. It gathers up to
+512 of those blocks plus all tokens in the unfinished block.
 
 For example, a chunk with `past=2048` and `queries=4` attends to 2,049,
 2,050, 2,051, then 2,048 positions. The fourth token completes a block,
-so that block now competes for one of the 512 slots. Retain the full
-history because the next query can choose different blocks.
+so that block now competes for one of the 512 slots. Retain all attention
+keys and values because the next query can choose different blocks.
 
 The decoder has four gated residual streams, a hashed trigram embedding
 in the second layer, and 256 routed experts with eight selected per token.
@@ -52,20 +53,37 @@ snapshots, and EOS token ID `248044` in the integer trigram history. Carry
 the returned state into each continuation and advance `past` by the
 number of tokens processed. An EOS token resets the trigram lookup history.
 
-| Call | `past` | `queries` |
-| --- | ---: | ---: |
-| Prefill a five-token prompt | 0 | 5 |
-| Continue by one token | 5 | 1 |
-| Continue with three tokens | 6 | 3 |
+| Call | `past` | `queries` | Pooled rows returned | Tail rows returned |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill a five-token prompt | 0 | 5 | 1 | 1 |
+| Continue by one token | 5 | 1 | 1 | 2 |
+| Continue with three tokens | 6 | 3 | 2 | 1 |
 
-Each QSA layer keeps BF16 keys, values, and raw index keys. Each DeltaNet
-layer carries FP32 recurrence state and a BF16 convolution buffer. The
-second layer also carries a BF16 dilated-convolution buffer and integer
-trigram history.
+Each QSA layer carries the full BF16 attention keys and values and two
+BF16 index tensors. For a committed prefix of length `past`, keep
+`pooled_cache[B, floor_div(past, 4), 128]` and
+`tail_cache[B, past % 4, 128]`. Only the tail holds unpooled projections.
+At a four-token boundary the tail is empty. The decoder builds the rotary
+tables for this tail and the new tokens, starting at absolute position
+`past - (past % 4)`.
 
-The synthetic BF16 checks compare prefill, single-token and chunked
-continuation, and produced-cache handoffs to the stock Transformers text
-path. [Pinned model configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/config.json), [Pinned Transformers implementation](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
+If a saved session has a raw index row for every token, run prefill
+again or convert the snapshot once. For each layer, average successive
+groups of four rows, apply the layer’s key normalization and rotate each
+result at the group’s first position. Copy those results to `pooled_cache`
+and the last `past % 4` raw rows to `tail_cache`. For a media prompt use
+the original three-axis positions and keep only their unfinished suffix
+in `indexer_positions`. Leave the attention keys, values and other
+decoder states unchanged.
+
+Each DeltaNet layer carries FP32 recurrence state and a BF16 convolution
+buffer. The second layer also carries a BF16 dilated-convolution buffer
+and integer trigram history.
+
+Reduced BF16 checks compare the compact QSA state and attention outputs
+with a dense PyTorch reference that retains the full index projections.
+They cover prefill, single-token decode and chunked continuation.
+[Pinned model configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/config.json), [Pinned Transformers implementation](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
 
 <Code code={model} lang="stir" title="Qwen4-35B-A3B.stir" />
 
@@ -142,11 +160,15 @@ The entry returns vocabulary logits and the state needed to continue generation.
 Pass the saved state and next-token IDs to `qwen4_35b_a3b_media_continue<B, Q, P>`.
 Set `P` and `past` to the length of the committed sequence, including media
 placeholders. Use `Q=1` for a single token or a larger `Q` for a chunk. Carry
-the position history and each row's RoPE delta along with the attention,
-convolution, trigram, and DeltaNet states.
+`indexer_positions[3, B, past % 4]` and `rope_delta[B, 1]` along with the
+attention, convolution, trigram and DeltaNet states. The saved coordinates
+cover only the unfinished block. Each row keeps its original RoPE delta
+for all continuations.
 
-For a 15-token media prompt, prefill with `past=0, Q=15`.
-Continue with `past=15, P=15, Q=1` using the state described above.
+For a 15-token media prompt, prefill with `past=0, Q=15`. The saved
+coordinates cover tokens 12 through 14, counting from zero. Continue with
+`past=15, P=15, Q=1`. This completes the block and returns an empty
+`indexer_positions[3, B, 0]` tensor.
 
 BF16 checks cover image-only, video-only, and mixed-media prefill, followed by
 cached chunks and single-token continuation. The caller prepares the patches,

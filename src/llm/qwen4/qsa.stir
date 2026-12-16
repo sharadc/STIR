@@ -10,12 +10,7 @@ from torch.shape_ops import select, unsqueeze, squeeze, swap_axis, unflatten, fl
 from torch.shape_ops import slice, chunk, split, cat, reshape;
 from torch.shape_ops import select_scatter;
 from torch.binary_ops import add as extent_add;
-from torch.binary_ops import floor_divide as extent_floor_divide;
-
-bundle rope_tensors_2<size, RD> {
-    cosine[size, RD];
-    sine[size, RD];
-}
+from torch.binary_ops import floor_divide as extent_floor_divide, remainder as extent_remainder;
 
 bundle rope_tensors_4<B, size, RD> {
     cosine[B, size, RD];
@@ -36,19 +31,7 @@ module empty_tokens(out y[0]) {
     empty = arange<N=0>(y=y);
 }
 
-module pool_rotary<ID, RD>(in extent size[], in x[size, ID], in rope: rope_tensors_2<size, RD>,
-    out y[size, ID]) {
-    parts = split<AXIS=1, FIRST=RD>(x=x);
-    halves = chunk<AXIS=1>(x=parts.first);
-    negative = neg(x=halves.right);
-    rotated = cat<AXIS=1>(a=negative.y, b=halves.left);
-    direct = mul(a=parts.first, b=rope.cosine);
-    crossed = mul(a=rotated.y, b=rope.sine);
-    position = add(a=direct.y, b=crossed.y);
-    joined = cat<AXIS=1>(a=position.y, b=parts.second, y=y);
-}
-
-module query_rotary<B, IH, ID, RD>(
+module index_rotary<B, IH, ID, RD>(
     in extent size[],
     in x[B, size, IH, ID],
     in rope: rope_tensors_4<B, size, RD>,
@@ -66,30 +49,21 @@ module query_rotary<B, IH, ID, RD>(
     joined = cat<AXIS=3>(a=position.y, b=parts.second, y=y);
 }
 
-// A completed block no longer changes. Pool and rotate it once, even if
-// many queries in this call can see it. The caller handles the empty prefix.
-module pooled_keys<ID, RD, POOL>(
-    in extent size[],
-    in raw_keys[size, ID],
-    in rope: rope_tensors_2<size, RD>,
+module pooled_keys<B, ID, RD, POOL>(
+    in extent count[],
+    in raw_keys[B, count * POOL, ID],
+    in rope: rope_tensors_4<B, count, RD>,
     in k_weight[ID], in epsilon[], in one[],
-    out y[floor_div(size, POOL), ID]
+    out y[B, count, ID]
 ) {
     offset_weight = add(a=k_weight, b=one);
-    complete = slice<AXIS=0, START=0, STOP=floor_div(size, POOL) * POOL, STEP=1>(x=raw_keys);
-    key_row = unsqueeze<AXIS=0>(x=complete.y);
-    groups = reshape<BLOCK=POOL>(x=key_row.y);
+    groups = reshape<BLOCK=POOL>(x=raw_keys);
     pooled = mean<AXIS=2, KEEPDIM=0>(x=groups.y);
     normalized = rms_norm(x=pooled.y, epsilon=epsilon);
     weighted = mul(a=normalized.y, b=offset_weight.y);
-    keys = squeeze<AXIS=0>(x=weighted.y);
-    blocks = arange<N=floor_div(size, POOL)>();
-    starts = mul(a=blocks.y, b=POOL);
-    selected_cosine = index_select<AXIS=0>(x=rope.cosine, indices=starts.y);
-    selected_sine = index_select<AXIS=0>(x=rope.sine, indices=starts.y);
-    extent count = extent_floor_divide(a=size, b=POOL);
-    rotated = pool_rotary(
-        size=count.y, x=keys.y, rope.cosine=selected_cosine.y, rope.sine=selected_sine.y, y=y);
+    keys = unsqueeze<AXIS=2>(x=weighted.y);
+    rotated = index_rotary(size=count, x=keys.y, rope=rope);
+    squeezed = squeeze<AXIS=2>(x=rotated.y, y=y);
 }
 
 module complete_blocks<IH, ID, BUDGET, POOL>(
@@ -119,49 +93,64 @@ module qsa_indexer<B, H, KV, HD, D, IH, ID, RD, BUDGET, POOL, MAX_T>(
     in extent size1[],
     in extent past[],
     in x[B, size, D],
-    in rope: rope_tensors_6<B, (size1 + size), RD>,
+    in rope: rope_tensors_6<B, size1 % POOL + size, RD>,
     in queries_full[B, H, size, HD],
     in keys[B, KV, past + size, HD], in values[B, KV, past + size, HD],
     out y[B, H, size, HD]
 ) {
     if (size1 + size >= POOL) {
-        const k_weight[ID];
-        const epsilon[];
-        const one[];
         const scale[];
     }
     const attention_scale[];
-    state index_cache[B, (past:MAX_T), ID];
+    state pooled_cache[B, (floor_div(past, POOL):floor_div(MAX_T, POOL)), ID];
+    state tail_cache[B, (past % POOL:POOL - 1), ID];
     qk_projection = fc<OUTPUT_DIM=((IH + 1) * ID)>(size=size, x=x);
     fields = split<AXIS=2, FIRST=(IH * ID)>(x=qk_projection.y);
     index_heads = unflatten<AXIS=2, FACTOR=IH>(x=fields.first);
     q_norm = unit_norm(size=size, x=index_heads.y);
-    current_cosine = slice<AXIS=1, START=size1, STOP=(size1 + size), STEP=1>(x=rope.cosine);
-    current_sine = slice<AXIS=1, START=size1, STOP=(size1 + size), STEP=1>(x=rope.sine);
-    q_rotary = query_rotary(
+    current_cosine = slice<AXIS=1, START=size1 % POOL, STOP=size1 % POOL + size, STEP=1>(x=rope.cosine);
+    current_sine = slice<AXIS=1, START=size1 % POOL, STOP=size1 % POOL + size, STEP=1>(x=rope.sine);
+    q_rotary = index_rotary(
         size=size, x=q_norm.y, rope.cosine=current_cosine.y, rope.sine=current_sine.y);
-    appended = cat<AXIS=1>(a=index_cache, b=fields.second, y=next(index_cache));
+
+    // A new block can start in the previous call's tail. Rotate its pooled
+    // key at the first token of the block and reuse it on every later call.
+    pending = cat<AXIS=1>(a=tail_cache, b=fields.second);
+    extent remaining = extent_remainder(a=past, b=POOL);
+    extent available = extent_add(a=remaining.y, b=size);
+    extent groups = extent_floor_divide(a=available.y, b=POOL);
+    extent consumed = mul(a=groups.y, b=POOL);
+    if (past % POOL + size >= POOL) {
+        const k_weight[ID];
+        const epsilon[];
+        const one[];
+        complete_keys = slice<AXIS=1, START=0, STOP=consumed.y, STEP=1>(x=pending.y);
+        block_cosine = slice<AXIS=1, START=0, STOP=consumed.y, STEP=POOL>(x=rope.cosine);
+        block_sine = slice<AXIS=1, START=0, STOP=consumed.y, STEP=POOL>(x=rope.sine);
+        projected = pooled_keys<POOL=POOL>(
+            count=groups.y, raw_keys=complete_keys.y, rope.cosine=block_cosine.y, rope.sine=block_sine.y,
+            k_weight=k_weight, epsilon=epsilon, one=one);
+        appended = cat<AXIS=1>(a=pooled_cache, b=projected.y, y=prepared);
+    }
+    else {
+        prepared = pooled_cache;
+    }
+    next(pooled_cache) = prepared;
+
+    // Gather the remaining rows so a short tail never holds a view of a full chunk.
+    tail_offsets = arange<N=(past + size) % POOL>();
+    tail_indices = add(a=tail_offsets.y, b=consumed.y);
+    retained = index_select<AXIS=1>(x=pending.y, indices=tail_indices.y, y=next(tail_cache));
+
+    extent total = extent_add(a=size1, b=size);
     seed = full_like(x=queries_full, value=0);
     for batches[b in 0:B; carry batch_result=seed.y] {
-        raw_keys = select<AXIS=0, INDEX=b>(x=next(index_cache));
+        index_keys = select<AXIS=0, INDEX=b>(x=prepared);
         query_values = select<AXIS=0, INDEX=b>(x=q_rotary.y);
-        batch_cosine = select<AXIS=0, INDEX=b>(x=rope.cosine);
-        batch_sine = select<AXIS=0, INDEX=b>(x=rope.sine);
         q = select<AXIS=0, INDEX=b>(x=queries_full);
         k = select<AXIS=0, INDEX=b>(x=keys);
         v = select<AXIS=0, INDEX=b>(x=values);
         initial = select<AXIS=0, INDEX=b>(x=batch_result);
-        extent total = extent_add(a=size1, b=size);
-        if (size1 + size >= POOL) {
-            projected = pooled_keys<POOL=POOL>(
-                size=total.y, raw_keys=raw_keys.y, rope.cosine=batch_cosine.y,
-                rope.sine=batch_sine.y, k_weight=k_weight, epsilon=epsilon, one=one);
-            prepared = projected.y;
-        }
-        else {
-            empty_keys = slice<AXIS=0, START=0, STOP=floor_div(size1 + size, POOL), STEP=1>(x=raw_keys.y);
-            prepared = empty_keys.y;
-        }
         for queries[t in 0:size; carry context=initial.y] {
             extent position = extent_add(a=size1, b=t);
             extent visible = extent_add(a=position.y, b=1);
@@ -169,7 +158,7 @@ module qsa_indexer<B, H, KV, HD, D, IH, ID, RD, BUDGET, POOL, MAX_T>(
             if (floor_div(size1 + t + 1, POOL) > 0) {
                 query = select<AXIS=0, INDEX=t>(x=query_values.y);
                 complete = complete_blocks<BUDGET=BUDGET, POOL=POOL>(
-                    size=total.y, visible=visible.y, keys=prepared, query=query.y,
+                    size=total.y, visible=visible.y, keys=index_keys.y, query=query.y,
                     scale=scale, y=complete_tokens);
             }
             else {
@@ -197,7 +186,7 @@ module qsa_indexer<B, H, KV, HD, D, IH, ID, RD, BUDGET, POOL, MAX_T>(
 }
 
 module attention<B, Q, P, D, H, KV, HD, RD, IH, ID, BUDGET, POOL, MAX_T>(in extent past[], in x[B,
-    Q, D], in rope: rope_tensors_6<B, (P + Q), RD>, out y[B, Q, D]) {
+    Q, D], in rope: rope_tensors_6<B, P % POOL + Q, RD>, out y[B, Q, D]) {
     state cache: cache_tensors<B, KV, past, MAX_T, HD>;
 
     q_projection = fc<OUTPUT_DIM=H * HD * 2>(x=x);
@@ -213,8 +202,8 @@ module attention<B, Q, P, D, H, KV, HD, RD, IH, ID, BUDGET, POOL, MAX_T>(in exte
     q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
     k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
     v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
-    current_cosine = slice<AXIS=1, START=P, STOP=(P + Q), STEP=1>(x=rope.cosine);
-    current_sine = slice<AXIS=1, START=P, STOP=(P + Q), STEP=1>(x=rope.sine);
+    current_cosine = slice<AXIS=1, START=P % POOL, STOP=P % POOL + Q, STEP=1>(x=rope.cosine);
+    current_sine = slice<AXIS=1, START=P % POOL, STOP=P % POOL + Q, STEP=1>(x=rope.sine);
     q_full = partial_rope(x=q.y, rope.cosine=current_cosine.y, rope.sine=current_sine.y);
     k_full = partial_rope(x=k.y, rope.cosine=current_cosine.y, rope.sine=current_sine.y);
     append_k = cat<AXIS=2>(a=cache.keys, b=k_full.y, y=next(cache.keys));
@@ -234,7 +223,7 @@ module attention<B, D, H, KV, HD, RD, IH, ID, BUDGET, POOL, MAX_T>(
     in extent size1[],
     in extent past[],
     in x[B, size, D],
-    in rope: rope_tensors_6<B, (size1 + size), RD>,
+    in rope: rope_tensors_6<B, size1 % POOL + size, RD>,
     out y[B, size, D]
 ) {
     state cache: cache_tensors<B, KV, past, MAX_T, HD>;
@@ -252,8 +241,8 @@ module attention<B, D, H, KV, HD, RD, IH, ID, BUDGET, POOL, MAX_T>(
     q = swap_axis<AXIS0=1, AXIS1=2>(x=q_norm.y);
     k = swap_axis<AXIS0=1, AXIS1=2>(x=k_norm.y);
     v = swap_axis<AXIS0=1, AXIS1=2>(x=v_heads.y);
-    current_cosine = slice<AXIS=1, START=size1, STOP=(size1 + size), STEP=1>(x=rope.cosine);
-    current_sine = slice<AXIS=1, START=size1, STOP=(size1 + size), STEP=1>(x=rope.sine);
+    current_cosine = slice<AXIS=1, START=size1 % POOL, STOP=size1 % POOL + size, STEP=1>(x=rope.cosine);
+    current_sine = slice<AXIS=1, START=size1 % POOL, STOP=size1 % POOL + size, STEP=1>(x=rope.sine);
     q_full = partial_rope(size=size, x=q.y, rope.cosine=current_cosine.y, rope.sine=current_sine.y);
     k_full = partial_rope(size=size, x=k.y, rope.cosine=current_cosine.y, rope.sine=current_sine.y);
     append_k = cat<AXIS=2>(a=cache.keys, b=k_full.y, y=next(cache.keys));
