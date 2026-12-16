@@ -1,6 +1,6 @@
 ---
 title: Kimi-K3 gated MLA attention
-description: Run Kimi-K3's gated multi-head latent attention with BF16 hidden states and expanded key and value caches.
+description: Run Kimi-K3's gated multi-head latent attention with BF16 hidden states and a shared latent cache.
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -15,26 +15,41 @@ the per-token sigmoid gate, and the final attention projection.
 [Kimi-K3 release](https://huggingface.co/moonshotai/Kimi-K3)
 [Kimi-K3 license](https://huggingface.co/moonshotai/Kimi-K3/blob/f831ab66814297da540d832a5235f8e904f29d06/LICENSE)
 
-## Carry the expanded cache
+## Carry the latent cache
 
-Supply a scalar `past` shared by the batch. Start at zero with empty
-key and value states. Each step commits the complete expanded cache.
+Supply a scalar `past` shared by the batch. Initialize both BF16 tensors
+with an empty time axis. Each layer stores 576 BF16 numbers per token,
+shared by all 96 heads.
 
 | State | Shape |
 | --- | --- |
-| Key | `[B, 96, past, 192]` |
-| Value | `[B, 96, past, 128]` |
+| `cache.latent` after RMS normalization | `[B, 1, past, 512]` |
+| `cache.suffix` from the key projection | `[B, 1, past, 64]` |
 
-The key's 64-channel suffix is shared across the 96 heads. The attention
-calculation uses both query and key suffixes directly from their
-projections. Advance `past` by `Q` after committing the next state.
-Each entry uses the model's 1,048,576-position capacity.
+For example, run a 32-token prompt with `past=0` and
+`bias[B, 1, 32, 32]`. Carry both returned tensors into a two-token
+continuation with `past=32` and `bias[B, 1, 2, 34]`. The next call starts
+at `past=34`. Keep `past + Q` within 1,048,576 positions.
 
-The offline BF16 review covers attention outputs and both expanded
-cache tensors through prefill, one-token decode, and a continued
-chunk. The comparison uses synthetic attention parameters and the
-publisher's eager tensor method. The text decoder also includes
-Kimi Delta Attention, attention residuals, and MXFP4 routed experts.
+The module chooses how to compute attention. Both paths return the
+same cache format. The key and query suffixes contribute directly to
+the scores without a rotary transform.
+
+| Call | How attention uses the cache |
+| --- | --- |
+| Empty prefix | Temporarily project keys and values for the prompt. |
+| One new token with a prefix | Project the query against the shared history. Apply the value projection after mixing the latent rows. |
+| Cached chunk | Temporarily project the prefix and chunk together when `past <= Q` and `512 * past <= 3 * Q * (past + Q)`. Otherwise use the same path as one-token decode. |
+
+The second test compares the extra projection work with the products
+saved by scoring narrower keys and values. The first limits temporary
+storage to twice the chunk length. Reordering these products can change
+BF16 rounding.
+
+The reduced BF16 comparison uses synthetic parameters and the publisher's
+eager attention method. It checks the outputs and both latent cache
+tensors across calls. The text decoder also includes Kimi Delta Attention,
+attention residuals, and MXFP4 routed experts.
 
 <Code code={entry} lang="stir" title="Kimi-K3-gated-mla.stir" />
 

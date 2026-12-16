@@ -1,53 +1,108 @@
 from llm.deepseek.v4_ops import fc, norm;
 from torch.binary_ops import add, mul;
 from torch.layout_primitives import contiguous;
-from torch.linalg_ops import matmul;
-from torch.nn_ops import softmax;
-from torch.shape_ops import cat, expand, flatten, split, swap_axis, unflatten, unsqueeze;
+from torch.linalg_ops import bmm, matmul;
+from torch.nn_ops import linear, softmax;
+from torch.shape_ops import cat, expand, flatten, split, squeeze, swap_axis, unflatten, unsqueeze;
 from torch.unary_ops import sigmoid;
 
-bundle kimi_k3_mla_history<B, H, T, K, V> {
-    keys[B, H, T, K];
-    values[B, H, T, V];
+bundle kimi_k3_mla_history<B, T, LR, SUFFIX> {
+    latent[B, 1, T, LR];
+    suffix[B, 1, T, SUFFIX];
 }
 
-bundle kimi_k3_mla_state<B, H, T, MAX_T, K, V> {
-    keys[B, H, (T:MAX_T), K];
-    values[B, H, (T:MAX_T), V];
+bundle kimi_k3_mla_state<B, T, MAX_T, LR, SUFFIX> {
+    latent[B, 1, (T:MAX_T), LR];
+    suffix[B, 1, (T:MAX_T), SUFFIX];
+}
+
+// Both phases use the same packed per-head key and value projection.
+module kimi_k3_kv_weights<H, NOPE, V, LR>(out matrix[H * (NOPE + V), LR]) {
+    const weight[H * (NOPE + V), LR];
+    matrix = weight;
 }
 
 module kimi_k3_mla_step<B, Q, D, H, QR, LR, NOPE, SUFFIX, V>(
     in extent past[], in x[B, Q, D], in bias[B, 1, Q, past + Q],
-    in cache: kimi_k3_mla_history<B, H, past, NOPE + SUFFIX, V>,
-    out y[B, Q, D], out updated: kimi_k3_mla_history<B, H, past + Q, NOPE + SUFFIX, V>) {
+    in cache: kimi_k3_mla_history<B, past, LR, SUFFIX>,
+    out y[B, Q, D], out updated: kimi_k3_mla_history<B, past + Q, LR, SUFFIX>) {
     const scale[];
     query_down = fc<OUTPUT_DIM=QR>(x=x);
     query_norm = norm(x=query_down.y);
-    query_up = fc<OUTPUT_DIM=H *(NOPE + SUFFIX)>(x=query_norm.y);
+    query_up = fc<OUTPUT_DIM=H * (NOPE + SUFFIX)>(x=query_norm.y);
     query_heads = unflatten<AXIS=2, FACTOR=H>(x=query_up.y);
-    query = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
 
     compressed = fc<OUTPUT_DIM=LR + SUFFIX>(x=x);
     latent = split<AXIS=2, FIRST=LR>(x=compressed.y);
     normalized_kv = norm(x=latent.first);
-    projected_kv = fc<OUTPUT_DIM=H *(NOPE + V)>(x=normalized_kv.y);
-    kv_heads = unflatten<AXIS=2, FACTOR=H>(x=projected_kv.y);
-    kv = swap_axis<AXIS0=1, AXIS1=2>(x=kv_heads.y);
-    projected = split<AXIS=3, FIRST=NOPE>(x=kv.y);
-    shared = unsqueeze<AXIS=1>(x=latent.second);
-    suffix = expand<AXIS=1, SIZE=H>(x=shared.y);
-    key = cat<AXIS=3>(a=projected.first, b=suffix.y);
+    shared = unsqueeze<AXIS=1>(x=normalized_kv.y);
+    // K3 uses the learned suffix directly, without a rotary transform.
+    suffix = unsqueeze<AXIS=1>(x=latent.second);
+    append_latent = cat<AXIS=2>(a=cache.latent, b=shared.y, y=updated.latent);
+    append_suffix = cat<AXIS=2>(a=cache.suffix, b=suffix.y, y=updated.suffix);
+    bank = squeeze<AXIS=1>(x=updated.latent);
+    projected_kv = kimi_k3_kv_weights<H=H, NOPE=NOPE, V=V, LR=LR>();
 
-    append_keys = cat<AXIS=2>(a=cache.keys, b=key.y, y=updated.keys);
-    append_values = cat<AXIS=2>(a=cache.values, b=projected.second, y=updated.values);
-    transposed_keys = swap_axis<AXIS0=2, AXIS1=3>(x=updated.keys);
-    product = matmul(a=query.y, b=transposed_keys.y);
-    scaled = mul(a=product.y, b=scale);
+    // Both branches supply [B, H, Q, past + Q] scores. Keep the publisher's
+    // original scale, additive bias and softmax for both representations.
+    scaled = mul(a=dot_products, b=scale);
     masked = add(a=scaled.y, b=bias);
     probabilities = softmax<AXIS=3>(x=masked.y);
-    context = matmul(a=probabilities.y, b=updated.values);
-    tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y);
-    contiguous_tokens = contiguous(x=tokens.y);
+    // K3 saves 768 products per query/key pair in head space, at the
+    // cost of 512 * 256 products per old row. Expand when
+    // 512 * past <= 3 * Q * (past + Q), bounded to at most 2Q rows.
+    // Use the release geometry for dispatch even in reduced fixtures.
+    static SAVINGS = 3 * Q;
+    static PREFILL_LIMIT = (2 * SAVINGS >= 512 ? Q : floor_div(SAVINGS * Q, 512 - SAVINGS));
+    if (past <= PREFILL_LIMIT) {
+        // Expansion is temporary. Only shared rows survive this call.
+        query = swap_axis<AXIS0=1, AXIS1=2>(x=query_heads.y);
+        expanded = linear(x=bank.y, weight=projected_kv.matrix);
+        kv_heads = unflatten<AXIS=2, FACTOR=H>(x=expanded.y);
+        kv = swap_axis<AXIS0=1, AXIS1=2>(x=kv_heads.y);
+        projected = split<AXIS=3, FIRST=NOPE>(x=kv.y);
+        suffix_heads = expand<AXIS=1, SIZE=H>(x=updated.suffix);
+        key = cat<AXIS=3>(a=projected.first, b=suffix_heads.y);
+        transposed_keys = swap_axis<AXIS0=2, AXIS1=3>(x=key.y);
+        product = matmul(a=query.y, b=transposed_keys.y, y=dot_products);
+        context = matmul(a=probabilities.y, b=projected.second);
+        tokens = swap_axis<AXIS0=1, AXIS1=2>(x=context.y, y=token_heads);
+    }
+    else {
+        // Move each head's key projection onto its queries. Fold Q and H
+        // into one row axis so bmm reads one shared history per sequence.
+        weight_heads = unflatten<AXIS=0, FACTOR=H>(x=projected_kv.matrix);
+        weights = split<AXIS=1, FIRST=NOPE>(x=weight_heads.y);
+        parts = split<AXIS=3, FIRST=NOPE>(x=query_heads.y);
+        query_rows = flatten<AXIS=0>(x=parts.first);
+        head_queries = swap_axis<AXIS0=0, AXIS1=1>(x=query_rows.y);
+        absorbed = bmm(a=head_queries.y, b=weights.first);
+        rows = swap_axis<AXIS0=0, AXIS1=1>(x=absorbed.y);
+        batched = unflatten<AXIS=0, FACTOR=B>(x=rows.y);
+        latent_query = flatten<AXIS=1>(x=batched.y);
+        suffix_query = flatten<AXIS=1>(x=parts.second);
+        suffix_bank = squeeze<AXIS=1>(x=updated.suffix);
+        key_columns = swap_axis<AXIS0=1, AXIS1=2>(x=bank.y);
+        suffix_columns = swap_axis<AXIS0=1, AXIS1=2>(x=suffix_bank.y);
+        latent_score = bmm(a=latent_query.y, b=key_columns.y);
+        suffix_score = bmm(a=suffix_query.y, b=suffix_columns.y);
+        scores = add(a=latent_score.y, b=suffix_score.y);
+        score_rows = unflatten<AXIS=1, FACTOR=Q>(x=scores.y);
+        score_heads = swap_axis<AXIS0=1, AXIS1=2>(x=score_rows.y, y=dot_products);
+
+        // Recover values only after reducing the history to Q contexts.
+        token_probs = swap_axis<AXIS0=1, AXIS1=2>(x=probabilities.y);
+        prob_rows = flatten<AXIS=1>(x=token_probs.y);
+        mixed = bmm(a=prob_rows.y, b=bank.y);
+        mixed_heads = unflatten<AXIS=1, FACTOR=Q>(x=mixed.y);
+        mixed_rows = flatten<AXIS=0>(x=mixed_heads.y);
+        latent_context = swap_axis<AXIS0=0, AXIS1=1>(x=mixed_rows.y);
+        value_weight = swap_axis<AXIS0=1, AXIS1=2>(x=weights.second);
+        recovered = bmm(a=latent_context.y, b=value_weight.y);
+        token_values = swap_axis<AXIS0=0, AXIS1=1>(x=recovered.y);
+        values = unflatten<AXIS=0, FACTOR=B>(x=token_values.y, y=token_heads);
+    }
+    contiguous_tokens = contiguous(x=token_heads);
     merged = flatten<AXIS=2>(x=contiguous_tokens.y);
     gate_projection = fc<OUTPUT_DIM=H * V>(x=x);
     gate = sigmoid(x=gate_projection.y);
@@ -57,7 +112,7 @@ module kimi_k3_mla_step<B, Q, D, H, QR, LR, NOPE, SUFFIX, V>(
 
 module kimi_k3_mla_session<B, Q, D, H, QR, LR, NOPE, SUFFIX, V, MAX_T>(
     in extent past[], in x[B, Q, D], in bias[B, 1, Q, past + Q], out y[B, Q, D]) {
-    state cache: kimi_k3_mla_state<B, H, past, MAX_T, NOPE + SUFFIX, V>;
+    state cache: kimi_k3_mla_state<B, past, MAX_T, LR, SUFFIX>;
     attention = kimi_k3_mla_step<H=H, QR=QR, LR=LR, NOPE=NOPE, SUFFIX=SUFFIX, V=V>(
         past=past, x=x, bias=bias, cache=cache, y=y, updated=next(cache));
 }

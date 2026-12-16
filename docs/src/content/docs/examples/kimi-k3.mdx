@@ -25,20 +25,24 @@ process all `Q` tokens and commit the same cache updates.
 ## Continue generation
 
 Initialize `past=0`. Start the 24 [gated MLA](../kimi-k3-mla/) layers
-with empty expanded BF16 keys and values. Start the 69
+with empty BF16 latent and key suffix tensors. Start the 69
 [Kimi Delta Attention](../kimi-k3-kda/) layers with zero BF16 projection
 histories and FP32 recurrent matrices. The table shows the cache shape
 at the start of each call.
 
 | Mixer state | Shape | Datatype |
 | --- | --- | --- |
-| MLA keys | `[B, 96, past, 192]` | BF16 |
-| MLA values | `[B, 96, past, 128]` | BF16 |
+| MLA normalized latent | `[B, 1, past, 512]` | BF16 |
+| MLA shared key suffix | `[B, 1, past, 64]` | BF16 |
 | Each KDA Q, K, and V history | `[B, 12288, 4]` | BF16 |
 | KDA recurrence, value dimension first | `[B, 96, 128, 128]` | FP32 |
 
 For the next call, carry each mixer's returned state and advance
-`past` by `Q`. The full wrapper supports up to 1,048,576 positions.
+`past` by `Q`. For example, after a 32-token prompt, use `past=32`
+and `bias[B, 1, 1, 33]` for the next token. Each MLA layer reads its
+own 32 latent rows and key suffixes. If you saved expanded keys and
+values from an earlier version, replay the prompt to populate the new
+state. The full wrapper supports up to 1,048,576 positions.
 [Attention residuals](../kimi-k3-attention-residual/) carry prefixes
 between layers within a call. They start fresh on the next call.
 
